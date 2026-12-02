@@ -2,12 +2,12 @@
 //
 // nextvar.lua exercises next/pairs/#/sort and table internals. The testC
 // ("T") sections are gated by `if not T then`/`else` and auto-skip without T.
-// KNOWN LIMITATION: a subtle global-state leak causes a runtime assertion
-// failure in the later table-internals sections (~line 575+). Each section
-// passes in isolation but the cumulative run fails — a global set by an early
-// section breaks a later next()-order assertion. Logged as WARN (not CHECK)
-// so CI stays green; the blocker is documented. Investigate as part of M4.7c
-// polish or when next()-ordering parity is a goal.
+// The former "known limitation" (a global-state leak that broke a later
+// next()-order assertion when the whole file ran) was a debug frame left on
+// the stack whenever a pcall caught an error: name lookups resolve through
+// the top frame's closure first, so an upvalue of the dead closure shadowed
+// same-named locals. Fixed with FrameGuard (evaluator.h); the corpus now
+// runs to completion.
 
 #include <fstream>
 #include <iostream>
@@ -41,10 +41,9 @@ TEST_CASE("corpus: nextvar.lua")
     } catch (const std::exception& e) {
         err = e.what();
     } catch (...) { err = "unknown"; }
-    // KNOWN LIMITATION: next()-ordering / global-state gap in the table-
-    // internals sections. WARN (not CHECK) so CI stays green; upgrade to
-    // CHECK once the gap is closed.
+    // WARN rather than CHECK until the Release and Clang CI jobs confirm the
+    // corpus passes there too; upgrade then.
     if (!ok)
-        std::cout << "nextvar.lua known-limitation: " << err << "\n";
+        std::cout << "nextvar.lua failed: " << err << "\n";
     WARN(ok);
 }

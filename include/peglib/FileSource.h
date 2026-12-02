@@ -6,7 +6,7 @@
 //
 // All internal sizes are in ITEMS (number of value_type elements), not bytes.
 //
-// Thread safety: NOT thread-safe — buffer cache is mutable and mutated by
+// Thread safety: NOT thread-safe - buffer cache is mutable and mutated by
 // const-looking accessors (re-fill on cache miss); concurrent reads race.
 //
 // Large files: fseek uses a `long` offset, which on platforms where `long`

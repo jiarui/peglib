@@ -40,6 +40,7 @@ option(PEGLIB_BUILD_BENCHMARKS "Build the peglib_bench performance harness (not 
 option(PEGLIB_COVERAGE "Enable coverage instrumentation (GCC/Clang)" OFF)
 option(PEGLIB_ENABLE_CLANG_TIDY "Run clang-tidy during build" OFF)
 option(PEGLIB_ENABLE_SANITIZERS "Enable ASan/UBSan (GCC/Clang)" OFF)
+option(PEGLIB_BUILD_YUESHI "Build yueshi, the Lua 5.4 frontend living in this repository (needs POSIX)" ON)
 
 if(PEGLIB_ENABLE_SANITIZERS)
     if(NOT CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
@@ -92,4 +93,14 @@ endif()
 if(PEGLIB_BUILD_TESTS)
     enable_testing()
     add_subdirectory(test)
+endif()
+
+# ---------------------------------------------------------------------------
+# yueshi: the Lua 5.4 frontend built on peglib, living in this repository.
+# Added after the sanitizer/coverage blocks so those directory-wide options
+# reach its targets. Consumers embedding peglib turn this off along with
+# PEGLIB_BUILD_TESTS.
+# ---------------------------------------------------------------------------
+if(PEGLIB_BUILD_YUESHI)
+    add_subdirectory(yueshi)
 endif()

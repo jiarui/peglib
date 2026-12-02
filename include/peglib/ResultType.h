@@ -8,10 +8,10 @@
 //                            from E's result type.
 //
 // Terminal result model:
-//   - terminal/terminal-seq/empty/cut/And/Not → void (filtered).
-//   - MatcherExpr → void (recognizer; observe via on_match).
-//   - TokenExpr   → value_type (the matched element, kept).
-//   - NonTerminal/Rule → node_type.
+//   - terminal/terminal-seq/empty/cut/And/Not -> void (filtered).
+//   - MatcherExpr -> void (recognizer; observe via on_match).
+//   - TokenExpr   -> value_type (the matched element, kept).
+//   - NonTerminal/Rule -> node_type.
 #pragma once
 
 #include "peglib/Combinators.h"
@@ -67,7 +67,7 @@ template<typename List>
 using filter_void_t = typename filter_void<List>::type;
 
 // Collapse a filtered typelist into the "sequence result" shape:
-//   0 → void, 1 → T, ≥2 → std::tuple<T...>.
+//   0 -> void, 1 -> T, >=2 -> std::tuple<T...>.
 template<typename List>
 struct collapse;
 template<>
@@ -209,8 +209,8 @@ public:
     using type = typename detail::head<raw>::type;
 };
 
-// Repetition → std::vector<child result>; Optional → std::optional<child>;
-// void child → void (vector<void>/optional<void> are ill-formed).
+// Repetition -> std::vector<child result>; Optional -> std::optional<child>;
+// void child -> void (vector<void>/optional<void> are ill-formed).
 namespace detail
 {
 template<typename T>
@@ -420,7 +420,7 @@ auto fold_expr_impl(const E*, Ctx& ctx, const NodePtr& node, Cursor& cur)
     return fold_rep<repetition_child_t<E>>(ctx, node, cur);
 }
 
-// Optional: 0 children → nullopt; 1 → fold<Child>; void→void.
+// Optional: 0 children -> nullopt; 1 -> fold<Child>; void->void.
 template<typename C, typename Ch, typename Ctx, typename NodePtr>
 auto fold_expr_impl(const OptionalExpr<C, Ch>*, Ctx& ctx, const NodePtr& node, Cursor& cur)
 {
@@ -450,7 +450,7 @@ auto step(
     using R = result_of_t<Child>;
     if constexpr (std::is_void_v<R>) {
         // Void-result child contributes no value, but may still push a node
-        // (MatcherExpr does) — advance past it in that case.
+        // (MatcherExpr does) - advance past it in that case.
         if constexpr (pushes_node_v<Child>) {
             ++cur.index;
         }
@@ -526,7 +526,7 @@ auto fold(Ctx& ctx, const NodePtr& node) -> result_of_t<E>
 
 // fold_rule: the Rule/NonTerminal case for Rule references INSIDE a body.
 // Dispatches on node->producer's typed fold (the innermost rule that built
-// the node — producer is preserved, not overwritten, so alias/alternation
+// the node - producer is preserved, not overwritten, so alias/alternation
 // passthrough keeps the right target).
 template<typename Ctx, typename NodePtr>
 auto fold_rule(Ctx& ctx, const NodePtr& node) -> typename Ctx::node_type
@@ -538,7 +538,7 @@ auto fold_rule(Ctx& ctx, const NodePtr& node) -> typename Ctx::node_type
 }
 
 // fold_start: the ROOT entry (parse_ast). Dispatches on the START rule's
-// NonTerminal (known explicitly), NOT on node->producer — so the start rule's
+// NonTerminal (known explicitly), NOT on node->producer - so the start rule's
 // fold runs even when it adopted a body node whose producer is inner.
 template<typename Ctx, typename NodePtr, typename NonTerminalPtr>
 auto fold_start(Ctx& ctx, const NodePtr& node, const NonTerminalPtr& start) ->
@@ -584,9 +584,9 @@ auto detail::fold_expr_impl(const Rule<C>*, Ctx& ctx, const NodePtr& node, Curso
 // flat_args_t<R>: inverse of seq_result's collapse. Used by
 // RuleHandle::set_action to derive the action's expected argument list from
 // result_of_t<ExprType>.
-//   void        → typelist<>       → F(Context&, Span)
-//   scalar T    → typelist<T>      → F(Context&, Span, T)
-//   tuple<T...> → typelist<T...>   → F(Context&, Span, T0, T1, ...)
+//   void        -> typelist<>       -> F(Context&, Span)
+//   scalar T    -> typelist<T>      -> F(Context&, Span, T)
+//   tuple<T...> -> typelist<T...>   -> F(Context&, Span, T0, T1, ...)
 namespace detail
 {
 template<typename R>
@@ -633,7 +633,7 @@ auto fold_and_invoke(const F& f, C& ctx, const NodePtr& node) -> decltype(auto)
     } else {
         // An action-bearing rule WRAPS its body node as node->children[0]
         // (NonTerminal::parse wrap-if-typed-fold branch). Fold the body from
-        // that child — folding from `node` itself would re-dispatch on
+        // that child - folding from `node` itself would re-dispatch on
         // node->producer == this rule's own typed_fold and recurse forever.
         const NodePtr& body_node = node->children.empty() ? node : node->children[0];
         auto value = fold<E>(ctx, body_node);

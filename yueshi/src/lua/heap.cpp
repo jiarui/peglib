@@ -372,8 +372,12 @@ namespace ys
         {
             switch (o->type) {
             case ObjType::String:
+                break;   // leaf — no outgoing edges
             case ObjType::Builtin:
-                break;   // leaves — no outgoing edges
+                // A leaf unless it holds references (coroutine.wrap's thread).
+                for (const LuaValue& r : static_cast<Builtin*>(o)->refs)
+                    if (GCObject* c = r.as_gc()) emit(c);
+                break;
             case ObjType::Table: {
                 auto* t = static_cast<Table*>(o);
                 bool wk, wv;

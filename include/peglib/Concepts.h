@@ -72,7 +72,7 @@ inline constexpr bool is_peg_context_v = PegContext<Context<CharT, NodeType>>;
 
 // Element-type contracts for terminal matching. A type satisfying PegValue
 // may still render only as "<token>" in diagnostics if it provides no ADL
-// to_display(const T&) hook — that is a diagnostic-quality issue, not a
+// to_display(const T&) hook - that is a diagnostic-quality issue, not a
 // compile-correctness one.
 
 // terminal(elem): needs operator== on const refs.

@@ -1,6 +1,6 @@
 // NonTerminal: internal grammar-tree node with stable identity. Supports
 // packrat memoization and left-recursion (seed-grow). NonTerminal is
-// non-copyable — identity (the `this` pointer) is the memo key and seed-grow
+// non-copyable - identity (the `this` pointer) is the memo key and seed-grow
 // anchor. Users interact via Rule (a bare-pointer, non-owning handle), never
 // directly with NonTerminal.
 //
@@ -107,7 +107,7 @@ public:
             }
 
             // (b) Involved in an active head's growth: don't grow
-            // independently — return the current seed (live).
+            // independently - return the current seed (live).
             const auto* head = context.growing_head(start_pos);
             if (head != nullptr && head != this) {
                 auto seed = context.memo_get(this, start_pos);
@@ -205,7 +205,7 @@ public:
     }
 
 protected:
-    // Seed-grow loop (Warth §3.2). For an ordinary rule the first iteration
+    // Seed-grow loop (Warth section 3.2). For an ordinary rule the first iteration
     // matches and the second makes no progress (and breaks). For a
     // left-recursive head (frame.is_head), each growth iteration also clears
     // the sibling memo entries at start_pos so involved partner rules in an
@@ -243,11 +243,11 @@ protected:
                     }
                 } else {
                     // Fixed point. Adopt `result` only when `best` is still
-                    // empty (first iteration matched zero-width — empty,
+                    // empty (first iteration matched zero-width - empty,
                     // lookahead, or any body that consumes nothing here).
                     // Otherwise keep `best`: a no-progress iteration cannot
                     // improve on the longest match, and may be a REGRESSED
-                    // parse (shorter than `best`) — overwriting `best` with
+                    // parse (shorter than `best`) - overwriting `best` with
                     // it silently drops the grown suffix.
                     if (!best.success) {
                         best = std::move(result);
@@ -292,7 +292,7 @@ struct RuleHandle;
 // Two assignment semantics:
 //   operator=(ParsingExpr<...>) : assign a body to the underlying NonTerminal
 //                                 (auto-names from m_name).
-//   operator=(Rule rhs)         : alias — A's body delegates to rhs's
+//   operator=(Rule rhs)         : alias - A's body delegates to rhs's
 //                                 NonTerminal. Lazy: if rhs is reassigned
 //                                 later, parsing A sees the update.
 template<typename Context>
@@ -388,9 +388,9 @@ struct RuleHandle
     // Typed value-computation attachment (the primary API). Compile-time
     // checks F is invocable as (Context&, Span, Args...) where Args is the
     // body's filtered result type, positionally unpacked:
-    //   void body     → F(Context&, Span)
-    //   single-result → F(Context&, Span, T)
-    //   multi-result  → F(Context&, Span, T0, T1, ...)
+    //   void body     -> F(Context&, Span)
+    //   single-result -> F(Context&, Span, T)
+    //   multi-result  -> F(Context&, Span, T0, T1, ...)
     template<typename F>
     RuleHandle& set_action(F f)
     {

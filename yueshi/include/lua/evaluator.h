@@ -123,7 +123,23 @@ namespace ys
                 const LuaValue& v;
                 explicit RootGuard(Evaluator& e, const LuaValue& val) noexcept
                     : ev(e), v(val) { ev.m_tmp_roots.push_back(&v); }
-                ~RootGuard() { ev.m_tmp_roots.pop_back(); }
+                // Removes its own entry, not the last one. Guards are not
+                // LIFO across coroutines: a coroutine that yields while holding
+                // guards freezes with its entries still listed, and the
+                // resuming thread's next ~RootGuard would then pop one of
+                // those and leave its own entry pointing at a dead stack slot,
+                // which the next collection reads (nextvar.lua:393-415).
+                ~RootGuard()
+                {
+                    auto& roots = ev.m_tmp_roots;
+                    for (std::size_t i = roots.size(); i-- > 0;) {
+                        if (roots[i] == &v) {
+                            roots.erase(roots.begin() +
+                                        static_cast<std::ptrdiff_t>(i));
+                            break;
+                        }
+                    }
+                }
                 RootGuard(const RootGuard&) = delete;
                 RootGuard& operator=(const RootGuard&) = delete;
             };
@@ -476,6 +492,32 @@ namespace ys
                 ~EnvGuard() { ev.m_env_stack.pop_back(); }
                 EnvGuard(const EnvGuard&) = delete;
                 EnvGuard& operator=(const EnvGuard&) = delete;
+            };
+
+            // RAII guard for a debug frame (and its m_depth unit when
+            // with_depth): pops it on every exit path. A LuaError escaping a
+            // closure body is caught further out (pcall), so a hand-written
+            // pop after eval_block never runs and the dead closure's frame
+            // stays on m_frames. lookup()/assign() resolve a name through the
+            // top frame's closure first, so an upvalue of the failed closure
+            // then shadows a same-named local of the caller, and m_depth
+            // creeps towards a spurious "stack overflow".
+            struct FrameGuard {
+                Evaluator& ev;
+                bool with_depth;
+                bool armed{true};
+                FrameGuard(Evaluator& e, bool depth) noexcept
+                    : ev(e), with_depth(depth) {}
+                void pop() noexcept
+                {
+                    if (!armed) return;
+                    armed = false;
+                    ev.m_frames.pop_back();
+                    if (with_depth) --ev.m_depth;
+                }
+                ~FrameGuard() { pop(); }
+                FrameGuard(const FrameGuard&) = delete;
+                FrameGuard& operator=(const FrameGuard&) = delete;
             };
         };
 

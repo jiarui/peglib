@@ -14,10 +14,11 @@ builds the tree (memoized), `parse_ast` folds it once into owned, move-safe valu
 natural by-value action signatures and no `shared_ptr<AstNode>`. The roadmap now
 focuses on **full tracing/profiling and parameterized rules** — see [TODO.md](TODO.md).
 
-Application-specific work built on peglib lives in consumer projects.
-[yueshi](https://github.com/jiarui/yueshi) is a Lua 5.4 frontend (lexer → typed
-AST → evaluator) using peglib as its parsing engine and serves as the primary
-real-world case study.
+Application-specific work built on peglib lives in consumer projects, or in
+this repository: [yueshi](yueshi/), a Lua 5.4 frontend (lexer → typed AST →
+evaluator), is the primary real-world case study. It is built by default on
+POSIX systems and has no Windows port (`PEGLIB_BUILD_YUESHI=OFF` skips it);
+see [yueshi/README.md](yueshi/README.md).
 
 ## Features
 
@@ -363,7 +364,7 @@ the full design, including why a rule referenced via `g["name"]` is always
 | ---                | ---                 |
 | GCC                | 15                  |
 | Clang              | 17, 22 (clang-tidy) |
-| MSVC               | latest (VS 2022)    |
+| MSVC               | v145 (VS 2026)      |
 | CMake              | 3.22                |
 
 C++20 is required (`std::span`, `concepts`, `ranges`). Older toolchains
@@ -379,14 +380,22 @@ cmake --build build
 ctest --test-dir build --output-on-failure
 ```
 
+This builds the library's tests and yueshi (its programs and tests). yueshi
+needs POSIX (`ucontext.h`, `unistd.h`, `sys/wait.h`), so on Windows it is
+skipped with a notice. Add `-DPEGLIB_BUILD_YUESHI=OFF` to build peglib alone;
+consumers embedding peglib via `add_subdirectory`/FetchContent turn that and
+`PEGLIB_BUILD_TESTS` off.
+
 ### CMake options
 
 | Option                        | Default | Description                              |
 | ---                           | ---     | ---                                      |
 | `PEGLIB_BUILD_TESTS`          | `ON`    | Build unit tests                         |
+| `PEGLIB_BUILD_YUESHI`         | `ON`    | Add `yueshi/` (the Lua 5.4 frontend)     |
+| `YUESHI_BUILD_TESTS`          | `ON`    | Build yueshi's unit tests (doctest)      |
 | `PEGLIB_COVERAGE`             | `OFF`   | Enable coverage instrumentation (GCC/Clang) |
 | `PEGLIB_ENABLE_CLANG_TIDY`    | `OFF`   | Run clang-tidy during build              |
-| `PEGLIB_ENABLE_SANITIZERS`    | `OFF`   | Enable ASan/UBSan (GCC/Clang)            |
+| `PEGLIB_ENABLE_SANITIZERS`    | `OFF`   | Enable ASan/UBSan (GCC/Clang), whole tree |
 
 ## Project Layout
 
@@ -413,6 +422,8 @@ test/                unit tests (doctest)
   lua.cpp            Lua 5.4 grammar example (real-world PEG use case)
   lua_lex.cpp        Lua 5.4 lexer example
 third_party/         vendored doctest (single header)
+yueshi/              the Lua 5.4 frontend built on peglib (programs, headers, tests)
+docs/DESIGN.md       design of the compile-time grammar front-end (next API)
 ```
 
 ## Testing
@@ -438,8 +449,7 @@ per-header:
 - `json_skipper_test.cpp` — the same JSON grammar built with `set_skipper`
   instead of manual `>> ws >>` threading
 - `lua_lex.cpp`, `lua.cpp` — Lua 5.4 lexer + grammar (another real-world
-  example; full Lua interpreter lives in
-  [yueshi](https://github.com/jiarui/yueshi))
+  example; the full Lua interpreter lives in [`yueshi/`](yueshi/))
 
 ## Roadmap
 
@@ -449,8 +459,8 @@ slice done) — are in place. The roadmap now focuses on **full
 tracing/profiling and parameterized rules**. See [TODO.md](TODO.md) for the
 full roadmap.
 
-For a real-world grammar built on peglib, see
-[yueshi](https://github.com/jiarui/yueshi) — a Lua 5.4 interpreter.
+For a real-world grammar built on peglib, see [`yueshi/`](yueshi/) — a Lua 5.4
+interpreter.
 
 ## License
 

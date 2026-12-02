@@ -3,12 +3,18 @@ project(yueshi CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-# peglib submodule (header-only INTERFACE target with C++20 propagation)
-set(PEGLIB_BUILD_TESTS OFF CACHE BOOL "" FORCE)
-set(PEGLIB_BUILD_LUA_EXAMPLES OFF CACHE BOOL "" FORCE)
-add_subdirectory(include/peglib)
+# yueshi needs POSIX: coroutines are ucontext swaps (corolib.cpp, heap.cpp),
+# io and os use unistd.h and sys/wait.h. There is no Windows port, so this
+# directory contributes no targets there instead of failing in the first
+# #include.
+if(NOT UNIX)
+    message(STATUS "yueshi needs POSIX (ucontext.h, unistd.h, sys/wait.h); not built on ${CMAKE_SYSTEM_NAME}")
+    return()
+endif()
 
-option(YUESHI_ENABLE_SANITIZERS "Enable ASan + UBSan (GCC/Clang Debug builds)" OFF)
+# peglib is the parent project of this directory (the repository root adds it
+# with add_subdirectory(yueshi)): the header-only INTERFACE target `peglib`,
+# C++20 propagation included, already exists when this file runs.
 
 add_executable(yueshi)
 target_link_libraries(yueshi PRIVATE peglib)
@@ -60,21 +66,12 @@ target_sources(yueshic PRIVATE
     src/lua/parser.cpp
     src/lua/lex.cpp)
 
-# Apply sanitizer flags to every target that links yueshi's translation units.
-# MSVC's ASan story is separate and not wired here; this option targets GCC/Clang
-# (the sanitizer CI matrix uses GCC 15).
-function(yueshi_enable_sanitizers target)
-    if(YUESHI_ENABLE_SANITIZERS AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-        target_compile_options(${target} PRIVATE
-            -fsanitize=address,undefined -fno-omit-frame-pointer -g)
-        target_link_options(${target} PRIVATE -fsanitize=address,undefined)
-    endif()
-endfunction()
+# Sanitizers: no option of its own. The parent project's
+# PEGLIB_ENABLE_SANITIZERS adds -fsanitize=address,undefined to every target
+# in this directory and below (it runs before add_subdirectory(yueshi)), so
+# yueshi's programs and its test translation units are all covered.
 
-yueshi_enable_sanitizers(yueshi)
-yueshi_enable_sanitizers(yueshic)
-
-option(YUESHI_BUILD_TESTS "Build unit tests (doctest, bundled in peglib submodule)" ON)
+option(YUESHI_BUILD_TESTS "Build unit tests (doctest, bundled with peglib)" ON)
 enable_testing()
 if(YUESHI_BUILD_TESTS)
     add_subdirectory(test)

@@ -8,7 +8,7 @@
 //   g.parse_string("1+2+3");  // convenience: creates a Context internally
 //
 // Rules are lazily created on first access via operator[]. The same Grammar
-// can parse many inputs — each parse gets a fresh Context.
+// can parse many inputs - each parse gets a fresh Context.
 //
 // **Lifetime constraint**: Rule (the handle returned by operator[]) stores a
 // bare NonTerminal*, not a shared_ptr. This eliminates shared_ptr cycles in
@@ -74,7 +74,7 @@ private:
     }
 
 public:
-    // terminal(...): void-result matcher (filtered from sequence results) —
+    // terminal(...): void-result matcher (filtered from sequence results) -
     // for structural tokens (parens, keywords) that must never reach actions.
     template<typename T>
     auto terminal(T&& v) const -> decltype(make_matcher<parsers::TerminalExpr>(std::forward<T>(v)))
@@ -87,7 +87,7 @@ public:
     }
 
     // token(...): value_type-result matcher (kept; surfaced to typed actions)
-    // — for tokens whose identity the action needs.
+    // for tokens whose identity the action needs.
     template<typename T>
     auto token(T&& v) const -> decltype(make_matcher<parsers::TokenExpr>(std::forward<T>(v)))
     {
@@ -162,7 +162,7 @@ public:
 #endif
     }
 
-    // Get-or-create rule access. **Caveat**: this inserts on miss — using it
+    // Get-or-create rule access. **Caveat**: this inserts on miss - using it
     // for an existence check pollutes undefined_rules(). For read-only
     // existence queries use find() or has_rule().
     Rule operator[](const std::string& name)
@@ -260,7 +260,7 @@ public:
     }
 
     // Parse and return the tree (nullptr on failure). Pure structure for
-    // introspection (offsets, children, names) — no value slot, no hooks fire.
+    // introspection (offsets, children, names) - no value slot, no hooks fire.
     typename Context::ParseTreeNodePtr parse_tree(std::string_view rule, Context& ctx) const
     {
         auto it = m_rules.find(std::string{rule});
@@ -280,7 +280,7 @@ public:
     // Parse and fold the result tree into a typed AST value (the two-phase
     // model). parse_tree() builds the tree (pure structure); fold_start walks
     // it once via the START rule's typed fold, owning child values as locals
-    // and moving them up. Unconditionally move-safe — no value is stored at a
+    // and moving them up. Unconditionally move-safe - no value is stored at a
     // shared location. Also the ONLY entry point that fires on_match
     // side-effect hooks (once per committed-tree node, in tree order).
     // Returns std::nullopt on parse failure or a null tree.
@@ -368,7 +368,7 @@ public:
     // -----------------------------------------------------------------------
     // to_dot: Graphviz DOT digraph of rule dependencies. Every defined rule
     // is a node (start rule gets peripheries=2); every rule-reference is a
-    // directed edge. Undefined references appear as dangling edge targets —
+    // directed edge. Undefined references appear as dangling edge targets -
     // useful for spotting typos. Suitable for piping through `dot -Tsvg`:
     //   std::cout << g.to_dot();
     //   // then:  ./my_parser | dot -Tsvg > grammar.svg

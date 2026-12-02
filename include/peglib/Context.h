@@ -82,7 +82,7 @@ struct Context
           m_fast_data{nullptr}, m_input_size{m_input->size()}
     {}
 
-    // Move is allowed (e.g. from from_file); copy is not — copying mid-parse
+    // Move is allowed (e.g. from from_file); copy is not - copying mid-parse
     // would duplicate memo entries keyed by raw NonTerminal* and silently
     // corrupt furthest-error state.
     Context(const Context&) = delete;
@@ -93,15 +93,15 @@ struct Context
     using NonTerminalType = peg::parsers::NonTerminal<Context<CharT, NodeType>>;
 
     // Immutable record of a successful match. Pure structure: name, offsets,
-    // children, dispatch metadata. No value slot — the typed fold (parse_ast)
+    // children, dispatch metadata. No value slot - the typed fold (parse_ast)
     // owns computed values as locals and moves them up, which is what makes a
     // move-only NodeType safe.
     //
     // Lifetime: ParseTreeNode is owned by the Context's arena (m_node_arena);
-    // every other reference — children, the packrat memo (RuleState), and the
-    // tree returned by parse_tree() — is a NON-OWNING observer valid for the
+    // every other reference - children, the packrat memo (RuleState), and the
+    // tree returned by parse_tree() - is a NON-OWNING observer valid for the
     // Context's lifetime. This replaces the old shared_ptr model: the sharing
-    // (memo ↔ tree, parent ↔ child) was lifetime-only, with no mutation after
+    // (memo <-> tree, parent <-> child) was lifetime-only, with no mutation after
     // build, so a single owner + observers expresses it correctly and removes
     // the per-node refcount machinery. The returned tree must not outlive its
     // Context (parse_ast folds it away into a context-independent value, so
@@ -111,7 +111,7 @@ struct Context
         // Interned: a non-owning view into the producing NonTerminal's m_name
         // (which lives in the Grammar and outlives this node's Context). Saves
         // the per-node std::string copy/move that the old `std::string name`
-        // paid on every committed node — rule names are a small fixed set in
+        // paid on every committed node - rule names are a small fixed set in
         // the Grammar, so each node just observes its producer's name rather
         // than owning a copy. Empty for anonymous combinator nodes.
         std::string_view name;
@@ -154,7 +154,7 @@ struct Context
     // the call stack at a position. Stores NO parse answers (those live in the
     // memo); `last_pos` is the grow-loop progress marker, kept here (transient)
     // rather than in RuleState so the memo is not churned every growth
-    // iteration. Lifetime is the C++ call — pushed at first-time entry, popped
+    // iteration. Lifetime is the C++ call - pushed at first-time entry, popped
     // on return; zero heap allocation.
     struct LRFrame
     {
@@ -204,7 +204,7 @@ struct Context
 
     // Allocate a fresh ParseTreeNode owned by this Context's arena. The node
     // is value-initialized; the caller fills in its fields and the node lives
-    // until the Context is destroyed (no per-node free — a monotonic pool).
+    // until the Context is destroyed (no per-node free - a monotonic pool).
     // On a failed branch the node simply becomes unreachable garbage in the
     // arena, which is correctness-neutral (the standard arena high-water-mark
     // tradeoff) and avoids the alloc/free churn that the make_shared model
@@ -289,7 +289,7 @@ struct Context
         m_lr_stack = frame->next;
     }
 
-    // Is `rule` already being evaluated at `pos`? Scans the LR stack. True ⇒
+    // Is `rule` already being evaluated at `pos`? Scans the LR stack. True =>
     // this application is (directly or indirectly) left-recursive.
     bool lr_in_progress(const NonTerminalType* rule, std::size_t pos) const noexcept
     {
@@ -345,7 +345,7 @@ struct Context
 
     // Set the current scope's cut flag. No-op when the cut stack is empty (a
     // cut appearing outside any Alternation/Repetition scope has no scope to
-    // commit — the flag is dropped). Keeps standalone cut() / `~` safe.
+    // commit - the flag is dropped). Keeps standalone cut() / `~` safe.
     void cut(bool c)
     {
         if (m_cut.empty())
@@ -422,7 +422,7 @@ struct Context
     // furthest-or-tied (i.e. it would actually be retained). This is the common
     // case under ordered-choice backtracking: terminal/token failures happen at
     // every non-matching branch, but only the ones at the furthest position are
-    // kept — so building the escaped display string eagerly (the old path
+    // kept - so building the escaped display string eagerly (the old path
     // through record_terminal_expected) wasted a std::string allocation +
     // snprintf/escape work on every discarded failure. Callers that already
     // have a cheap ExpectedItem should keep using the eager overload above.
@@ -439,7 +439,7 @@ struct Context
         } else if (pos == m_furthest_failure_pos) {
             m_expected.insert(producer());
         }
-        // pos < furthest: producer never invoked — string never built.
+        // pos < furthest: producer never invoked - string never built.
     }
 
     [[nodiscard]] std::size_t furthest_failure_pos() const noexcept
@@ -487,17 +487,17 @@ protected:
     // gives stable element addresses across growth and frees all nodes on
     // Context destruction with no per-node deallocation. See make_node().
     std::deque<ParseTreeNode> m_node_arena;
-    // Packrat memo. Two-level, keyed by (position → rule*). Both layers are
+    // Packrat memo. Two-level, keyed by (position -> rule*). Both layers are
     // hash maps rather than red-black trees: the callgrind baseline showed
     // std::map node allocation + descent as the single largest hotspot
-    // (~30% of instruction refs) — two RB-tree node allocs per first-time
+    // (~30% of instruction refs) - two RB-tree node allocs per first-time
     // (rule, pos) entry and two descents per lookup. unordered_map trades
     // that for one hash probe + amortized bucket storage per layer, with no
     // per-entry heap node on a hit. The two-level shape (not a single flat
     // (pos, rule*) map) is deliberate: clear_siblings_at must iterate every
     // rule AT a given position each left-recursion growth iteration, and a
     // flat map would make that a full-table scan (O(total entries) per
-    // growth step → quadratic on left-recursive grammars).
+    // growth step -> quadratic on left-recursive grammars).
     std::unordered_map<std::size_t, std::unordered_map<const NonTerminalType*, RuleState>> m_mem;
     std::stack<CutRecord> m_cut;
 

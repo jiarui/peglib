@@ -24,7 +24,14 @@ add_library(peglib_test_warnings INTERFACE)
 target_compile_options(peglib_test_warnings INTERFACE
     $<$<OR:$<CXX_COMPILER_ID:GNU>,$<CXX_COMPILER_ID:Clang>,$<CXX_COMPILER_ID:AppleClang>>:
         -Wall -Wextra -Wpedantic -Werror "-Wno-#warnings">
-    $<$<CXX_COMPILER_ID:MSVC>:/W4 /WX>)
+    $<$<CXX_COMPILER_ID:MSVC>:/W4 /WX /utf-8>)
+# /utf-8 (MSVC): the source and execution charsets are UTF-8 whatever the
+# machine's code page is, so the UTF-8 literals in the tests are the same
+# bytes on a zh-CN desktop (code page 936) as on the en-US CI runner. Without
+# it MSVC reads the files in the active code page: C4819 (an error under
+# /WX) on 936, and silently re-encoded bytes on 1252. It lives here, not on
+# the peglib INTERFACE target, on purpose: consumers decide for their own
+# targets (the library headers themselves are ASCII-only).
 # -Wno-#warnings: libstdc++ 16's <ciso646> (removed in C++20) emits a #warning
 # that -Werror escalates; doctest.h pulls it in transitively. Only libstdc++
 # 16 fires it, but the flag is harmless elsewhere — GCC silently ignores

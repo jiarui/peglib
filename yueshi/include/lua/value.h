@@ -249,6 +249,12 @@ namespace ys
         struct Builtin : GCObject {
             std::string name;
             BuiltinFn   fn;
+            // GC objects the builtin keeps alive (the thread of a
+            // coroutine.wrap function). The collector traces this list; a
+            // reference held only in C++ (a static map, say) is invisible to
+            // it, and a collection while the coroutine is suspended would
+            // free the thread and its stack under the wrap function.
+            std::vector<LuaValue> refs;
             Builtin(std::string n, BuiltinFn f) : GCObject{}, name(std::move(n)), fn(f) {}
         };
 

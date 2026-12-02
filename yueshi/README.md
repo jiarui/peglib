@@ -91,7 +91,6 @@ yueshi uses a **double-pass + interpret** architecture:
 
 ```
 include/
-  peglib/          peglib submodule (parsing engine)
   lua/             Lua frontend
     lex.h          Token types, Tokenizer template
     lex_conv.h     PEG grammar rules for Lua lexing
@@ -182,36 +181,50 @@ test/
 
 ## Build
 
+yueshi is a subdirectory of the [peglib](https://github.com/jiarui/peglib)
+repository (it used to be a separate repository consuming peglib as a
+submodule). From the repository root:
+
 ```sh
-git clone --recursive <repo-url> yueshi
-cd yueshi
+git clone <repo-url> peglib
+cd peglib
 cmake -B build
 cmake --build build
 ctest --test-dir build --output-on-failure
 ```
 
+This builds peglib's tests, yueshi and yueshi's tests; `-DPEGLIB_BUILD_TESTS=OFF`
+leaves only yueshi's. yueshi needs POSIX (`ucontext.h` for coroutines,
+`unistd.h`, `sys/wait.h`): on Windows the directory is skipped with a notice
+and only peglib is built.
+
 Run a Lua file through the interpreter:
 
 ```sh
-./build/yueshi path/to/script.lua
+./build/yueshi/yueshi path/to/script.lua
 ```
 
-To run the lexer under ASan + UBSan (the correctness gate used by CI):
+(Multi-config generators such as Visual Studio put the executable under
+`build/yueshi/Debug/` or `Release/`.)
+
+To run everything under ASan + UBSan (the correctness gate used by CI):
 
 ```sh
-cmake -B build -DCMAKE_BUILD_TYPE=Debug -DYUESHI_ENABLE_SANITIZERS=ON
+cmake -B build -DCMAKE_BUILD_TYPE=Debug -DPEGLIB_ENABLE_SANITIZERS=ON
 cmake --build build
 ctest --test-dir build --output-on-failure
 ```
 
-CI covers GCC 15 (Release + ASan/UBSan Debug), Clang 22 (Release), and
-MSVC v145 (Release, windows-2025).
+CI is the peglib repository's `build-test` workflow: GCC 15, Clang 17, Clang 22
+and MSVC v145 (windows-2025), each in Debug and Release, plus a GCC 15 Debug +
+ASan/UBSan job. The MSVC jobs build peglib's tests only.
 
 ## Dependencies
 
-- **peglib** (submodule) — C++20 PEG library
+- **peglib** (the repository root; CMake target `peglib`) — C++20 PEG library
 - **doctest** (bundled in peglib's `third_party/`) — unit testing
-- C++20 compiler (GCC 15 / Clang 22 / MSVC v145)
+- C++20 compiler on a POSIX system (CI: GCC 15 / Clang 17 / Clang 22 on
+  Linux). No Windows port: coroutines are `ucontext` fibers.
 
 ## License
 

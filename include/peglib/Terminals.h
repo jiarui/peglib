@@ -13,7 +13,7 @@ namespace peg
 namespace parsers
 {
 
-// Matches a single value, set, range, or predicate. Result is void —
+// Matches a single value, set, range, or predicate. Result is void -
 // filtered out of sequence results, so structural tokens (parens, keywords)
 // never appear as typed-action parameters.
 template<typename Context, typename TerminalValueType>

@@ -1,9 +1,13 @@
 # peglib TODO
 
 peglib is a **generic** header-only C++20 PEG library. Application-specific
-work (e.g. the Lua 5.4 frontend) lives in consumer projects — see
-[yueshi](https://github.com/jiarui/yueshi) for a real-world grammar built on
-top of peglib.
+work lives in consumer projects or in this repository: [yueshi](yueshi/) is
+the Lua 5.4 frontend, a real-world grammar built on top of peglib (merged
+from [jiarui/yueshi](https://github.com/jiarui/yueshi)).
+
+The next breaking redesign — grammars as compile-time types — is specified in
+[docs/DESIGN.md](docs/DESIGN.md). The entries below describe the current API
+until that lands.
 
 ## Done
 

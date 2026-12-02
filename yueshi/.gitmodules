@@ -1,3 +1,0 @@
-[submodule "include/peglib"]
-	path = include/peglib
-	url = https://github.com/jiarui/peglib.git

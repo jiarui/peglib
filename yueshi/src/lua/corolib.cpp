@@ -4,7 +4,6 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
-#include <unordered_map>
 #include <ucontext.h>
 
 #include "lua/evaluator.h"
@@ -179,17 +178,15 @@ namespace ys
         }
 
         // coroutine.wrap(f): returns a Builtin that resumes the coroutine on
-        // call. Errors propagate (raise) instead of returning false.
-        static std::unordered_map<Builtin*, Thread*> g_wrap_threads;
+        // call. Errors propagate (raise) instead of returning false. The
+        // thread lives in the builtin's refs, where the collector traces it.
 
         ValueVec b_wrap_call(Evaluator& ev, ValueVec args)
         {
-            // Look up this wrap builtin's thread via m_current_builtin.
+            // This wrap builtin's thread, via m_current_builtin.
             Thread* th = nullptr;
-            if (ev.m_current_builtin) {
-                auto it = g_wrap_threads.find(ev.m_current_builtin);
-                if (it != g_wrap_threads.end()) th = it->second;
-            }
+            if (ev.m_current_builtin && !ev.m_current_builtin->refs.empty())
+                th = ev.m_current_builtin->refs[0].as_thread();
             if (!th)
                 throw LuaError("coroutine.wrap: internal error (thread not found)", 0);
             if (th->status == ThreadStatus::Dead)
@@ -241,7 +238,7 @@ namespace ys
             Thread* th = ev.heap().make_thread();
             th->func = args[0];
             Builtin* fn = ev.heap().make_builtin("coroutine.wrap", b_wrap_call);
-            g_wrap_threads[fn] = th;
+            fn->refs.push_back(LuaValue::thread(th));
             return {LuaValue::builtin(fn)};
         }
 

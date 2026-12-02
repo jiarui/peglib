@@ -52,7 +52,7 @@ struct ExpectedItem
 //
 // A sorted, deduplicated std::vector rather than std::set. The set is small
 // (typically a handful of items at one position), so the RB-tree node
-// allocation + descent that std::set pays per insert is pure overhead here —
+// allocation + descent that std::set pays per insert is pure overhead here -
 // the callgrind baseline showed _M_get_insert_unique_pos + set::insert at
 // ~6.6% of instruction refs after the packrat-memo fix. A flat vector with
 // binary-search insert trades that for a single contiguous allocation and
@@ -117,7 +117,7 @@ private:
 // expected-set messages, as UTF-8 std::string (without surrounding quotes).
 //
 // Integral CharT: char passes through byte-for-byte; wider integrals are
-// UTF-8 encoded as a single codepoint. Frozen behaviour — pinned by tests.
+// UTF-8 encoded as a single codepoint. Frozen behaviour - pinned by tests.
 //
 // Non-integral CharT (e.g. a downstream token type): the CPO looks up an ADL
 // hook `std::string to_display(const CharT&)` in the value's namespace. If
@@ -328,7 +328,7 @@ public:
     [[nodiscard]] std::size_t position() const noexcept { return m_pos; }
     [[nodiscard]] const ExpectedSet& expected() const noexcept { return m_expected; }
 
-    // "filename:line:col: error: expected A or B or C"; empty set → "unexpected input".
+    // "filename:line:col: error: expected A or B or C"; empty set -> "unexpected input".
     [[nodiscard]] std::string format(const SourceMap& map, std::string_view filename) const
     {
         auto loc = map.locate(m_pos);

@@ -47,7 +47,7 @@ struct ParsingExprInterface
 };
 
 // CRTP base for every parsing expression type. Carries the derived-type tag
-// and shared typedefs. Holds no semantic-action storage — value computation
+// and shared typedefs. Holds no semantic-action storage - value computation
 // lives on NonTerminal (ResultType.h), side-effects via on_match (NonTerminal.h).
 template<typename Context, typename ExprType>
 struct ParsingExpr : ParsingExprInterface<Context>
@@ -93,14 +93,14 @@ bool symbolConsumable(const elem& v, const Functor& f)
 
 // Record the diagnostic for a failed terminal/token match. Shared by
 // TerminalExpr and TokenExpr. Shapes handled in order of specificity:
-// single value → 'x'; array-of-2 → 'lo'..'hi'; iterable → comma-joined;
-// else → fallback.
+// single value -> 'x'; array-of-2 -> 'lo'..'hi'; iterable -> comma-joined;
+// else -> fallback.
 //
 // The escaped display string is built LAZILY: record_failure_lazy invokes the
 // producer only when `pos` is furthest-or-tied (i.e. the item would actually
 // be retained). Under ordered-choice backtracking, terminal/token failures
 // fire at every non-matching branch but only the furthest-position ones are
-// kept — so the eager string construction (escape_char_for_expected + snprintf)
+// kept - so the eager string construction (escape_char_for_expected + snprintf)
 // that the old code did unconditionally was pure waste on every discarded
 // failure, which the profile showed as ~7% of instruction refs.
 template<typename Context, typename V>

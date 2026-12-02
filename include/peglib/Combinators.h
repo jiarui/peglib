@@ -63,8 +63,12 @@ protected:
                 return parseSeq<Index + 1>(context, node);
             }
             return false;
+        } else {
+            // In the else branch rather than after the if: MSVC reports C4702
+            // (unreachable code, an error under /W4 /WX) for a statement after
+            // an if-constexpr block whose taken branch always returns.
+            return true;
         }
-        return true;
     }
     std::tuple<Children...> m_children;
 };
@@ -108,8 +112,10 @@ protected:
                 throw ParseError{context.furthest_failure_pos(), context.expected()};
             }
             return parseAlt<Index + 1>(context);
+        } else {
+            // else, not after the if: see the note in parseSeq.
+            return {false, nullptr};
         }
-        return {false, nullptr};
     }
     std::tuple<Children...> m_children;
 };

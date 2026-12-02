@@ -6,6 +6,67 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed — yueshi lives in this repository; headers are ASCII-only
+
+- **yueshi merged in.** The Lua 5.4 frontend built on peglib moves from its
+  own repository (where it consumed peglib as a submodule) to `yueshi/` in
+  this one, as a single squashed commit of jiarui/yueshi @ 2fb8b36. It still
+  uses the current API. It links the top-level `peglib` target, and
+  `PEGLIB_BUILD_YUESHI` (default `ON`) skips it for consumers embedding
+  peglib. It needs POSIX (`ucontext.h` for coroutines, `unistd.h`,
+  `sys/wait.h`) and has no Windows port, so its directory contributes no
+  targets under MSVC and the Windows CI jobs build peglib's tests only.
+  Its `YUESHI_ENABLE_SANITIZERS` option is gone —
+  `PEGLIB_ENABLE_SANITIZERS` covers the whole tree — and its CI matrix is
+  merged into `build-test`: GCC 15, Clang 17, Clang 22 and MSVC v145, each
+  in Debug and Release, plus a GCC 15 Debug + ASan/UBSan job on every push
+  and pull request (replacing the push-only sanitizer job).
+- **Library headers are ASCII-only.** MSVC reads source files in the
+  machine's code page unless `/utf-8` is given; an em-dash in a header
+  comment is C4819 on a zh-CN machine (code page 936), an error under
+  `/WX`. They are now `-`, `->`, `=>`, `<->`, `>=`, and CI rejects non-ASCII
+  bytes in `include/peglib/*.h`. `/utf-8` is set on peglib's test targets
+  (their UTF-8 literals are then the same bytes on every machine), not on
+  the INTERFACE library: consumers decide for their own targets.
+
+### Fixed — C4702 (unreachable code) in Debug builds
+
+`SequenceExpr::parseSeq` and `AlternationExpr::parseAlt` ended with a
+`return` placed after an `if constexpr` block whose taken branch always
+returns. MSVC reports C4702 for that statement in Debug builds only — an
+error under the tests' `/W4 /WX`, which Release CI never saw. Both `return`s
+now sit in the `else` branch.
+
+### Fixed — yueshi: four latent bugs the merged sanitizer job surfaced
+
+None of these is about parsing; they are in yueshi's evaluator and GC and
+predate the merge. They stayed invisible because the corpus tests that reach
+them stopped earlier, at the first of them.
+
+- **A caught error left the failing closure's debug frame on the stack.**
+  `Evaluator::call_value` popped `m_frames` and decremented `m_depth` by
+  hand after the body returned, which never ran when the body threw a
+  `LuaError` that an enclosing `pcall` caught. Name lookups resolve through
+  the top frame's closure first, so an upvalue of the dead closure then
+  shadowed a same-named local of the caller: `utf8.lua` failed in
+  `checkerror`, where `local s, err = pcall(f, ...)` got back the `s` the
+  closure had captured. Frames and depth are now released by an RAII guard.
+  This was also the "global-state leak" recorded against `nextvar.lua`.
+- **The `ipairs` iterator did `++i` on an `LLONG_MAX` index**: signed
+  overflow, and a UBSan abort (`nextvar.lua:77` requires the wrap-around).
+  The index now wraps through unsigned arithmetic, as the arithmetic
+  operators already do.
+- **`RootGuard` popped the last temporary GC root instead of its own.** A
+  coroutine that yields while holding guards leaves its entries listed; the
+  resuming thread's next `~RootGuard` removed one of those and left its own
+  entry pointing at a dead stack slot, which the next collection read
+  (`nextvar.lua:393-415`).
+- **`coroutine.wrap`'s thread was invisible to the collector.** It lived in
+  a static `std::unordered_map<Builtin*, Thread*>`, so a collection while
+  the coroutine was suspended freed the thread and its stack under the wrap
+  function. `Builtin` now carries a traced `refs` list and the thread lives
+  there.
+
 ### Fixed — indirect / mutual left-recursion now grows correctly
 
 The seed-grow left-recursion support previously only handled **direct**

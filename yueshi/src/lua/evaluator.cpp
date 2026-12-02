@@ -72,8 +72,9 @@ namespace ys
             frame.source = m_source;
             frame.source_text = &m_source_text;
             m_frames.push_back(std::move(frame));
+            FrameGuard frame_pop{*this, /*with_depth=*/false};
             Control c = eval_block(chunk.body, chunk_env);
-            m_frames.pop_back();
+            frame_pop.pop();
             if (c.flow == Flow::Return)
                 return std::move(c.vals);
             if (c.flow == Flow::Goto)
@@ -315,7 +316,9 @@ namespace ys
         {
             LuaValue t = args.empty() ? LuaValue::nil() : args[0];
             long long i = args.size() >= 2 && args[1].is_int() ? args[1].as_int() : 0;
-            ++i;
+            // The index wraps around at the integer limits (nextvar.lua,
+            // "overflow (must wrap-around)"): ++i would be signed overflow.
+            i = static_cast<long long>(static_cast<unsigned long long>(i) + 1ULL);
             if (!t.is_table()) return {LuaValue::nil()};
             LuaKey k = int_key(i);
             auto it = t.as_table()->hash.find(k);
@@ -1826,6 +1829,9 @@ namespace ys
             }
             if (m_hook_active) df.namewhat = "hook";
             m_frames.push_back(std::move(df));
+            // Pops the frame (and the m_depth unit) even when the body, or a
+            // hook, throws.
+            FrameGuard frame_pop{*this, /*with_depth=*/true};
             // Fire the call hook (or "tail call"). This happens after the frame
             // is pushed so getinfo(2) inside the hook resolves to the callee.
             // Reset the per-line tracker so the first line fires a line hook.
@@ -1837,8 +1843,7 @@ namespace ys
             // call_value frame, not here. We always fire our own return event
             // unless a tail-return into US marked THIS frame suppress_return.
             bool suppress = m_frames.back().suppress_return;
-            m_frames.pop_back();
-            --m_depth;
+            frame_pop.pop();
             if (!suppress)
                 fire_hook("return");
             if (c.flow == Flow::Return)
