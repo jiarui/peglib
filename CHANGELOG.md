@@ -6,18 +6,88 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added — the value side of v2: typed actions, `parse_ast`, `to_dot` (phase 4 of the redesign)
+
+- **`ACT(name) = lambda;`** gives a rule a typed action. It is called with
+  the body's results positionally
+  (`[](auto& ctx, peg::Span, A first, std::vector<A> rest) -> Result`; the
+  `Context&` and `Span` parameters may be omitted), and only for the matches
+  of the final tree, never for a backtracked one. The signature is checked
+  where the rule is used, by invocability, so `const T&` parameters are
+  fine. An action may throw; `parse_ast` clears the memo first and the
+  Context stays reusable.
+- **`G::parse_ast(G::rule, ctx)` and `G::parse_ast(ctx)`** return
+  `std::optional<the rule's result type>`. The tree is parsed as pure
+  structure and folded once afterwards, dispatched on types: no
+  `std::function`, no `on_match`, no producer pointer. Move-only result
+  types compose. A rule without `ACT` is its body's value; a helper rule
+  with another type declares it (`RULE(elements, std::tuple<...>)`).
+- **`G::to_dot()` and `G::to_dot(G::rule)`**: the Graphviz picture of the
+  rules reachable from the start rule, in v1's format.
+- **`struct PEG_GRAMMAR(Name, NodeType)`**: the user writes the `struct`.
+  clang-format then sees a class and keeps `RULE` lines on one line.
+- **Long chains are linear.** `a | b | c ...` and `a >> b >> ...` can be as
+  long as a lexer's operator table, and far beyond it (the tests have a
+  64-branch alternation and a sequence of 40 children): children are stored
+  in a flat list, where appending copies the old list as it is.
+- **`test/v2/`**: typed actions, aliases, the skipper, `to_dot`, matchers,
+  token-stream grammars, `char32_t` and streamed values ported to v2, and
+  the examples as v2 grammars — `peglib_v2_json_test` (a JSON DOM through
+  actions, with a skipper) and `peglib_v2_lua_test` (a Lua lexer as a
+  `Token` grammar, and a subset of Lua's grammar with left recursion).
+- **"Must not compile" tests** (`test/v2/compile_fail/`): a rule referenced
+  under a wrong name, a rule defined twice, a missing start, `ACT` /
+  `PEG_START` / `PEG_LABEL` before or without their rule, an action that
+  does not fit its rule (also when the rule is not the start), an
+  alternation whose branches disagree, a capturing action, a
+  `recover_predicate` for another element type, another grammar's rule
+  handle, a lone character as a body, a value leaf without `fold`. Each is
+  built by its own ctest test, which wants the failure and the diagnostic
+  the file names.
+
+### Fixed — found while building the value side
+
+- The `static_assert` that compares a `recover_predicate`'s element type
+  with the Context's never ran: the spec comes back by reference, the
+  reference was not stripped, and the check was skipped. A must-not-compile
+  test caught it.
+- A recoverable rule that failed at the very end of the input made an empty
+  "recovered" match and reported a diagnostic for it. Inside `*` or `+`
+  that was a false error at the end of every input (v1 behaves the same).
+  At the end of the input a rule now fails plainly instead of recovering.
+- MSVC gave `C1202` ("recursive type or function dependency context too
+  complex") on a 32-branch operator table as soon as the translation unit
+  held one more grammar of ordinary size. `std::tuple_cat` rebuilt the
+  children through a constructor that recurses over every element at every
+  `>>` and `|`, and that cost accumulates per translation unit. Children
+  now live in a flat list, with no recursion; the same lexer compiles next
+  to sixteen such grammars.
+- The fold called `fold_expr` ahead of its declaration, which Clang rejects
+  (argument-dependent lookup cannot find it). clang-tidy found it.
+- Two more that only Clang sees (the test targets are `-Werror` there, as
+  on the GCC/Clang CI builds). `PEG_LABEL` and `PEG_RECOVER` ended in a
+  semicolon of their own, so the user's semicolon made an empty declaration
+  in the class (`-Wextra-semi`). A `static constexpr` member of the macros'
+  that was never read was reported as unused
+  (`-Wunused-const-variable`) in a grammar with internal linkage, as in an
+  anonymous namespace. No macro ends in a semicolon now, and the data
+  members the macros generate carry `[[maybe_unused]]`. There is no Clang
+  compiler on the machine these were built on: they were found by running
+  Clang 22's front end (clang-tidy with its checks off) over every v2 test
+  file.
+
 ### Added — the v2 engine kernel, behind the new interface (phase 3 of the redesign)
 
 - **`include/peglib/v2/`**: the engine kernel ported behind the compile-time
   grammar interface of [docs/DESIGN.md](docs/DESIGN.md). A grammar is a
-  class — `PEG_GRAMMAR(Name, NodeType) { RULE(r) { return body; }; PEG_START(r); };`
+  class — `struct PEG_GRAMMAR(Name, NodeType) { RULE(r) { return body; }; PEG_START(r); };`
   with `PEG_SKIPPER`, `PEG_LABEL` and `PEG_RECOVER` as extra lines — and
   bodies use `>>`, `|`, `*` `+` `-` `n*e`, `!`, `&`, `cut`, `lexeme()` and
   constexpr leaves. The entries are `G::parse`, `G::parse_tree` and
   `G::parse_string`. Rules go in any order and need no name list; a rule
   referenced under a wrong name, or an alternation whose branches disagree
   on a result type, does not compile. The value side (`ACT`, `parse_ast`,
-  `to_dot`) is phase 4 and not in yet.
+  `to_dot`) came with phase 4, above.
 - **Node contract (invariants I3 and I4 of the design).** An expression
   produces a node iff its result type is non-void, a container's children
   are exactly the nodes of its non-void children, every rule match owns its

@@ -17,28 +17,13 @@
 
 #include "support.hpp"
 
-PEG_GRAMMAR(Rec, void)
+struct PEG_GRAMMAR(Rec, void)
 {
-    RULE(digit_r)
-    {
-        return rng('0', '9');
-    };
-    RULE(two)
-    {
-        return digit_r >> digit_r;
-    };
-    RULE(ab)
-    {
-        return ('a' >> cut >> 'b') | 'c';
-    };
-    RULE(all)
-    {
-        return rng('0', '9');
-    };
-    RULE(pred_r)
-    {
-        return rng('0', '9');
-    };
+    RULE(digit_r) { return rng('0', '9'); };
+    RULE(two) { return digit_r >> digit_r; };
+    RULE(ab) { return ('a' >> cut >> 'b') | 'c'; };
+    RULE(all) { return rng('0', '9'); };
+    RULE(pred_r) { return rng('0', '9'); };
     PEG_RECOVER(digit_r, peg::sync_set({';'}));
     PEG_RECOVER(two, peg::sync_set({';'}, "digit"));
     PEG_RECOVER(ab, peg::sync_set({';'}));
@@ -157,20 +142,11 @@ TEST_CASE("recover-sync-set-with-several-elements")
 // A cut committed earlier in an enclosing branch makes a rule's failure
 // final: recovery only picks up failures nobody has committed to.
 // ---------------------------------------------------------------------------
-PEG_GRAMMAR(OuterCut, void)
+struct PEG_GRAMMAR(OuterCut, void)
 {
-    RULE(item)
-    {
-        return ch('x');
-    };
-    RULE(outer_cut)
-    {
-        return ('a' >> cut >> item) | 'z';
-    };
-    RULE(outer_nocut)
-    {
-        return ('a' >> item) | 'z';
-    };
+    RULE(item) { return ch('x'); };
+    RULE(outer_cut) { return ('a' >> cut >> item) | 'z'; };
+    RULE(outer_nocut) { return ('a' >> item) | 'z'; };
     PEG_RECOVER(item, peg::sync_set({';'}));
     PEG_START(outer_cut);
 };
@@ -209,12 +185,9 @@ namespace
 {
 const peg::RecoverSpec erased_predicate = peg::recover_predicate([](char c) { return c == ';'; });
 
-PEG_GRAMMAR(Erased, void)
+struct PEG_GRAMMAR(Erased, void)
 {
-    RULE(item)
-    {
-        return rng('0', '9');
-    };
+    RULE(item) { return rng('0', '9'); };
     PEG_RECOVER(item, erased_predicate);
     PEG_START(item);
 };

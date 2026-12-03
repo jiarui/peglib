@@ -156,6 +156,45 @@ struct alt_result_of
     using type = alt_result_t<expr_result_t<Ctx, Es>...>;
 };
 
+// flat_args<R>: the inverse of the sequence collapse, i.e. the arguments an
+// action (ACT) receives positionally after the Span:
+//   void         -> ()
+//   T            -> (T)
+//   tuple<Ts...> -> (Ts...)
+template<class R>
+struct flat_args
+{
+    using type = typelist<R>;
+};
+template<class... Ts>
+struct flat_args<std::tuple<Ts...>>
+{
+    using type = typelist<Ts...>;
+};
+template<>
+struct flat_args<void>
+{
+    using type = typelist<>;
+};
+template<class R>
+using flat_args_t = typename flat_args<R>::type;
+
+// An action is called as Result(Context&, Span, <body results>...) and must
+// return something convertible to Result. The Context and the Span parameter
+// may be omitted: the three forms are tried in that order. A lambda at class
+// scope has nothing to capture, so an action carries no state.
+template<class F, class Ctx, class R, class Args>
+struct action_matches : std::false_type
+{};
+template<class F, class Ctx, class R, class... A>
+struct action_matches<F, Ctx, R, typelist<A...>>
+    : std::bool_constant<std::is_invocable_r_v<R, const F&, Ctx&, Span, A...> ||
+                         std::is_invocable_r_v<R, const F&, Span, A...> ||
+                         std::is_invocable_r_v<R, const F&, A...>>
+{};
+template<class F, class Ctx, class R, class Args>
+inline constexpr bool action_matches_v = action_matches<F, Ctx, R, Args>::value;
+
 // Repetition of T: std::vector<T> for * + and n*, std::optional<T> for ?; a
 // void child leaves the whole result void (vector<void> is ill-formed).
 template<class T>
@@ -184,11 +223,12 @@ template<class T>
 using opt_of_t = typename opt_of<T>::type;
 
 // The rule's result type: its declared type, or the grammar's node type when
-// RULE(name) declared none.
-template<class G, class Tag>
-using rule_result = std::conditional_t<std::is_void_v<typename Tag::declared>,
-                                       typename G::node_type,
-                                       typename Tag::declared>;
+// RULE(name) declared none. (Node is passed rather than the grammar: an entry
+// names this type in its signature while the grammar class is still being
+// built.)
+template<class Node, class Tag>
+using rule_result =
+    std::conditional_t<std::is_void_v<typename Tag::declared>, Node, typename Tag::declared>;
 
 // ---------------------------------------------------------------------------
 // Grammar binding
@@ -260,14 +300,19 @@ struct bind_type<G, rule_ref<Tag>>
     using type = bound_rule<G, Tag>;
 };
 
+// A container (seq, alt and the unary ones) hands out its children as a pack:
+// map_children(f) calls f(child...). rebuild() takes the same pack back.
+template<class E>
+inline constexpr bool is_container_v =
+    requires(const E& e) { e.map_children([](const auto & ...) {}); };
+
 // bind_expr<G>(e): the same expression with every rule reference bound to G.
 // Containers rebuild themselves over their bound children (`rebuild`).
 template<class G, class E>
 constexpr bind_t<G, E> bind_expr(const E& e)
 {
-    if constexpr (requires { e.children(); }) {
-        return std::apply([&](const auto&... k) { return e.rebuild(bind_expr<G>(k)...); },
-                          e.children());
+    if constexpr (is_container_v<E>) {
+        return e.map_children([&](const auto&... k) { return e.rebuild(bind_expr<G>(k)...); });
     } else if constexpr (requires { typename E::tag; }) {
         return bound_rule<G, typename E::tag>{};
     } else {
@@ -379,6 +424,116 @@ struct rule_ref
     using tag = Tag;
 };
 
+namespace detail
+{
+
+// ---------------------------------------------------------------------------
+// Child storage
+// ---------------------------------------------------------------------------
+// The children of a sequence or an alternation, by value: one class per child
+// list, and every child is a base of it, wrapped with its index:
+//
+//   child_list<a, b, c>  :  slot<a, 0>, slot<b, 1>, slot<c, 2>
+//
+// Nothing here recurses. A list of N children is built in one step, read in
+// one step (slot<T, I> is the only base whose index is I, so overload
+// resolution finds it), and appending a child copies the old list's bases as
+// they are. That is what `a | b | c ...` does once per operand: N steps cost
+// N instantiations. (std::tuple_cat rebuilds the tuple through a constructor
+// that recurses over every element at every step, and MSVC gives up on that
+// with C1202 once a translation unit holds enough grammars.)
+
+template<class T, std::size_t I>
+struct slot
+{
+    T value{};
+};
+
+// The I-th child of a child_list. slot<T, I> is the only base of the list
+// whose index is I, so overload resolution finds it: nothing walks the list.
+template<std::size_t I, class T>
+constexpr const T& slot_value(const slot<T, I>& s) noexcept
+{
+    return s.value;
+}
+
+template<std::size_t I, class List>
+using child_type_t = std::remove_cvref_t<decltype(slot_value<I>(std::declval<const List&>()))>;
+
+// The bases of child_list<A...>, zipped with their indices.
+template<class Indices, class... A>
+struct slots;
+template<std::size_t... I, class... A>
+struct slots<std::index_sequence<I...>, A...> : slot<A, I>...
+{};
+
+template<class... A>
+struct child_list : slots<std::make_index_sequence<sizeof...(A)>, A...>
+{
+private:
+    using bases = slots<std::make_index_sequence<sizeof...(A)>, A...>;
+
+public:
+    child_list() = default;
+
+    template<class... K>
+        requires(sizeof...(K) == sizeof...(A))
+    constexpr explicit child_list(K&&... k)
+        : child_list(std::index_sequence_for<A...>{}, std::forward<K>(k)...)
+    {}
+
+    // f(child...), every child in order.
+    template<class F>
+    constexpr decltype(auto) visit(F&& f) const
+    {
+        return [&]<std::size_t... I>(std::index_sequence<I...>) -> decltype(auto) {
+            return std::forward<F>(f)(slot_value<I>(*this)...);
+        }(std::index_sequence_for<A...>{});
+    }
+
+private:
+    template<std::size_t... I, class... K>
+    constexpr child_list(std::index_sequence<I...>, K&&... k)
+        : bases(slot<A, I>{std::forward<K>(k)}...)
+    {}
+};
+
+// The I-th child of a list.
+template<std::size_t I, class... A>
+[[nodiscard]] constexpr const child_type_t<I, child_list<A...>>&
+get(const child_list<A...>& list) noexcept
+{
+    return slot_value<I>(list);
+}
+
+// child_list<A..., B>: one more child at the end. This is the step that
+// `a >> b >> c` and `a | b | c` take for every operand.
+template<class... A, class B>
+[[nodiscard]] constexpr auto append_child(const child_list<A...>& list, B&& last)
+{
+    return list.visit([&](const auto&... elems) {
+        return child_list<A..., std::decay_t<B>>{elems..., std::forward<B>(last)};
+    });
+}
+
+// child_list<E, B...> from one child and child_list<B...>.
+template<class E, class... B>
+[[nodiscard]] constexpr auto prepend_child(const E& first, const child_list<B...>& list)
+{
+    return list.visit([&](const auto&... elems) { return child_list<E, B...>{first, elems...}; });
+}
+
+// child_list<A..., B...>.
+template<class... A, class... B>
+[[nodiscard]] constexpr auto concat_children(const child_list<A...>& a, const child_list<B...>& b)
+{
+    return a.visit([&](const auto&... xs) {
+        return b.visit([&](const auto&... ys) { return child_list<A..., B...>{xs..., ys...}; });
+    });
+}
+
+} // namespace detail
+
 // Matches the children in order; all must succeed. Auto-skip fires between
 // adjacent children (index > 0). Result: the children's non-void results, 0
 // -> void, 1 -> T, more -> std::tuple.
@@ -386,7 +541,7 @@ template<class... A>
 struct seq
 {
     using is_peg = void;
-    std::tuple<A...> kids{};
+    detail::child_list<A...> kids{};
 
     static constexpr std::size_t arity = sizeof...(A);
 
@@ -395,11 +550,16 @@ struct seq
     template<class Ctx>
     static constexpr bool produces_node = !std::is_void_v<result_type<Ctx>>;
 
-    [[nodiscard]] constexpr const std::tuple<A...>& children() const noexcept { return kids; }
+    template<class F>
+    constexpr decltype(auto) map_children(F&& f) const
+    {
+        return kids.visit(std::forward<F>(f));
+    }
     template<class... K>
     [[nodiscard]] constexpr auto rebuild(K&&... k) const
     {
-        return seq<std::remove_cvref_t<K>...>{std::make_tuple(std::forward<K>(k)...)};
+        return seq<std::remove_cvref_t<K>...>{
+            detail::child_list<std::remove_cvref_t<K>...>{std::forward<K>(k)...}};
     }
 
     template<class Ctx>
@@ -430,8 +590,8 @@ private:
             if constexpr (I > 0) {
                 ctx.run_skipper();
             }
-            using E = std::tuple_element_t<I, std::tuple<A...>>;
-            auto r = std::get<I>(kids).parse(ctx);
+            using E = std::remove_cvref_t<decltype(detail::get<I>(kids))>;
+            auto r = detail::get<I>(kids).parse(ctx);
             if (!r.success) {
                 return false;
             }
@@ -454,7 +614,7 @@ template<class... A>
 struct alt
 {
     using is_peg = void;
-    std::tuple<A...> kids{};
+    detail::child_list<A...> kids{};
 
     static constexpr std::size_t arity = sizeof...(A);
 
@@ -463,11 +623,16 @@ struct alt
     template<class Ctx>
     static constexpr bool produces_node = !std::is_void_v<result_type<Ctx>>;
 
-    [[nodiscard]] constexpr const std::tuple<A...>& children() const noexcept { return kids; }
+    template<class F>
+    constexpr decltype(auto) map_children(F&& f) const
+    {
+        return kids.visit(std::forward<F>(f));
+    }
     template<class... K>
     [[nodiscard]] constexpr auto rebuild(K&&... k) const
     {
-        return alt<std::remove_cvref_t<K>...>{std::make_tuple(std::forward<K>(k)...)};
+        return alt<std::remove_cvref_t<K>...>{
+            detail::child_list<std::remove_cvref_t<K>...>{std::forward<K>(k)...}};
     }
 
     template<class Ctx>
@@ -484,7 +649,7 @@ private:
     detail::ParseResult parse_branch(Ctx& ctx, std::size_t start) const
     {
         if constexpr (I < sizeof...(A)) {
-            auto r = std::get<I>(kids).parse(ctx);
+            auto r = detail::get<I>(kids).parse(ctx);
             if (r.success) {
                 if constexpr (produces_node<Ctx>) {
                     // The alternation owns its node; the winner is its child
@@ -526,7 +691,11 @@ struct star
     template<class Ctx>
     static constexpr bool produces_node = !std::is_void_v<result_type<Ctx>>;
 
-    [[nodiscard]] constexpr auto children() const noexcept { return std::tie(kid); }
+    template<class F>
+    constexpr decltype(auto) map_children(F&& f) const
+    {
+        return std::forward<F>(f)(kid);
+    }
     template<class K>
     [[nodiscard]] constexpr auto rebuild(K&& k) const
     {
@@ -554,7 +723,11 @@ struct plus
     template<class Ctx>
     static constexpr bool produces_node = !std::is_void_v<result_type<Ctx>>;
 
-    [[nodiscard]] constexpr auto children() const noexcept { return std::tie(kid); }
+    template<class F>
+    constexpr decltype(auto) map_children(F&& f) const
+    {
+        return std::forward<F>(f)(kid);
+    }
     template<class K>
     [[nodiscard]] constexpr auto rebuild(K&& k) const
     {
@@ -585,7 +758,11 @@ struct times
     template<class Ctx>
     static constexpr bool produces_node = !std::is_void_v<result_type<Ctx>>;
 
-    [[nodiscard]] constexpr auto children() const noexcept { return std::tie(kid); }
+    template<class F>
+    constexpr decltype(auto) map_children(F&& f) const
+    {
+        return std::forward<F>(f)(kid);
+    }
     template<class K>
     [[nodiscard]] constexpr auto rebuild(K&& k) const
     {
@@ -618,7 +795,11 @@ struct opt
     template<class Ctx>
     static constexpr bool produces_node = !std::is_void_v<result_type<Ctx>>;
 
-    [[nodiscard]] constexpr auto children() const noexcept { return std::tie(kid); }
+    template<class F>
+    constexpr decltype(auto) map_children(F&& f) const
+    {
+        return std::forward<F>(f)(kid);
+    }
     template<class K>
     [[nodiscard]] constexpr auto rebuild(K&& k) const
     {
@@ -647,7 +828,11 @@ struct not_
     template<class Ctx>
     static constexpr bool produces_node = false;
 
-    [[nodiscard]] constexpr auto children() const noexcept { return std::tie(kid); }
+    template<class F>
+    constexpr decltype(auto) map_children(F&& f) const
+    {
+        return std::forward<F>(f)(kid);
+    }
     template<class K>
     [[nodiscard]] constexpr auto rebuild(K&& k) const
     {
@@ -677,7 +862,11 @@ struct and_
     template<class Ctx>
     static constexpr bool produces_node = false;
 
-    [[nodiscard]] constexpr auto children() const noexcept { return std::tie(kid); }
+    template<class F>
+    constexpr decltype(auto) map_children(F&& f) const
+    {
+        return std::forward<F>(f)(kid);
+    }
     template<class K>
     [[nodiscard]] constexpr auto rebuild(K&& k) const
     {
@@ -707,7 +896,11 @@ struct lexeme
     template<class Ctx>
     static constexpr bool produces_node = A::template produces_node<Ctx>;
 
-    [[nodiscard]] constexpr auto children() const noexcept { return std::tie(kid); }
+    template<class F>
+    constexpr decltype(auto) map_children(F&& f) const
+    {
+        return std::forward<F>(f)(kid);
+    }
     template<class K>
     [[nodiscard]] constexpr auto rebuild(K&& k) const
     {
@@ -772,52 +965,54 @@ template<class T>
 inline constexpr bool is_alt_v = is_alt<T>::value;
 
 // make_seq / make_alt: a >> b flattens, so (a >> b) >> c is seq<a, b, c>.
+// The list the chain grows by is the left one (a >> b >> c is append), which
+// is the cheap step; a parenthesised right operand costs a full rebuild.
 template<class... A, class... B>
 [[nodiscard]] constexpr auto make_seq(const seq<A...>& l, const seq<B...>& r)
 {
-    return seq<A..., B...>{std::tuple_cat(l.kids, r.kids)};
+    return seq<A..., B...>{concat_children(l.kids, r.kids)};
 }
 template<class... A, class E>
     requires(!is_seq_v<E>)
 [[nodiscard]] constexpr auto make_seq(const seq<A...>& l, const E& r)
 {
-    return seq<A..., E>{std::tuple_cat(l.kids, std::make_tuple(r))};
+    return seq<A..., E>{append_child(l.kids, r)};
 }
 template<class E, class... B>
     requires(!is_seq_v<E>)
 [[nodiscard]] constexpr auto make_seq(const E& l, const seq<B...>& r)
 {
-    return seq<E, B...>{std::tuple_cat(std::make_tuple(l), r.kids)};
+    return seq<E, B...>{prepend_child(l, r.kids)};
 }
 template<class E, class F>
     requires(!is_seq_v<E> && !is_seq_v<F>)
 [[nodiscard]] constexpr auto make_seq(const E& l, const F& r)
 {
-    return seq<E, F>{std::make_tuple(l, r)};
+    return seq<E, F>{child_list<E, F>{l, r}};
 }
 
 template<class... A, class... B>
 [[nodiscard]] constexpr auto make_alt(const alt<A...>& l, const alt<B...>& r)
 {
-    return alt<A..., B...>{std::tuple_cat(l.kids, r.kids)};
+    return alt<A..., B...>{concat_children(l.kids, r.kids)};
 }
 template<class... A, class E>
     requires(!is_alt_v<E>)
 [[nodiscard]] constexpr auto make_alt(const alt<A...>& l, const E& r)
 {
-    return alt<A..., E>{std::tuple_cat(l.kids, std::make_tuple(r))};
+    return alt<A..., E>{append_child(l.kids, r)};
 }
 template<class E, class... B>
     requires(!is_alt_v<E>)
 [[nodiscard]] constexpr auto make_alt(const E& l, const alt<B...>& r)
 {
-    return alt<E, B...>{std::tuple_cat(std::make_tuple(l), r.kids)};
+    return alt<E, B...>{prepend_child(l, r.kids)};
 }
 template<class E, class F>
     requires(!is_alt_v<E> && !is_alt_v<F>)
 [[nodiscard]] constexpr auto make_alt(const E& l, const F& r)
 {
-    return alt<E, F>{std::make_tuple(l, r)};
+    return alt<E, F>{child_list<E, F>{l, r}};
 }
 
 // *e, +e, -e are idempotent: **e is *e.
@@ -833,6 +1028,51 @@ template<class T>
 inline constexpr bool is_opt_v = false;
 template<class A>
 inline constexpr bool is_opt_v<opt<A>> = true;
+template<class T>
+inline constexpr bool is_times_v = false;
+template<class A>
+inline constexpr bool is_times_v<times<A>> = true;
+
+// The unary containers carry the child type at depth 1.
+template<class E>
+struct child;
+template<class A>
+struct child<star<A>>
+{
+    using type = A;
+};
+template<class A>
+struct child<plus<A>>
+{
+    using type = A;
+};
+template<class A>
+struct child<times<A>>
+{
+    using type = A;
+};
+template<class A>
+struct child<opt<A>>
+{
+    using type = A;
+};
+template<class A>
+struct child<lexeme<A>>
+{
+    using type = A;
+};
+template<class E>
+using child_t = typename child<E>::type;
+
+template<class T>
+inline constexpr bool is_lexeme_v = false;
+template<class A>
+inline constexpr bool is_lexeme_v<lexeme<A>> = true;
+
+template<class T>
+inline constexpr bool is_tuple_v = false;
+template<class... Ts>
+inline constexpr bool is_tuple_v<std::tuple<Ts...>> = true;
 
 } // namespace detail
 
@@ -922,10 +1162,11 @@ template<class G, class Tag>
 struct bound_rule
 {
     using is_peg = void;
+    using grammar = G;
     using tag = Tag;
 
     template<class Ctx>
-    using result_type = rule_result<G, Tag>;
+    using result_type = rule_result<typename G::node_type, Tag>;
     template<class Ctx>
     static constexpr bool produces_node = !std::is_void_v<result_type<Ctx>>;
 
@@ -935,6 +1176,11 @@ struct bound_rule
         return rule_entity<G, Tag, Ctx>().match(ctx);
     }
 };
+
+template<class T>
+inline constexpr bool is_bound_rule_v = false;
+template<class G, class Tag>
+inline constexpr bool is_bound_rule_v<bound_rule<G, Tag>> = true;
 
 template<class G, class Tag>
 [[nodiscard]] constexpr std::string_view label_of() noexcept
@@ -956,6 +1202,24 @@ template<class G, class Tag>
     }
 }
 
+// Does the rule's ACT accept the body's results, and return the rule's
+// result type? (action_matches lists the forms.) rule_entity asserts it; the
+// fold asks the same question, so a mismatch is reported exactly once.
+template<class G, class Tag, class Ctx>
+constexpr bool action_fits()
+{
+    if constexpr (!Tag::template has_action<G>()) {
+        return true;
+    } else {
+        using Body = bind_t<G, decltype(Tag::template body<G>())>;
+        using Action = std::remove_cv_t<decltype(Tag::template action<G>())>;
+        return action_matches_v<Action,
+                                Ctx,
+                                rule_result<typename G::node_type, Tag>,
+                                flat_args_t<expr_result_t<Ctx, Body>>>;
+    }
+}
+
 // One rule entity per (grammar, rule, Context type): a function-local
 // static, built on first use from the rule's body. Building it instantiates
 // the body's parse code, which instantiates the entities of the rules it
@@ -974,7 +1238,7 @@ const RuleEntity<Ctx>& rule_entity()
                   "peglib: RULE(name): the body must be a peg expression. A lone character "
                   "is not one: write lit(\"x\") or rng('x', 'x')");
     using Body = bind_t<G, Expr>;
-    using Result = rule_result<G, Tag>;
+    using Result = rule_result<typename G::node_type, Tag>;
     using BodyResult = typename Body::template result_type<Ctx>;
     if constexpr (!Tag::template has_action<G>()) {
         // A rule without an action is transparent: it passes its body's
@@ -985,14 +1249,22 @@ const RuleEntity<Ctx>& rule_entity()
     }
     if constexpr (Tag::template has_recover<G>()) {
         // A predicate recovery spec is written for one element type; a grammar
-        // does not know the Context's, so the two meet here.
-        using Spec = std::remove_cv_t<decltype(Tag::template recover<G>())>;
+        // does not know the Context's, so the two meet here. (recover() hands
+        // the spec back by reference: strip that before looking inside.)
+        using Spec = std::remove_cvref_t<decltype(Tag::template recover<G>())>;
         if constexpr (requires { typename Spec::element_type; }) {
             static_assert(std::is_same_v<typename Spec::element_type, typename Ctx::value_type>,
                           "peglib: PEG_RECOVER(name, recover_predicate(...)): the predicate's "
                           "element type is not the Context's element type");
         }
     }
+    // The action's signature is checked against the body's results here,
+    // where the Context type is known. The fold instantiates this entity
+    // too, so a grammar is checked the same way whichever entry is used.
+    static_assert(action_fits<G, Tag, Ctx>(),
+                  "peglib: ACT(name): the action must be callable as Result(Context&, Span, "
+                  "<the rule body's results>...) and return the rule's result type; the "
+                  "Context and Span parameters may be omitted");
     static const RuleEntity<Ctx> entity{Tag::name,
                                         label_of<G, Tag>(),
                                         recover_of<G, Tag>(),

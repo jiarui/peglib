@@ -10,12 +10,9 @@
 
 #include "support.hpp"
 
-PEG_GRAMMAR(Evict, void)
+struct PEG_GRAMMAR(Evict, void)
 {
-    RULE(g)
-    {
-        return ('a' >> cut >> -lit("b")) | 'a';
-    };
+    RULE(g) { return ('a' >> cut >> -lit("b")) | 'a'; };
     PEG_START(g);
 };
 

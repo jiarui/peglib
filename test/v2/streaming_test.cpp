@@ -28,7 +28,7 @@
 // Tree of a match (I3): the rule node, the alternation, the winning sequence,
 // and the tok node as the sequence's only child - the runs of rng are void,
 // so they produce no node.
-PEG_GRAMMAR(Stream, void)
+struct PEG_GRAMMAR(Stream, void)
 {
     RULE(line, char)
     {
@@ -41,19 +41,10 @@ PEG_GRAMMAR(Stream, void)
         return (tok('a') >> +rng('p', 'p') >> +rng('x', 'x')) |
                (tok('b') >> +rng('q', 'q') >> +rng('y', 'y'));
     };
-    RULE(word)
-    {
-        return +rng('a', 'a');
-    };
-    RULE(g)
-    {
-        return (word >> cut >> ';') | (word >> ',');
-    };
+    RULE(word) { return +rng('a', 'a'); };
+    RULE(g) { return (word >> cut >> ';') | (word >> ','); };
     // Same without the cut: the first branch may backtrack over `word`.
-    RULE(g_nocut)
-    {
-        return (word >> ';') | (word >> ',');
-    };
+    RULE(g_nocut) { return (word >> ';') | (word >> ','); };
     PEG_START(line);
 };
 
@@ -204,4 +195,41 @@ TEST_CASE("streaming: backtracking over a FileSource re-reads consistently")
     REQUIRE(tree != nullptr);
     CHECK(ctx.mark() == input.size());
     CHECK(v2test::trees_equal(ref.t, tree));
+}
+
+// ---------------------------------------------------------------------------
+// Case 7: values. The fold reads every captured element of the final tree
+// after the parse - i.e. after the cut released the pages those elements lie
+// in. tok yields the element through ctx.at(), which re-reads from the file.
+// ---------------------------------------------------------------------------
+struct PEG_GRAMMAR(StreamVals, std::vector<char>)
+{
+    RULE(line) { return tok('a') >> +tok(rng('p', 'p')) >> cut >> +tok(rng('x', 'x')); };
+    ACT(line) = [](auto&, peg::Span, char first, std::vector<char> padding, std::vector<char> tail)
+        -> std::vector<char> {
+        std::vector<char> out{first};
+        out.insert(out.end(), padding.begin(), padding.end());
+        out.insert(out.end(), tail.begin(), tail.end());
+        return out;
+    };
+    PEG_START(line);
+};
+
+TEST_CASE("streaming: values are read back from evicted pages")
+{
+    // 80 elements, cut@40, pages of 8: [0,40) is released before the fold.
+    const std::string input = "a" + std::string(39, 'p') + std::string(40, 'x');
+
+    const std::string owned{input};
+    peg::Context span_ctx{owned};
+    auto want = StreamVals::parse_ast(StreamVals::line, span_ctx);
+
+    v2test::TmpFile tmp{"streaming_case7.tmp", input};
+    auto ctx = peg::from_file<char, 8>(tmp.path);
+    auto got = StreamVals::parse_ast(StreamVals::line, ctx);
+    REQUIRE(got.has_value());
+    REQUIRE(want.has_value());
+    CHECK(*got == *want);
+    CHECK(std::string(got->begin(), got->end()) == input);
+    CHECK(ctx.mark() == input.size());
 }

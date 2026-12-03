@@ -11,49 +11,22 @@
 // Grammars shared by the cases below. Rules are listed in no particular
 // order on purpose: any order is part of the contract.
 // ---------------------------------------------------------------------------
-PEG_GRAMMAR(CutG, void)
+struct PEG_GRAMMAR(CutG, void)
 {
-    RULE(g1)
-    {
-        return ('a' >> cut) | 'b';
-    };
-    RULE(g2)
-    {
-        return ('a' >> cut >> 'x') | 'a';
-    };
-    RULE(g3)
-    {
-        return *(&rng('a', 'a') >> cut);
-    };
-    RULE(g4)
-    {
-        return 2 * ('a' >> cut >> 'b');
-    };
-    RULE(evict)
-    {
-        return ('a' >> cut >> -lit("b")) | 'a';
-    };
+    RULE(g1) { return ('a' >> cut) | 'b'; };
+    RULE(g2) { return ('a' >> cut >> 'x') | 'a'; };
+    RULE(g3) { return *(&rng('a', 'a') >> cut); };
+    RULE(g4) { return 2 * ('a' >> cut >> 'b'); };
+    RULE(evict) { return ('a' >> cut >> -lit("b")) | 'a'; };
     PEG_START(g1);
 };
 
-PEG_GRAMMAR(SkipG, void)
+struct PEG_GRAMMAR(SkipG, void)
 {
-    RULE(ws)
-    {
-        return *blank;
-    };
-    RULE(pair)
-    {
-        return alpha >> alpha;
-    };
-    RULE(ident)
-    {
-        return lexeme(alpha >> +alnum) >> lit("!");
-    };
-    RULE(list)
-    {
-        return digit >> *(',' >> digit) >> eof;
-    };
+    RULE(ws) { return *blank; };
+    RULE(pair) { return alpha >> alpha; };
+    RULE(ident) { return lexeme(alpha >> +alnum) >> lit("!"); };
+    RULE(list) { return digit >> *(',' >> digit) >> eof; };
     PEG_SKIPPER(ws);
     PEG_START(pair);
 };

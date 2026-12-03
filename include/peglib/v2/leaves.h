@@ -11,6 +11,8 @@
 //   predicates, characters, literals           -> void   (no node)
 //   tok(...)                                   -> CharT  (one node, 1 element)
 //   tok_lit("..."), matcher(fn)                -> Span   (one node, the span)
+// A value leaf yields its value in the fold through its static fold() (the
+// expression protocol, at the end of this file).
 //
 // Named leaves are ASCII and locale independent (no std::isalpha, which is
 // undefined for negative char values).
@@ -534,8 +536,12 @@ constexpr auto lit(const char (&s)[N])
 //   template<class Ctx> using result_type = ...;
 //   template<class Ctx> static constexpr bool produces_node = ...;
 //   template<class Ctx> detail::ParseResult parse(Ctx&) const;
-// and containers additionally `children()` (a tuple of their child
-// expressions) and `rebuild(kids...)` (themselves over new children).
+// and the library's containers additionally `map_children(f)` (f over their
+// children as a pack) and `rebuild(kids...)` (themselves over new children).
+//
+// The value side (fold.h) is structural for the library's containers. A leaf
+// whose result type is non-void says what its node yields:
+//   template<class Ctx> static auto fold(Ctx&, const TreeNode*);
 template<class E>
 concept PegExpr = requires { typename std::remove_cvref_t<E>::is_peg; };
 
@@ -638,6 +644,12 @@ struct tok_t
     static constexpr bool produces_node = true;
 
     template<class Ctx>
+    static auto fold(Ctx& ctx, const TreeNode* node)
+    {
+        return ctx.at(node->start);
+    }
+
+    template<class Ctx>
     detail::ParseResult parse(Ctx& ctx) const
     {
         const std::size_t start = ctx.mark();
@@ -668,6 +680,12 @@ struct tok_lit_t
     using result_type = Span;
     template<class Ctx>
     static constexpr bool produces_node = true;
+
+    template<class Ctx>
+    static Span fold(Ctx& /*ctx*/, const TreeNode* node)
+    {
+        return Span{node->start, node->end};
+    }
 
     template<class Ctx>
     detail::ParseResult parse(Ctx& ctx) const
@@ -707,6 +725,12 @@ struct matcher_t
     using result_type = Span;
     template<class Ctx>
     static constexpr bool produces_node = true;
+
+    template<class Ctx>
+    static Span fold(Ctx& /*ctx*/, const TreeNode* node)
+    {
+        return Span{node->start, node->end};
+    }
 
     template<class Ctx>
     detail::ParseResult parse(Ctx& ctx) const

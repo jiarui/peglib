@@ -21,14 +21,46 @@ POSIX systems and has no Windows port (`PEGLIB_BUILD_YUESHI=OFF` skips it);
 see [yueshi/README.md](yueshi/README.md).
 
 The next API — grammars written as compile-time types, checked by the
-compiler — is specified in [docs/DESIGN.md](docs/DESIGN.md). Its engine
-kernel is in the tree as `include/peglib/v2/` (phase 3 of 5): the kernel,
-the expression types' parse side, the `PEG_GRAMMAR` / `RULE` / `PEG_*` lines
-and the structural entries (`G::parse`, `G::parse_tree`, `G::parse_string`),
-tested by `test/v2/`. It is not a supported API yet: values (`ACT`,
-`parse_ast`, `to_dot`) arrive in phase 4 and the documentation is rewritten
+compiler — is specified in [docs/DESIGN.md](docs/DESIGN.md) and is in the
+tree as `include/peglib/v2/` (phase 4 of 5 is done): the engine kernel, the
+expression types, the `PEG_GRAMMAR` / `RULE` / `ACT` / `PEG_*` lines, the
+structural entries (`G::parse`, `G::parse_tree`, `G::parse_string`) and the
+value side (`ACT` actions, `G::parse_ast`, `G::to_dot`), tested by
+`test/v2/` — including the examples as v2 grammars and a suite of "must
+not compile" cases. It is not a supported API yet: this README is rewritten
 in phase 5. Both generations live in namespace `peg`, so no translation
 unit can include both until then.
+
+```cpp
+struct PEG_GRAMMAR(Calc, int)
+{
+    RULE(number) { return +digit; };
+    ACT(number) = [](auto& c, peg::Span sp) -> int {
+        return std::stoi(c.slice(sp));
+    };
+    RULE(expr) { return term >> *('+' >> term); };
+    ACT(expr) = [](auto&, peg::Span, int first, const std::vector<int>& rest) -> int {
+        for (int v : rest)
+            first += v;
+        return first;
+    };
+    RULE(term) { return factor >> *('*' >> factor); };
+    ACT(term) = [](auto&, peg::Span, int first, const std::vector<int>& rest) -> int {
+        for (int v : rest)
+            first *= v;
+        return first;
+    };
+    RULE(factor) { return '(' >> expr >> ')' | number; };
+    RULE(start) { return expr >> eof; };
+    PEG_START(start);
+};
+
+int evaluate(const std::string& input) // "(1+2)*3" -> 9
+{
+    peg::Context ctx{input};
+    return Calc::parse_ast(ctx).value_or(0); // std::optional<int>
+}
+```
 
 ## Features
 
@@ -426,14 +458,17 @@ include/peglib/      header-only library
   SourceMap.h        byte offset <-> (line, col) mapping
   ParseError.h       Diagnostic, ParseError, ExpectedItem, escape helpers
   Concepts.h         PegContext concept
-  v2/                the next API's engine kernel (docs/DESIGN.md, phase 3);
-                     coexists with the headers above until phase 5
+  v2/                the next API (docs/DESIGN.md, phases 3 and 4 of 5):
+                     the engine kernel and the value side; coexists with
+                     the headers above until phase 5
 test/                unit tests (doctest)
   *_test.cpp         per-header test cases
   json_test.cpp      JSON grammar example (real-world PEG use case)
   lua.cpp            Lua 5.4 grammar example (real-world PEG use case)
   lua_lex.cpp        Lua 5.4 lexer example
-  v2/                engine-level tests of include/peglib/v2 (peglib_v2_test)
+  v2/                tests of include/peglib/v2 (peglib_v2_test, the v2 JSON
+                     and Lua examples, and compile_fail/, the "must not
+                     compile" cases)
 third_party/         vendored doctest (single header)
 yueshi/              the Lua 5.4 frontend built on peglib (programs, headers, tests)
 docs/DESIGN.md       design of the compile-time grammar front-end (next API)
@@ -463,8 +498,12 @@ per-header:
   instead of manual `>> ws >>` threading
 - `lua_lex.cpp`, `lua.cpp` — Lua 5.4 lexer + grammar (another real-world
   example; the full Lua interpreter lives in [`yueshi/`](yueshi/))
-- `v2/` — the same engine-level tests under the v2 interface
-  (`peglib_v2_test`), plus the invariant tests of `docs/DESIGN.md`
+- `v2/` — the library's tests under the v2 interface (`peglib_v2_test`),
+  including typed actions, the skipper, `to_dot`, token-stream grammars and
+  the invariant tests of `docs/DESIGN.md`; the JSON and Lua examples as v2
+  grammars (`peglib_v2_json_test`, `peglib_v2_lua_test`); and
+  `compile_fail/`, grammars that must not compile — each is a ctest test
+  that builds the case and requires the diagnostic the file names
 
 ## Roadmap
 

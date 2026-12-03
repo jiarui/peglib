@@ -41,36 +41,15 @@ bool ok(peg::rule_ref<Tag> rule, std::string input)
 // Baseline: the left-recursive suffix `prefixexp '.' Name` written INLINE
 // inside var's alternation. Suffix branches first, call before var.
 // ---------------------------------------------------------------------------
-PEG_GRAMMAR(T1, void)
+struct PEG_GRAMMAR(T1, void)
 {
-    RULE(Name)
-    {
-        return pred(is_name);
-    };
-    RULE(args)
-    {
-        return lit("()");
-    };
-    RULE(var)
-    {
-        return (prefixexp >> '.' >> Name) | (prefixexp >> '[' >> exp >> ']') | Name;
-    };
-    RULE(functioncall)
-    {
-        return (prefixexp >> args) | (prefixexp >> ':' >> Name >> args);
-    };
-    RULE(prefixexp)
-    {
-        return functioncall | var | ('(' >> exp >> ')');
-    };
-    RULE(exp)
-    {
-        return prefixexp | rng('0', '9');
-    };
-    RULE(chunk)
-    {
-        return exp;
-    };
+    RULE(Name) { return pred(is_name); };
+    RULE(args) { return lit("()"); };
+    RULE(var) { return (prefixexp >> '.' >> Name) | (prefixexp >> '[' >> exp >> ']') | Name; };
+    RULE(functioncall) { return (prefixexp >> args) | (prefixexp >> ':' >> Name >> args); };
+    RULE(prefixexp) { return functioncall | var | ('(' >> exp >> ')'); };
+    RULE(exp) { return prefixexp | rng('0', '9'); };
+    RULE(chunk) { return exp; };
     PEG_START(chunk);
 };
 
@@ -89,56 +68,20 @@ TEST_CASE("LR-triangle: inline suffix in var alternation (baseline)")
 // left-recursion cycle
 //     exp -> prefixexp -> var -> var_field -> prefixexp
 // ---------------------------------------------------------------------------
-PEG_GRAMMAR(T2, void)
+struct PEG_GRAMMAR(T2, void)
 {
-    RULE(Name)
-    {
-        return pred(is_name);
-    };
-    RULE(args)
-    {
-        return lit("()");
-    };
-    RULE(var_name)
-    {
-        return Name;
-    };
-    RULE(var_field)
-    {
-        return prefixexp >> '.' >> Name;
-    };
-    RULE(var_index)
-    {
-        return prefixexp >> '[' >> exp >> ']';
-    };
-    RULE(call_plain)
-    {
-        return prefixexp >> args;
-    };
-    RULE(call_method)
-    {
-        return prefixexp >> ':' >> Name >> args;
-    };
-    RULE(var)
-    {
-        return var_field | var_index | var_name;
-    };
-    RULE(functioncall)
-    {
-        return call_method | call_plain;
-    };
-    RULE(prefixexp)
-    {
-        return functioncall | var | ('(' >> exp >> ')');
-    };
-    RULE(exp)
-    {
-        return prefixexp | rng('0', '9');
-    };
-    RULE(chunk)
-    {
-        return exp;
-    };
+    RULE(Name) { return pred(is_name); };
+    RULE(args) { return lit("()"); };
+    RULE(var_name) { return Name; };
+    RULE(var_field) { return prefixexp >> '.' >> Name; };
+    RULE(var_index) { return prefixexp >> '[' >> exp >> ']'; };
+    RULE(call_plain) { return prefixexp >> args; };
+    RULE(call_method) { return prefixexp >> ':' >> Name >> args; };
+    RULE(var) { return var_field | var_index | var_name; };
+    RULE(functioncall) { return call_method | call_plain; };
+    RULE(prefixexp) { return functioncall | var | ('(' >> exp >> ')'); };
+    RULE(exp) { return prefixexp | rng('0', '9'); };
+    RULE(chunk) { return exp; };
     PEG_START(chunk);
 };
 
@@ -156,36 +99,15 @@ TEST_CASE("LR-triangle: factored suffix sub-rules")
 // Minimal 2-rule reduction (drops functioncall): var = var_field | var_name;
 // prefixexp = var.
 // ---------------------------------------------------------------------------
-PEG_GRAMMAR(T3, void)
+struct PEG_GRAMMAR(T3, void)
 {
-    RULE(Name)
-    {
-        return pred(is_name);
-    };
-    RULE(var_name)
-    {
-        return Name;
-    };
-    RULE(var_field)
-    {
-        return prefixexp >> '.' >> Name;
-    };
-    RULE(var)
-    {
-        return var_field | var_name;
-    };
-    RULE(prefixexp)
-    {
-        return var;
-    };
-    RULE(exp)
-    {
-        return prefixexp;
-    };
-    RULE(chunk)
-    {
-        return exp;
-    };
+    RULE(Name) { return pred(is_name); };
+    RULE(var_name) { return Name; };
+    RULE(var_field) { return prefixexp >> '.' >> Name; };
+    RULE(var) { return var_field | var_name; };
+    RULE(prefixexp) { return var; };
+    RULE(exp) { return prefixexp; };
+    RULE(chunk) { return exp; };
     PEG_START(chunk);
 };
 

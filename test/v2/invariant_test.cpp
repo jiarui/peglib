@@ -379,36 +379,15 @@ TEST_CASE("I3: bare expressions produce a node iff their result type is non-void
 // I3, through rules: the rule node's children are [body node] or empty; the
 // body node has one child per non-void child expression.
 // ---------------------------------------------------------------------------
-PEG_GRAMMAR(Nodes, char)
+struct PEG_GRAMMAR(Nodes, char)
 {
-    RULE(d)
-    {
-        return tok(digit);
-    };
-    RULE(many, std::vector<char>)
-    {
-        return *d;
-    };
-    RULE(two, std::tuple<char, char>)
-    {
-        return d >> d;
-    };
-    RULE(either)
-    {
-        return d | tok(alpha);
-    };
-    RULE(maybe, std::optional<char>)
-    {
-        return -tok(alpha);
-    };
-    RULE(exactly2, std::vector<char>)
-    {
-        return 2 * d;
-    };
-    RULE(guard, char)
-    {
-        return &tok(digit) >> tok(digit);
-    };
+    RULE(d) { return tok(digit); };
+    RULE(many, std::vector<char>) { return *d; };
+    RULE(two, std::tuple<char, char>) { return d >> d; };
+    RULE(either) { return d | tok(alpha); };
+    RULE(maybe, std::optional<char>) { return -tok(alpha); };
+    RULE(exactly2, std::vector<char>) { return 2 * d; };
+    RULE(guard, char) { return &tok(digit) >> tok(digit); };
     RULE(top, std::tuple<std::vector<char>, std::optional<char>, std::vector<char>>)
     {
         return many >> maybe >> exactly2;
@@ -417,24 +396,12 @@ PEG_GRAMMAR(Nodes, char)
 };
 
 // Rules whose result type is void produce no node in their parent's children.
-PEG_GRAMMAR(Voids, void)
+struct PEG_GRAMMAR(Voids, void)
 {
-    RULE(a)
-    {
-        return digit;
-    };
-    RULE(b)
-    {
-        return a >> a;
-    };
-    RULE(c)
-    {
-        return a | alpha;
-    };
-    RULE(s)
-    {
-        return *a;
-    };
+    RULE(a) { return digit; };
+    RULE(b) { return a >> a; };
+    RULE(c) { return a | alpha; };
+    RULE(s) { return *a; };
     PEG_START(s);
 };
 
@@ -574,20 +541,11 @@ TEST_CASE("I3: through rules, children are exactly the non-void child expression
 // I4: every rule match owns its node. (v1's transparent rule renamed the
 // aliased rule's memoized node - review case F.)
 // ---------------------------------------------------------------------------
-PEG_GRAMMAR(Alias, char)
+struct PEG_GRAMMAR(Alias, char)
 {
-    RULE(B)
-    {
-        return ch('b');
-    };
-    RULE(A)
-    {
-        return B;
-    };
-    RULE(S)
-    {
-        return (A >> '!') | (B >> 'b');
-    }; // char: the leaves are void
+    RULE(B) { return ch('b'); };
+    RULE(A) { return B; };
+    RULE(S) { return (A >> '!') | (B >> 'b'); }; // char: the leaves are void
     PEG_START(S);
 };
 
@@ -638,52 +596,28 @@ TEST_CASE("I4: a rule match owns its node; a memoized node is never rewritten")
 // ---------------------------------------------------------------------------
 // I5: after an exception leaves a parse, the Context is consistent and reusable.
 // ---------------------------------------------------------------------------
-PEG_GRAMMAR(Cut, void)
+struct PEG_GRAMMAR(Cut, void)
 {
-    RULE(committed)
-    {
-        return (cut >> 'x') | 'y';
-    };
-    RULE(y)
-    {
-        return ch('y');
-    };
+    RULE(committed) { return (cut >> 'x') | 'y'; };
+    RULE(y) { return ch('y'); };
     PEG_START(committed);
 };
 
-PEG_GRAMMAR(Thrower, void)
+struct PEG_GRAMMAR(Thrower, void)
 {
-    RULE(bomb, peg::Span)
-    {
-        return matcher(boom);
-    };
+    RULE(bomb, peg::Span) { return matcher(boom); };
     // Left-recursive with a throwing branch: the throw happens inside a
     // growth loop, an alternation scope and a repetition scope at once.
-    RULE(bad, peg::Span)
-    {
-        return (bad >> eps) | bomb;
-    };
-    RULE(outer, std::optional<peg::Span>)
-    {
-        return -bad;
-    };
-    RULE(ok)
-    {
-        return eps;
-    };
+    RULE(bad, peg::Span) { return (bad >> eps) | bomb; };
+    RULE(outer, std::optional<peg::Span>) { return -bad; };
+    RULE(ok) { return eps; };
     PEG_START(outer);
 };
 
-PEG_GRAMMAR(SkipBoom, void)
+struct PEG_GRAMMAR(SkipBoom, void)
 {
-    RULE(ws, peg::Span)
-    {
-        return matcher(boom);
-    };
-    RULE(two)
-    {
-        return eps >> eps;
-    };
+    RULE(ws, peg::Span) { return matcher(boom); };
+    RULE(two) { return eps >> eps; };
     PEG_SKIPPER(ws);
     PEG_START(two);
 };
@@ -740,49 +674,22 @@ TEST_CASE("I5: a throwing skipper does not leave skipping disabled")
 // ---------------------------------------------------------------------------
 // I6 and the repetition / predicate fixes (DESIGN.md 4.5).
 // ---------------------------------------------------------------------------
-PEG_GRAMMAR(Rep, void)
+struct PEG_GRAMMAR(Rep, void)
 {
-    RULE(zero)
-    {
-        return 0 * digit;
-    };
-    RULE(plus_cut)
-    {
-        return +(cut >> 'x') | 'y';
-    };
-    RULE(seq_star)
-    {
-        return (cut >> 'x') >> *(cut >> 'x') | 'y';
-    };
-    RULE(plus_after)
-    {
-        return +('x' >> cut) | 'y';
-    };
-    RULE(star_cut)
-    {
-        return *(cut >> 'x') | 'y';
-    };
-    RULE(pred_and)
-    {
-        return &(cut >> 'b') | 'c';
-    };
-    RULE(pred_not)
-    {
-        return (!(cut >> 'b') >> 'q') | 'c';
-    };
-    RULE(pred_throw)
-    {
-        return &((cut >> 'b') | 'q') | 'c';
-    };
+    RULE(zero) { return 0 * digit; };
+    RULE(plus_cut) { return +(cut >> 'x') | 'y'; };
+    RULE(seq_star) { return (cut >> 'x') >> *(cut >> 'x') | 'y'; };
+    RULE(plus_after) { return +('x' >> cut) | 'y'; };
+    RULE(star_cut) { return *(cut >> 'x') | 'y'; };
+    RULE(pred_and) { return &(cut >> 'b') | 'c'; };
+    RULE(pred_not) { return (!(cut >> 'b') >> 'q') | 'c'; };
+    RULE(pred_throw) { return &((cut >> 'b') | 'q') | 'c'; };
     PEG_START(zero);
 };
 
-PEG_GRAMMAR(RepTok, void)
+struct PEG_GRAMMAR(RepTok, void)
 {
-    RULE(zero, std::vector<char>)
-    {
-        return 0 * tok(digit);
-    };
+    RULE(zero, std::vector<char>) { return 0 * tok(digit); };
     PEG_START(zero);
 };
 
@@ -879,28 +786,13 @@ TEST_CASE("I6: a cut inside a predicate stays inside it")
 // entry when the cut's scope closed, and the growth loop then stopped early:
 // "1+2+3+4" parsed as "1+2". (Found while porting; not in the review list.)
 // ---------------------------------------------------------------------------
-PEG_GRAMMAR(LrCut, void)
+struct PEG_GRAMMAR(LrCut, void)
 {
-    RULE(n)
-    {
-        return +digit;
-    };
-    RULE(e)
-    {
-        return (e >> '+' >> cut >> n) | n;
-    };
-    RULE(tail)
-    {
-        return '+' >> cut >> n;
-    };
-    RULE(e3)
-    {
-        return (e3 >> tail) | n;
-    }; // the same, the cut inside a sub-rule
-    RULE(p)
-    {
-        return (p >> '+' >> n) | n;
-    }; // baseline without cut
+    RULE(n) { return +digit; };
+    RULE(e) { return (e >> '+' >> cut >> n) | n; };
+    RULE(tail) { return '+' >> cut >> n; };
+    RULE(e3) { return (e3 >> tail) | n; };   // the same, the cut inside a sub-rule
+    RULE(p) { return (p >> '+' >> n) | n; }; // baseline without cut
     PEG_START(e);
 };
 

@@ -818,8 +818,14 @@ detail::ParseResult RuleEntity<Ctx>::match(Ctx& ctx) const
                 start_pos,
                 ExpectedItem{.kind = ExpectedKind::RuleName, .text = std::string{m_name}});
         }
-        // Recovery: cut-committed failures are NOT recovered.
-        if (m_recover != nullptr && !ctx.cut()) {
+        // Recovery: cut-committed failures are NOT recovered, and neither is
+        // a failure at the end of the input. There is nothing left to resync
+        // to: the scan would stop at once and the "recovered" match would be
+        // empty. v1 produced one anyway (with its diagnostic), so a rule with
+        // a recovery spec inside * or + reported a false error at the end of
+        // every input (DESIGN.md 4.5). Elsewhere a recovery always consumes
+        // at least the element it resynced to, or the rest of the input.
+        if (m_recover != nullptr && !ctx.cut() && start_pos < ctx.input_size()) {
             std::size_t scan = start_pos;
             while (scan < ctx.input_size() && !m_recover->is_sync(ctx.at(scan))) {
                 ++scan;

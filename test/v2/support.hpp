@@ -8,6 +8,8 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <type_traits>
+#include <utility>
 
 namespace v2test
 {
@@ -100,6 +102,19 @@ template<class G, class Tag, class Ctx = peg::Context<char>>
 std::uint32_t rule_tag()
 {
     return peg::detail::rule_entity<G, Tag, Ctx>().tag();
+}
+
+// Does f() throw E? (doctest's CHECK_THROWS_AS evaluates its expression as a
+// statement, which discards a [[nodiscard]] result - an error under /WX.)
+template<class E, class F>
+bool throws(F&& f)
+{
+    try {
+        std::forward<F>(f)();
+    } catch (const E&) {
+        return true;
+    }
+    return false;
 }
 
 // One parse through grammar G, over a copy of `input` - with everything the

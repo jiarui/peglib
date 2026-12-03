@@ -8,20 +8,11 @@
 
 #include "support.hpp"
 
-PEG_GRAMMAR(ErrG, void)
+struct PEG_GRAMMAR(ErrG, void)
 {
-    RULE(anon)
-    {
-        return ch('x');
-    };
-    RULE(MyRule)
-    {
-        return ch('x');
-    };
-    RULE(alt)
-    {
-        return ch('a') | ch('b');
-    };
+    RULE(anon) { return ch('x'); };
+    RULE(MyRule) { return ch('x'); };
+    RULE(alt) { return ch('a') | ch('b'); };
     PEG_LABEL(MyRule, "a specific thing");
     PEG_START(anon);
 };
@@ -262,12 +253,9 @@ TEST_CASE("error-parseerror-caught-as-runtime-error")
     CHECK(caught);
 }
 
-PEG_GRAMMAR(CutProbe, void)
+struct PEG_GRAMMAR(CutProbe, void)
 {
-    RULE(r)
-    {
-        return ('x' >> cut >> 'y') | 'a';
-    };
+    RULE(r) { return ('x' >> cut >> 'y') | 'a'; };
     PEG_START(r);
 };
 

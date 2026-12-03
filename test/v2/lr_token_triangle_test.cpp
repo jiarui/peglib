@@ -159,12 +159,9 @@ TEST_CASE("lr-token-triangle: suffix-first grows all suffix forms")
     CHECK_MESSAGE(ok_tok<SuffixFirst>(inputs[5].toks), "a()() - chained-call suffix");
 }
 
-PEG_GRAMMAR(TokIsG, void)
+struct PEG_GRAMMAR(TokIsG, void)
 {
-    RULE(dot_name)
-    {
-        return tok_is<Tok, int>{T_DOT} >> tok_is<Tok, int>{T_NAME};
-    };
+    RULE(dot_name) { return tok_is<Tok, int>{T_DOT} >> tok_is<Tok, int>{T_NAME}; };
     PEG_START(dot_name);
 };
 
