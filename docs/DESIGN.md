@@ -67,7 +67,10 @@ PEG_GRAMMAR(Calc, Expr)
     ACT(expr)    = [](auto&, peg::Span, Expr first, std::vector<Expr> rest) -> Expr {
         /* ... */
     };
-    RULE(term)   { return factor >> +('*' >> factor); };
+    RULE(term)   { return factor >> *('*' >> factor); };
+    ACT(term)    = [](auto&, peg::Span, Expr first, std::vector<Expr> rest) -> Expr {
+        /* ... */
+    };
     RULE(factor) { return '(' >> expr >> ')' | number; };
     PEG_START(expr);
 };
@@ -88,6 +91,9 @@ factor ← '(' expr ')' / number
 ```
 
 每条规则相对 PEG 文本多出来的只有 `RULE(name) { return ...; }` 代替 `name ←`。
+（第 3 阶段的更正：`term` 原来写成 `+`，且没有 `ACT`。它的规则体是
+`std::tuple<Expr, std::vector<Expr>>`，而透明规则要求规则体类型等于规则类型（3.5），
+所以它必须像 `expr` 一样带动作。）
 
 ### 3.2 语法声明：没有名字列表
 
@@ -117,6 +123,10 @@ PEG_GRAMMAR(Name, NodeType)       // 等价于 struct Name : peg::grammar<Name, 
   只有 `'+' >> term` 这类 char 叶子会约束元素类型。
 - 语法外面的局部表达式照旧（`constexpr auto name_start = pred(is_name_start);`），
   规则体里直接用。
+- 叶子（`digit`、`pred`、`rng`……）是基类 `peg::grammar` 注入的成员，规则体里靠非限定名找到。
+  语法本身是类模板时（第 3 阶段测试里按分支顺序参数化的那个），基类是依赖基类，非限定名
+  找不到它们，要写 `peg::pred(...)`、`peg::digit`。
+- 格式化工具不认识 `PEG_GRAMMAR`：clang-format 把每行 `RULE` 排成四行，见第 5 节第 9 条。
 
 ### 3.3 叶子
 
@@ -138,6 +148,12 @@ PEG_GRAMMAR(Name, NodeType)       // 等价于 struct Name : peg::grammar<Name, 
   `tok_is<T, V>`，各项目按自己的 Token 类型包一层。
 - token 带 `std::string` 一类的负载时不是字面类型，不能按值匹配。
 - 命名叶子是 ASCII 语义、与 locale 无关，不经 `std::isalpha`（它对负 char 是未定义行为）。
+- **字符字面量只在运算符位置才是叶子。** `'a' >> expr`、`expr >> 'a'`、`expr | 'a'` 里的
+  `'a'` 是叶子；此外它只是一个 `char`：`'x' >> 'y'` 是整数的移位，`-'b'`、`+'p'`、`&'a'` 是
+  取负、求正、取地址，`RULE(x) { return 'x'; }` 过不了 `RULE` 的表达式检查（错误信息指向
+  这种写法）。这些位置写成 `ch('x')`、`rng('x', 'x')` 或 `lit("x")`。
+- `ch('x')` 和 `rng`、`lit`、`set`、`tok`、`matcher`、`lexeme` 一样，是语法基类上的工厂；
+  类型 `peg::ch<V>` 按值携带字符，字符、`wchar_t`、`char8_t`……都可以。
 
 ### 3.4 运算符
 
@@ -148,12 +164,17 @@ PEG_GRAMMAR(Name, NodeType)       // 等价于 struct Name : peg::grammar<Name, 
 | `a >> b` | 顺序 | 过滤掉 void 后：0 个 → void，1 个 → T，多个 → `std::tuple` |
 | `a \| b` | 有序选择 | 各分支必须相同（否则编译错误） |
 | `*a`、`+a`、`-a` | 零或多、一或多、可选 | `std::vector<T>` / `std::optional<T>`；T 为 void 时为 void |
-| `n * a` | 恰好 n 次 | `std::array<T, n>` |
+| `n * a` | 恰好 n 次 | `std::vector<T>`；T 为 void 时为 void |
 | `!a`、`&a` | 否定、前瞻 | void，不消费 |
 | `cut` | 提交当前选择/重复作用域 | void |
 | `lexeme(a)` | 内部关闭自动跳过 | 同 a |
 
 后缀风格的 `e*` 做不到（后缀 `*` 是解引用，不能重载）。保持前缀写法。
+
+- 运算符两侧至少一侧是 peg 表达式，另一侧可以是字符（3.3）。
+- `& &e`（两层前瞻）要写成 `&(&e)`：`& &` 中间的空格保不住，clang-format 会把它并成 `&&`。
+- `n * a` 的结果原设计写的是 `std::array<T, n>`。n 是运行期值（`n` 不必是常量表达式），
+  类型里放不下它，所以是 `std::vector<T>`，长度恰为 n。
 
 ### 3.5 规则的结果类型与动作
 
@@ -362,6 +383,31 @@ struct TreeNode {
 | C4702 | `parseSeq`、`parseAlt` 末尾的 `return` 移入 `else`（Debug 构建两处都报，review 只记了前者）。第 2 阶段已做 |
 | 测试遗留 `.tmp` 文件 | 复用 `TmpFile` RAII |
 
+移植中新发现的，同样已修并有回归测试（`test/v2/invariant_test.cpp`，除最后两项）：
+
+| 问题 | 修法 |
+|---|---|
+| 左递归规则体里的 cut 截断增长：`E = (E '+' cut n) \| n` 只吃掉 `"1+2+3+4"` 的前 3 个字符。cut 作用域关闭时 `remove_cut` 把头部规则自己的 memo 项也驱逐了，增长循环下一轮 `update_rule_state` 找不到项就停 | `evict_before` 保留正在求值的规则在该位置的 memo 项（`lr_in_progress`）；LR 帧的位置自栈底向栈顶不递减，所以 `m_lr_floor` 以下的桶整桶跳过，不多扫 |
+| `PEG_LABEL` 的文字悬垂：`name_tag::label()` 按值返回 `fixed_string`，转成 `string_view` 后指向已销毁的临时量，诊断里是乱码 | `label()` 返回 `const auto&`（附录 A 已更正） |
+| `recover_predicate` 的元素类型只在运行期检查（抛 `logic_error`），与"编译期检查"的目标不符 | `recover_predicate` 返回带 `element_type` 的 `RecoverPredicateSpec<E>`，`PEG_RECOVER` 保留规格的精确类型，规则实体里 `static_assert`。运行期检查只留给被显式转成 `RecoverSpec` 的规格 |
+
+### 4.6 移植时确认的语义
+
+引擎按第 4.4 节原样移植，下面几条是 v1 就有的行为，测试把它们固定了下来。写语法时要知道：
+
+- **无界重复里的 cut 是提交。** `*e`、`+e` 的某一轮在 cut 之后失败，就是提交失败，整个解析
+  失败，外层 alternation 不再试后面的分支；`*(cut >> x)` 也一样（第一轮同样算）。有界重复
+  （`-e`、`n * e`）则停在已经匹配的轮数上。所以 cut 要放在**这一轮里不会再失败**的部分之后，
+  例如 `+(x >> cut)`；写在可能正常失败的叶子之前（`+(cut >> x)`，或左递归的
+  `(E cut '+' n) | n`）时，最后一轮必然失败，这是语法写错了，引擎不特殊处理。
+- 谓词有自己的 cut 作用域：`&(cut >> x)`、`!(cut >> x)` 里的 cut 出不了谓词；但谓词内部
+  alternation 的提交失败照样向外抛。
+- 恢复后的匹配是带 `recovered` 标记的规则节点，节点名是**规则名**；`PEG_LABEL` 的文字只进诊断。
+- 树归 Context 所有：Context 析构后节点指针全部失效（v1 也是如此，但 v1 的测试里有把树
+  从局部 Context 里带出来的辅助函数，移植时全部改成让 Context 和树活在一起）。
+- 字面量叶子（`'a'`、`rng`、`lit`、`digit`……）的结果是 void，所以序列里只有 `tok`、带值的
+  叶子和规则引用产生节点。
+
 ---
 
 ## 5. 已知代价与风险
@@ -385,6 +431,23 @@ struct TreeNode {
    5 个 `on_match` 改成 `ACT`，逐 token 的循环改成一次解析。
 8. MSVC 传统预处理器的怪癖：附录 A 的全部宏、带逗号的结果类型、变参的 `PEG_RECOVER`
    都在两种预处理器下验证过；库内其余宏保持同等简单。
+9. **clang-format 不认识 `PEG_GRAMMAR`（第 3 阶段发现）。** 它把 `PEG_GRAMMAR(G, T)` 后面的
+   `{ ... }` 当成普通复合语句，把里面的 `RULE(name) { return body; };` 当成类外的函数定义，
+   按"函数体换行"排成四行：
+
+   ```cpp
+       RULE(number)
+       {
+           return +digit;
+       };
+   ```
+
+   同一行写在真正的 `struct G { ... };` 里会保持原样（类内的短函数合并为一行），所以问题
+   只在于宏把 `struct` 藏起来了。`.clang-format` 的 `TypenameMacros`、`StatementMacros`、
+   `AttributeMacros` 都试过，都无效。本仓库测试里的规则行按四行排（CI 的格式检查要求）。
+   yueshi 迁移之前要定一个：(a) 接受四行，或在语法体外围 `// clang-format off`；
+   (b) 语法头改成 `struct PEG_GRAMMAR(G, T)`——`struct` 可见时规则行保持一行（已验证），
+   IDE 和别的工具也因此知道这是一个类。这是书写面的改动，要重新确认后再做。
 
 ---
 
@@ -409,10 +472,35 @@ docs/DESIGN.md          本文
 - yueshi 作为子目录并入，带自己的 CMake 目标，测试注册进同一个 ctest。
 - 合并时 yueshi 的 `.gitmodules` 和 `include/peglib` 子模块指针删除，它链接顶层的
   `peglib` 目标；它的 CI 矩阵并入本仓库的 CI。
-- 合并时它仍然用 v1 的 API 构建；v1 头文件保留到第 4 阶段结束。
+- 合并时它仍然用 v1 的 API 构建；v1 头文件保留到第 5 阶段末尾。
 - `/utf-8`：peglib 自己的测试目标 PRIVATE。yueshi 只在 POSIX 系统上构建（见下面的合并记录），
   MSVC 下没有它的目标，这个问题对它不成立。
 - 合并后 README 的 "Application-specific work lives in consumer projects" 一段改写。
+
+共存期的布局（第 3、4 阶段）：v2 的头文件和测试各在自己的子目录里，v1 的原样保留。
+
+```
+include/peglib/
+  （v1 的 15 个头文件，不变；v1 的伞头文件是上一级的 include/peglib.h）
+  v2/                   第 5 阶段末尾上移，替换 v1；现在用 #include "peglib/v2/peglib.h"
+    peglib.h            伞头文件
+    diagnostic.h        ExpectedItem、Diagnostic、ParseError、RecoverSpec
+    input.h             Span、InputSourceBase、SpanSource、FileSource、from_file
+    sourcemap.h
+    context.h           引擎内核：memo、LR、cut、arena、诊断状态、UserData；RuleEntity
+    leaves.h            叶子与运算数协议（PegExpr）
+    expr.h              表达式类型、result_type、produces_node、运算符、规则绑定
+    grammar.h           RULE / PEG_* 宏、叶子的注入、parse / parse_tree / parse_string 入口
+test/
+  （v1 的测试，不变）
+  v2/                   引擎层测试（可执行文件 peglib_v2_test）和 tidy_check.cpp
+```
+
+- **命名空间仍是 `peg`**，所以一个翻译单元不能同时包含 v1 和 v2 的头文件：两者的
+  `Context`、`TreeNode` 等同名。v2 的测试和 tidy 各有自己的目标；yueshi 在第 5 阶段之前只包含 v1。
+- **v2 放在子目录里**是因为 Windows 的文件系统不分大小写：v1 的 `Context.h`、`Grammar.h` 和
+  v2 的 `context.h`、`grammar.h` 在同一目录里会互相覆盖。
+- v2 头文件只含 ASCII，CI 的检查递归覆盖 `include/peglib`；`clang-format` 检查覆盖 `test/v2`。
 
 合并记录（第 2 阶段）：
 
@@ -467,7 +555,7 @@ docs/DESIGN.md          本文
 
 1. **移植后的库测试全绿**：GCC 15、Clang 17/22、MSVC。Debug 和 Release 都跑。
 2. **回归测试**：review 里复现的 6 个问题（fold 游标错位、recovery + fold、`0*e`、
-   吞异常后 Context、`+e` 的 cut、别名改名），加上第 4.5 节的每一项。
+   吞异常后 Context、`+e` 的 cut、别名改名），加上第 4.5 节的每一项（含移植中新发现的三项）。
 3. **不变量测试**：
    - I1 的"必须编译失败"用例：引用拼错的规则名、重复的 `RULE`、不存在的 start 规则、
      `ACT` 指向不存在的规则、被引用规则里的动作签名错误（不是 start 本身）。用 CMake 的
@@ -489,19 +577,30 @@ docs/DESIGN.md          本文
 |---|---|---|
 | 1 | 设计冻结：本文定稿 | 已完成（2026-12-01） |
 | 2 | yueshi 并入仓库（仍用 v1 API）；头文件注释改 ASCII、peglib 测试目标加 `/utf-8`、C4702 修复、CI 加 Debug 配置 | monorepo 在 CI 上全绿。状态（2026-12-02）：本地已通过 MSVC 14.51 Debug/Release（只有 peglib，yueshi 仅 POSIX）和 GCC 15.2 Debug + ASan/UBSan、Release（整棵树，各 31/31）；Clang 和 CI 本身待推送后确认 |
-| 3 | 引擎内核移植到新接口后面，修第 4.5 节；移植引擎层测试（context、parser、LR、streaming、file_source、sourcemap、error、recover） | 这些测试在 v2 接口下全绿；v1 头文件仍在 |
-| 4 | 前端：表达式类型、`RULE`/`ACT`/`PEG_*` 宏（附录 A）、按 tag 类型静态派发的 fold；移植 typed_action、alias_action、parse_tree、skipper、to_dot、matcher、token_char 和 json/lua 例子 | 全部库测试全绿 |
+| 3 | 引擎内核移植到新接口后面，修第 4.5 节；移植引擎层测试（context、parser、LR、streaming、file_source、sourcemap、error、recover）。边界按"结构 / 值"划：表达式类型的 parse 侧、结构宏（`PEG_GRAMMAR`、`RULE`、`PEG_START`、`PEG_SKIPPER`、`PEG_LABEL`、`PEG_RECOVER`）和结构入口（`parse`、`parse_tree`、`parse_string`）都在这一阶段 | 这些测试在 v2 接口下全绿；v1 头文件仍在。已完成（2026-12-03）：`peglib_v2_test` 97 个用例，本地 MSVC 14.51 Debug/Release、GCC 15.2 Debug + ASan/UBSan、Release（整棵树各 32/32，MSVC 5/5），传统预处理器下全部 v2 测试单元可编译，clang-format 22、clang-tidy 22 干净。Clang 17/22 和 CI 本身待推送后确认 |
+| 4 | 前端的值的一半：`ACT`、动作签名检查、按 tag 类型静态派发的 fold、`parse_ast`、`to_dot`、"必须编译失败"的 `try_compile` 用例；移植 typed_action、alias_action、parse_tree、skipper、to_dot、matcher、token_char 和 json/lua 例子 | 全部库测试全绿 |
 | 5 | yueshi 迁移到 v2；benchmark 对比；README/TODO 重写；删除 v1 头文件 | 第 8 节全部满足 |
 
-每一步在新分支上做，旧实现直到第 5 阶段末尾才删。
+每一步在新分支上做，旧实现直到第 5 阶段末尾才删。（实际做法：第 3 阶段直接做在 `peg-neon` 上，
+没有另开分支。）
+
+第 3 阶段留给后面的事：
+
+- 第 5 节第 9 条：`RULE` 行在 clang-format 下的排法，yueshi 迁移前定。
+- `recover_predicate` 元素类型不符的"必须编译失败"用例，随第 4 阶段的 `try_compile` 一起加
+  （正例和"转成 `RecoverSpec` 后在首次使用时检查"的用例已在 `test/v2/recover_test.cpp`）。
+- v1 头文件没有第 4.5 节的修复（包括左递归 + cut）；yueshi 在第 5 阶段迁到 v2 之前仍带着它们。
+- `test/v2/tidy_check.cpp` 和目标 `peglib_v2_tidy_check` 在 v1 删除时并回 `test/tidy_check.cpp`。
 
 ---
 
 ## 附录 A：已验证的宏
 
-来自原型 `sketch9`（MSVC 14.51 两套预处理器、GCC 15.2）。它是第 4 阶段的起点：
-进头文件时把 `RULE` 里重复的 `PEG_HEAD(__VA_ARGS__)` 拆成辅助宏，展开结果不变。
-原型只有类型和编译期检查，没有解析。
+来自原型 `sketch9`（MSVC 14.51 两套预处理器、GCC 15.2）。`PEG_GRAMMAR`、`RULE`、`PEG_START`、
+`PEG_SKIPPER`、`PEG_LABEL`、`PEG_RECOVER` 已在第 3 阶段进头文件（`include/peglib/v2/grammar.h`），
+下面的清单就是头文件里的原文；相对原型只改了两处（4.5：`label()` 返回引用，`PEG_RECOVER` 保留
+精确类型），并且带着解析重新在 MSVC 14.51 的两套预处理器和 GCC 15.2 上验证过。`ACT` 还是原型
+里的版本，第 4 阶段进头文件时同步这里。
 
 ### A.1 基础工具
 
@@ -524,19 +623,49 @@ docs/DESIGN.md          本文
 ### A.2 RULE
 
 ```cpp
-#define RULE(...)                                                                         \
-    struct PEG_CAT(PEG_HEAD(__VA_ARGS__), _tag) {                                         \
-        using declared = typename ::peg::decl<PEG_TAIL(__VA_ARGS__)>::type;               \
-        static constexpr ::std::string_view name = PEG_STR(PEG_HEAD(__VA_ARGS__));        \
-        template <class G> static constexpr auto body() { return G::PEG_CAT(PEG_HEAD(__VA_ARGS__), _body)(); } \
-        template <class G> static constexpr bool has_action() { return requires { G::PEG_CAT(PEG_HEAD(__VA_ARGS__), _act); }; } \
-        template <class G> static constexpr bool has_label() { return requires { G::PEG_CAT(PEG_HEAD(__VA_ARGS__), _label); }; } \
-        template <class G> static constexpr bool has_recover() { return requires { G::PEG_CAT(PEG_HEAD(__VA_ARGS__), _recover); }; } \
-        template <class G> static constexpr auto action() { return G::PEG_CAT(PEG_HEAD(__VA_ARGS__), _act); } \
-        template <class G> static constexpr auto label() { return G::PEG_CAT(PEG_HEAD(__VA_ARGS__), _label); } \
-        template <class G> static constexpr const auto& recover() { return G::PEG_CAT(PEG_HEAD(__VA_ARGS__), _recover); } \
-    };                                                                                   \
-    static constexpr ::peg::rule_ref<PEG_CAT(PEG_HEAD(__VA_ARGS__), _tag)> PEG_HEAD(__VA_ARGS__){}; \
+#define RULE(...)                                                                                  \
+    struct PEG_CAT(PEG_HEAD(__VA_ARGS__), _tag)                                                    \
+    {                                                                                              \
+        using declared = typename ::peg::decl<PEG_TAIL(__VA_ARGS__)>::type;                        \
+        static constexpr ::std::string_view name = PEG_STR(PEG_HEAD(__VA_ARGS__));                 \
+        template<class G>                                                                          \
+        static constexpr auto body()                                                               \
+        {                                                                                          \
+            return G::PEG_CAT(PEG_HEAD(__VA_ARGS__), _body)();                                     \
+        }                                                                                          \
+        template<class G>                                                                          \
+        static constexpr bool has_action()                                                         \
+        {                                                                                          \
+            return requires { G::PEG_CAT(PEG_HEAD(__VA_ARGS__), _act); };                          \
+        }                                                                                          \
+        template<class G>                                                                          \
+        static constexpr bool has_label()                                                          \
+        {                                                                                          \
+            return requires { G::PEG_CAT(PEG_HEAD(__VA_ARGS__), _label); };                        \
+        }                                                                                          \
+        template<class G>                                                                          \
+        static constexpr bool has_recover()                                                        \
+        {                                                                                          \
+            return requires { G::PEG_CAT(PEG_HEAD(__VA_ARGS__), _recover); };                      \
+        }                                                                                          \
+        template<class G>                                                                          \
+        static constexpr auto action()                                                             \
+        {                                                                                          \
+            return G::PEG_CAT(PEG_HEAD(__VA_ARGS__), _act);                                        \
+        }                                                                                          \
+        template<class G>                                                                          \
+        static constexpr const auto& label()                                                       \
+        {                                                                                          \
+            return G::PEG_CAT(PEG_HEAD(__VA_ARGS__), _label);                                      \
+        }                                                                                          \
+        template<class G>                                                                          \
+        static constexpr const auto& recover()                                                     \
+        {                                                                                          \
+            return G::PEG_CAT(PEG_HEAD(__VA_ARGS__), _recover);                                    \
+        }                                                                                          \
+    };                                                                                             \
+    static constexpr ::peg::rule_ref<PEG_CAT(PEG_HEAD(__VA_ARGS__), _tag)> PEG_HEAD(               \
+        __VA_ARGS__){};                                                                            \
     static constexpr auto PEG_CAT(PEG_HEAD(__VA_ARGS__), _body)()
 ```
 
@@ -572,34 +701,38 @@ static constexpr auto sum_body() { return number >> number; };
 ```cpp
 #define PEG_GRAMMAR(Name, NodeType) struct Name : ::peg::grammar<Name, NodeType>
 
-#define PEG_IS_RULE(name) \
+// The per-rule extra lines name their rule, so they come after its RULE line.
+#define PEG_IS_RULE(name)                                                                          \
     std::is_same_v<std::remove_cv_t<decltype(name)>, ::peg::rule_ref<PEG_CAT(name, _tag)>>
-
-#define ACT(name)                                                                        \
-    static_assert(PEG_IS_RULE(name), "peglib: ACT(name): no RULE(name) before this line"); \
-    static constexpr auto PEG_CAT(name, _act)
-
-#define PEG_START(name)                                                                  \
-    static_assert(PEG_IS_RULE(name), "peglib: PEG_START(name): no RULE(name) before this line"); \
-    static constexpr ::std::type_identity_t<decltype(name)> _peg_start{}
-
-#define PEG_SKIPPER(name)                                                                 \
+#define PEG_START(name)                                                                            \
+    static_assert(PEG_IS_RULE(name), "peglib: PEG_START(name): no RULE(name) before this line");   \
+    static constexpr ::std::type_identity_t<decltype(name)> _peg_start {}
+#define PEG_SKIPPER(name)                                                                          \
     static_assert(PEG_IS_RULE(name), "peglib: PEG_SKIPPER(name): no RULE(name) before this line"); \
-    static constexpr ::std::type_identity_t<decltype(name)> _peg_skipper{}
-
-#define PEG_LABEL(name, text)                                                            \
-    static_assert(PEG_IS_RULE(name), "peglib: PEG_LABEL(name, ...): no RULE(name) before this line"); \
+    static constexpr ::std::type_identity_t<decltype(name)> _peg_skipper {}
+#define PEG_LABEL(name, text)                                                                      \
+    static_assert(PEG_IS_RULE(name),                                                               \
+                  "peglib: PEG_LABEL(name, ...): no RULE(name) before this line");                 \
     static constexpr ::peg::fixed_string PEG_CAT(name, _label){text};
+// Variadic: the spec is an arbitrary expression; braces do not shield commas.
+// The member keeps the spec's exact type (not just RecoverSpec): a predicate
+// spec carries its element type, which the rule checks against the Context.
+#define PEG_RECOVER(name, ...)                                                                     \
+    static_assert(PEG_IS_RULE(name),                                                               \
+                  "peglib: PEG_RECOVER(name, ...): no RULE(name) before this line");               \
+    static inline const auto PEG_CAT(name, _recover) = (__VA_ARGS__);
 
-#define PEG_RECOVER(name, ...)                                                           \
-    static_assert(PEG_IS_RULE(name), "peglib: PEG_RECOVER(name, ...): no RULE(name) before this line"); \
-    static inline const ::peg::RecoverSpec PEG_CAT(name, _recover) = (__VA_ARGS__);
+// ACT: still the prototype's version, it enters the header in phase 4.
+#define ACT(name)                                                                         \
+    static_assert(PEG_IS_RULE(name), "peglib: ACT(name): no RULE(name) before this line");     \
+    static constexpr auto PEG_CAT(name, _act)
 ```
 
-四个附加行都一样：先确认这个名字确实是一条规则（它的类型是 `rule_ref<name_tag>`），
+五个附加行都一样：先确认这个名字确实是一条规则（它的类型是 `rule_ref<name_tag>`），
 再声明对应的槽。`ACT(name) = lambda;` 展开到 `=` 之前，用户的 lambda 就是初始化器。
 `PEG_LABEL` 里的 `fixed_string{text}` 靠实参推导得到长度。`PEG_RECOVER` 必须是变参：
 `RecoverSpec{';', '}'}` 的花括号挡不住逗号。
+成员的类型是 `const auto`，保留规格的精确类型（4.5）。
 
 ### A.4 验证过的行为
 

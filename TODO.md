@@ -9,6 +9,15 @@ The next breaking redesign — grammars as compile-time types — is specified i
 [docs/DESIGN.md](docs/DESIGN.md). The entries below describe the current API
 until that lands.
 
+Status of the redesign (2026-12-03): phase 3 of 5 is done — the engine kernel,
+the `PEG_GRAMMAR` / `RULE` / `PEG_*` lines and the structural entries live in
+`include/peglib/v2/`, with their tests in `test/v2/`. What is left before the
+entries below are rewritten: phase 4 (values: `ACT`, the static fold,
+`parse_ast`, `to_dot`, must-not-compile tests, the remaining tests) and
+phase 5 (yueshi moves to the new API, benchmarks, the v1 headers go away).
+Open point for phase 5: how `RULE` lines should be laid out under
+clang-format (`docs/DESIGN.md` section 5, item 9).
+
 ## Done
 
 - Core combinators: sequence (`>>`), alternation (`|`), repetition (`*` `+` `-`

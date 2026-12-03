@@ -76,12 +76,21 @@ if(PEGLIB_ENABLE_CLANG_TIDY)
         set(peglib_clang_tidy
             "${CLANG_TIDY_EXE};--quiet;--extra-arg=-Wno-#warnings")
 
+        # Not a test — it has no test assertions, it exists solely so tidy
+        # has a TU to analyze. Don't register it with ctest.
         add_executable(peglib_tidy_check "${CMAKE_CURRENT_SOURCE_DIR}/test/tidy_check.cpp")
         target_link_libraries(peglib_tidy_check PRIVATE peglib)
         set_target_properties(peglib_tidy_check PROPERTIES
             CXX_CLANG_TIDY "${peglib_clang_tidy}")
-        # Not a test — it has no test assertions, it exists solely so tidy
-        # has a TU to analyze. Don't register it with ctest.
+
+        # The v2 engine kernel (include/peglib/v2) gets a TU of its own for
+        # the same reason it has its own test executable: no TU may include
+        # both the v1 and the v2 headers while the two coexist. Not a test
+        # either. Goes away with v1.
+        add_executable(peglib_v2_tidy_check "${CMAKE_CURRENT_SOURCE_DIR}/test/v2/tidy_check.cpp")
+        target_link_libraries(peglib_v2_tidy_check PRIVATE peglib)
+        set_target_properties(peglib_v2_tidy_check PROPERTIES
+            CXX_CLANG_TIDY "${peglib_clang_tidy}")
     else()
         message(WARNING "clang-tidy not found")
     endif()

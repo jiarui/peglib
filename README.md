@@ -20,6 +20,16 @@ evaluator), is the primary real-world case study. It is built by default on
 POSIX systems and has no Windows port (`PEGLIB_BUILD_YUESHI=OFF` skips it);
 see [yueshi/README.md](yueshi/README.md).
 
+The next API — grammars written as compile-time types, checked by the
+compiler — is specified in [docs/DESIGN.md](docs/DESIGN.md). Its engine
+kernel is in the tree as `include/peglib/v2/` (phase 3 of 5): the kernel,
+the expression types' parse side, the `PEG_GRAMMAR` / `RULE` / `PEG_*` lines
+and the structural entries (`G::parse`, `G::parse_tree`, `G::parse_string`),
+tested by `test/v2/`. It is not a supported API yet: values (`ACT`,
+`parse_ast`, `to_dot`) arrive in phase 4 and the documentation is rewritten
+in phase 5. Both generations live in namespace `peg`, so no translation
+unit can include both until then.
+
 ## Features
 
 - **Header-only**, C++20, no external runtime dependencies.
@@ -416,11 +426,14 @@ include/peglib/      header-only library
   SourceMap.h        byte offset <-> (line, col) mapping
   ParseError.h       Diagnostic, ParseError, ExpectedItem, escape helpers
   Concepts.h         PegContext concept
+  v2/                the next API's engine kernel (docs/DESIGN.md, phase 3);
+                     coexists with the headers above until phase 5
 test/                unit tests (doctest)
   *_test.cpp         per-header test cases
   json_test.cpp      JSON grammar example (real-world PEG use case)
   lua.cpp            Lua 5.4 grammar example (real-world PEG use case)
   lua_lex.cpp        Lua 5.4 lexer example
+  v2/                engine-level tests of include/peglib/v2 (peglib_v2_test)
 third_party/         vendored doctest (single header)
 yueshi/              the Lua 5.4 frontend built on peglib (programs, headers, tests)
 docs/DESIGN.md       design of the compile-time grammar front-end (next API)
@@ -450,6 +463,8 @@ per-header:
   instead of manual `>> ws >>` threading
 - `lua_lex.cpp`, `lua.cpp` — Lua 5.4 lexer + grammar (another real-world
   example; the full Lua interpreter lives in [`yueshi/`](yueshi/))
+- `v2/` — the same engine-level tests under the v2 interface
+  (`peglib_v2_test`), plus the invariant tests of `docs/DESIGN.md`
 
 ## Roadmap
 

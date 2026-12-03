@@ -6,6 +6,57 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added — the v2 engine kernel, behind the new interface (phase 3 of the redesign)
+
+- **`include/peglib/v2/`**: the engine kernel ported behind the compile-time
+  grammar interface of [docs/DESIGN.md](docs/DESIGN.md). A grammar is a
+  class — `PEG_GRAMMAR(Name, NodeType) { RULE(r) { return body; }; PEG_START(r); };`
+  with `PEG_SKIPPER`, `PEG_LABEL` and `PEG_RECOVER` as extra lines — and
+  bodies use `>>`, `|`, `*` `+` `-` `n*e`, `!`, `&`, `cut`, `lexeme()` and
+  constexpr leaves. The entries are `G::parse`, `G::parse_tree` and
+  `G::parse_string`. Rules go in any order and need no name list; a rule
+  referenced under a wrong name, or an alternation whose branches disagree
+  on a result type, does not compile. The value side (`ACT`, `parse_ast`,
+  `to_dot`) is phase 4 and not in yet.
+- **Node contract (invariants I3 and I4 of the design).** An expression
+  produces a node iff its result type is non-void, a container's children
+  are exactly the nodes of its non-void children, every rule match owns its
+  node and a memoized node is never rewritten. A recovered match is a
+  flagged marker node instead of a null tree.
+- **`RecoverSpec` no longer depends on the element type.** `sync_set`,
+  `recover_eol`, `recover_eof` and `recover_predicate` can be written in a
+  grammar, which does not know the Context's element type yet.
+  `recover_predicate` keeps that type in its own type
+  (`RecoverPredicateSpec<E>`), so a predicate written for another element
+  type is a compile error.
+- **`test/v2/`**: the engine-level tests (context, parser, error, recovery,
+  both left-recursion suites, streaming, file source, source map, negative
+  paths) ported to the v2 interface as `peglib_v2_test`, plus the invariant
+  tests for I3 to I6 and regressions for the fixes below.
+  `test/v2/tidy_check.cpp` (target `peglib_v2_tidy_check`) gives clang-tidy
+  a v2 translation unit.
+- The two generations coexist: same namespace `peg`, so no translation unit
+  includes both; v2 sits in a subdirectory because Windows file systems do
+  not distinguish `Context.h` from `context.h`.
+
+### Fixed — in the v2 engine kernel
+
+The v1 headers keep these bugs until they are deleted in phase 5.
+
+- **A cut inside a left-recursive rule's body truncated growth.** Closing
+  the cut's scope evicted every memo entry before the cut, including the
+  head rule's own seed, so the growth loop stopped after its first
+  iteration: `E = (E '+' cut n) | n` parsed `"1+2+3+4"` as `"1+2"`. Entries
+  of rules still being evaluated at their position now stay.
+- `0*e` ran its child like `*e` instead of matching empty.
+- `+e` swallowed a cut-committed failure of its first iteration where
+  `e e*` escalated it.
+- A cut inside `!e` or `&e` committed the enclosing branch.
+- After the entry swallowed a cut-committed `ParseError`, or an exception
+  left a parse, the Context kept left-recursion frames, a growing head and
+  partial seeds. It is now consistent and reusable.
+- `SourceMap::offset_of(line, 0)` underflowed; it returns `npos`.
+
 ### Changed — yueshi lives in this repository; headers are ASCII-only
 
 - **yueshi merged in.** The Lua 5.4 frontend built on peglib moves from its

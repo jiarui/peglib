@@ -85,6 +85,9 @@ target_compile_definitions(peglib_test PRIVATE
 
 add_test(NAME peglib_test COMMAND peglib_test)
 
+# v2 engine tests (include/peglib/v2), a separate executable - see v2/CMakeLists.txt.
+add_subdirectory(v2)
+
 # ---------------------------------------------------------------------------
 # Lua lexer/parser smoke tests (no external deps beyond doctest).
 # Gated on PEGLIB_BUILD_LUA_EXAMPLES so they can be disabled independently

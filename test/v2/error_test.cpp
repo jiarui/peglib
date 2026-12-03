@@ -1,0 +1,292 @@
+// Error tracking on the v2 engine: the expected set, furthest-failure
+// semantics, Diagnostic formatting, ParseError, and the multi-diagnostic
+// channel. Ported from the v1 error_test.cpp.
+#include "doctest.h"
+
+#include <string>
+#include <string_view>
+
+#include "support.hpp"
+
+PEG_GRAMMAR(ErrG, void)
+{
+    RULE(anon)
+    {
+        return ch('x');
+    };
+    RULE(MyRule)
+    {
+        return ch('x');
+    };
+    RULE(alt)
+    {
+        return ch('a') | ch('b');
+    };
+    PEG_LABEL(MyRule, "a specific thing");
+    PEG_START(anon);
+};
+
+TEST_CASE("error-escape-char-printable")
+{
+    CHECK(peg::escape_char_for_expected('a') == "'a'");
+    CHECK(peg::escape_char_for_expected('Z') == "'Z'");
+    CHECK(peg::escape_char_for_expected('0') == "'0'");
+    CHECK(peg::escape_char_for_expected(' ') == "' '");
+    CHECK(peg::escape_char_for_expected('\\') == "'\\\\'");
+    CHECK(peg::escape_char_for_expected('\'') == "'\\''");
+}
+
+TEST_CASE("error-escape-char-control")
+{
+    CHECK(peg::escape_char_for_expected('\t') == "'\\t'");
+    CHECK(peg::escape_char_for_expected('\n') == "'\\n'");
+    CHECK(peg::escape_char_for_expected('\r') == "'\\r'");
+    // Non-printable: hex form
+    CHECK(peg::escape_char_for_expected('\x01') == "'\\x01'");
+    CHECK(peg::escape_char_for_expected('\xFF') == "'\\xFF'");
+    // Wider elements print the whole code point
+    CHECK(peg::escape_char_for_expected(U'\u00e9') == "'\\U000000E9'");
+}
+
+TEST_CASE("error-escape-string")
+{
+    CHECK(peg::escape_string_for_expected("abc") == "\"abc\"");
+    CHECK(peg::escape_string_for_expected("a\tb") == "\"a\\tb\"");
+    CHECK(peg::escape_string_for_expected("a\"b") == "\"a\\\"b\"");
+    // Use string concatenation to avoid greedy hex escape parsing
+    CHECK(peg::escape_string_for_expected("a\x01"
+                                          "b") == "\"a\\x01b\"");
+    CHECK(peg::escape_string_for_expected(std::u32string(U"ab")) == "\"ab\"");
+}
+
+TEST_CASE("error-context-record-failure-basic")
+{
+    std::string input = "hello";
+    peg::Context ctx{input};
+
+    CHECK_FALSE(ctx.has_error());
+
+    ctx.record_failure(2, peg::ExpectedItem{peg::ExpectedKind::Literal, "'x'"});
+    CHECK(ctx.has_error());
+    CHECK(ctx.furthest_failure_pos() == 2);
+    CHECK(ctx.expected().size() == 1);
+    CHECK(ctx.expected().begin()->text == "'x'");
+}
+
+TEST_CASE("error-context-record-failure-furthest-wins")
+{
+    std::string input = "hello";
+    peg::Context ctx{input};
+
+    ctx.record_failure(2, peg::ExpectedItem{peg::ExpectedKind::Literal, "'a'"});
+    ctx.record_failure(5, peg::ExpectedItem{peg::ExpectedKind::Literal, "'b'"});
+    CHECK(ctx.furthest_failure_pos() == 5);
+    CHECK(ctx.expected().size() == 1);
+    CHECK(ctx.expected().begin()->text == "'b'");
+}
+
+TEST_CASE("error-context-record-failure-earlier-ignored")
+{
+    std::string input = "hello";
+    peg::Context ctx{input};
+
+    ctx.record_failure(5, peg::ExpectedItem{peg::ExpectedKind::Literal, "'b'"});
+    ctx.record_failure(2, peg::ExpectedItem{peg::ExpectedKind::Literal, "'a'"});
+    CHECK(ctx.furthest_failure_pos() == 5);
+    CHECK(ctx.expected().size() == 1);
+    CHECK(ctx.expected().begin()->text == "'b'");
+}
+
+TEST_CASE("error-context-record-failure-same-pos-accumulates")
+{
+    std::string input = "hello";
+    peg::Context ctx{input};
+
+    ctx.record_failure(3, peg::ExpectedItem{peg::ExpectedKind::Literal, "'a'"});
+    ctx.record_failure(3, peg::ExpectedItem{peg::ExpectedKind::Literal, "'b'"});
+    ctx.record_failure(3, peg::ExpectedItem{peg::ExpectedKind::Literal, "'a'"}); // dup
+    CHECK(ctx.furthest_failure_pos() == 3);
+    CHECK(ctx.expected().size() == 2); // deduped
+}
+
+TEST_CASE("error-context-take-error")
+{
+    std::string input = "hello";
+    peg::Context ctx{input};
+
+    ctx.record_failure(1, peg::ExpectedItem{peg::ExpectedKind::RuleName, "MyRule"});
+    auto err = ctx.take_error();
+    REQUIRE(err.has_value());
+    CHECK(err->position() == 1);
+    CHECK(err->expected().size() == 1);
+    CHECK(err->expected().begin()->kind == peg::ExpectedKind::RuleName);
+
+    // After take_error, the context should be clean
+    CHECK_FALSE(ctx.has_error());
+    CHECK_FALSE(ctx.take_error().has_value());
+}
+
+TEST_CASE("error-terminal-records-expected-on-failure")
+{
+    std::string input = "abc";
+    peg::Context ctx{input};
+
+    CHECK_FALSE(ErrG::parse(ErrG::anon, ctx));
+    CHECK(ctx.has_error());
+    CHECK(ctx.furthest_failure_pos() == 0);
+    // Both the literal 'x' (from the leaf) and the rule name "anon" appear.
+    CHECK(ctx.expected().size() == 2);
+    bool found_literal = false;
+    bool found_rule = false;
+    for (const auto& item : ctx.expected()) {
+        if (item.kind == peg::ExpectedKind::Literal && item.text == "'x'") {
+            found_literal = true;
+        }
+        if (item.kind == peg::ExpectedKind::RuleName && item.text == "anon") {
+            found_rule = true;
+        }
+    }
+    CHECK(found_literal);
+    CHECK(found_rule);
+}
+
+TEST_CASE("error-named-rule-records-rulename-on-failure")
+{
+    std::string input = "abc";
+    peg::Context ctx{input};
+
+    CHECK_FALSE(ErrG::parse(ErrG::MyRule, ctx));
+    // The rule has a label: it takes priority over the name.
+    bool found_label = false;
+    bool found_rule_name = false;
+    for (const auto& item : ctx.expected()) {
+        found_label |= item.kind == peg::ExpectedKind::RuleLabel && item.text == "a specific thing";
+        found_rule_name |= item.kind == peg::ExpectedKind::RuleName;
+    }
+    CHECK(found_label);
+    CHECK_FALSE(found_rule_name);
+}
+
+TEST_CASE("error-alternatives-accumulate-expected")
+{
+    // Two leaves in an alternation, both fail at the same position: two
+    // expected items.
+    std::string input = "x";
+    peg::Context ctx{input};
+
+    CHECK_FALSE(ErrG::parse(ErrG::alt, ctx));
+    CHECK(ctx.has_error());
+    bool found_a = false;
+    bool found_b = false;
+    for (const auto& item : ctx.expected()) {
+        found_a |= item.text == "'a'";
+        found_b |= item.text == "'b'";
+    }
+    CHECK(found_a);
+    CHECK(found_b);
+}
+
+TEST_CASE("error-diagnostic-format")
+{
+    std::string_view src = "first line\nsecond line\nthird";
+    peg::SourceMap map{src};
+
+    {
+        peg::Diagnostic diag{7,
+                             {peg::ExpectedItem{peg::ExpectedKind::Literal, "'x'"},
+                              peg::ExpectedItem{peg::ExpectedKind::Literal, "'y'"}}};
+        std::string msg = diag.format(map, "test.lua");
+        // Position 7 is on line 1, column 8
+        CHECK(msg == "test.lua:1:8: error: expected 'x' or 'y'");
+    }
+
+    {
+        // Position 12 is on line 2, column 2
+        peg::Diagnostic diag{12, {peg::ExpectedItem{peg::ExpectedKind::RuleName, "Name"}}};
+        std::string msg = diag.format(map, "file.lua");
+        CHECK(msg == "file.lua:2:2: error: expected Name");
+    }
+
+    {
+        // Empty expected set
+        peg::Diagnostic diag{0, {}};
+        std::string msg = diag.format(map, "f.lua");
+        CHECK(msg == "f.lua:1:1: error: unexpected input");
+    }
+}
+
+TEST_CASE("error-parseerror-exception-construct")
+{
+    peg::ParseError err{5, {peg::ExpectedItem{peg::ExpectedKind::Literal, "'a'"}}};
+    CHECK(err.position() == 5);
+    CHECK(err.expected().size() == 1);
+
+    // what() should mention the offset
+    std::string what = err.what();
+    CHECK(what.find("offset 5") != std::string::npos);
+    CHECK(what.find("'a'") != std::string::npos);
+
+    // Convert to Diagnostic
+    peg::Diagnostic diag = err.to_diagnostic();
+    CHECK(diag.position() == 5);
+    CHECK(diag.expected().size() == 1);
+}
+
+TEST_CASE("error-parseerror-exception-thrown-and-caught")
+{
+    peg::ExpectedSet expected = {
+        peg::ExpectedItem{peg::ExpectedKind::RuleName, "Numeral"},
+        peg::ExpectedItem{peg::ExpectedKind::RuleName, "Name"},
+    };
+    bool caught = false;
+    try {
+        throw peg::ParseError{10, expected};
+    } catch (const peg::ParseError& e) {
+        caught = true;
+        CHECK(e.position() == 10);
+        CHECK(e.expected().size() == 2);
+    }
+    CHECK(caught);
+}
+
+TEST_CASE("error-parseerror-caught-as-runtime-error")
+{
+    // ParseError derives from std::runtime_error, so catching by base works.
+    bool caught = false;
+    try {
+        throw peg::ParseError{3, {peg::ExpectedItem{peg::ExpectedKind::Literal, "'x'"}}};
+    } catch (const std::runtime_error& e) {
+        caught = true;
+        CHECK(std::string(e.what()).find("offset 3") != std::string::npos);
+    }
+    CHECK(caught);
+}
+
+PEG_GRAMMAR(CutProbe, void)
+{
+    RULE(r)
+    {
+        return ('x' >> cut >> 'y') | 'a';
+    };
+    PEG_START(r);
+};
+
+TEST_CASE("error-parseerror-is-swallowed-at-the-entry")
+{
+    // Inside the engine, ParseError is the cut-commitment signal; the parse
+    // entries swallow it. User code only ever sees `false` plus take_error().
+    const std::string committed = "xz"; // 'x' matched, cut, then 'y' expected
+    peg::Context ctx{committed};
+    CHECK_NOTHROW(CutProbe::parse(CutProbe::r, ctx));
+    CHECK_FALSE(CutProbe::parse(CutProbe::r, ctx));
+    auto err = ctx.take_error();
+    REQUIRE(err.has_value());
+    CHECK(err->position() == 1);
+    CHECK(ctx.lr_top() == nullptr);
+
+    // Without the cut committing, the second branch is reached as usual.
+    const std::string plain = "a";
+    peg::Context ctx2{plain};
+    CHECK(CutProbe::parse(CutProbe::r, ctx2));
+    CHECK(ctx2.mark() == 1);
+}
