@@ -124,8 +124,11 @@ struct PEG_GRAMMAR(Name, NodeType)   // 展开成 Name : ::peg::grammar<Name, No
 - `ACT`、`PEG_START`、`PEG_SKIPPER`、`PEG_LABEL`、`PEG_RECOVER` 按名字引用规则，写在对应
   `RULE` 之后。写在之前、或者指向别的语法的规则，是编译错误（附录 A.4）。
 - 规则名的限制：不能是已有的宏名（`EOF`、`IN`、`OUT` 一类）；不能与库注入的叶子名重名
-  （`digit`、`cut` 等，3.3）；不能以 `_tag`、`_body`、`_act`、`_label`、`_recover` 结尾
-  （这些是生成名）。
+  （`digit`、`cut` 等，3.3）；不能是别的规则的生成名 `某规则名_tag`、`某规则名_body`。
+  `某规则名_act`、`_label`、`_recover` 只在 `某规则名` 确实写了 `ACT` / `PEG_LABEL` / `PEG_RECOVER`
+  时才是生成名，否则是普通的规则名：库按类型分得清同名的规则（规则是句柄，附录 A.2）。所以
+  `stat` 和 `stat_label` 可以是两条规则——yueshi 的 Lua 语法里正是如此；`stat` 写了
+  `PEG_LABEL` 之后，`stat_label` 就是重定义。
 - 语法类型与 CharT 无关：同一个 `Calc` 可以解析 `Context<char>` 和 `Context<char32_t>`，
   只有 `'+' >> term` 这类 char 叶子会约束元素类型。
 - 语法外面的局部表达式照旧（`constexpr auto name_start = pred(is_name_start);`），
@@ -422,8 +425,14 @@ struct TreeNode {
   函数局部 static，首次使用时用 `Tag::body<G>()` 的返回值构造 body holder。值不走指针：
   fold 是按表达式类型静态派发的（4.3），实体里没有 fold 指针。
 - memo 仍按 `(位置 → RuleEntity*)` 两层 `unordered_map`，LR 栈仍按 `RuleEntity*`。
-  **引擎的 memo/LR/cut 代码原样移植**，只是 `NonTerminal` 改名 `RuleEntity`、去掉
-  `std::string` 成员、动作改为静态对象。
+  种子增长循环、cut 栈、恢复都来自 v1 的 `NonTerminal`，只是 `NonTerminal` 改名 `RuleEntity`、
+  去掉 `std::string` 成员、动作改为静态对象。第 5 阶段改了其中三处（4.5）。
+- **memo 项按引用交给规则**（第 5 阶段）：`rule_state()` 返回的 `MemoHit::state` 是 memo 项本身，
+  不是快照。规则在增长循环里写进它的就是 memo 化的答案；再入的规则从它读到的就是当前这一步
+  的种子。v1 的 `update_rule_state`、`memo_get` 和"正在增长的头部"索引（`m_growing_head`）随之
+  删除：它们存在的理由是把快照写回去、再从表里读回活着的种子。
+- **条目自己说它的规则是否正在求值**（`RuleState::in_progress`，帧入栈时置位、出栈时清零）。
+  左递归的再入看这个标志，不再扫 LR 栈；cut 驱逐和 `clear_siblings_at` 都不动这样的项。
 - body holder 是唯一的虚调用边界：
   `template <class E, class Ctx> struct Body final : IBody<Ctx>`，按值持有一个 `E`。
 
@@ -436,8 +445,7 @@ struct TreeNode {
 | `0*e` 等于 `*e` | 计数上限检查移到循环顶部，条件改为 `max_rep >= 0` |
 | `+e` 首轮 cut 失败被吞 | cut 抛出检查移到 `loopCount < min_rep` 返回之前 |
 | 谓词内的 cut 泄漏 | `predicate_parse_impl` 推入自己的 cut 帧 |
-| 吞掉 ParseError 后 Context 损坏 | ScopeGuard 展开 LR/growing-head；入口在异常离开前清空 memo |
-| `!!e`、`& &e` 编不过 | 删除这两个重载 |
+| 吞掉 ParseError 后 Context 损坏 | ScopeGuard 展开 LR/growing-head；入口在异常离开前清空 memo || `!!e`、`& &e` 编不过 | 删除这两个重载 |
 | `offset_of(line, 0)` 下溢 | 返回 `npos` |
 | `set_skipper` 不校验归属 | `PEG_SKIPPER` 的 `static_assert` 取代 |
 | C4819（CJK 代码页） | 头文件注释只用 ASCII（根治）；`/utf-8` 加在 peglib 自己的测试目标上（PRIVATE），不走 INTERFACE。第 2 阶段已做，CI 检查头文件只含 ASCII |
@@ -448,7 +456,10 @@ struct TreeNode {
 
 | 问题 | 修法 |
 |---|---|
-| 左递归规则体里的 cut 截断增长：`E = (E '+' cut n) \| n` 只吃掉 `"1+2+3+4"` 的前 3 个字符。cut 作用域关闭时 `remove_cut` 把头部规则自己的 memo 项也驱逐了，增长循环下一轮 `update_rule_state` 找不到项就停 | `evict_before` 保留正在求值的规则在该位置的 memo 项（`lr_in_progress`）；LR 帧的位置自栈底向栈顶不递减，所以 `m_lr_floor` 以下的桶整桶跳过，不多扫 |
+| 左递归规则体里的 cut 截断增长：`E = (E '+' cut n) \| n` 只吃掉 `"1+2+3+4"` 的前 3 个字符。cut 作用域关闭时 `remove_cut` 把头部规则自己的 memo 项也驱逐了，增长循环下一轮找不到项就停 | 驱逐保留正在求值的规则的 memo 项（`RuleState::in_progress`）：头部规则从自己那一项读回种子，同一环里的规则读回活的种子。回归测试 `invariant_test.cpp`（`LR + cut: a cut in a left-recursive body…`） |
+| 上一行的修法在第 3 阶段只对了一半，第 5 阶段量 benchmark 时发现。它靠 `m_lr_floor` 推断哪些位置还有正在求值的规则，而 cut 的交替在左递归体的**子规则**里时（`E = (E '+' C) \| n`，`C = (B cut) \| n`）这个推断是错的：头部自己的项照样被驱逐，增长停在第一步（同一个输入只吃掉 3 个字符）。深嵌套的输入里它还每个条目扫一遍 LR 栈，耗时随深度接近三次方（json deep nest：1500 层 30 ms，12000 层 8 s） | 去掉 `m_lr_floor`，驱逐只看条目上的标志。回归测试 `LR + cut: the cut's choice inside a sub-rule of the body…`（直接、互递归、嵌套三种形状，加一个 300 项的长输入） |
+| **每个 cut 都把整个 memo 扫一遍。** 真实的语法每条语句都有 cut，深嵌套时每次扫描都撞上所有还在求值的条目，整个解析是嵌套深度的平方 | 清扫是摊销的：memo 自上次清扫后翻倍才扫一次（`evict_before`），总代价与 memo 的流量成正比，memo 不超过活跃条目的两倍。输入页（FileSource）仍然每个 cut 立刻释放。同一输入 1500 层 1.2 ms，24000 层 29 ms，线性 |
+| 每条规则都把规则体跑两遍。v1 的增长循环对普通规则也跑第二轮再确认"没有增长"；第二轮靠 memo 命中省下子规则，叶子还是要走一遍，cut 驱逐之后它变成整棵子树重新解析 | 规则体跑过一遍后没有规则再入它（`frame.is_head` 为假），这次匹配就是终局，循环直接结束。头部规则照旧每增长一步跑一轮。回归测试 `an ordinary rule runs its body once…` |
 | `PEG_LABEL` 的文字悬垂：`name_tag::label()` 按值返回 `fixed_string`，转成 `string_view` 后指向已销毁的临时量，诊断里是乱码 | `label()` 返回 `const auto&`（附录 A 已更正） |
 | `recover_predicate` 的元素类型只在运行期检查（抛 `logic_error`），与"编译期检查"的目标不符 | `recover_predicate` 返回带 `element_type` 的 `RecoverPredicateSpec<E>`，`PEG_RECOVER` 保留规格的精确类型，规则实体里 `static_assert`。运行期检查只留给被显式转成 `RecoverSpec` 的规格 |
 | 上一行里的 `static_assert` 曾经是死的（第 4 阶段的反例测试抓到）：`recover()` 按引用返回规格，`remove_cv_t` 没去掉引用，`requires { typename Spec::element_type; }` 恒为假 | `remove_cvref_t`。回归测试 `test/v2/compile_fail/recover_predicate_element_type.cpp` |
@@ -464,7 +475,7 @@ Clang 构建会在同样的单元上做同样的检查）。同一轮还抓到�
 
 ### 4.6 移植时确认的语义
 
-引擎按第 4.4 节原样移植，下面几条是 v1 就有的行为，测试把它们固定了下来。写语法时要知道：
+下面几条是 v1 就有的行为，测试把它们固定了下来。写语法时要知道：
 
 - **无界重复里的 cut 是提交。** `*e`、`+e` 的某一轮在 cut 之后失败，就是提交失败，整个解析
   失败，外层 alternation 不再试后面的分支；`*(cut >> x)` 也一样（第一轮同样算）。有界重复
@@ -485,11 +496,22 @@ Clang 构建会在同样的单元上做同样的检查）。同一轮还抓到�
 - `parse` / `parse_string` 是**部分匹配**：规则在 `ctx.mark()` 处匹配上就返回 true，不管后面
   还有没有输入。
 
+第 5 阶段改掉的两条 v1 行为（4.5 的后三行），同样有回归测试：
+
+- **普通规则的规则体只跑一次。** 有副作用的匹配期谓词（`matcher`）在规则每次匹配时恰好被
+  调用一次；左递归头部每增长一步调用一次。v1 每条规则两次（第二次靠 memo，子规则里的谓词
+  感觉不到，规则体自己的谓词能数出来）。
+- **cut 之前的 memo 项不保证立刻消失。** 外层交替可以回溯到 cut 之前——它的分支在 cut 的
+  作用域关闭**之后**才失败。那里的规则重新匹配的结果相同：可能重新解析，也可能直接命中
+  还没清扫的 memo 项，两种结果一致。
+
 ---
 
 ## 5. 已知代价与风险
 
-1. **节点数增加**（I3、I4）。由 benchmark 门槛把关；超了先做 4.2 的 alternation 优化。
+1. **节点数**（I3、I4）。担心的增加没有发生：裸表达式不再各占一个节点，五个工作负载每次
+   解析分配的节点数是 v1 的 1/6 到 1/3，五个工作负载的耗时全部低于 v1（`test/perf/BASELINE.md`）。
+   门槛继续由 benchmark 把关。
 2. **语法在宏的参与下构造**：`RULE`、`ACT`、`PEG_*` 是宏，用户只调用、不写预处理器代码。
    宏只用 `#`、`##`、`__VA_ARGS__`，没有计数、递归或 `__VA_OPT__`；规则体是普通 C++，
    工具链完整。规则名有 3.2 列出的三条限制。
@@ -497,17 +519,17 @@ Clang 构建会在同样的单元上做同样的检查）。同一轮还抓到�
    字符串）可以按值携带。带 `std::string` 负载的 Token 不能按值匹配，用带 id 的谓词叶子。
 4. **编译时间**：每条规则一个嵌套类（成员都是按需实例化的模板）、一个句柄、一个函数。
    现有 benchmark harness 同时记录编译时间。长链是线性的（4.1）；MSVC 另有一个按翻译单元
-   累积的实例化上限（4.5 的 C1202），现在离得很远（词法器加 16 份 31 条规则的语法），
-   yueshi 迁移时整套语法放进一个单元验证一次。
+   累积的实例化上限（4.5 的 C1202）。yueshi 的整套前端（词法器语法加 65 条规则的 token 语法）
+   放在一个单元里，MSVC `/W4 /WX /O2` 下 3.6 s 编过，两种预处理器都是，离上限很远。
 5. **规则行多一对 `{ return ...; }`**，相对早期原型的 `= body;`。换来的是没有名字列表、
    没有规则数上限、规则顺序任意（附录 C 解释了为什么 `= body;` 做不到这三点）。
 6. **不可达的规则不被检查**，`unreachable_rules()` 和整图 `to_dot()` 做不了；`to_dot()`
    画从 start 出发可达的部分。需要时可以加一个可选的列表宏，只服务于内省，
    不影响书写面。
-7. **yueshi 的迁移量**。语法接近机械：`[bstart, bend]` 捕获改成直接调用函数名，
-   6 个恒等动作删掉，4 个 token 辅助函数改成返回带值叶子的 constexpr 函数（约 99 处
-   调用的文字不变），`bin_left` 改成一个辅助宏。词法器是重写：8 条规则改成 Token 类型，
-   5 个 `on_match` 改成 `ACT`，逐 token 的循环改成一次解析。
+7. **yueshi 的迁移（第 5 阶段已完成，结果见 3.8）。** 实际做法：`[bstart, bend]` 捕获改成
+   直接调用函数名，恒等动作删掉，4 个 token 辅助函数改成返回带值叶子的 constexpr 函数
+   （调用的文字不变），左结合运算符用一个辅助宏（`YS_BIN_LEFT`）。词法器是重写：规则改成
+   `Token` 类型的语法，5 个 `on_match` 改成 `ACT`，逐 token 的循环改成一次解析。
 8. MSVC 传统预处理器的怪癖：附录 A 的全部宏、带逗号的结果类型、变参的 `PEG_RECOVER`
    都在两种预处理器下验证过；库内其余宏保持同等简单。
 9. **clang-format 与 `PEG_GRAMMAR`（已关闭，第 4 阶段）。** 第 3 阶段发现：宏把 `struct`
@@ -527,6 +549,16 @@ Clang 构建会在同样的单元上做同样的检查）。同一轮还抓到�
 13. **头文件里的参数名（`ctx`、`node`、`sp`……）。** MSVC `/W4` 下，用户在**全局**作用域有同名
     对象时，C4459（局部声明遮蔽全局声明）从头文件里报出来，`/WX` 下是错误；局部变量不受
     影响。README 的示例因此把 `ctx` 放在函数里。第 5 阶段可以统一改成不会撞的名字。
+    同一类问题出现在语法类自己身上：`ACT` 的 lambda 和规则体函数都是类的成员，规则句柄也是，
+    所以 **`ACT` 的参数、`ACT` 和 `RULE` 体里的局部变量**不能与规则重名（MSVC C4458：声明
+    隐藏了类成员；GCC 和 Clang 不报）。yueshi 里把 `chunk` 改成了 `Chunk node;`，参数
+    `args` 改成了 `arglist`。
+14. **MSVC C3779：成员函数模板调用一个返回 `auto` 的辅助函数，后者再调用一个。**
+    "a function that returns 'auto' cannot be used before it is defined"。纯 C++ 就能复现
+    （与 peglib 无关，MSVC 14.51，两种预处理器都报；GCC 15 和 Clang 接受），一层调用没事。
+    规则体是模板（`body<G>()`），所以语法里给规则体用的辅助函数撞得上：**无参的辅助函数写成
+    `static constexpr auto name = 表达式;`（成员对象），要接收 Context 的写成函数模板**。
+    yueshi 的词法器语法里 `newline` 就是这么改的。
 
 ---
 

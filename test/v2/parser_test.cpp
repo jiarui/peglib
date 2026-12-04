@@ -277,3 +277,85 @@ TEST_CASE("cut-evicts-memo-during-real-parse")
     CHECK(CutG::parse(CutG::evict, ctx));
     CHECK(ctx.ended());
 }
+
+// ---------------------------------------------------------------------------
+// A rule may be named like another rule's label, action or recovery spec:
+// `stat_label` next to `stat`. The tag finds those members by name, and a
+// rule of that name is told from the member by type (a rule is a rule
+// handle). yueshi's Lua grammar has exactly these two; until phase 5 the
+// look-alike name was taken for a label and broke with an error deep in the
+// templates. (With a `PEG_LABEL(stat, ...)` line as well it would be a plain
+// redefinition.)
+// ---------------------------------------------------------------------------
+struct PEG_GRAMMAR(LookAlike, void)
+{
+    RULE(stat) { return digit; };                    // no label, action or recovery of its own,
+    RULE(stat_label) { return ':' >> stat >> ':'; }; // ... but rules named like them
+    RULE(stat_act) { return 'a' >> stat; };
+    RULE(stat_recover) { return 'r' >> stat; };
+    RULE(top) { return (stat_label | stat_act | stat_recover | stat) >> eof; };
+    PEG_START(top);
+};
+
+TEST_CASE("a rule may be named like another rule's label, action or recovery spec")
+{
+    for (const char* in : {":7:", "a7", "r7", "7"}) {
+        if (!LookAlike::parse_string(in)) {
+            FAIL("failed to parse ", in);
+        }
+    }
+    {
+        // `stat` has no label: its failure is reported under its rule name.
+        const std::string in{":"};
+        peg::Context ctx{in};
+        CHECK_FALSE(LookAlike::parse(ctx));
+        auto err = ctx.take_error();
+        REQUIRE(err.has_value());
+        CHECK(err->position() == 1);
+        bool named = false;
+        for (const auto& item : err->expected()) {
+            named = named || item.text == "stat";
+        }
+        CHECK(named);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Helpers for rule bodies. A rule body is a member function template, and on
+// MSVC a member function template that calls an auto-returning helper which
+// calls another auto-returning function fails to compile (C3779, "a function
+// that returns 'auto' cannot be used before it is defined"; plain C++,
+// MSVC 14.51, both preprocessors - GCC 15 and Clang accept it). A
+// parameterless helper is therefore a static constexpr member OBJECT; the
+// functions above it may be plain functions. This grammar is that shape:
+// `quoted<Q>()` -> `line_body<Q>()` -> `line_end`. It must compile everywhere.
+// ---------------------------------------------------------------------------
+struct PEG_GRAMMAR(HelperChain, void)
+{
+    static constexpr auto line_end = lit("\r\n") | ch('\n') | ch('\r');
+    template<char Q>
+    struct body_char
+    {
+        constexpr bool operator()(char c) const { return c != Q && c != '\n' && c != '\r'; }
+    };
+    template<char Q>
+    static constexpr auto line_body()
+    {
+        return *(ch('\\') >> line_end | pred(body_char<Q>{}));
+    }
+    template<char Q>
+    static constexpr auto quoted()
+    {
+        return ch(Q) >> line_body<Q>() >> ch(Q);
+    }
+    RULE(text) { return (quoted<'\''>() | quoted<'"'>()) >> line_end; };
+    PEG_START(text);
+};
+
+TEST_CASE("helper chains in a grammar compile on every supported compiler")
+{
+    // a backslash before a real newline continues the string (Lua's rule)
+    CHECK(HelperChain::parse_string("\"a\\\nb\"\n"));
+    CHECK(HelperChain::parse_string("'x'\r\n"));
+    CHECK_FALSE(HelperChain::parse_string("\"x\"")); // no line end after the quote
+}

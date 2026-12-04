@@ -34,6 +34,27 @@
 #include <utility>
 #include <vector>
 
+namespace peg
+{
+namespace detail
+{
+
+// Whether M is a rule handle. RULE's tag asks whether the grammar has the
+// rule's action, label or recovery spec by looking for a member of a known
+// name; a rule that is itself named like one of those (`stat_label` next to
+// `stat`) is a rule handle, and not that member.
+template<class M>
+struct is_rule_handle : std::false_type
+{};
+template<class Tag>
+struct is_rule_handle<rule_ref<Tag>> : std::true_type
+{};
+template<class M>
+inline constexpr bool is_rule_handle_v = is_rule_handle<std::remove_cv_t<M>>::value;
+
+} // namespace detail
+} // namespace peg
+
 // ---------------------------------------------------------------------------
 // Macro plumbing
 // ---------------------------------------------------------------------------
@@ -58,6 +79,12 @@
 // The tag's members take the grammar type G, which defers lookup until the
 // grammar class is complete.
 //
+// The tag finds the rule's action, label and recovery spec by the names the
+// other macros give them (name_act, name_label, name_recover). A rule that is
+// named like one of those is told apart by its type: it is a rule handle.
+// (name_tag and name_body are always generated, so a rule cannot be named
+// like them.)
+//
 // The data members the lines declare are [[maybe_unused]]: a rule that no
 // entry of this translation unit reaches leaves its handle, name, action,
 // label and recovery spec without a use, and Clang reports unused const
@@ -77,17 +104,32 @@
         template<class G>                                                                          \
         static constexpr bool has_action()                                                         \
         {                                                                                          \
-            return requires { G::PEG_CAT(PEG_HEAD(__VA_ARGS__), _act); };                          \
+            if constexpr (requires { G::PEG_CAT(PEG_HEAD(__VA_ARGS__), _act); }) {                 \
+                using M = decltype(G::PEG_CAT(PEG_HEAD(__VA_ARGS__), _act));                       \
+                return !::peg::detail::is_rule_handle_v<M>;                                        \
+            } else {                                                                               \
+                return false;                                                                      \
+            }                                                                                      \
         }                                                                                          \
         template<class G>                                                                          \
         static constexpr bool has_label()                                                          \
         {                                                                                          \
-            return requires { G::PEG_CAT(PEG_HEAD(__VA_ARGS__), _label); };                        \
+            if constexpr (requires { G::PEG_CAT(PEG_HEAD(__VA_ARGS__), _label); }) {               \
+                using M = decltype(G::PEG_CAT(PEG_HEAD(__VA_ARGS__), _label));                     \
+                return !::peg::detail::is_rule_handle_v<M>;                                        \
+            } else {                                                                               \
+                return false;                                                                      \
+            }                                                                                      \
         }                                                                                          \
         template<class G>                                                                          \
         static constexpr bool has_recover()                                                        \
         {                                                                                          \
-            return requires { G::PEG_CAT(PEG_HEAD(__VA_ARGS__), _recover); };                      \
+            if constexpr (requires { G::PEG_CAT(PEG_HEAD(__VA_ARGS__), _recover); }) {             \
+                using M = decltype(G::PEG_CAT(PEG_HEAD(__VA_ARGS__), _recover));                   \
+                return !::peg::detail::is_rule_handle_v<M>;                                        \
+            } else {                                                                               \
+                return false;                                                                      \
+            }                                                                                      \
         }                                                                                          \
         template<class G>                                                                          \
         static constexpr auto action()                                                             \
@@ -202,6 +244,7 @@ ParseResult run_rule(Ctx& ctx)
 {
     ctx.set_skipper(skipper_of<G, Ctx>());
     ctx.run_skipper();
+    ctx.reset_cut_floor();
     try {
         return rule_entity<G, Tag, Ctx>().match(ctx);
     } catch (const ParseError&) {

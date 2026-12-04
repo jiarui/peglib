@@ -6,6 +6,42 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed — the engine, found while measuring phase 5
+
+- **A cut could still truncate left recursion.** The phase-3 fix kept the
+  memo entry of a rule that was being evaluated, but decided which
+  positions could hold one from the LR stack, and that inference was wrong
+  as soon as the cut's choice sat in a sub-rule of the left-recursive body
+  (`E = (E '+' C) | n` with `C = (B cut) | n`: `"1+2+3+4"` parsed as
+  `"1+2"`). A memo entry now says itself whether its rule is being
+  evaluated, and eviction leaves such entries alone wherever they are.
+  yueshi was not affected: its expressions use repetition, not recursion.
+- **Every cut swept the whole memo**, and on deeply nested input each sweep
+  walked the LR stack. Time grew with the third power of the nesting depth:
+  the json deep nest benchmark took 30 ms at depth 1500 and 8 s at 12000
+  (v1: 16 ms and 4.7 s). The sweep is now amortized — the memo is swept
+  when it has doubled since the last sweep — and the same parse takes
+  1.2 ms and 14 ms, linear in the depth. The input pages are still released
+  at every cut.
+- **Every rule ran its body twice** (v1 did too): the second run could only
+  confirm the first, and after a cut it could re-parse a subtree whose
+  entries the eviction had just released. An ordinary rule now runs its
+  body once; a left-recursive head once per growth step. A `matcher` in a
+  rule body is therefore called once per match.
+- Memo entries are handed to rules by reference (`MemoHit::state`):
+  `update_rule_state`, `memo_get` and the growing-head index are gone, with
+  them the hash lookup every memo hit made in that index.
+
+### Changed — found while moving yueshi to the new API
+
+- **A rule may be named like another rule's label, action or recovery
+  spec.** yueshi's grammar has `stat` and `stat_label`; the tag found the
+  rule where it looked for `stat`'s label. A rule handle is now told from
+  those members by its type. (`stat_label` still cannot be a rule next to
+  a `PEG_LABEL(stat, ...)` line: that is a redefinition.)
+- `Context::node_count()`: how many nodes a Context has allocated. The
+  benchmark harness reports it.
+
 ### Added — the value side of v2: typed actions, `parse_ast`, `to_dot` (phase 4 of the redesign)
 
 - **`ACT(name) = lambda;`** gives a rule a typed action. It is called with

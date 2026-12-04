@@ -8,7 +8,9 @@
 //       included - the Context is consistent and reusable
 //   I6  0*e matches empty; +e and e e* escalate a cut alike; a cut inside a
 //       predicate stays inside it
-//   +   a cut inside a left-recursive rule's body no longer truncates growth
+//   +   a cut inside a left-recursive rule's body no longer truncates growth,
+//       wherever the cut's scope sits; an ordinary rule runs its body once;
+//       a choice may backtrack past a committed cut
 #include "doctest.h"
 
 #include <optional>
@@ -835,5 +837,151 @@ TEST_CASE("LR + cut: a cut in a left-recursive body does not truncate growth")
         CHECK_FALSE(LrCut::parse(LrCut::e3, ctx3));
         CHECK(ctx3.cut_depth() == 0);
         CHECK(ctx3.lr_top() == nullptr);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The same bug one rule deeper. When the cut's choice is the body of a
+// sub-rule of the left-recursive body (c below), the choice closes while the
+// frame below the last one popped is not the head's. The phase-3 engine
+// derived from the LR stack which positions could still hold rules under
+// evaluation, and got that case wrong: it evicted the head's own entry, and
+// the growth loop stopped after its first step ("1+2+3+4" parsed as "1+2").
+// Found in phase 5, measuring the json deep nest benchmark. Now the entry
+// itself says whether its rule is being evaluated (RuleState::in_progress).
+// ---------------------------------------------------------------------------
+struct PEG_GRAMMAR(LrCutDeep, void)
+{
+    RULE(n) { return +digit; };
+    RULE(b) { return n; };
+    RULE(c) { return (b >> cut) | ch('?'); };
+    RULE(e) { return (e >> '+' >> c) | n; };
+    RULE(q) { return p; };
+    RULE(p) { return (q >> '+' >> c) | n; }; // the same through a mutual cycle
+    RULE(deep) { return (ch('[') >> deep >> ch(']')) | n; };
+    RULE(ed) { return (ed >> '+' >> cut >> deep) | deep; };
+    PEG_START(e);
+};
+
+TEST_CASE("LR + cut: the cut's choice inside a sub-rule of the body does not truncate growth")
+{
+    auto consumed = [](auto rule, const std::string& in) {
+        peg::Context ctx{in};
+        return std::tuple{LrCutDeep::parse(rule, ctx), ctx.mark()};
+    };
+    {
+        auto [ok, pos] = consumed(LrCutDeep::e, "1+2+3+4");
+        CHECK(ok);
+        CHECK(pos == 7); // the phase-3 engine: 3
+    }
+    {
+        auto [ok, pos] = consumed(LrCutDeep::p, "1+2+3+4");
+        CHECK(ok);
+        CHECK(pos == 7);
+    }
+    {
+        // deep nesting between two growth steps
+        auto [ok, pos] = consumed(LrCutDeep::ed, "1+[2]+[[3]]+[4]");
+        CHECK(ok);
+        CHECK(pos == 15);
+    }
+    {
+        // Long enough for the eviction to really sweep the memo. The head's
+        // own entry lies below every cut of its growth, and is still the
+        // seed each step grows from.
+        std::string in{"1"};
+        for (int i = 1; i < 300; ++i) {
+            in += "+1";
+        }
+        auto [ok, pos] = consumed(LrCutDeep::e, in);
+        CHECK(ok);
+        CHECK(pos == in.size());
+    }
+}
+
+// ---------------------------------------------------------------------------
+// An ordinary rule runs its body once. v1 (and the phase-3 engine) ran every
+// rule's body twice and kept the second run, which could only confirm the
+// first. A left-recursive head still runs once per growth step. Counted by a
+// match-time predicate at the start of the body (in the body itself: a
+// sub-rule would be answered from the memo in the second run).
+// ---------------------------------------------------------------------------
+struct Ticks
+{
+    std::size_t plain = 0;
+    std::size_t lr = 0;
+};
+
+constexpr auto tick_plain_fn = [](auto& c, peg::Span sp) -> std::optional<peg::Span> {
+    ++c.user().plain;
+    return peg::Span{sp.start, sp.start};
+};
+constexpr auto tick_lr_fn = [](auto& c, peg::Span sp) -> std::optional<peg::Span> {
+    ++c.user().lr;
+    return peg::Span{sp.start, sp.start};
+};
+
+struct PEG_GRAMMAR(RunOnce, void)
+{
+    RULE(plain) { return matcher(tick_plain_fn) >> +digit; };
+    ACT(plain) = [](auto& /*ctx*/, peg::Span /*rule*/, peg::Span /*tick*/) {
+    };
+    RULE(twice) { return plain >> '+' >> plain; };
+    RULE(lr_alt) { return (lr >> '+' >> +digit) | +digit; };
+    RULE(lr) { return matcher(tick_lr_fn) >> lr_alt; };
+    ACT(lr) = [](auto& /*ctx*/, peg::Span /*rule*/, peg::Span /*tick*/) {
+    };
+    PEG_START(twice);
+};
+
+TEST_CASE("an ordinary rule runs its body once; a head once per growth step")
+{
+    {
+        const std::string in{"12+34"};
+        peg::Context<char, Ticks> ctx{in, Ticks{}};
+        REQUIRE(RunOnce::parse(RunOnce::twice, ctx));
+        CHECK(ctx.ended());
+        CHECK(ctx.user().plain == 2); // v1: 4
+    }
+    {
+        const std::string in{"1+2+3"};
+        peg::Context<char, Ticks> ctx{in, Ticks{}};
+        REQUIRE(RunOnce::parse(RunOnce::lr, ctx));
+        CHECK(ctx.ended());
+        // once per run: the seed, two growth steps, the run that cannot grow
+        CHECK(ctx.user().lr == 4);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// An enclosing choice may backtrack past a committed cut: its branch failed
+// after the cut's scope closed. The memo entries below the cut are dead from
+// then on - v1 released them at once, they are swept lazily now - and a rule
+// applied there again must match the same, be it parsed again or found.
+// ---------------------------------------------------------------------------
+struct PEG_GRAMMAR(PastCut, void)
+{
+    RULE(aa) { return (ch('a') >> cut >> ch('a')) | ch('b'); };
+    RULE(x) { return (aa >> ch('!')) | (aa >> ch('?')); };
+    PEG_START(x);
+};
+
+TEST_CASE("a choice may backtrack past a committed cut")
+{
+    for (const char* in : {"aa?", "aa!", "b?", "b!"}) {
+        const std::string input{in};
+        peg::Context ctx{input};
+        if (!PastCut::parse(ctx)) {
+            FAIL("failed to parse ", in);
+        }
+        CHECK(ctx.ended());
+    }
+    {
+        // the cut still commits its own choice: no second 'a', nothing to
+        // fall back to
+        const std::string in{"ab?"};
+        peg::Context ctx{in};
+        CHECK_FALSE(PastCut::parse(ctx));
+        CHECK(ctx.cut_depth() == 0);
     }
 }

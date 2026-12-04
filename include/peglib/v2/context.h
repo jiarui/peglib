@@ -14,9 +14,11 @@
 //     consistent and reusable (I5);
 //   - each rule match owns its node; nothing rewrites a memoized node (I4);
 //   - cut-driven memo eviction keeps the entries of rules that are being
-//     evaluated at their position. v1 evicted them, which truncated the
-//     growth loop of any left-recursive rule whose body contained a cut
-//     (see DESIGN.md 4.5).
+//     evaluated, and sweeps lazily. v1 dropped those entries at once, which
+//     truncated the growth loop of a left-recursive rule whose body led to a
+//     cut (DESIGN.md 4.5), and charged every cut a pass over the memo;
+//   - a rule that nothing re-entered while its body ran runs its body once
+//     (v1 ran every rule's body twice, see RuleEntity::grow).
 #pragma once
 #include "peglib/v2/diagnostic.h"
 #include "peglib/v2/input.h"
@@ -213,6 +215,14 @@ public:
         // derivable from anything else).
         std::size_t last_pos = 0;
         detail::ParseResult cached;
+        // True while the rule is being evaluated at this position: from the
+        // moment its LR frame is pushed until its match returns. Cut eviction
+        // and clear_siblings_at leave such an entry alone (a left-recursive
+        // rule grows from its own live entry), and a re-entry is left
+        // recursion exactly when it finds this flag. A flag on the entry
+        // rather than a scan of the LR stack: that scan cost the nesting
+        // depth per eviction.
+        bool in_progress = false;
     };
 
     // Transient left-recursion control state, one per rule currently on the
@@ -274,8 +284,8 @@ public:
     void reset(std::size_t pos) noexcept
     {
         // Upper bound enforced. The lower bound is NOT: after a cut, memo data
-        // for earlier positions has been released, but it is still valid to
-        // rewind there and re-parse.
+        // for earlier positions may have been released, but it is still valid
+        // to rewind there and re-parse.
         assert(pos <= m_input_size && "reset past end of input");
         m_position = pos;
     }
@@ -315,16 +325,27 @@ public:
     // arena, which is correctness-neutral.
     [[nodiscard]] TreeNode* make_node() { return &m_node_arena.emplace_back(); }
 
+    // How many nodes the Context has allocated so far: one per rule match
+    // and per expression with a non-void result, the nodes of backtracked
+    // matches included (they stay in the arena). What a parse cost in
+    // memory; the benchmark harness (test/perf) reports it.
+    [[nodiscard]] std::size_t node_count() const noexcept { return m_node_arena.size(); }
+
     // -----------------------------------------------------------------------
     // Packrat memo: (position -> rule entity -> RuleState)
     // -----------------------------------------------------------------------
 
     // Look up (rule, pos). `fresh` is true when no entry existed: the caller
-    // is the first evaluator and must plant a seed.
+    // is the first evaluator and must plant a seed. `state` is the memo
+    // entry itself, not a copy: whatever the caller writes into it is the
+    // memoized answer, and a rule growing from its own entry is never out of
+    // step with it. The reference stays valid for the whole rule application
+    // (node-based maps keep their entries across rehashing, and eviction and
+    // clear_siblings_at never erase an entry that is in progress).
     struct MemoHit
     {
         bool fresh;
-        RuleState state;
+        RuleState& state;
     };
     [[nodiscard]] MemoHit rule_state(const Entity* rule, std::size_t pos)
     {
@@ -333,43 +354,16 @@ public:
         return MemoHit{inserted, iter->second};
     }
 
-    bool update_rule_state(const Entity* rule, std::size_t start_pos, const RuleState& rule_state)
-    {
-        auto memos = m_mem.find(start_pos);
-        if (memos == m_mem.end()) {
-            return false;
-        }
-        auto memo = memos->second.find(rule);
-        if (memo == memos->second.end()) {
-            return false;
-        }
-        memo->second = rule_state;
-        return true;
-    }
-
-    // Read the CURRENT cached RuleState for (rule, pos) live from the memo
-    // map (not a stale snapshot). Used by left-recursive re-entry to return
-    // the freshly-grown seed. Returns a default state if no entry exists.
-    [[nodiscard]] RuleState memo_get(const Entity* rule, std::size_t pos) const
-    {
-        auto memos = m_mem.find(pos);
-        if (memos == m_mem.end()) {
-            return RuleState{};
-        }
-        auto it = memos->second.find(rule);
-        if (it == memos->second.end()) {
-            return RuleState{};
-        }
-        return it->second;
-    }
-
     // Drop every memo entry. The parse entry does this whenever an exception
     // leaves a rule: a growth loop cut short leaves partially-grown seeds in
-    // the memo, which later parses must not see (I5).
+    // the memo, which later parses must not see (I5). Only call it between
+    // parses: while a rule is being evaluated, its match holds a reference
+    // into the memo (MemoHit::state).
     void clear_memo()
     {
         m_mem.clear();
-        m_growing_head.clear();
+        m_swept = 0;
+        reset_cut_floor();
     }
 
     // -----------------------------------------------------------------------
@@ -377,15 +371,11 @@ public:
     // -----------------------------------------------------------------------
 
     // Frame positions never decrease from the bottom of the stack to the top
-    // (a rule's body only ever reads at or after the rule's own start), so
-    // the bottom-most active position is m_lr_floor.
+    // (a rule's body only ever reads at or after the rule's own start).
     void lr_push(LRFrame* frame) noexcept
     {
         frame->next = m_lr_stack;
         m_lr_stack = frame;
-        if (frame->pos < m_lr_floor) {
-            m_lr_floor = frame->pos;
-        }
     }
 
     [[nodiscard]] LRFrame* lr_top() noexcept { return m_lr_stack; }
@@ -397,11 +387,12 @@ public:
         assert((!frame->next || frame->next->pos <= frame->pos) &&
                "LR frame positions must not decrease up the stack");
         m_lr_stack = frame->next;
-        m_lr_floor = frame->next ? frame->next->pos : npos;
     }
 
     // Is `rule` already being evaluated at `pos`? Scans the LR stack. True =>
     // this application is (directly or indirectly) left-recursive.
+    // (Introspection: the engine itself reads a rule's own entry for this,
+    // RuleState::in_progress, which costs nothing.)
     [[nodiscard]] bool lr_in_progress(const Entity* rule, std::size_t pos) const noexcept
     {
         for (const LRFrame* f = m_lr_stack; f != nullptr; f = f->next) {
@@ -411,16 +402,6 @@ public:
         }
         return false;
     }
-
-    [[nodiscard]] const Entity* growing_head(std::size_t pos) const noexcept
-    {
-        auto it = m_growing_head.find(pos);
-        return it == m_growing_head.end() ? nullptr : it->second;
-    }
-
-    void set_growing_head(std::size_t pos, const Entity* rule) { m_growing_head[pos] = rule; }
-
-    void clear_growing_head(std::size_t pos) noexcept { m_growing_head.erase(pos); }
 
     // Clear every memo entry at `pos` except `keep` AND except any rule
     // currently on the LR stack at `pos`. Called by a head's growth loop at
@@ -433,8 +414,8 @@ public:
         if (memos == m_mem.end()) {
             return;
         }
-        std::erase_if(memos->second, [&](const auto& item) {
-            return item.first != keep && !lr_in_progress(item.first, pos);
+        std::erase_if(memos->second, [keep](const auto& item) {
+            return item.first != keep && !item.second.in_progress;
         });
     }
 
@@ -458,10 +439,13 @@ public:
 
     void init_cut() { m_cut.emplace_back(m_position, false); }
 
-    // Close the innermost cut scope. If the scope is committed, release what
-    // can no longer be backtracked to: the memo entries below the cut
-    // position (except those of rules still being evaluated there, see
-    // evict_before) and the input pages before it.
+    // Close the innermost cut scope. If the scope is committed, the memo
+    // entries below the cut position are dead for the rest of it: nothing in
+    // the scope can backtrack to them any more. An enclosing choice still
+    // can (its branch may fail after this scope closed), and a rule applied
+    // there again matches the same, whether it is parsed again or found in
+    // the memo. So the entries are released lazily (evict_before); the input
+    // pages before the cut are released at once.
     void remove_cut()
     {
         if (cut()) {
@@ -471,6 +455,10 @@ public:
     }
 
     [[nodiscard]] std::size_t cut_depth() const noexcept { return m_cut.size(); }
+
+    // The parse entry (grammar.h, run_rule) calls this: in a new parse no
+    // position is dead yet, whatever an earlier parse on this Context cut.
+    void reset_cut_floor() noexcept { m_cut_floor = npos; }
 
     // -----------------------------------------------------------------------
     // Auto-skip. The skipper fires between adjacent sequence children and
@@ -579,32 +567,42 @@ public:
 private:
     static constexpr std::size_t npos = static_cast<std::size_t>(-1);
 
-    // Drop memo entries at positions strictly below `cut_pos`, then let the
-    // input release the pages before it.
+    // A committed cut closed at `cut_pos`: the memo entries at positions
+    // below it are dead. Let the input release the pages before it, and
+    // sweep the memo only when it pays: a sweep costs a pass over every
+    // entry, and cuts come with every statement of a real grammar, so one
+    // pass per cut made a deep parse cost its nesting depth at every cut
+    // (DESIGN.md 4.5). Sweeping when the memo has doubled since the last
+    // sweep keeps the total sweeping proportional to the memo traffic and
+    // the memo within twice its live size.
     //
-    // Entries of rules that are being evaluated at their position stay. A
-    // left-recursive rule reads its own memo entry back as the seed it grows
-    // from, and an involved rule returns its live seed from the memo; without
+    // Entries of rules that are being evaluated stay, whatever their
+    // position (the entry's in_progress flag, RuleState). A left-recursive
+    // rule reads its own memo entry back as the seed it grows from, and a
+    // rule in the same cycle returns its live seed from the memo; without
     // those entries the growth loop stops early or restarts from a failure
-    // seed. Positions below the LR floor have no frames and are dropped
-    // whole; inside the active range only the stack-resident rules are kept.
+    // seed.
     void evict_before(std::size_t cut_pos)
     {
-        std::erase_if(m_mem, [this, cut_pos](auto& item) {
+        m_input->release_before(cut_pos);
+        if (cut_pos < m_cut_floor) {
+            m_cut_floor = cut_pos;
+        }
+        if (m_mem.size() < 2 * m_swept + sweep_slack) {
+            return;
+        }
+        std::erase_if(m_mem, [this](auto& item) {
             auto& [pos, records] = item;
-            if (pos >= cut_pos) {
+            if (pos >= m_cut_floor) {
                 return false;
             }
-            if (pos < m_lr_floor) {
-                return true;
-            }
-            std::erase_if(records, [this, pos](const auto& entry) {
-                return !lr_in_progress(entry.first, pos);
-            });
+            std::erase_if(records, [](const auto& entry) { return !entry.second.in_progress; });
             return records.empty();
         });
-        m_input->release_before(cut_pos);
+        m_swept = m_mem.size();
     }
+
+    static constexpr std::size_t sweep_slack = 64;
 
     std::unique_ptr<InputSourceBase<CharT>> m_input;
     const CharT* m_fast_data;
@@ -622,8 +620,11 @@ private:
     std::vector<CutRecord> m_cut;
 
     LRFrame* m_lr_stack = nullptr;
-    std::size_t m_lr_floor = npos;
-    std::unordered_map<std::size_t, const Entity*> m_growing_head;
+
+    // Cut eviction bookkeeping: the lowest committed cut position of the
+    // current parse (npos: none), and the memo's size after the last sweep.
+    std::size_t m_cut_floor = npos;
+    std::size_t m_swept = 0;
 
     std::size_t m_furthest_failure_pos = 0;
     expected_set m_expected;
@@ -736,10 +737,12 @@ private:
         return std::string{text};
     }
 
-    // Seed-grow loop (Warth section 3.2). For an ordinary rule the first
-    // iteration matches and the second makes no progress (and breaks). For a
-    // left-recursive head (frame.is_head), each growth iteration also clears
-    // the sibling memo entries at start_pos so involved partner rules in an
+    // Seed-grow loop (Warth section 3.2). An ordinary rule runs its body
+    // once: nothing re-entered it, so a second run could only repeat the
+    // first. (v1 ran every rule twice and kept the second, memo-hit-heavy
+    // run.) A left-recursive head (frame.is_head) runs it again and again
+    // while the match grows; each growth iteration also clears the sibling
+    // memo entries at start_pos so involved partner rules in an
     // indirect/mutual cycle are re-driven against the grown seed.
     ParseResult grow(Ctx& ctx,
                      std::size_t start_pos,
@@ -759,54 +762,38 @@ detail::ParseResult RuleEntity<Ctx>::match(Ctx& ctx) const
 {
     const std::size_t start_pos = ctx.mark();
     auto hit = ctx.rule_state(this, start_pos);
+    auto& state = hit.state; // the memo entry, live for the whole application
 
     if (!hit.fresh) {
-        // (a) Left-recursive re-entry: `this` is on the LR stack at
-        // start_pos. Mark this frame as the cycle's head, return the
-        // CURRENT seed (live, not the stale snapshot).
-        if (ctx.lr_in_progress(this, start_pos)) {
+        // Memo hit. If the rule is being evaluated at start_pos this is left
+        // recursion: its frame becomes the head of a growth loop, and what
+        // comes back is the seed it has grown to so far - the live entry, so
+        // every rule of the cycle sees each growth step as it happens.
+        if (state.in_progress) {
             for (auto* f = ctx.lr_top(); f != nullptr; f = f->next) {
                 if (f->pos == start_pos && f->rule == this) {
-                    if (!f->is_head) {
-                        f->is_head = true;
-                        ctx.set_growing_head(start_pos, this);
-                    }
+                    f->is_head = true;
                     break;
                 }
             }
-            auto seed = ctx.memo_get(this, start_pos);
-            ctx.reset(seed.last_pos);
-            return seed.cached;
         }
-
-        // (b) Involved in an active head's growth: don't grow independently -
-        // return the current seed (live).
-        const auto* head = ctx.growing_head(start_pos);
-        if (head != nullptr && head != this) {
-            auto seed = ctx.memo_get(this, start_pos);
-            ctx.reset(seed.last_pos);
-            return seed.cached;
-        }
-
-        // (c) Ordinary memo hit.
-        ctx.reset(hit.state.last_pos);
-        return hit.state.cached;
+        ctx.reset(state.last_pos);
+        return state.cached;
     }
 
     // First-time parse: track this rule on the LR invocation stack while its
     // body evaluates, so a left-recursive self-call can be detected. The
-    // guard pops the frame and drops the head marker on every exit,
-    // including exceptions thrown out of the body (I5).
+    // guard pops the frame and lowers the entry's in_progress flag on every
+    // exit, including exceptions thrown out of the body (I5).
     typename Ctx::LRFrame frame{this, start_pos, start_pos, false, ctx.lr_top()};
     ctx.lr_push(&frame);
-    const ScopeGuard pop_frame{[&ctx, &frame, start_pos] {
+    state.in_progress = true;
+    const ScopeGuard pop_frame{[&ctx, &frame, &state] {
+        state.in_progress = false;
         ctx.lr_pop(&frame);
-        if (frame.is_head) {
-            ctx.clear_growing_head(start_pos);
-        }
     }};
 
-    auto inner = grow(ctx, start_pos, hit.state, frame);
+    auto inner = grow(ctx, start_pos, state, frame);
 
     if (!inner.success) {
         if (!m_label.empty()) {
@@ -842,14 +829,12 @@ detail::ParseResult RuleEntity<Ctx>::match(Ctx& ctx) const
             node->start = start_pos;
             node->end = resume_at;
             ParseResult recovered{true, node};
-            hit.state.cached = recovered;
-            hit.state.last_pos = resume_at;
-            ctx.update_rule_state(this, start_pos, hit.state);
+            state.cached = recovered;
+            state.last_pos = resume_at;
             return recovered;
         }
         ParseResult fail{false, nullptr};
-        hit.state.cached = fail;
-        ctx.update_rule_state(this, start_pos, hit.state);
+        state.cached = fail;
         return fail;
     }
 
@@ -864,8 +849,7 @@ detail::ParseResult RuleEntity<Ctx>::match(Ctx& ctx) const
     }
 
     ParseResult result{true, node};
-    hit.state.cached = result;
-    ctx.update_rule_state(this, start_pos, hit.state);
+    state.cached = result;
     return result;
 }
 
@@ -880,7 +864,6 @@ detail::ParseResult RuleEntity<Ctx>::grow(Ctx& ctx,
     frame.last_pos = start_pos;
     rule_state.cached = ParseResult{};
     rule_state.last_pos = start_pos;
-    ctx.update_rule_state(this, start_pos, rule_state);
 
     ParseResult best{false, nullptr};
 
@@ -890,33 +873,31 @@ detail::ParseResult RuleEntity<Ctx>::grow(Ctx& ctx,
             ctx.clear_siblings_at(start_pos, this);
         }
         auto result = m_body->parse(ctx);
-        auto end_pos = ctx.mark();
-        if (result.success) {
-            if (end_pos > frame.last_pos) {
-                frame.last_pos = end_pos;
-                best = result;
-                rule_state.cached = result;
-                rule_state.last_pos = end_pos;
-                if (!ctx.update_rule_state(this, start_pos, rule_state)) {
-                    break;
-                }
-            } else {
-                // Fixed point. Adopt `result` only when `best` is still
-                // empty (first iteration matched zero-width - empty,
-                // lookahead, or any body that consumes nothing here).
-                // Otherwise keep `best`: a no-progress iteration cannot
-                // improve on the longest match, and may be a REGRESSED
-                // parse (shorter than `best`) - overwriting `best` with
-                // it silently drops the grown suffix.
-                if (!best.success) {
-                    best = std::move(result);
-                }
-                rule_state.cached = best;
-                rule_state.last_pos = frame.last_pos;
-                ctx.update_rule_state(this, start_pos, rule_state);
-                break;
+        if (!result.success) {
+            break;
+        }
+        const std::size_t end_pos = ctx.mark();
+        if (end_pos <= frame.last_pos) {
+            // Fixed point. Adopt `result` only when `best` is still empty
+            // (first iteration matched zero-width - empty, lookahead, or any
+            // body that consumes nothing here). Otherwise keep `best`: a
+            // no-progress iteration cannot improve on the longest match, and
+            // may be a REGRESSED parse (shorter than `best`) - overwriting
+            // `best` with it silently drops the grown suffix.
+            if (!best.success) {
+                best = std::move(result);
             }
-        } else {
+            rule_state.cached = best;
+            rule_state.last_pos = frame.last_pos;
+            break;
+        }
+        frame.last_pos = end_pos;
+        best = result;
+        rule_state.cached = result;
+        rule_state.last_pos = end_pos;
+        // Only a head can grow: the match of a rule that nothing re-entered
+        // is final after its first run.
+        if (!frame.is_head) {
             break;
         }
     }
