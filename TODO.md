@@ -54,22 +54,20 @@ peglib.
    answers are a bigger stack (`/STACK` on MSVC, or a thread with one) and
    repetitions instead of right recursion where the grammar allows. Frames on
    the heap would be an engine rewrite; it is not planned.
-5. **Clang, and CI.** CI ran for the first time on 2026-12-04 (pull request
-   #1, then the push to `main`): `clang-format` and `coverage` (the gcovr
-   gate) passed. Every other job failed for what the workflow did, not for
-   what the code is: `cl` was not on PATH on the Windows runner (Configure),
-   and `cmake --build -j` without a number started every translation unit at
-   once, and the Linux jobs were shut down in Build. The workflow is fixed
-   (`-j 3` and `-j 2`, the Visual Studio generator on Windows, coverage on
-   pull requests too) and waits for its rerun. What that rerun has to show:
-   a real Clang 17/22 build, which has never completed; so far those units
-   compile under Clang's front end on the development machine only
-   (clang-tidy with its checks off), and the 18 must-not-compile cases are
-   refused. The `clang-tidy` job failed in that first run for a reason not
-   known yet; if it fails again, its log says which. Clang's benchmark
-   numbers, and `peglib_bench --depth` under Clang, have not been measured.
-   MSVC's traditional preprocessor is not on CI at all; the test units
-   compile under it locally.
+5. **CI.** The first run on 2026-12-04 failed for what the workflow did, not
+   for what the code is: `cl` was not on PATH on the Windows runner, and
+   `cmake --build -j` without a number started every translation unit at
+   once. With that fixed, GCC 15, Clang 22 and MSVC v145 pass in Debug and
+   Release on CI, the GCC 15 ASan/UBSan job passes, and so do `clang-format`
+   and `coverage`. Clang 17 is not
+   supported and no longer built: it rejects `lexeme(e)`, a class template
+   argument deduced from a parenthesized aggregate initialization (C++20);
+   where between 17 and 22 the library starts to compile has not been tested.
+   Still open: the `clang-tidy` job fails within seconds for a reason not
+   read yet (a failed job now attaches its first diagnostics to the run, so
+   the next one says which); MSVC's traditional preprocessor is not on CI at
+   all, though the test units compile under it locally; and Clang's benchmark
+   numbers, `peglib_bench --depth` included, have not been measured.
 
 ## Ruled out
 

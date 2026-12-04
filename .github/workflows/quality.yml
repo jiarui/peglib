@@ -82,6 +82,17 @@ jobs:
       - name: Build (runs clang-tidy)
         run: cmake --build build -j 2
 
+      # The first diagnostics, as annotations (in the summary of the run
+      # without opening the log): a second run prints them again.
+      - name: What failed
+        if: failure()
+        run: |
+          cmake --build build -j 2 2>&1 |
+            awk '/error:|warning:/ && !seen[$0]++' |
+            head -10 | while IFS= read -r line; do
+              echo "::error title=clang-tidy::$line"
+            done
+
   coverage:
     name: coverage (gcc-15)
     runs-on: ubuntu-24.04

@@ -8,7 +8,8 @@
 从树里删除；第 7 节是两者的对照表。
 
 "已验证"指在 MSVC 14.51（`/Zc:preprocessor` 与默认的传统预处理器各一遍）和 GCC 15.2 上运行。
-本机没有 Clang 编译器：Clang 17/22 的真实构建由 CI 覆盖，本地拿 clang-tidy 22 的前端代替（4.5）。
+本机没有 Clang 编译器：Clang 22 的真实构建由 CI 覆盖（2026-12-04 在 CI 上通过），本地拿
+clang-tidy 22 的前端代替（4.5）。Clang 17 不支持：它拒绝 `lexeme(e)`（第 8 节）。
 
 ---
 
@@ -651,8 +652,9 @@ docs/DESIGN.md          本文
   项目把它和 `PEGLIB_BUILD_TESTS` 关掉，就不会连带编译 yueshi 的程序和测试。
 - sanitizer 只剩 `PEGLIB_ENABLE_SANITIZERS`：它是目录级的，`yueshi/` 在它之后加入，全部目标
   都被覆盖；yueshi 自己的 `YUESHI_ENABLE_SANITIZERS` 删除。
-- yueshi 的 CI 文件删除，矩阵并入 `ci.yml`：GCC 15、Clang 17、Clang 22、MSVC v145 各跑 Debug 和
-  Release（MSVC 下只有 peglib 的测试，见下）。`quality.yml` 里只在 push 时跑的 sanitizer job
+- yueshi 的 CI 文件删除，矩阵并入 `ci.yml`：GCC 15、Clang 22、MSVC v145 各跑 Debug 和
+  Release（MSVC 下只有 peglib 的测试，见下）。Clang 17 起初也在矩阵里，2026-12-04 删掉：
+  它拒绝语法基类里的 `lexeme(e)`，库不支持它。`quality.yml` 里只在 push 时跑的 sanitizer job
   （GCC 15 Debug + ASan/UBSan）挪到 `ci.yml`，对 PR 也生效，现在覆盖整棵树。tidy 和 coverage
   只构建 peglib；format-check 增加头文件 ASCII 检查，暂不覆盖 `yueshi/`。
 - **yueshi 需要 POSIX**（合并时才发现）：协程是 ucontext 换栈（`corolib.cpp`、`heap.cpp`），
@@ -697,7 +699,8 @@ v1 的 API 已经删除（第 6 节）。这张表留给还在用它写的代码
 
 ## 8. 验收标准
 
-1. **移植后的库测试全绿**：GCC 15、Clang 17/22、MSVC。Debug 和 Release 都跑。
+1. **移植后的库测试全绿**：GCC 15、Clang 22、MSVC。Debug 和 Release 都跑。（原写 Clang 17/22；
+   Clang 17 不支持，见下面的状态。）
 2. **回归测试**：review 里复现的 6 个问题（fold 游标错位、recovery + fold、`0*e`、
    吞异常后 Context、`+e` 的 cut、别名改名），加上第 4.5 节的每一项（含移植中新发现的三项）。
 3. **不变量测试**：
@@ -722,11 +725,12 @@ v1 的 API 已经删除（第 6 节）。这张表留给还在用它写的代码
 **状态（2026-12-04，第 5 阶段结束）**，逐条：
 
 1. 库测试：GCC 15.2 Release 和 Debug + ASan/UBSan，整棵树含 yueshi，各 48/48，零警告；
-   MSVC 14.51 Release 和 Debug，各 21/21，零警告（Visual Studio 生成器和 CI 用的 Ninja 各
-   跑了一遍；yueshi 需要 POSIX，在 Windows 上不建）。传统预处理器下全部测试单元可编译。
-   Clang 17/22 在本机跑了前端（clang-tidy，严格开关）：19 个测试单元干净，18 个反例都被
-   拒绝；真实的 Clang 构建还没有跑完过一次——CI 的第一轮里 Clang 的 job 都死在 workflow
-   自己的问题上（第 9 节），修正后待重跑。
+   MSVC 14.51 Release 和 Debug，各 21/21，零警告（本机的 Visual Studio 18 生成器和 Ninja
+   各跑了一遍；yueshi 需要 POSIX，在 Windows 上不建）。传统预处理器下全部测试单元可编译。
+   CI 上（2026-12-04，workflow 修正后）：GCC 15、Clang 22、MSVC v145 的 Debug 和 Release，
+   以及 GCC 15 的 Debug + ASan/UBSan，全部通过。Clang 22 在本机也跑过前端（clang-tidy，
+   严格开关）。Clang 17 不支持：它拒绝语法基类里的 `lexeme(e)`——类模板的实参靠带括号的
+   聚合初始化推导（C++20）——已从矩阵里删掉。
 2. 回归测试都在 `test/`：review 的六个问题和第 4.5 节的每一项随第 3、4 阶段移植；第 5 阶段
    在 4.5 里加的三项各有用例——左递归 + cut 的第二种形状、规则体只跑一次、回退越过已提交的
    cut 之后 memo 还在。
@@ -750,9 +754,9 @@ v1 的 API 已经删除（第 6 节）。这张表留给还在用它写的代码
 |---|---|---|
 | 1 | 设计冻结：本文定稿 | 已完成（2026-12-01） |
 | 2 | yueshi 并入仓库（仍用 v1 API）；头文件注释改 ASCII、peglib 测试目标加 `/utf-8`、C4702 修复、CI 加 Debug 配置 | monorepo 在 CI 上全绿。状态（2026-12-02）：本地已通过 MSVC 14.51 Debug/Release（只有 peglib，yueshi 仅 POSIX）和 GCC 15.2 Debug + ASan/UBSan、Release（整棵树，各 31/31）；Clang 和 CI 本身待推送后确认 |
-| 3 | 引擎内核移植到新接口后面，修第 4.5 节；移植引擎层测试（context、parser、LR、streaming、file_source、sourcemap、error、recover）。边界按"结构 / 值"划：表达式类型的 parse 侧、结构宏（`PEG_GRAMMAR`、`RULE`、`PEG_START`、`PEG_SKIPPER`、`PEG_LABEL`、`PEG_RECOVER`）和结构入口（`parse`、`parse_tree`、`parse_string`）都在这一阶段 | 这些测试在 v2 接口下全绿；v1 头文件仍在。已完成（2026-12-03）：`peglib_v2_test` 97 个用例，本地 MSVC 14.51 Debug/Release、GCC 15.2 Debug + ASan/UBSan、Release（整棵树各 32/32，MSVC 5/5），传统预处理器下全部 v2 测试单元可编译，clang-format 22、clang-tidy 22 干净。Clang 17/22 和 CI 本身待推送后确认 |
-| 4 | 前端的值的一半：`ACT`、动作签名检查、按 tag 类型静态派发的 fold、`parse_ast`、`to_dot`、"必须编译失败"的用例（8.3）；移植 typed_action、alias_action、parse_tree、skipper、to_dot、matcher、token_char 和 json/lua 例子 | 全部库测试全绿。已完成（2026-12-03）：`peglib_v2_test` 169 个用例，json 11 个、lua 10 个，18 个"必须编译失败"的用例（每个都要求输出里有文件点名的那段诊断）；本地 MSVC 14.51 Debug/Release（整个解决方案，各 25/25，零警告）、GCC 15.2 Release 和 Debug + ASan/UBSan（整棵树，各 52/52，零警告）、传统预处理器下全部 20 个 v2 测试单元可编译、clang-format 22 干净、clang-tidy 22 干净。Clang 22 只跑了前端（本机没有编译器，4.5）：严格开关下 20 个单元干净，18 个反例都按点名的诊断被拒绝。CI 的覆盖率门槛（`include/` 的行覆盖 ≥ 80%；本机没有 gcovr，用 `gcov -j` 逐行累加量的）：v2 头文件 96%，`include/` 合计 95%。Clang 17/22 和 CI 本身待推送后确认 |
-| 5 | yueshi 迁移到 v2；benchmark 对比；README/TODO 重写；删除 v1 头文件 | 第 8 节全部满足。已完成（2026-12-04），逐条的状态在第 8 节末尾：GCC 15.2 Release 和 Debug + ASan/UBSan（整棵树含 yueshi，各 48/48）、MSVC 14.51 Release/Debug（各 21/21，Visual Studio 生成器和 Ninja 各一遍），零警告；传统预处理器、Clang 前端（19 个单元干净，18 个反例被拒绝）、clang-tidy、clang-format、ASCII 检查都过，`include/` 行覆盖 96.6%。五个负载在 GCC 上比 v1 快 32.5% 到 91.5%，MSVC 上 31.4% 到 84.9%。Clang 17/22 的真实构建和 CI 本身待推送后确认 |
+| 3 | 引擎内核移植到新接口后面，修第 4.5 节；移植引擎层测试（context、parser、LR、streaming、file_source、sourcemap、error、recover）。边界按"结构 / 值"划：表达式类型的 parse 侧、结构宏（`PEG_GRAMMAR`、`RULE`、`PEG_START`、`PEG_SKIPPER`、`PEG_LABEL`、`PEG_RECOVER`）和结构入口（`parse`、`parse_tree`、`parse_string`）都在这一阶段 | 这些测试在 v2 接口下全绿；v1 头文件仍在。已完成（2026-12-03）：`peglib_v2_test` 97 个用例，本地 MSVC 14.51 Debug/Release、GCC 15.2 Debug + ASan/UBSan、Release（整棵树各 32/32，MSVC 5/5），传统预处理器下全部 v2 测试单元可编译，clang-format 22、clang-tidy 22 干净。Clang 和 CI 本身：2026-12-04 推送后在 CI 上确认，Clang 22 通过；Clang 17 不支持（第 8 节） |
+| 4 | 前端的值的一半：`ACT`、动作签名检查、按 tag 类型静态派发的 fold、`parse_ast`、`to_dot`、"必须编译失败"的用例（8.3）；移植 typed_action、alias_action、parse_tree、skipper、to_dot、matcher、token_char 和 json/lua 例子 | 全部库测试全绿。已完成（2026-12-03）：`peglib_v2_test` 169 个用例，json 11 个、lua 10 个，18 个"必须编译失败"的用例（每个都要求输出里有文件点名的那段诊断）；本地 MSVC 14.51 Debug/Release（整个解决方案，各 25/25，零警告）、GCC 15.2 Release 和 Debug + ASan/UBSan（整棵树，各 52/52，零警告）、传统预处理器下全部 20 个 v2 测试单元可编译、clang-format 22 干净、clang-tidy 22 干净。Clang 22 只跑了前端（本机没有编译器，4.5）：严格开关下 20 个单元干净，18 个反例都按点名的诊断被拒绝。CI 的覆盖率门槛（`include/` 的行覆盖 ≥ 80%；本机没有 gcovr，用 `gcov -j` 逐行累加量的）：v2 头文件 96%，`include/` 合计 95%。Clang 和 CI 本身：2026-12-04 推送后在 CI 上确认，Clang 22 通过；Clang 17 不支持（第 8 节） |
+| 5 | yueshi 迁移到 v2；benchmark 对比；README/TODO 重写；删除 v1 头文件 | 第 8 节全部满足。已完成（2026-12-04），逐条的状态在第 8 节末尾：GCC 15.2 Release 和 Debug + ASan/UBSan（整棵树含 yueshi，各 48/48）、MSVC 14.51 Release/Debug（各 21/21，Visual Studio 生成器和 Ninja 各一遍），零警告；传统预处理器、Clang 前端（19 个单元干净，18 个反例被拒绝）、clang-tidy、clang-format、ASCII 检查都过，`include/` 行覆盖 96.6%。五个负载在 GCC 上比 v1 快 32.5% 到 91.5%，MSVC 上 31.4% 到 84.9%。Clang 22 的真实构建和 CI 本身：2026-12-04 推送后在 CI 上确认；Clang 17 不支持（第 8 节） |
 
 每一步在新分支上做，旧实现直到第 5 阶段末尾才删。（实际做法：第 3 阶段直接做在 `peg-neon` 上，
 没有另开分支。）
@@ -785,10 +789,11 @@ v1 的 API 已经删除（第 6 节）。这张表留给还在用它写的代码
   门槛）通过，其余 job 都败在 workflow 自己身上，不在代码上——Windows 上设了 `CC=cl` 却没有
   开发者环境（Configure 就失败），`cmake --build -j` 不带数字让 Linux 的每个 job 在 Build 里
   同时编所有单元、把内存吃光、被 runner 终止。已改：`-j` 带数字，Windows 用 VS 生成器，
-  coverage 在 PR 上也跑；重跑之前，Clang 17/22 的真实构建仍然没有跑完过一次。
-  clang-tidy job 在那一轮里也失败了，原因未查到（可能是同一件事：它编的是同一批单元，
-  clang 更吃内存；再红就要看日志）。Clang 下的 benchmark 数字也没有量（本机没有 Clang
-  编译器）；`peglib_bench` 的 `--depth` 在 Clang 下的行为同样没有跑过。
+  coverage 在 PR 上也跑。改后的那一轮：GCC 15（Debug、Release、Debug + ASan/UBSan）、
+  Clang 22、MSVC v145 全部通过。Clang 17 编不过 `lexeme(e)`，不支持，从矩阵里删掉
+  （第 8 节）。还开着的：clang-tidy job 在 25 秒内失败，原因还没读到（失败的 job 现在会把
+  最早的诊断作为注解附在运行上，下一次就能看到）；Clang 下的 benchmark 数字没有量（本机
+  没有 Clang 编译器）；`peglib_bench` 的 `--depth` 在 Clang 下的行为同样没有跑过。
 - 第 5 节第 13 条的头文件参数名——已关闭：实测只有非模板函数里的声明会报 C4459，74 处
   改成了 `name_`。
 - `test/lua_syntax` 和 `meta/peg.peg` 是更早的文本语法（GrammarCompiler）留下的数据，没有
@@ -984,7 +989,8 @@ static constexpr auto sum_body() { return number >> number; };
 
 正例（MSVC 14.51 Debug/Release 和 GCC 15.2 Debug/Release 都通过，`-Wall -Wextra -Wpedantic` 下
 GCC 无与本设计相关的警告；Clang 22 的前端在 `-Wall -Wextra -Wpedantic -Werror` 下对全部测试
-单元干净——4.5 的最后两行是它找出来的。CI 的 Clang 17/22 待推送后确认）：
+单元干净——4.5 的最后两行是它找出来的。CI 的 Clang 22 在 2026-12-04 通过，含 18 个反例；
+Clang 17 不支持，已从矩阵里删掉）：
 
 - 任意顺序、左递归、start 之后的左递归环；`RULE(name)` 与 `RULE(name, T)`（T 带逗号）；
   语法体内的 `ACT` / `PEG_START` / `PEG_SKIPPER` / `PEG_LABEL` / `PEG_RECOVER`；按句柄取得

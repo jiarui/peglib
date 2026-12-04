@@ -216,7 +216,7 @@ cmake --build build
 ctest --test-dir build --output-on-failure
 ```
 
-CI is the peglib repository's `build-test` workflow: GCC 15, Clang 17, Clang 22
+CI is the peglib repository's `build-test` workflow: GCC 15, Clang 22
 and MSVC v145 (windows-2025), each in Debug and Release, plus a GCC 15 Debug +
 ASan/UBSan job. The MSVC jobs build peglib's tests only.
 
@@ -224,8 +224,9 @@ ASan/UBSan job. The MSVC jobs build peglib's tests only.
 
 - **peglib** (the repository root; CMake target `peglib`) — C++20 PEG library
 - **doctest** (bundled in peglib's `third_party/`) — unit testing
-- C++20 compiler on a POSIX system (CI: GCC 15 / Clang 17 / Clang 22 on
-  Linux). No Windows port: coroutines are `ucontext` fibers.
+- C++20 compiler on a POSIX system (CI: GCC 15 / Clang 22 on
+  Linux; Clang 17 does not compile peglib). No Windows port: coroutines are
+  `ucontext` fibers.
 
 ## License
 

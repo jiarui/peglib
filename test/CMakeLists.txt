@@ -41,7 +41,7 @@ target_compile_options(peglib_test_warnings INTERFACE
 # -Wno-c2y-extensions: clang 22+ (under -Wpedantic) flags __COUNTER__ — used by
 # doctest's DOCTEST_ANONYMOUS macro at every TEST_CASE / SUBCASE site — as a C2y
 # extension, landing in test code despite doctest.h being a SYSTEM header. The
-# flag exists only in clang 22+; CI's clang-14/17 reject it (and -Werror
+# flag exists only in clang 22+; older Clang rejects it (and -Werror
 # escalates the rejection), so it's version-gated rather than probed. Library
 # headers never use __COUNTER__, so this only affects doctest macro expansions.
 if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang"

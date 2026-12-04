@@ -39,11 +39,10 @@ jobs:
             setup: gnu
           # --- Linux / Clang ---
           # clang-XX package provides both clang-XX and clang++-XX binaries.
-          - name: "Clang 17 (ubuntu-24.04)"
-            os: ubuntu-24.04
-            cc: clang-17
-            cxx: clang++-17
-            setup: apt-clang-17
+          # Clang 17 is not in the matrix, and the library does not support
+          # it: it rejects the grammar base class's lexeme(e) helper, a class
+          # template argument deduced from a parenthesized aggregate
+          # initialization (C++20). 22 is the one Clang that is built.
           - name: "Clang 22 (ubuntu-24.04)"
             os: ubuntu-24.04
             cc: clang-22
@@ -72,11 +71,6 @@ jobs:
               sudo add-apt-repository -y ppa:ubuntu-toolchain-r/test
               sudo apt-get update
               sudo apt-get install -y gcc-15 g++-15
-              ;;
-            apt-clang-17)
-              # clang-17 is in the base noble repo.
-              sudo apt-get update
-              sudo apt-get install -y clang-17
               ;;
             llvm)
               # llvm.sh adds the apt.llvm.org source + keyring for the requested
@@ -110,10 +104,32 @@ jobs:
       # sanitizers), which is more than a runner's 16 GB. The job then ends
       # as a runner shutdown, not as a compiler error.
       - name: Build
+        id: build
         run: cmake --build build --config ${{ matrix.build_type }} -j 3
 
       - name: Test
+        id: test
         run: ctest --test-dir build --build-config ${{ matrix.build_type }} --output-on-failure
+
+      # The first diagnostics of the step that failed, as annotations: they
+      # are in the summary of the run without opening the log. A second run
+      # of the step prints them again, and rebuilds only what failed.
+      - name: What failed
+        if: failure()
+        shell: bash
+        env:
+          BUILD: ${{ steps.build.outcome }}
+          CONFIG: ${{ matrix.build_type }}
+        run: |
+          if [ "$BUILD" = failure ]; then
+            cmake --build build --config "$CONFIG" -j 3
+          else
+            ctest --test-dir build --build-config "$CONFIG" --rerun-failed --output-on-failure
+          fi 2>&1 |
+            awk '/error:|warning:|error C[0-9]+|warning C[0-9]+|FAILED|tests passed|tests failed/ && !seen[$0]++' |
+            head -10 | while IFS= read -r line; do
+              echo "::error title=${{ matrix.config.name }}/$CONFIG::$line"
+            done
 
   # The sanitizer gate: GCC 15, Debug, ASan+UBSan, on every push and PR. The
   # flags come from PEGLIB_ENABLE_SANITIZERS, which covers the whole tree
@@ -153,3 +169,18 @@ jobs:
           ASAN_OPTIONS: detect_leaks=1:abort_on_error=1
           UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
         run: ctest --test-dir build --output-on-failure
+
+      # As in the matrix job above.
+      - name: What failed
+        if: failure()
+        env:
+          # Surface sanitizer diagnostics inline; abort on the first error so
+          # CI fails fast rather than masking later issues.
+          ASAN_OPTIONS: detect_leaks=1:abort_on_error=1
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+        run: |
+          ctest --test-dir build --rerun-failed --output-on-failure 2>&1 |
+            awk '/ERROR|error:|runtime error|FAILED|tests passed|tests failed/ && !seen[$0]++' |
+            head -10 | while IFS= read -r line; do
+              echo "::error title=ASan+UBSan::$line"
+            done

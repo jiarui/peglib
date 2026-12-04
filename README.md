@@ -507,9 +507,11 @@ std::cout << Calc::to_dot(); // | dot -Tsvg > calc.svg
 
 ## Portability notes
 
-Tested on GCC 15, Clang 17 and 22, MSVC (VS 2026), in Debug and Release, with
-`-Wall -Wextra -Wpedantic -Werror` and `/W4 /WX`. Two things are MSVC's
-`/W4` only:
+Tested on GCC 15, Clang 22 and MSVC (VS 2026), in Debug and Release, with
+`-Wall -Wextra -Wpedantic -Werror` and `/W4 /WX`. Clang 17 does not compile
+the library: it rejects `lexeme(e)` in a rule body, where the template
+argument is deduced from a parenthesized aggregate initialization (C++20).
+Two things are MSVC's `/W4` only:
 
 - In a grammar, an `ACT` lambda and the rule bodies are members of the same
   class as the rule handles, so a local or parameter named like a rule is

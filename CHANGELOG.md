@@ -15,8 +15,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   take `-j 3`, the sanitizer and clang-tidy jobs `-j 2`. The Windows job set
   `CC=cl` without a developer environment and failed in Configure; it uses
   the Visual Studio generator now, which finds the toolchain itself. coverage
-  runs on pull requests too, so its gate holds before a merge. What that
-  first run did show: `clang-format` and `coverage` pass on CI.
+  runs on pull requests too, so its gate holds before a merge. With that, GCC
+  15, Clang 22 and MSVC v145 pass in Debug and Release on CI, the GCC 15
+  ASan/UBSan job passes, and so do `clang-format` and `coverage`.
+- **Clang 17 is not supported, and no longer built.** It rejects `lexeme(e)`
+  in the grammar base class: a class template argument deduced from a
+  parenthesized aggregate initialization (C++20). GCC 15, MSVC and Clang 22
+  take it. Clang 22 is the one Clang in the matrix; where between 17 and 22
+  the library starts to compile has not been tested.
+- **A failed job shows what failed as annotations.** A `What failed` step
+  runs the step that failed a second time and attaches its first diagnostics
+  to the run, so they are in the summary without opening the log.
 - **Parameters and locals of the headers' non-template functions end in an
   underscore** (`SourceMap::locate(std::size_t offset_)`). MSVC `/W4`
   reports C4459 when one hides a global object of the including translation
