@@ -36,9 +36,10 @@ jobs:
           # MSVC reads sources in the machine's code page unless /utf-8 is
           # given: C4819 (an error under /WX) on 936, silently re-encoded
           # bytes on 1252. The library headers therefore carry ASCII only.
-          # C locale: every byte >= 0x80 is neither print nor space.
-          if LC_ALL=C grep -rn '[^[:print:][:space:]]' include/peglib --include='*.h'; then
-            echo "::error::non-ASCII bytes found in include/peglib headers"
+          # C locale: every byte >= 0x80 is neither print nor space. All of
+          # include/: the umbrella header sits next to peglib/, not in it.
+          if LC_ALL=C grep -rn '[^[:print:][:space:]]' include --include='*.h'; then
+            echo "::error::non-ASCII bytes found in the headers under include/"
             exit 1
           fi
 

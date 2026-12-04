@@ -1,20 +1,19 @@
 #pragma once
 #include <cassert>
-#include <charconv>
 #include <climits> // UCHAR_MAX (used for the TokenID base offset below)
+#include <cstddef>
 #include <cstdint>
-#include <cstring>
 #include <iostream>
 #include <map>
 #include <optional>
 #include <ostream>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <variant>
 #include <vector>
 
 #include "peglib.h"
-#include "lua/lex_conv.h"
 
 namespace ys
 {
@@ -44,9 +43,7 @@ namespace ys
             std::size_t start{0};
             std::size_t end{0};
             friend std::ostream& operator<<(std::ostream&, const Token&);
-            // const so Token satisfies std::equality_comparable (peglib's
-            // PegValue concept), enabling token-level parsing via
-            // terminal(Token) / terminalSeq(vector<Token>).
+            // const so Token satisfies std::equality_comparable.
             bool operator==(const Token& rhs) const;
         };
 
@@ -58,17 +55,17 @@ namespace ys
 
         class Tokenizer {
         public:
-            // peglib's Context is now templated on the character type (char),
-            // not the input range. MatchRange was removed; semantic actions
-            // read matched text via node offsets + Context::substr.
+            // The lexer's grammar is over the source characters (lex_grammar.h).
             using Context = peg::Context<char>;
 
             explicit Tokenizer(std::string input);
 
             // Eagerly tokenize the entire input. Returns the full token stream
-            // with a trailing TK_EOS sentinel. On a lexing error the last
-            // element before EOS is a sentinel Token with id == -1 and the
-            // caller can retrieve a diagnostic via take_error().
+            // with a trailing TK_EOS sentinel. On a lexing error the element
+            // before EOS is a sentinel Token with id == -1 and the caller can
+            // retrieve a diagnostic via take_error(). The tokens lexed before
+            // an unlexable character are still returned; after an escape that
+            // is out of range (which aborts the scan) they are not.
             //
             // This is the primary interface for the parser: peglib's token-
             // level Context<Token> needs a contiguous token sequence, which a
@@ -87,7 +84,6 @@ namespace ys
             void set_chunkname(std::string name) { m_chunkname = std::move(name); }
             const std::string& chunkname() const noexcept { return m_chunkname; }
         protected:
-            peg::Grammar<> m_grammar;
             // m_input MUST be declared before m_context: members are initialized
             // in declaration order, and Context holds a non-owning SpanSource
             // pointing into this string. If m_context were initialized first it
@@ -95,19 +91,14 @@ namespace ys
             // destroyed at the end of the constructor — a dangling pointer.
             std::string m_input;
             Context m_context;
-            // Per-token scratch written by the semantic actions during a
-            // single grammar.parse("token") call; tokenize() swaps it out
-            // after each successful scan. Reset to id == -1 before each parse.
-            Token m_token_buf;
-            // Out-of-range escape diagnostic (\ddd > 255 or \u{...} > 0x10FFFF).
-            // Set by the string_literal semantic action; checked in tokenize().
-            // Grammar actions can't throw (peglib error recovery loops), so the
-            // error is recorded here and surfaced after the action returns.
+            // An out-of-range escape (\ddd > 255 or \u{...} > 0x7FFFFFFF) in a
+            // short string. The string rule's action throws for it (lex.cpp,
+            // EscapeError); tokenize() catches that and keeps what it says:
+            // the message, the offset of the string's opening quote and the
+            // end of the token, for the "near '<text>'" suffix.
             std::string m_escape_error;
             std::size_t m_escape_off{0};
-            // Length of the near text for escape errors: from the opening quote
-            // through the failing escape. 0 = use a default cap.
-            std::size_t m_escape_len{0};
+            std::size_t m_escape_end{0};
             // Chunk name for error messages (load()'s 2nd arg, or "input").
             std::string m_chunkname{"input"};
         };

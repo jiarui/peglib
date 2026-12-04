@@ -1,140 +1,27 @@
-// ---------------------------------------------------------------------------
-// Token-level left-recursion seed-grow, in the real-world shape a tokenizing
-// parser (e.g. yueshi's Lua grammar) uses: a non-integral token type AND a
-// functioncall written with a repetition body
-//   functioncall = (call_plain | call_method) >> *(args | call_method_tail)
-// routed through the indirect/mutual LR cycle
-//   exp → prefixexp → var → var_field → prefixexp
+// Token-level left-recursion seed-grow, in the shape a tokenizing parser
+// (yueshi's Lua grammar) uses: a non-integral element type and a functioncall
+// written with a repetition body
+//     functioncall = (call_plain | call_method) >> *(args | call_method_tail)
+// routed through the indirect / mutual cycle
+//     exp -> prefixexp -> var -> var_field -> prefixexp
 //
-// This exercises the grow-loop fixed-point fix (NonTerminal.h parseImpl): when
-// an inner head grows a suffix in one iteration then re-parses to a regressed
-// (shorter) result in the next, the grown result must survive. Before the fix
-// the grown suffix was dropped.
-//
-// ORDERING (PEG ordered choice + seed-grow — see lr_triangle_repro_test):
-//   - var branches: RECURSIVE suffixes (var_field/var_index) BEFORE base
-//     (var_name), or the base matches the seed and short-circuits before the
-//     suffix can extend it.
-//   - prefixexp branches: functioncall BEFORE var, or var's bare Name matches
-//     the seed and short-circuits before a call suffix can extend it.
-// This is the ordering a correct Lua grammar uses (yueshi documents the same).
-//
-// EOS semantics: the token stream ends with a T_EOF sentinel that NO grammar
-// rule consumes (mirrors yueshi: parse() succeeds when consumed == size-1, the
-// sentinel left unconsumed). So the helper checks consumed == size-1, NOT
-// context.ended() (which would demand the sentinel itself be consumed).
-// ---------------------------------------------------------------------------
-
-#include "peglib.h"
-
+// Ported from the v1 lr_token_triangle_test.cpp. The grammar is a class
+// template so the branch order of `var` is a parameter; v1 rebuilt one
+// mutable grammar per permutation.
 #include "doctest.h"
 
-#include <cctype>
 #include <string>
 #include <vector>
 
-using namespace peg;
+#include "support.hpp"
 
-// ===========================================================================
-// PART 1 — char-level permutation matrix (baseline data).
-//
-// Prints a Y/N matrix of all 6 orderings of `var`'s branches × 5 inputs. Reads
-// as DATA (no hard assertion): it shows empirically that ONLY the orderings
-// with a recursive suffix first (perms 3,4,5 — var_field/var_index before
-// var_name) grow `a.b`/`a.b.c`. Base-first orderings (perms 0,1,2) match only
-// the seed. This is the PEG ordered-choice + LR interaction the fix does NOT
-// change (it is a grammar-ordering requirement, not a library bug).
-// ===========================================================================
 namespace
 {
-// `Name` matches any ASCII letter, so `a.b`, `a.b.c` are genuinely valid.
-auto name_pred()
-{
-    return [](char c) {
-        return std::isalpha(static_cast<unsigned char>(c)) != 0;
-    };
-}
 
-bool ok_char(const Grammar<>& g, std::string input)
-{
-    Context<char> context(input);
-    return g.parse(context) && context.ended();
-}
-
-using RuleRef = decltype(std::declval<Grammar<>>()["x"]);
-
-void build_factored_triangle(Grammar<>& g, int perm)
-{
-    static const int perms[6][3] = {
-        {0, 1, 2},
-        {0, 2, 1},
-        {1, 0, 2},
-        {1, 2, 0},
-        {2, 0, 1},
-        {2, 1, 0},
-    };
-    const int* p = perms[perm];
-
-    g["Name"] = g.terminal(name_pred());
-    g["args"] = g.terminal('(') >> g.terminal(')');
-
-    g["var_name"] = g["Name"];
-    g["var_field"] = g["prefixexp"] >> g.terminal('.') >> g["Name"];
-    g["var_index"] = g["prefixexp"] >> g.terminal('[') >> g["exp"] >> g.terminal(']');
-
-    g["call_plain"] = g["prefixexp"] >> g["args"];
-    g["call_method"] = g["prefixexp"] >> g.terminal(':') >> g["Name"] >> g["args"];
-
-    g["functioncall"] = g["call_method"] | g["call_plain"];
-    // functioncall BEFORE var (see ordering note): otherwise a bare Name seed
-    // short-circuits before a call suffix can extend it.
-    g["prefixexp"] =
-        g["functioncall"] | g["var"] | (g.terminal('(') >> g["exp"] >> g.terminal(')'));
-    g["exp"] = g["prefixexp"] | g.terminal('0', '9');
-
-    RuleRef parts[3] = {g["var_name"], g["var_index"], g["var_field"]};
-    g["var"] = parts[p[0]] | parts[p[1]] | parts[p[2]];
-
-    g["chunk"] = g["exp"];
-    g.set_start("chunk");
-}
-} // namespace
-
-TEST_CASE("lr-token-triangle: char-level permutation matrix (baseline data)")
-{
-    const char* inputs[] = {"a", "a.b", "a.b.c", "a()", "a()()"};
-    for (int perm = 0; perm < 6; ++perm) {
-        Grammar<> g;
-        build_factored_triangle(g, perm);
-        std::string row;
-        for (const char* in : inputs) {
-            row += ok_char(g, in) ? "Y " : "N ";
-        }
-        MESSAGE("perm " << perm << "  " << row);
-    }
-    // Hard claim: perms with a recursive suffix first (3,4,5) grow a.b.c;
-    // base-first perms (0,1,2) do not.
-    for (int perm = 0; perm < 6; ++perm) {
-        Grammar<> g;
-        build_factored_triangle(g, perm);
-        bool grows_ab = ok_char(g, "a.b");
-        bool suffix_first = (perm >= 3);
-        CHECK_MESSAGE(grows_ab == suffix_first,
-                      "perm " << perm << (suffix_first ? " (suffix-first)" : " (base-first)")
-                              << " a.b=" << (grows_ab ? "Y" : "N"));
-    }
-}
-
-// ===========================================================================
-// PART 2 — token-level triangle in yueshi's real shape.
-// ===========================================================================
-namespace
-{
 struct Tok
 {
-    int id;
-    std::string text; // only meaningful for id == NAME
-
+    int id = 0;
+    std::string text; // only meaningful for names
     bool operator==(const Tok&) const = default;
 };
 
@@ -152,124 +39,144 @@ enum : int
     T_EOF
 };
 
-using TokCtx = Context<Tok>;
-using TokGrammar = Grammar<Tok>;
-
-auto tok(TokGrammar& g, int id)
+// A captureless token predicate for one id (stored by type in pred()).
+template<int Id>
+struct is_tok
 {
-    return g.terminal([id](const Tok& t) { return t.id == id; });
+    constexpr bool operator()(const Tok& t) const { return t.id == Id; }
+};
+
+auto mk(int id, std::string text = "") -> Tok
+{
+    return Tok{id, std::move(text)};
 }
+
+// The factored triangle. P0..P2 is the order of var's branches:
+// 0 = var_name (base), 1 = var_index, 2 = var_field.
+template<int P0, int P1, int P2>
+struct Triangle : peg::grammar<Triangle<P0, P1, P2>, void>
+{
+    template<int I>
+    static constexpr auto var_part()
+    {
+        if constexpr (I == 0) {
+            return var_name;
+        } else if constexpr (I == 1) {
+            return var_index;
+        } else {
+            return var_field;
+        }
+    }
+
+    // One token leaf per id. (A character operand cannot be used here: the
+    // element type is Tok.)
+    template<int Id>
+    static constexpr auto t()
+    {
+        return peg::pred(is_tok<Id>{});
+    }
+
+    RULE(Name) { return t<T_NAME>(); };
+    RULE(args) { return t<T_LPAREN>() >> -explist >> t<T_RPAREN>(); };
+    RULE(explist) { return exp >> *(t<T_COMMA>() >> exp); };
+    RULE(var_name) { return Name; };
+    RULE(var_field) { return prefixexp >> t<T_DOT>() >> Name; };
+    RULE(var_index) { return prefixexp >> t<T_LBRACK>() >> exp >> t<T_RBRACK>(); };
+    RULE(call_plain) { return prefixexp >> args; };
+    RULE(call_method) { return prefixexp >> t<T_COLON>() >> Name >> args; };
+    RULE(call_method_tail) { return t<T_COLON>() >> Name >> args; };
+    RULE(functioncall) { return (call_plain | call_method) >> *(args | call_method_tail); };
+    RULE(prefixexp) { return functioncall | var | (t<T_LPAREN>() >> exp >> t<T_RPAREN>()); };
+    RULE(exp) { return prefixexp | t<T_DIGIT>(); };
+    RULE(var) { return var_part<P0>() | var_part<P1>() | var_part<P2>(); };
+    RULE(chunk) { return exp; };
+    PEG_START(chunk);
+};
+
+using BaseFirst = Triangle<0, 1, 2>;   // matches only the seed (a grammar-ordering flaw)
+using SuffixFirst = Triangle<2, 1, 0>; // grows
 
 // yueshi EOS semantics: the stream ends in a T_EOF sentinel that no rule
-// consumes. A full parse consumes everything EXCEPT the sentinel, i.e.
-// consumed == input_size - 1. (context.ended() would wrongly demand the
-// sentinel itself be consumed.)
-bool ok_tok(const TokGrammar& g, std::vector<Tok> input)
+// consumes. A full parse consumes everything EXCEPT the sentinel.
+template<class G>
+bool ok_tok(std::vector<Tok> input)
 {
-    TokCtx ctx(input);
-    bool parsed = g.parse(ctx);
-    return parsed && ctx.mark() + 1 == ctx.input_size();
+    input.push_back(mk(T_EOF));
+    peg::Context ctx{input};
+    return G::parse(ctx) && ctx.mark() + 1 == ctx.input_size();
 }
 
-// Build yueshi's var/functioncall/prefixexp triangle at the TOKEN level,
-// keeping functioncall as a repetition body (the shape yueshi uses).
-// `order` ∈ {0,1}: 0 = base-first (BROKEN: matches only the seed),
-//                  1 = suffix-first (CORRECT: grows). See ordering note.
-void build_token_triangle(TokGrammar& g, int order)
+struct Input
 {
-    g["args"] = tok(g, T_LPAREN) >> -g["explist"] >> tok(g, T_RPAREN);
-    g["explist"] = g["exp"] >> *(tok(g, T_COMMA) >> g["exp"]);
+    const char* label;
+    std::vector<Tok> toks;
+};
 
-    g["var_name"] = g["Name"];
-    g["var_field"] = g["prefixexp"] >> tok(g, T_DOT) >> g["Name"];
-    g["var_index"] = g["prefixexp"] >> tok(g, T_LBRACK) >> g["exp"] >> tok(g, T_RBRACK);
+const std::vector<Input> inputs = {
+    {"a", {mk(T_NAME, "a")}},
+    {"a.b", {mk(T_NAME, "a"), mk(T_DOT), mk(T_NAME, "b")}},
+    {"a.b.c", {mk(T_NAME, "a"), mk(T_DOT), mk(T_NAME, "b"), mk(T_DOT), mk(T_NAME, "c")}},
+    {"a[1]", {mk(T_NAME, "a"), mk(T_LBRACK), mk(T_DIGIT, "1"), mk(T_RBRACK)}},
+    {"a()", {mk(T_NAME, "a"), mk(T_LPAREN), mk(T_RPAREN)}},
+    {"a()()", {mk(T_NAME, "a"), mk(T_LPAREN), mk(T_RPAREN), mk(T_LPAREN), mk(T_RPAREN)}},
+};
 
-    g["call_plain"] = g["prefixexp"] >> g["args"];
-    g["call_method"] = g["prefixexp"] >> tok(g, T_COLON) >> g["Name"] >> g["args"];
-    g["call_method_tail"] = tok(g, T_COLON) >> g["Name"] >> g["args"];
-
-    g["functioncall"] =
-        (g["call_plain"] | g["call_method"]) >> *(g["args"] | g["call_method_tail"]);
-
-    // functioncall BEFORE var (ordering note): otherwise var's bare Name seed
-    // short-circuits prefixexp before a call suffix can extend it.
-    g["prefixexp"] =
-        g["functioncall"] | g["var"] | (tok(g, T_LPAREN) >> g["exp"] >> tok(g, T_RPAREN));
-    g["exp"] = g["prefixexp"] | g["digit"];
-
-    if (order == 0)
-        g["var"] = g["var_name"] | g["var_index"] | g["var_field"]; // base-first: BROKEN
-    else
-        g["var"] = g["var_field"] | g["var_index"] | g["var_name"]; // suffix-first: CORRECT
-
-    g["Name"] = g.terminal([](const Tok& t) { return t.id == T_NAME; });
-    g["digit"] = g.terminal([](const Tok& t) { return t.id == T_DIGIT; });
-
-    g["chunk"] = g["exp"];
-    g.set_start("chunk");
+template<class G>
+std::string row()
+{
+    std::string out;
+    for (const Input& in : inputs) {
+        out += ok_tok<G>(in.toks) ? "Y " : "N ";
+    }
+    return out;
 }
+
 } // namespace
 
-TEST_CASE("lr-token-triangle: token-level yueshi-shape matrix (baseline data)")
+TEST_CASE("lr-token-triangle: the branch order of var decides whether it grows")
 {
-    auto mk = [](int id, std::string t = "") {
-        return Tok{id, std::move(t)};
-    };
-    struct Input
-    {
-        const char* label;
-        std::vector<Tok> toks;
-    };
-    std::vector<Input> inputs = {
-        {"a", {mk(T_NAME, "a")}},
-        {"a.b", {mk(T_NAME, "a"), mk(T_DOT), mk(T_NAME, "b")}},
-        {"a.b.c", {mk(T_NAME, "a"), mk(T_DOT), mk(T_NAME, "b"), mk(T_DOT), mk(T_NAME, "c")}},
-        {"a[1]", {mk(T_NAME, "a"), mk(T_LBRACK), mk(T_DIGIT, "1"), mk(T_RBRACK)}},
-        {"a()", {mk(T_NAME, "a"), mk(T_LPAREN), mk(T_RPAREN)}},
-        {"a()()", {mk(T_NAME, "a"), mk(T_LPAREN), mk(T_RPAREN), mk(T_LPAREN), mk(T_RPAREN)}},
-    };
-
-    for (int order = 0; order < 2; ++order) {
-        TokGrammar g;
-        build_token_triangle(g, order);
-        std::string row;
-        for (auto& in : inputs) {
-            auto stream = in.toks;
-            stream.push_back(mk(T_EOF));
-            row += ok_tok(g, stream) ? "Y " : "N ";
-        }
-        MESSAGE(
-            "token order=" << order
-                           << (order == 1 ? " (suffix-first, CORRECT)" : " (base-first, BROKEN)")
-                           << "  " << row);
-    }
+    // Data (as in the v1 run): base-first grows the field and index forms
+    // only; suffix-first grows every form.
+    const std::string base = row<BaseFirst>();
+    const std::string suffix = row<SuffixFirst>();
+    MESSAGE("base-first   : " << base);
+    MESSAGE("suffix-first : " << suffix);
+    CHECK(base == "Y N N N Y Y "); // the same data as the v1 run
+    CHECK(suffix == "Y Y Y Y Y Y ");
 }
 
 // ---------------------------------------------------------------------------
-// HARD assertions (GREEN after the grow-loop fix): the suffix-first ordering
-// grows every suffix form at the token level, including the repetition-bodied
-// functioncall. Uses CHECK_MESSAGE so one failing input does not mask the rest.
+// HARD assertions: the suffix-first ordering grows every suffix form at the
+// token level, including the repetition-bodied functioncall.
 // ---------------------------------------------------------------------------
 TEST_CASE("lr-token-triangle: suffix-first grows all suffix forms")
 {
-    TokGrammar g;
-    build_token_triangle(g, /*suffix-first*/ 1);
-    auto mk = [](int id, std::string t = "") {
-        return Tok{id, std::move(t)};
-    };
+    CHECK_MESSAGE(ok_tok<SuffixFirst>(inputs[0].toks), "a - seed must at least plant");
+    CHECK_MESSAGE(ok_tok<SuffixFirst>(inputs[1].toks), "a.b - one field suffix");
+    CHECK_MESSAGE(ok_tok<SuffixFirst>(inputs[2].toks), "a.b.c - two field suffixes");
+    CHECK_MESSAGE(ok_tok<SuffixFirst>(inputs[3].toks), "a[1] - index suffix");
+    CHECK_MESSAGE(ok_tok<SuffixFirst>(inputs[4].toks), "a() - call suffix");
+    CHECK_MESSAGE(ok_tok<SuffixFirst>(inputs[5].toks), "a()() - chained-call suffix");
+}
 
-    auto run = [&](std::vector<Tok> toks) {
-        toks.push_back(mk(T_EOF));
-        return ok_tok(g, toks);
-    };
+struct PEG_GRAMMAR(TokIsG, void)
+{
+    RULE(dot_name) { return tok_is<Tok, int>{T_DOT} >> tok_is<Tok, int>{T_NAME}; };
+    PEG_START(dot_name);
+};
 
-    CHECK_MESSAGE(run({mk(T_NAME, "a")}), "base case a — seed must at least plant");
-    CHECK_MESSAGE(run({mk(T_NAME, "a"), mk(T_DOT), mk(T_NAME, "b")}), "a.b — one field suffix");
-    CHECK_MESSAGE(run({mk(T_NAME, "a"), mk(T_DOT), mk(T_NAME, "b"), mk(T_DOT), mk(T_NAME, "c")}),
-                  "a.b.c — two field suffixes");
-    CHECK_MESSAGE(run({mk(T_NAME, "a"), mk(T_LBRACK), mk(T_DIGIT, "1"), mk(T_RBRACK)}),
-                  "a[1] — index suffix");
-    CHECK_MESSAGE(run({mk(T_NAME, "a"), mk(T_LPAREN), mk(T_RPAREN)}), "a() — call suffix");
-    CHECK_MESSAGE(run({mk(T_NAME, "a"), mk(T_LPAREN), mk(T_RPAREN), mk(T_LPAREN), mk(T_RPAREN)}),
-                  "a()() — chained-call suffix");
+TEST_CASE("lr-token-triangle: tok_is matches a token by id")
+{
+    const std::vector<Tok> good{mk(T_DOT), mk(T_NAME, "x")};
+    peg::Context ctx{good};
+    CHECK(TokIsG::parse(ctx));
+    CHECK(ctx.mark() == 2);
+
+    const std::vector<Tok> bad{mk(T_DOT), mk(T_DIGIT, "1")};
+    peg::Context ctx2{bad};
+    CHECK_FALSE(TokIsG::parse(ctx2));
+    CHECK(ctx2.mark() == 0);
+    // A failed token leaf reports "<token>".
+    REQUIRE(ctx2.expected().size() == 1);
+    CHECK(ctx2.expected().begin()->text == "<token>");
 }

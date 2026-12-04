@@ -1,4 +1,5 @@
 #include "lua/parser.h"
+#include "lua/parser_grammar.h"
 #include <sstream>
 
 using namespace peg;
@@ -7,7 +8,7 @@ using namespace ys::lua;
 // ---------------------------------------------------------------------------
 // to_display: ADL hook so peglib diagnostics render a token's id (not the
 // generic "<token>" placeholder). Defined in the ys::lua namespace so peglib's
-// to_display CPO finds it via ADL on Token (ParseError.h:64-70, 134-138).
+// to_display CPO (peglib/diagnostic.h) finds it via ADL on Token.
 // We reuse the lexer's operator<< (which prints the token type name).
 // ---------------------------------------------------------------------------
 namespace ys::lua {
@@ -46,17 +47,15 @@ static std::string diagnostic_text(const peg::Diagnostic& d)
 Parser::Parser(std::vector<Token> tokens)
     : m_tokens(std::move(tokens))
     , m_context(m_tokens)
-    , m_grammar(parserconv::make_grammar())
 {
 }
 
 std::optional<AstNode> Parser::parse()
 {
-    // parse_ast is the only entry point that runs typed actions (the post-
-    // parse fold) and returns the folded AST. parse_tree returns pure
-    // structure with no values and never fires actions. The start rule is
-    // "chunk" (the grammar's set_start target); see parser_conv.h.
-    auto ast = m_grammar.parse_ast("chunk", m_context);
+    // parse_ast is the entry point that runs the rules' actions (the
+    // post-parse fold) and returns the folded AST. The grammar is a type
+    // (parser_grammar.h); the start rule is "chunk".
+    auto ast = parserconv::LuaParser::parse_ast(parserconv::LuaParser::chunk, m_context);
     m_consumed = m_context.mark();
 #ifdef YS_PARSER_DEBUG
     std::cerr << "[parser] parse_ast: ast=" << (ast ? "has_value" : "nullopt")

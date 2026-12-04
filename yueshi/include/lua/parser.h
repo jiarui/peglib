@@ -2,19 +2,20 @@
 
 // yueshi Lua 5.4 parser: token stream → AST.
 //
-// Architecture: peglib token-level parsing. A Grammar<Token, AstNode> drives a
-// Context<Token> over the token vector produced by Tokenizer::tokenize().
-// Semantic actions build the variant AST (ast.h) from the parse tree.
+// Architecture: peglib token-level parsing. The grammar (parser_grammar.h, a
+// peglib grammar type) drives a Context<Token> over the token vector
+// produced by Tokenizer::tokenize(), and the rules' actions build the
+// variant AST (ast.h) from the parse.
 //
-// Member-order constraint (HARD, mirrors the Phase 1 Tokenizer fix): m_tokens
-// is declared BEFORE m_context. Context holds a non-owning SpanSource pointing
-// into the token vector; if m_context were initialized first it would capture
-// the constructor's by-value parameter (destroyed at ctor exit) — a dangling
-// pointer. The Phase 1 Tokenizer hit this exact bug (ASan stack-use-after-
-// scope); this file replicates the fix.
+// Member-order constraint (HARD, mirrors the Tokenizer): m_tokens is declared
+// BEFORE m_context. Context holds a non-owning SpanSource pointing into the
+// token vector; if m_context were initialized first it would capture the
+// constructor's by-value parameter (destroyed at ctor exit) — a dangling
+// pointer.
 //
-// See parser_conv.h for the grammar rules and ast.h for the node types.
+// See parser_grammar.h for the grammar rules and ast.h for the node types.
 
+#include <cstddef>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -23,7 +24,6 @@
 #include "peglib.h"
 #include "lua/ast.h"
 #include "lua/lex.h"  // Token, TokenID
-#include "lua/parser_conv.h"
 
 namespace ys
 {
@@ -66,11 +66,8 @@ namespace ys
         private:
             // ① FIRST: owns the token storage the Context indexes into.
             std::vector<Token> m_tokens;
-            // ② SECOND: non-owning SpanSource pointing at m_tokens. NodeType
-            // must match the Grammar's so actions return AstNode.
-            peg::Context<Token, AstNode> m_context;
-            // Grammar is independent of the token data; order is free.
-            peg::Grammar<Token, AstNode> m_grammar;
+            // ② SECOND: non-owning SpanSource pointing at m_tokens.
+            peg::Context<Token> m_context;
             // How far the last parse() consumed (a token index). Used by
             // take_errors() to suppress normal PEG end-of-stream backtracking
             // from the furthest-failure channel.

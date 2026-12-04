@@ -1,142 +1,140 @@
-// ---------------------------------------------------------------------------
-// Left-recursion seed-grow across a factored suffix sub-rule.
+// Left-recursion seed-grow across a factored suffix sub-rule, on the v2
+// engine. Ported from the v1 lr_triangle_repro_test.cpp.
 //
-// Regression coverage for the grow-loop fixed-point fix (see NonTerminal.h
-// parseImpl): an indirect/mutual left-recursion cycle whose inner head grows a
-// suffix in one iteration, then re-parses to a shorter (regressed) result in
-// the next, must NOT let the regressed result overwrite the grown one. Before
-// the fix, the grown suffix was silently dropped — `a.b` parsed as just `a`.
+// Regression coverage for the grow-loop fixed-point fix: an indirect / mutual
+// left-recursion cycle whose inner head grows a suffix in one iteration, then
+// re-parses to a shorter (regressed) result in the next, must NOT let the
+// regressed result overwrite the grown one.
 //
-// ORDERING NOTE (PEG ordered choice + seed-grow):
-//   peglib's seed-grow respects PEG's ordered-choice semantics. For a
-//   left-recursive head to GROW, the recursive (suffix) branches must be tried
-//   BEFORE the base case, and a call-style branch must precede a bare-name
-//   branch in a shared prefixexp. Otherwise the base/bare branch matches the
-//   seed and short-circuits the alternation before the recursive branch can
-//   extend it:
-//     var           = var_field | var_index | var_name     (suffix FIRST)
-//     prefixexp     = functioncall | var | '(' exp ')'     (call FIRST)
-//   This mirrors how a real Lua grammar must be written (see yueshi's
-//   parser_conv.h, which documents the same rule). Writing base-first here is a
-//   GRAMMAR bug, not a library bug — these tests use the correct order.
-//
-// `Name` matches any ASCII letter, so `a.b`, `a.b.c`, etc. are valid inputs.
-// ---------------------------------------------------------------------------
-
-#include "peglib.h"
-
+// ORDERING NOTE (PEG ordered choice + seed-grow): for a left-recursive head
+// to GROW, the recursive (suffix) branches must be tried BEFORE the base
+// case, and a call-style branch must precede a bare-name branch in a shared
+// prefixexp. Otherwise the base branch matches the seed and short-circuits
+// the alternation before the recursive branch can extend it. This mirrors
+// how a real Lua grammar must be written (see yueshi's parser_conv.h).
 #include "doctest.h"
 
-#include <cctype>
 #include <string>
 
-using namespace peg;
+#include "support.hpp"
 
 namespace
 {
-// `Name` matches any ASCII letter, so `a.b`, `a.b.c`, etc. are valid inputs.
-auto name_pred()
+
+// ASCII letters only (no std::isalpha: undefined for negative char).
+constexpr auto is_name = [](char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+};
+
+// Succeed only on full consumption (a partial match would mask a "grew only
+// the seed" failure).
+template<class G, class Tag>
+bool ok(peg::rule_ref<Tag> rule, std::string input)
 {
-    return [](char c) {
-        return std::isalpha(static_cast<unsigned char>(c)) != 0;
-    };
+    peg::Context ctx{input};
+    return G::parse(rule, ctx) && ctx.ended();
 }
 
-// Parse `input` from the grammar's start rule; succeed only on full
-// consumption (a partial match would mask a "grew only the seed" failure).
-bool ok(const Grammar<>& g, std::string input)
-{
-    Context context(input);
-    bool parsed = g.parse(context);
-    return parsed && context.ended();
-}
 } // namespace
 
 // ---------------------------------------------------------------------------
 // Baseline: the left-recursive suffix `prefixexp '.' Name` written INLINE
-// inside `var`'s alternation. Suffix branches first, call before var.
+// inside var's alternation. Suffix branches first, call before var.
 // ---------------------------------------------------------------------------
+struct PEG_GRAMMAR(T1, void)
+{
+    RULE(Name) { return pred(is_name); };
+    RULE(args) { return lit("()"); };
+    RULE(var) { return (prefixexp >> '.' >> Name) | (prefixexp >> '[' >> exp >> ']') | Name; };
+    RULE(functioncall) { return (prefixexp >> args) | (prefixexp >> ':' >> Name >> args); };
+    RULE(prefixexp) { return functioncall | var | ('(' >> exp >> ')'); };
+    RULE(exp) { return prefixexp | rng('0', '9'); };
+    RULE(chunk) { return exp; };
+    PEG_START(chunk);
+};
+
 TEST_CASE("LR-triangle: inline suffix in var alternation (baseline)")
 {
-    Grammar<> g;
-    g["Name"] = g.terminal(name_pred());
-    g["args"] = g.terminal('(') >> g.terminal(')');
-    // Suffix productions FIRST in var; the base Name is the LAST alternative.
-    g["var"] = (g["prefixexp"] >> g.terminal('.') >> g["Name"]) |
-               (g["prefixexp"] >> g.terminal('[') >> g["exp"] >> g.terminal(']')) | g["Name"];
-    g["functioncall"] = (g["prefixexp"] >> g["args"]) |
-                        (g["prefixexp"] >> g.terminal(':') >> g["Name"] >> g["args"]);
-    // functioncall BEFORE var so a call suffix can extend past a bare Name.
-    g["prefixexp"] =
-        g["functioncall"] | g["var"] | (g.terminal('(') >> g["exp"] >> g.terminal(')'));
-    g["exp"] = g["prefixexp"] | g.terminal('0', '9');
-    g["chunk"] = g["exp"];
-    g.set_start("chunk");
-
-    CHECK_MESSAGE(ok(g, "a"), "base case");
-    CHECK_MESSAGE(ok(g, "a.b"), "one suffix");
-    CHECK_MESSAGE(ok(g, "a.b.c"), "two suffixes");
-    CHECK_MESSAGE(ok(g, "a()"), "plain call");
-    CHECK_MESSAGE(ok(g, "a()()"), "chained call");
+    CHECK_MESSAGE(ok<T1>(T1::chunk, "a"), "base case");
+    CHECK_MESSAGE(ok<T1>(T1::chunk, "a.b"), "one suffix");
+    CHECK_MESSAGE(ok<T1>(T1::chunk, "a.b.c"), "two suffixes");
+    CHECK_MESSAGE(ok<T1>(T1::chunk, "a()"), "plain call");
+    CHECK_MESSAGE(ok<T1>(T1::chunk, "a()()"), "chained call");
 }
 
 // ---------------------------------------------------------------------------
 // The shape the grow-loop fix targets: identical grammar, but each suffix
-// production factored into its own named rule (the typed-fold-required shape,
-// where each production needs its own rule so set_action's argument shape is
-// fixed). This is the indirect/mutual left-recursion cycle
-//   exp → prefixexp → var → var_field → prefixexp
-// that previously lost the grown suffix.
+// production factored into its own named rule. This is the indirect / mutual
+// left-recursion cycle
+//     exp -> prefixexp -> var -> var_field -> prefixexp
 // ---------------------------------------------------------------------------
-TEST_CASE("LR-triangle: factored suffix sub-rules (typed-fold shape)")
+struct PEG_GRAMMAR(T2, void)
 {
-    Grammar<> g;
-    g["Name"] = g.terminal(name_pred());
-    g["args"] = g.terminal('(') >> g.terminal(')');
+    RULE(Name) { return pred(is_name); };
+    RULE(args) { return lit("()"); };
+    RULE(var_name) { return Name; };
+    RULE(var_field) { return prefixexp >> '.' >> Name; };
+    RULE(var_index) { return prefixexp >> '[' >> exp >> ']'; };
+    RULE(call_plain) { return prefixexp >> args; };
+    RULE(call_method) { return prefixexp >> ':' >> Name >> args; };
+    RULE(var) { return var_field | var_index | var_name; };
+    RULE(functioncall) { return call_method | call_plain; };
+    RULE(prefixexp) { return functioncall | var | ('(' >> exp >> ')'); };
+    RULE(exp) { return prefixexp | rng('0', '9'); };
+    RULE(chunk) { return exp; };
+    PEG_START(chunk);
+};
 
-    g["var_name"] = g["Name"];
-    g["var_field"] = g["prefixexp"] >> g.terminal('.') >> g["Name"];
-    g["var_index"] = g["prefixexp"] >> g.terminal('[') >> g["exp"] >> g.terminal(']');
-
-    g["call_plain"] = g["prefixexp"] >> g["args"];
-    g["call_method"] = g["prefixexp"] >> g.terminal(':') >> g["Name"] >> g["args"];
-
-    // Suffix productions FIRST; base Name LAST.
-    g["var"] = g["var_field"] | g["var_index"] | g["var_name"];
-    g["functioncall"] = g["call_method"] | g["call_plain"];
-    // functioncall BEFORE var (see ordering note at top of file).
-    g["prefixexp"] =
-        g["functioncall"] | g["var"] | (g.terminal('(') >> g["exp"] >> g.terminal(')'));
-    g["exp"] = g["prefixexp"] | g.terminal('0', '9');
-    g["chunk"] = g["exp"];
-    g.set_start("chunk");
-
-    CHECK_MESSAGE(ok(g, "a"), "base case still works (seed = Name)");
-    CHECK_MESSAGE(ok(g, "a.b"), "one suffix");
-    CHECK_MESSAGE(ok(g, "a.b.c"), "two suffixes");
-    CHECK_MESSAGE(ok(g, "a[1]"), "index suffix");
-    CHECK_MESSAGE(ok(g, "a()"), "plain-call suffix");
-    CHECK_MESSAGE(ok(g, "a()()"), "chained-call suffix");
+TEST_CASE("LR-triangle: factored suffix sub-rules")
+{
+    CHECK_MESSAGE(ok<T2>(T2::chunk, "a"), "base case still works (seed = Name)");
+    CHECK_MESSAGE(ok<T2>(T2::chunk, "a.b"), "one suffix");
+    CHECK_MESSAGE(ok<T2>(T2::chunk, "a.b.c"), "two suffixes");
+    CHECK_MESSAGE(ok<T2>(T2::chunk, "a[1]"), "index suffix");
+    CHECK_MESSAGE(ok<T2>(T2::chunk, "a()"), "plain-call suffix");
+    CHECK_MESSAGE(ok<T2>(T2::chunk, "a()()"), "chained-call suffix");
 }
 
 // ---------------------------------------------------------------------------
-// Minimal 2-rule reduction (drops functioncall). Purest check that a factored
-// suffix sub-rule grows: var = var_field | var_name; prefixexp = var.
+// Minimal 2-rule reduction (drops functioncall): var = var_field | var_name;
+// prefixexp = var.
 // ---------------------------------------------------------------------------
+struct PEG_GRAMMAR(T3, void)
+{
+    RULE(Name) { return pred(is_name); };
+    RULE(var_name) { return Name; };
+    RULE(var_field) { return prefixexp >> '.' >> Name; };
+    RULE(var) { return var_field | var_name; };
+    RULE(prefixexp) { return var; };
+    RULE(exp) { return prefixexp; };
+    RULE(chunk) { return exp; };
+    PEG_START(chunk);
+};
+
 TEST_CASE("LR-triangle: minimal factored 2-rule reduction grows")
 {
-    Grammar<> g;
-    g["Name"] = g.terminal(name_pred());
-    g["var_name"] = g["Name"];
-    g["var_field"] = g["prefixexp"] >> g.terminal('.') >> g["Name"];
-    // Suffix FIRST.
-    g["var"] = g["var_field"] | g["var_name"];
-    g["prefixexp"] = g["var"];
-    g["exp"] = g["prefixexp"];
-    g["chunk"] = g["exp"];
-    g.set_start("chunk");
+    CHECK_MESSAGE(ok<T3>(T3::chunk, "a"), "base case");
+    CHECK_MESSAGE(ok<T3>(T3::chunk, "a.b"), "one suffix");
+    CHECK_MESSAGE(ok<T3>(T3::chunk, "a.b.c"), "two suffixes");
+}
 
-    CHECK_MESSAGE(ok(g, "a"), "base case");
-    CHECK_MESSAGE(ok(g, "a.b"), "one suffix");
-    CHECK_MESSAGE(ok(g, "a.b.c"), "two suffixes");
+// ---------------------------------------------------------------------------
+// The same cycle, entered at a rule other than the head's own top, and
+// reused across Contexts: rule entities are shared, memo state is not.
+// ---------------------------------------------------------------------------
+TEST_CASE("LR-triangle: entities are shared, memo is per Context")
+{
+    const std::string in{"a.b.c"};
+    peg::Context a{in};
+    peg::Context b{in};
+    CHECK(T2::parse(T2::chunk, a));
+    CHECK(a.ended());
+    CHECK(T2::parse(T2::exp, b));
+    CHECK(b.ended());
+    // A failed attempt leaves nothing behind that a later parse would see.
+    peg::Context c{in};
+    CHECK_FALSE(T2::parse(T2::functioncall, c));
+    c.reset(0);
+    CHECK(T2::parse(T2::chunk, c));
+    CHECK(c.ended());
 }

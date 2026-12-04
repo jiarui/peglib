@@ -1,21 +1,46 @@
 #include "lua/lex.h"
-#include <type_traits>
+#include "lua/lex_grammar.h"
+
+#include <charconv>
+#include <iostream>
+#include <stdexcept>
 #include <string>
 #include <string_view>
-#include <iostream>
-using namespace peg;
+#include <type_traits>
+
 using namespace ys::lua;
 
 // ---------------------------------------------------------------------------
 // Escape-sequence decoding for short string literals (Lua 5.4 semantics).
 // Long-bracket strings ([[ ... ]]) are NOT decoded; they pass through raw.
 //
-// Returns the decoded bytes. Throws nothing; malformed inputs (truncated
-// escapes, overlarge \ddd) are passed through literally to match Lua's
-// "lexer error" posture — the grammar already rejects syntactically invalid
-// escapes, so by the time we get here the structure is well-formed.
+// The grammar has checked the shape of every escape, so what is left is the
+// range: \ddd above 255 and \u{...} above 0x7FFFFFFF are lex errors. So is an
+// escape the grammar let through, because a backslash is also an ordinary
+// string character: "\x" with no hex digits after it. Each throws EscapeError
+// with Lua's message; everything else is decoded.
 // ---------------------------------------------------------------------------
-namespace {
+namespace
+{
+// What a bad escape throws. `start` is the offset of the string's opening
+// quote and `end` the end of its token: the "near" text of the diagnostic.
+class EscapeError : public std::exception
+{
+public:
+    EscapeError(const char* msg, std::size_t start, std::size_t end)
+        : m_msg{msg}, m_start{start}, m_end{end}
+    {
+    }
+    const char* what() const noexcept override { return m_msg; }
+    std::size_t start() const noexcept { return m_start; }
+    std::size_t end() const noexcept { return m_end; }
+
+private:
+    const char* m_msg;
+    std::size_t m_start;
+    std::size_t m_end;
+};
+
 // Encode a single Unicode codepoint as UTF-8 (original UTF-8 range, up to
 // 0x7FFFFFFF). Used for \u{XXXX}. Lua 5.4 supports the full original range
 // in the lexer escape.
@@ -53,26 +78,21 @@ std::string encode_utf8(unsigned long long cp)
     return out;
 }
 
-// Decode escape sequences in a short string's body. On an out-of-range
-// escape (\ddd > 255, \u{...} > 0x10FFFF), sets `error` to a non-empty
-// diagnostic and returns what it decoded so far (the caller checks `error`).
 // Decode escape sequences in a string-literal body (the raw slice between the
-// opening and closing quotes). On a malformed escape, sets `error` to the
-// message and `err_pos` to the offset within `raw` where the failing escape
-// begins (the backslash position). Returns the partial decoded output.
-std::string decode_escapes(std::string_view raw, std::string& error,
-                           std::size_t* err_pos = nullptr)
+// opening and closing quotes). Throws EscapeError for a malformed or
+// out-of-range escape, with Lua's message for it.
+std::string decode_escapes(std::string_view raw, std::size_t start, std::size_t end)
 {
-    error.clear();
-    if (err_pos) *err_pos = 0;
     std::string out;
     out.reserve(raw.size());
-    // Record the backslash position on error (i points past the backslash at
-    // the escape char, so the backslash is at i > 0 ? i - 1 : 0).
-    auto fail = [&](std::size_t i, const char* msg) -> std::string {
-        error = msg;
-        if (err_pos) *err_pos = i > 0 ? i - 1 : 0;
-        return out;
+    const auto fail = [&](const char* msg) -> std::string {
+        throw EscapeError{msg, start, end};
+    };
+    auto hexval = [](char ch) -> int {
+        if (ch >= '0' && ch <= '9') return ch - '0';
+        if (ch >= 'a' && ch <= 'f') return ch - 'a' + 10;
+        if (ch >= 'A' && ch <= 'F') return ch - 'A' + 10;
+        return -1;  // not a hex digit
     };
     for (std::size_t i = 0; i < raw.size(); ++i) {
         char c = raw[i];
@@ -80,8 +100,9 @@ std::string decode_escapes(std::string_view raw, std::string& error,
             out += c;
             continue;
         }
-        // We are at a backslash; the grammar guarantees a following escape
-        // code, so peeking raw[i+1] is safe.
+        // We are at a backslash. The grammar guarantees an escape code
+        // follows, except for the escapes it lets through (see above), so
+        // the reads below are bounds-checked where that matters.
         char e = raw[++i];
         switch (e) {
         case 'a':  out += '\a'; break;
@@ -96,24 +117,16 @@ std::string decode_escapes(std::string_view raw, std::string& error,
         case '\'': out += '\''; break;
         case '\n': out += '\n'; break; // backslash-newline line continuation
         case 'x': {
-            // Exactly two hex digits follow (enforced by the grammar). Bounds-
-            // check defensively: a malformed escape reaching here would read
-            // past the slice end (string_view OOB). The grammar should reject
-            // such inputs, but literals.lua's lexerror suite feeds them via
-            // load() — be safe rather than crash.
-            auto hexval = [](char ch) -> int {
-                if (ch >= '0' && ch <= '9') return ch - '0';
-                if (ch >= 'a' && ch <= 'f') return ch - 'a' + 10;
-                if (ch >= 'A' && ch <= 'F') return ch - 'A' + 10;
-                return -1;  // not a hex digit
-            };
+            // Exactly two hex digits follow (enforced by the grammar), unless
+            // the escape is malformed: bounds-check defensively rather than
+            // read past the slice end.
             if (i + 2 >= raw.size()) {
-                return fail(i, "hexadecimal digit expected");
+                return fail("hexadecimal digit expected");
             }
             int hi = hexval(raw[i + 1]);
             int lo = hexval(raw[i + 2]);
             if (hi < 0 || lo < 0) {
-                return fail(i, "hexadecimal digit expected");
+                return fail("hexadecimal digit expected");
             }
             i += 2;
             int b = (hi << 4) | lo;
@@ -133,17 +146,9 @@ std::string decode_escapes(std::string_view raw, std::string& error,
             }
             break;
         case 'u': {
-            // \u{XXXX} — hex digits until the closing brace. Bounds-check
-            // defensively (a missing '}' would loop/OOB; the grammar should
-            // enforce the shape, but literals.lua feeds malformed inputs).
-            auto hexval = [](char ch) -> int {
-                if (ch >= '0' && ch <= '9') return ch - '0';
-                if (ch >= 'a' && ch <= 'f') return ch - 'a' + 10;
-                if (ch >= 'A' && ch <= 'F') return ch - 'A' + 10;
-                return -1;
-            };
+            // \u{XXXX} — hex digits until the closing brace.
             if (i + 1 >= raw.size() || raw[i + 1] != '{') {
-                return fail(i, "missing '{' in \\u{xxxx}");
+                return fail("missing '{' in \\u{xxxx}");
             }
             ++i; // consume '{'
             unsigned long long cp = 0;
@@ -151,24 +156,24 @@ std::string decode_escapes(std::string_view raw, std::string& error,
             while (i + 1 < raw.size() && raw[i + 1] != '}') {
                 int d = hexval(raw[i + 1]);
                 if (d < 0) {
-                    return fail(i, "hexadecimal digit expected");
+                    return fail("hexadecimal digit expected");
                 }
                 cp = (cp << 4) | static_cast<unsigned long long>(d);
                 ++i;
                 any = true;
             }
             if (i + 1 >= raw.size()) {
-                return fail(i, "missing '}' in \\u{xxxx}");
+                return fail("missing '}' in \\u{xxxx}");
             }
             if (!any) {
-                return fail(i, "no digits in \\u{xxxx}");
+                return fail("no digits in \\u{xxxx}");
             }
             ++i; // consume '}'
             // Lua allows the full 31-bit range; reject > 0x7FFFFFFF.
             if (cp > 0x7FFFFFFF) {
-                return fail(i, "UTF-8 value too large");
+                return fail("UTF-8 value too large");
             }
-            out += encode_utf8(static_cast<unsigned>(cp));
+            out += encode_utf8(cp);
             break;
         }
         default:
@@ -185,7 +190,7 @@ std::string decode_escapes(std::string_view raw, std::string& error,
                     ++count;
                 }
                 if (v > 255) {
-                    return fail(i, "decimal escape too large");
+                    return fail("decimal escape too large");
                 }
                 out += static_cast<char>(v);
             } else {
@@ -202,181 +207,139 @@ std::string decode_escapes(std::string_view raw, std::string& error,
 } // namespace
 
 // ---------------------------------------------------------------------------
+// Token building: what the lexer grammar's actions call (lua/lex_grammar.h).
+// ---------------------------------------------------------------------------
+
+ys::lua::Token ys::lua::lexconv::name_token(std::string_view text, peg::Span sp)
+{
+    Token t;
+    auto iter = str2tkid.find(text);
+    if (iter == str2tkid.end()) {
+        t.id = static_cast<Token::TokenIDType>(TokenID::TK_NAME);
+        t.info = std::string{text};
+    } else {
+        t.id = static_cast<Token::TokenIDType>(iter->second);
+    }
+    t.start = sp.start;
+    t.end = sp.end;
+    return t;
+}
+
+ys::lua::Token ys::lua::lexconv::operator_token(std::string_view text, peg::Span sp)
+{
+    Token t;
+    assert(!text.empty() && text.size() <= 3);
+    if (text.size() > 1) {
+        auto iter = str2tkid.find(text);
+        if (iter != str2tkid.end()) {
+            t.id = static_cast<Token::TokenIDType>(iter->second);
+        } else {
+            assert(false);
+        }
+    } else {
+        t.id = text[0];
+    }
+    t.start = sp.start;
+    t.end = sp.end;
+    return t;
+}
+
+ys::lua::Token ys::lua::lexconv::numeral_token(std::string_view text, peg::Span sp)
+{
+    Token t;
+
+    // Classify by lexical shape rather than "try int base-10 then fall
+    // back to float": the latter mis-routes every hex literal and every
+    // literal whose mantissa overflows int (Lua re-reads those as float).
+    const auto* first = text.data();
+    const auto* last = text.data() + text.size();
+    const bool is_hex = text.size() >= 2 &&
+        text[0] == '0' && (text[1] == 'x' || text[1] == 'X');
+    const bool has_dot = text.find('.') != std::string_view::npos;
+    // For hex literals the binary exponent is p/P; for decimal it is
+    // e/E. Only the relevant letter marks a float in each regime.
+    const bool has_exp = is_hex
+        ? text.find_first_of("pP") != std::string_view::npos
+        : text.find_first_of("eE") != std::string_view::npos;
+
+    if (is_hex) {
+        // std::from_chars does NOT consume the 0x prefix for integer
+        // parsing (base 16 expects bare hex digits), and while the
+        // chars_format::hex overload does accept it, stripping it
+        // uniformly keeps both paths consistent.
+        const auto* hfirst = first + 2;
+        if (has_dot || has_exp) {
+            // Hex float: mantissa in hex, p-exponent (power of 2).
+            double dval{};
+            std::from_chars(hfirst, last, dval, std::chars_format::hex);
+            t.id = static_cast<Token::TokenIDType>(TokenID::TK_FLT);
+            t.info = dval;
+        } else {
+            // Hex integer (no dot, no exponent): Lua 5.4 says these
+            // ALWAYS denote an integer value; on overflow they wrap
+            // around (two's complement), they do NOT become floats.
+            // std::from_chars does NOT wrap on overflow, so parse
+            // manually, accumulating mod 2^64 to match Lua semantics.
+            unsigned long long uval = 0;
+            for (const char* p = hfirst; p < last; ++p) {
+                char c = *p;
+                unsigned digit;
+                if (c >= '0' && c <= '9') digit = c - '0';
+                else if (c >= 'a' && c <= 'f') digit = c - 'a' + 10;
+                else if (c >= 'A' && c <= 'F') digit = c - 'A' + 10;
+                else break;
+                uval = uval * 16 + digit;
+            }
+            t.id = static_cast<Token::TokenIDType>(TokenID::TK_INT);
+            t.info = static_cast<long long>(uval);
+        }
+    } else if (has_dot || has_exp) {
+        // Decimal float.
+        double dval{};
+        std::from_chars(first, last, dval);
+        t.id = static_cast<Token::TokenIDType>(TokenID::TK_FLT);
+        t.info = dval;
+    } else {
+        // Decimal integer. Lua re-reads an out-of-range integer
+        // literal as a float, so check ec and fall back.
+        long long ivalue{};
+        auto ret = std::from_chars(first, last, ivalue);
+        if (ret.ec == std::errc::result_out_of_range) {
+            double dval{};
+            std::from_chars(first, last, dval);
+            t.id = static_cast<Token::TokenIDType>(TokenID::TK_FLT);
+            t.info = dval;
+        } else {
+            t.id = static_cast<Token::TokenIDType>(TokenID::TK_INT);
+            t.info = ivalue;
+        }
+    }
+    t.start = sp.start;
+    t.end = sp.end;
+    return t;
+}
+
+ys::lua::Token ys::lua::lexconv::short_string_token(std::string_view body, peg::Span sp)
+{
+    Token t;
+    t.id = static_cast<Token::TokenIDType>(TokenID::TK_STRING);
+    t.info = decode_escapes(body, sp.start, sp.end);
+    t.start = sp.start;
+    t.end = sp.end;
+    return t;
+}
+
+// ---------------------------------------------------------------------------
 // Tokenizer implementation
 // ---------------------------------------------------------------------------
 
-Tokenizer::Tokenizer(std::string input)
-    : m_grammar(lexconv::make_grammar())
-    , m_input(std::move(input))
+ys::lua::Tokenizer::Tokenizer(std::string input)
+    : m_input(std::move(input))
     , m_context(m_input)
 {
-    // Long-bracket comment body: the matcher in lex_conv.h handles the
-    // entire [=*[ ... ]=*] construct including body consumption; nothing
-    // to do here — no token is produced.
-
-    // Long-bracket string body: the matcher consumed [=*[ ... ]=*]; on_match
-    // computes the body range and sets the TK_STRING token.
-    m_grammar["long_bracket_start"].on_match(
-        [this](Context& c, const Context::ParseTreeNodePtr& node) {
-            auto sp_start = node->start_offset;
-            auto sp_end   = node->end_offset;
-            // Recompute level from the opening bracket characters.
-            std::size_t level = 0;
-            std::size_t i = sp_start + 1; // skip first '['
-            while (i < sp_end && c.at(i) == '=') { ++level; ++i; }
-            // i now points at the second '['; body starts after it, plus
-            // an optional newline that the matcher already skipped.
-            std::size_t body_start = i + 1;
-            if (body_start < sp_end) {
-                if (c.at(body_start) == '\r') { ++body_start;
-                    if (body_start < sp_end && c.at(body_start) == '\n') ++body_start; }
-                else if (c.at(body_start) == '\n') ++body_start;
-            }
-            // Closing bracket: ']' + level×'=' + ']' before sp_end.
-            std::size_t body_end = sp_end - level - 2;
-            m_token_buf.id = static_cast<Token::TokenIDType>(TokenID::TK_STRING);
-            m_token_buf.info = c.input().slice(body_start, body_end - body_start);
-            m_token_buf.start = sp_start;
-            m_token_buf.end = sp_end;
-        });
-
-    m_grammar["ops"].on_match(
-        [this](Context& c, const Context::ParseTreeNodePtr& node) {
-            // Owned copy — keep alive for the lookup; do not bind to string_view
-            // (slice returns by value, so a string_view over it would dangle).
-            auto result = c.input().slice(node->start_offset, node->end_offset - node->start_offset);
-            assert(result.size() > 0 && result.size() <= 3);
-            if (result.size() > 1) {
-                auto iter = str2tkid.find(result);
-                if (iter != str2tkid.end()) {
-                    m_token_buf.id = static_cast<Token::TokenIDType>(iter->second);
-                } else {
-                    assert(false);
-                }
-            } else {
-                m_token_buf.id = int(result[0]);
-            }
-            m_token_buf.start = node->start_offset;
-            m_token_buf.end = node->end_offset;
-        });
-
-    m_grammar["name"].on_match(
-        [this](Context& c, const Context::ParseTreeNodePtr& node) {
-            auto result = c.input().slice(node->start_offset, node->end_offset - node->start_offset);
-            auto iter = str2tkid.find(result);
-            if (iter == str2tkid.end()) {
-                m_token_buf.id = static_cast<Token::TokenIDType>(TokenID::TK_NAME);
-                m_token_buf.info = result;
-            } else {
-                m_token_buf.id = static_cast<Token::TokenIDType>(iter->second);
-            }
-            m_token_buf.start = node->start_offset;
-            m_token_buf.end = node->end_offset;
-        });
-
-    m_grammar["string_literal"].on_match(
-        [this](Context& c, const Context::ParseTreeNodePtr& node) {
-            // long_bracket_start on_match already produced the token; only
-            // handle the single/double-quoted forms.
-            if (m_token_buf.id == -1) {
-                m_token_buf.id = static_cast<Token::TokenIDType>(TokenID::TK_STRING);
-                auto raw = c.input().slice(node->start_offset + 1,
-                                    (node->end_offset - node->start_offset) - 2);
-                std::size_t esc_pos = 0;
-                m_token_buf.info = decode_escapes(raw, m_escape_error, &esc_pos);
-                m_token_buf.start = node->start_offset;
-                m_token_buf.end = node->end_offset;
-                // If decode_escapes hit a malformed escape, record the position
-                // so take_error can build the "near '<text>'" suffix. The near
-                // text spans from the opening quote through the end of the raw
-                // content (EXCLUDING the closing quote), matching reference
-                // Lua — e.g. for "abc\x" the near text is "abc\x (5 chars,
-                // no closing quote). node->end_offset - 1 skips the closing
-                // quote.
-                if (!m_escape_error.empty()) {
-                    m_escape_off = node->start_offset;
-                    m_escape_len = (node->end_offset - 1) - node->start_offset;
-                }
-                (void)esc_pos;
-            }
-        });
-
-    m_grammar["numeral"].on_match(
-        [this](Context& c, const Context::ParseTreeNodePtr& node) {
-            auto result = c.input().slice(node->start_offset, node->end_offset - node->start_offset);
-
-            // Classify by lexical shape rather than "try int base-10 then fall
-            // back to float": the latter mis-routes every hex literal and every
-            // literal whose mantissa overflows int (Lua re-reads those as float).
-            const auto* first = result.data();
-            const auto* last = result.data() + result.size();
-            const bool is_hex = result.size() >= 2 &&
-                result[0] == '0' && (result[1] == 'x' || result[1] == 'X');
-            const bool has_dot = result.find('.') != std::string::npos;
-            // For hex literals the binary exponent is p/P; for decimal it is
-            // e/E. Only the relevant letter marks a float in each regime.
-            const bool has_exp = is_hex
-                ? result.find_first_of("pP") != std::string::npos
-                : result.find_first_of("eE") != std::string::npos;
-
-            if (is_hex) {
-                // std::from_chars does NOT consume the 0x prefix for integer
-                // parsing (base 16 expects bare hex digits), and while the
-                // chars_format::hex overload does accept it, stripping it
-                // uniformly keeps both paths consistent.
-                const auto* hfirst = first + 2;
-                if (has_dot || has_exp) {
-                    // Hex float: mantissa in hex, p-exponent (power of 2).
-                    double dval{};
-                    std::from_chars(hfirst, last, dval, std::chars_format::hex);
-                    m_token_buf.id = static_cast<Token::TokenIDType>(TokenID::TK_FLT);
-                    m_token_buf.info = dval;
-                } else {
-                    // Hex integer (no dot, no exponent): Lua 5.4 says these
-                    // ALWAYS denote an integer value; on overflow they wrap
-                    // around (two's complement), they do NOT become floats.
-                    // std::from_chars does NOT wrap on overflow, so parse
-                    // manually, accumulating mod 2^64 to match Lua semantics.
-                    unsigned long long uval = 0;
-                    for (const char* p = hfirst; p < last; ++p) {
-                        char c = *p;
-                        unsigned digit;
-                        if (c >= '0' && c <= '9') digit = c - '0';
-                        else if (c >= 'a' && c <= 'f') digit = c - 'a' + 10;
-                        else if (c >= 'A' && c <= 'F') digit = c - 'A' + 10;
-                        else break;
-                        uval = uval * 16 + digit;
-                    }
-                    m_token_buf.id = static_cast<Token::TokenIDType>(TokenID::TK_INT);
-                    m_token_buf.info = static_cast<long long>(uval);
-                }
-            } else if (has_dot || has_exp) {
-                // Decimal float.
-                double dval{};
-                std::from_chars(first, last, dval);
-                m_token_buf.id = static_cast<Token::TokenIDType>(TokenID::TK_FLT);
-                m_token_buf.info = dval;
-            } else {
-                // Decimal integer. Lua re-reads an out-of-range integer
-                // literal as a float, so check ec and fall back.
-                long long ivalue{};
-                auto ret = std::from_chars(first, last, ivalue);
-                if (ret.ec == std::errc::result_out_of_range) {
-                    double dval{};
-                    std::from_chars(first, last, dval);
-                    m_token_buf.id = static_cast<Token::TokenIDType>(TokenID::TK_FLT);
-                    m_token_buf.info = dval;
-                } else {
-                    m_token_buf.id = static_cast<Token::TokenIDType>(TokenID::TK_INT);
-                    m_token_buf.info = ivalue;
-                }
-            }
-            m_token_buf.start = node->start_offset;
-            m_token_buf.end = node->end_offset;
-        });
 }
 
-std::vector<Token> Tokenizer::tokenize()
+std::vector<ys::lua::Token> ys::lua::Tokenizer::tokenize()
 {
     std::vector<Token> out;
 
@@ -402,40 +365,45 @@ std::vector<Token> Tokenizer::tokenize()
         m_context.reset(i);
     }
 
-    while (!m_context.ended()) {
-        auto tok_start = m_context.mark();
-        m_token_buf = Token{}; // clear scratch: id == -1, start/end == 0
-        m_token_buf.start = tok_start;
+    // The whole input in one parse: the lexer rule takes as many tokens as
+    // the input holds, and afterwards the Context sits where the lexing
+    // stopped. The cuts in the token rules let peglib release the memo of
+    // what lies behind them (docs/DESIGN.md 3.8).
+    try {
+        if (auto tokens = lexconv::LuaLexer::parse_ast(m_context)) {
+            out = std::move(*tokens);
+        }
+    } catch (const EscapeError& e) {
+        // An escape out of range. An action may throw in peglib (the Context
+        // stays reusable), so the string rule's action does. The tokens
+        // lexed before it are gone with the fold; the sentinel below names
+        // the quote, and take_error() reports this error first.
+        m_escape_error = e.what();
+        m_escape_off = e.start();
+        m_escape_end = e.end();
+        Token err;
+        err.id = -1;
+        err.start = m_escape_off;
+        err.end = m_escape_off + 1;
+        out.push_back(std::move(err));
+        Token eos;
+        eos.id = static_cast<Token::TokenIDType>(TokenID::TK_EOS);
+        eos.start = m_escape_end;
+        eos.end = m_escape_end;
+        out.push_back(std::move(eos));
+        return out;
+    }
 
-        auto result = m_grammar.parse_ast("token", m_context);
-        if (!result) {
-            // Lexing failure. peglib has already recorded the furthest failure
-            // position + expected set on the context; take_error() retrieves it.
-            // Emit a sentinel so the caller can detect the error.
-            Token err;
-            err.id = -1;
-            err.start = tok_start;
-            err.end = m_context.mark();
-            out.push_back(std::move(err));
-            break;
-        }
-        if (m_token_buf.id != -1) {
-            // A real token was produced (via on_match). Long-bracket comments
-            // and whitespace match "token" but produce no token, so we only
-            // emit when an on_match actually wrote one.
-            out.push_back(std::move(m_token_buf));
-        }
-        // An out-of-range escape (\ddd > 255, \u{} > 0x10FFFF) was detected
-        // during the string_literal action. Emit a lex-error sentinel and stop.
-        if (!m_escape_error.empty()) {
-            Token err;
-            err.id = -1;
-            err.start = m_escape_off;
-            err.end = m_escape_off + 1;
-            out.push_back(std::move(err));
-            break;
-        }
-        // else: whitespace or comment consumed; keep scanning.
+    if (!m_context.ended()) {
+        // Lexing stopped here: no token starts at this position. peglib has
+        // recorded the furthest failure position + expected set on the
+        // context; take_error() retrieves it. The tokens lexed before it
+        // are returned, then the sentinel.
+        Token err;
+        err.id = -1;
+        err.start = m_context.mark();
+        err.end = m_context.mark();
+        out.push_back(std::move(err));
     }
     // Trailing EOS sentinel marks end-of-stream for the parser.
     Token eos;
@@ -446,7 +414,7 @@ std::vector<Token> Tokenizer::tokenize()
     return out;
 }
 
-std::optional<std::string> Tokenizer::take_error()
+std::optional<std::string> ys::lua::Tokenizer::take_error()
 {
     // An out-of-range escape error takes priority (it was the cause of the
     // sentinel; peglib's take_error would return a spurious "expected ...").
@@ -457,15 +425,10 @@ std::optional<std::string> Tokenizer::take_error()
         std::size_t line = 1;
         for (std::size_t i = 0; i < m_escape_off && i < m_input.size(); ++i)
             if (m_input[i] == '\n') ++line;
-        // Extract the near text: from the opening quote (m_escape_off) through
-        // the failing escape (m_escape_off + 1 + m_escape_len), matching
-        // reference Lua — NOT through the closing quote. m_escape_len is the
-        // backslash offset within raw + the escape chars; +1 skips the opening
-        // quote that raw excludes.
-        std::size_t end = m_escape_len > 0
-            ? m_escape_off + 1 + m_escape_len
-            : m_escape_off + 16;
-        if (end > m_input.size()) end = m_input.size();
+        // The near text: from the opening quote through the string's
+        // closing quote, matching reference Lua — through the end of the
+        // token, and no further than the end of the line.
+        std::size_t end = m_escape_end > m_input.size() ? m_input.size() : m_escape_end;
         std::string near_text;
         for (std::size_t i = m_escape_off; i < end; ++i) {
             if (m_input[i] == '\n') break;
