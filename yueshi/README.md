@@ -71,7 +71,8 @@ yueshi uses a **double-pass + interpret** architecture:
 
 1. **Lexer** (char → token): Tokenizes Lua source into `Token` objects with
    `TokenID`, `TokenValue` (variant of int/float/string), and source position.
-   Built on peglib's PEG combinator DSL.
+   A peglib grammar (`lua/lex_grammar.h`) whose result type is `Token`
+   lexes the whole input in one parse.
 2. **Parser** (token → AST): Parses the token stream into a typed AST using
    explicit 14-level operator precedence (not PEG left-recursion, which is
    precedence-unaware).
@@ -92,10 +93,10 @@ yueshi uses a **double-pass + interpret** architecture:
 ```
 include/
   lua/             Lua frontend
-    lex.h          Token types, Tokenizer template
-    lex_conv.h     PEG grammar rules for Lua lexing
-    parser.h       Parser skeleton
-    parser_conv.h  Token-level PEG grammar + semantic actions
+    lex.h          Token types, Tokenizer
+    lex_grammar.h  The lexer, as a peglib grammar
+    parser.h       Parser
+    parser_grammar.h  The token-level grammar, as a peglib grammar, and its actions
     ast.h          Typed 38-node std::variant AST
     ast_print.h    S-expression AST printer
     value.h        Runtime value model (LuaValue, GCObject, Table, ...)

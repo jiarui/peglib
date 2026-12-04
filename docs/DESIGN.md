@@ -1,11 +1,14 @@
-# peglib 重设计方案（第 1 阶段：设计冻结）
+# peglib 设计：用编译期类型写 PEG 语法
 
-状态：第 1 阶段（设计冻结）的产出，2026-12-01 定稿。附录 B 的六项决定对照 yueshi 的实际用法
-逐条确认；书写面采用"没有名字列表"的方案（第 3 节，原型见附录 A）。本文只定义**做什么和为什么**，
-不涉及实现进度。实现按第 9 节的阶段推进，每个阶段结束必须全绿，旧代码到最后一个阶段才删。
+状态：第 1 阶段的设计冻结稿于 2026-12-01 定稿；五个阶段在 2026-12-04 全部完成，每个阶段的结束
+记录在第 9 节。本文定义**做什么和为什么**；实现过程中的发现记在第 4.5 节、第 5 节和 CHANGELOG 里。
 
-本文里的"已验证"指在 MSVC 14.51（`/Zc:preprocessor` 与默认传统预处理器各一遍）和 GCC 15.2 上
-运行原型（见附录 A）。Clang 尚未运行，CI 有 Clang 17/22，从第 2 阶段起由 CI 覆盖。
+命名：文中的 **v2** 指现在的 API——`struct PEG_GRAMMAR` / `RULE` / `ACT`。它就是库本身：头文件在
+`include/peglib/`，伞头文件是 `include/peglib.h`。**v1** 指之前的运行期 `Grammar` 构建器 API，已经
+从树里删除；第 7 节是两者的对照表。
+
+"已验证"指在 MSVC 14.51（`/Zc:preprocessor` 与默认的传统预处理器各一遍）和 GCC 15.2 上运行。
+本机没有 Clang 编译器：Clang 17/22 的真实构建由 CI 覆盖，本地拿 clang-tidy 22 的前端代替（4.5）。
 
 ---
 
@@ -42,7 +45,7 @@
 | I2 | 表达式类型不含 Context；`parse` 是 Context 的模板；唯一的虚调用边界是规则实体持有的 body | `g.` 工厂；Context 泄漏进每个组合子 |
 | I3 | **一个表达式产生节点当且仅当它的结果类型非 void**；节点的 children 恰好是它产生的子节点，按顺序。parse 侧和 fold 侧读同一个常量 | 树的形状两份真相（review 的 #3、#4） |
 | I4 | 节点发布到 memo 之后不可变。每条规则匹配都拥有自己的节点；alternation 在自己的节点上记录赢家 | 别名改写 memo 里的共享节点（#8）；`alt_winner` 盖在共享节点上 |
-| I5 | Context 的每个栈（LR 帧、growing-head、cut）都用 ScopeGuard 展开；入口在异常离开前清空 memo——cut 的 `ParseError` 被吞掉并返回失败，其它异常（包括动作抛出的）清理后原样重抛。Context 可以重用 | 吞掉 ParseError 后 Context 损坏（#5）；动作抛异常后 Context 不可重用 |
+| I5 | Context 的每个栈（LR 帧、cut）都用 ScopeGuard 展开；入口在异常离开前清空 memo——cut 的 `ParseError` 被吞掉并返回失败，其它异常（包括动作抛出的）清理后原样重抛。Context 可以重用 | 吞掉 ParseError 后 Context 损坏（#5）；动作抛异常后 Context 不可重用 |
 | I6 | `0*e` 匹配空；`+e` 与 `e e*` 的 cut 语义一致；谓词内部的 cut 不泄漏到外层作用域 | #6、#7，以及 review 的谓词 cut 泄漏 |
 | I7 | 编译期诊断带位置和规则名：拼错的名字由名字查找报错，类型检查的 `static_assert` 带 `name_tag` | 诊断只说"有规则引用了未定义的名字" |
 
@@ -323,8 +326,29 @@ auto tokens = Lex::parse_ast(ctx);          // std::optional<std::vector<Token>>
 - `m_token_buf` 随 `on_match` 一起消失；`m_escape_error` 等放到 `LexerState`（`ctx.user()`），
   转义越界从"记下来事后取"改成在动作里 `throw`。
 - 关键字映射（`"if"` → `TK_IF`）是数据相关的，放在动作里。
-- 一个完整的 Lua 词法器（名字、数字、短字符串和转义、注释、运算符表）在 `test/v2/lua_test.cpp`，
-  JSON 的例子（带 skipper 的 DOM、`cut` 的放法）在 `test/v2/json_test.cpp`。
+- 一个完整的 Lua 词法器（名字、数字、短字符串和转义、注释、运算符表）在 `test/lua_test.cpp`，
+  JSON 的例子（带 skipper 的 DOM、`cut` 的放法）在 `test/json_test.cpp`。
+
+**yueshi 的实际做法（第 5 阶段）**：`yueshi/include/lua/lex_grammar.h` 和 `parser_grammar.h`。
+
+- 词法器 `PEG_GRAMMAR(LuaLexer, Token)`，13 条规则，`lexer` 是 `+token`，一次解析整个输入。
+  `ws`、`comment`、`linebreak` 不产出 token：void 的规则体没有动作，产出默认构造的 `Token`
+  （id 是 −1），长注释的 matcher 体带一个返回默认 `Token` 的动作；`lexer` 的动作把它们滤掉。
+  关键字表、数字的进制转换、转义解码是数据相关的，放在 `lex.cpp` 的几个函数里，动作只调用它们。
+- 长括号（`[==[ ... ]==]`）是 `matcher`：规则体产出一个跨度，动作多收一个参数（3.5）。
+  给规则体用的无参辅助函数是 `static constexpr` 成员**对象**（`newline`），不是函数——函数在
+  MSVC 上过不去（第 5 节第 14 条，C3779）。
+- 转义越界：短字符串的动作 `throw`，`tokenize()` 接住后放出哨兵，`take_error()` 照旧报告它。
+  与 v1 的差别：越界之前已经读出的 token 不再返回。
+- token 语法 `PEG_GRAMMAR(LuaParser, AstNode)`，65 条规则，与 v1 的规则一一对应，顺序不变。
+  左结合的运算符用一个小宏 `YS_BIN_LEFT(name, operand, ops, kind)`：展开成
+  `RULE(name) { return operand >> *((ops) >> operand); };` 和一个把 `(运算符, 右操作数)` 列表
+  从左向右结合的动作。是重复，不是左递归。捕获 `[bstart, bend]` 换成 `c.at(sp.start).start`。
+- 等价性：官方 Lua 5.4.8 测试集等 38 个文件的 token 流和 AST 与 v1 逐字节相同（238,832 行）；
+  81 个出错或边界的片段，39 条诊断的位置和 `near '…'` 都相同。不同的只有 `expected …` 列表的
+  措辞（`<terminal>` 变成 `<token>`，几个透明规则有了名字），以及上面那 8 个越界转义。
+- `ACT` 的 lambda 是语法类的成员：yueshi 里两处与规则重名的局部变量和参数改了名
+  （第 5 节第 13 条）。`stat` 和 `stat_label` 两条规则并存，是 3.2 放宽规则名限制的原因。
 
 ### 3.9 诊断
 
@@ -445,14 +469,14 @@ struct TreeNode {
 | `0*e` 等于 `*e` | 计数上限检查移到循环顶部，条件改为 `max_rep >= 0` |
 | `+e` 首轮 cut 失败被吞 | cut 抛出检查移到 `loopCount < min_rep` 返回之前 |
 | 谓词内的 cut 泄漏 | `predicate_parse_impl` 推入自己的 cut 帧 |
-| 吞掉 ParseError 后 Context 损坏 | ScopeGuard 展开 LR/growing-head；入口在异常离开前清空 memo || `!!e`、`& &e` 编不过 | 删除这两个重载 |
+| 吞掉 ParseError 后 Context 损坏 | ScopeGuard 展开 LR 帧和 cut 记录；入口在异常离开前清空 memo || `!!e`、`& &e` 编不过 | 删除这两个重载 |
 | `offset_of(line, 0)` 下溢 | 返回 `npos` |
 | `set_skipper` 不校验归属 | `PEG_SKIPPER` 的 `static_assert` 取代 |
 | C4819（CJK 代码页） | 头文件注释只用 ASCII（根治）；`/utf-8` 加在 peglib 自己的测试目标上（PRIVATE），不走 INTERFACE。第 2 阶段已做，CI 检查头文件只含 ASCII |
 | C4702 | `parseSeq`、`parseAlt` 末尾的 `return` 移入 `else`（Debug 构建两处都报，review 只记了前者）。第 2 阶段已做 |
 | 测试遗留 `.tmp` 文件 | 复用 `TmpFile` RAII |
 
-移植中新发现的，同样已修并有回归测试（`test/v2/invariant_test.cpp`，除后面四项）：
+移植中新发现的，同样已修并有回归测试（`test/invariant_test.cpp`，除后面四项）：
 
 | 问题 | 修法 |
 |---|---|
@@ -462,7 +486,7 @@ struct TreeNode {
 | 每条规则都把规则体跑两遍。v1 的增长循环对普通规则也跑第二轮再确认"没有增长"；第二轮靠 memo 命中省下子规则，叶子还是要走一遍，cut 驱逐之后它变成整棵子树重新解析 | 规则体跑过一遍后没有规则再入它（`frame.is_head` 为假），这次匹配就是终局，循环直接结束。头部规则照旧每增长一步跑一轮。回归测试 `an ordinary rule runs its body once…` |
 | `PEG_LABEL` 的文字悬垂：`name_tag::label()` 按值返回 `fixed_string`，转成 `string_view` 后指向已销毁的临时量，诊断里是乱码 | `label()` 返回 `const auto&`（附录 A 已更正） |
 | `recover_predicate` 的元素类型只在运行期检查（抛 `logic_error`），与"编译期检查"的目标不符 | `recover_predicate` 返回带 `element_type` 的 `RecoverPredicateSpec<E>`，`PEG_RECOVER` 保留规格的精确类型，规则实体里 `static_assert`。运行期检查只留给被显式转成 `RecoverSpec` 的规格 |
-| 上一行里的 `static_assert` 曾经是死的（第 4 阶段的反例测试抓到）：`recover()` 按引用返回规格，`remove_cv_t` 没去掉引用，`requires { typename Spec::element_type; }` 恒为假 | `remove_cvref_t`。回归测试 `test/v2/compile_fail/recover_predicate_element_type.cpp` |
+| 上一行里的 `static_assert` 曾经是死的（第 4 阶段的反例测试抓到）：`recover()` 按引用返回规格，`remove_cv_t` 没去掉引用，`requires { typename Spec::element_type; }` 恒为假 | `remove_cvref_t`。回归测试 `test/compile_fail/recover_predicate_element_type.cpp` |
 | 可恢复的规则在**输入末尾**失败时造出一个空的"已恢复"匹配并报诊断：带恢复的规则放进 `*` / `+` 里，每个输入的末尾都多报一个假错误。v1 也如此（用 v1 写了探针复现） | 输入已经走完（`start_pos == ctx.input_size()`）就不再恢复，按普通失败返回。回归测试 `action_test.cpp`（`RecList`） |
 | MSVC `C1202`（"recursive type or function dependency context too complex"）：Lua 词法器的 32 分支运算符表编译不过。根因是子表达式存在 `std::tuple` 里、每一步 `>>` / `\|` 都 `std::tuple_cat`，而 MSVC 的 tuple 构造函数按元素递归。它按翻译单元累积：单独的 192 分支能过，同一个单元里再放一个 31 条规则的语法就炸（二分确认，与链的深浅无关） | 子表达式改存 `detail::child_list`（4.1），fold 不再经 `tuple_cat`（4.3）。同一个单元里放词法器加 16 份那个语法可编译。回归测试 `action_test.cpp`（64 分支的表、40 个子项的序列） |
 | `PEG_LABEL` / `PEG_RECOVER` 的宏定义自己以 `;` 结尾，用户那一行也写 `;`：类里多出一个空声明。MSVC 和 GCC 不报，Clang 在 `-Wextra` 下报 `-Wextra-semi`（测试目标是 `-Werror`） | 两个宏不再以 `;` 结尾，用户写的那个 `;` 终止声明（附录 A.3） |
@@ -470,7 +494,7 @@ struct TreeNode {
 
 最后两行没有单独的回归测试，是本机的 Clang 前端找出来的：这里没有 Clang 编译器，就拿 clang-tidy 22
 关掉全部检查（只留一个便宜的）当前端用——它仍然做完整的语义分析，包括模板实例化——在
-`-Wall -Wextra -Wpedantic -Werror` 下过全部 v2 测试单元（选项与 `peglib_test_warnings` 相同，CI 的
+`-Wall -Wextra -Wpedantic -Werror` 下过全部测试单元（选项与 `peglib_test_warnings` 相同，CI 的
 Clang 构建会在同样的单元上做同样的检查）。同一轮还抓到上面 `fold_expr` 先用后声明那一处。
 
 ### 4.6 移植时确认的语义
@@ -518,9 +542,11 @@ Clang 构建会在同样的单元上做同样的检查）。同一轮还抓到�
 3. **constexpr 对象约束**：叶子和动作不能持有捕获和运行期分配；数据（字符、整数、定长
    字符串）可以按值携带。带 `std::string` 负载的 Token 不能按值匹配，用带 id 的谓词叶子。
 4. **编译时间**：每条规则一个嵌套类（成员都是按需实例化的模板）、一个句柄、一个函数。
-   现有 benchmark harness 同时记录编译时间。长链是线性的（4.1）；MSVC 另有一个按翻译单元
-   累积的实例化上限（4.5 的 C1202）。yueshi 的整套前端（词法器语法加 65 条规则的 token 语法）
-   放在一个单元里，MSVC `/W4 /WX /O2` 下 3.6 s 编过，两种预处理器都是，离上限很远。
+   `test/perf/compile_time.cmake` 量了，数字在 `test/perf/BASELINE.md`：空的翻译单元包含
+   `peglib.h` 要 0.7 s（GCC 15.2）/ 1.4 s（MSVC 19.51）；从入口实例化一个语法是几秒，仓库里
+   最贵的是 yueshi 的语法分析器单元（65 条规则的 token 语法，带动作），两个编译器上都要约 14 s。
+   长链是线性的（4.1）；MSVC 另有一个按翻译单元累积的实例化上限（4.5 的 C1202），把词法器
+   语法和 token 语法放进同一个单元也编得过（两种预处理器都是），离它还很远。
 5. **规则行多一对 `{ return ...; }`**，相对早期原型的 `= body;`。换来的是没有名字列表、
    没有规则数上限、规则顺序任意（附录 C 解释了为什么 `= body;` 做不到这三点）。
 6. **不可达的规则不被检查**，`unreachable_rules()` 和整图 `to_dot()` 做不了；`to_dot()`
@@ -559,62 +585,59 @@ Clang 构建会在同样的单元上做同样的检查）。同一轮还抓到�
     规则体是模板（`body<G>()`），所以语法里给规则体用的辅助函数撞得上：**无参的辅助函数写成
     `static constexpr auto name = 表达式;`（成员对象），要接收 Context 的写成函数模板**。
     yueshi 的词法器语法里 `newline` 就是这么改的。
+15. **深嵌套占 C++ 栈。** 递归下降：规则引用是一次 C++ 调用，输入嵌套多少层，栈上就有多少
+    串帧（`value` → `array` → `value_list` → `value`）。每层多大取决于编译器内联了什么，是
+    **二进制**的属性：GCC `-O2` 约 1.8 KB，`-O0` 3.2 KB，MSVC Release 3.3 KB，MSVC Debug
+    8.4 KB，AddressSanitizer 下 13 KB。所以 8 MB 的栈在 GCC `-O2` 下约到 4750 层，MSVC
+    Release 约 2500 层，ASan 下 600 层；MSVC 链接器默认的 1 MB 只有 350 层（未优化的 MSVC
+    构建 175 层）。超过就是崩溃，不是诊断。现有的办法是加大栈、平的输入用重复而不是右递归
+    （TODO.md 第 5 条）；堆上的帧是另一个引擎，不做。一个语法能读的深度计数器在 TODO.md 的
+    "Ideas" 里。数字和量法（`peglib_bench --depth`）在 `test/perf/BASELINE.md`。
 
 ---
 
 ## 6. 仓库布局与 yueshi 的合并
 
 ```
-include/peglib/
+include/
   peglib.h              伞头文件
-  expr.h                表达式类型、result_type、produces_node、运算符
-  leaves.h              叶子
-  grammar.h             RULE / ACT / PEG_GRAMMAR / PEG_START / PEG_SKIPPER / PEG_RECOVER / PEG_LABEL / 入口
-  fold.h                静态 fold
-  context.h             引擎内核：memo、LR、cut、arena、诊断状态、UserData
-  input.h               SpanSource / FileSource / from_file
-  diagnostic.h          ExpectedItem、Diagnostic、ParseError
-  sourcemap.h
-test/                   移植后的库测试、test/perf、test/repro（本次 review 的复现）
-yueshi/                 合并后：词法器、语法、AST、求值器、CLI、它自己的测试
-docs/DESIGN.md          本文
-```
-
-- yueshi 作为子目录并入，带自己的 CMake 目标，测试注册进同一个 ctest。
-- 合并时 yueshi 的 `.gitmodules` 和 `include/peglib` 子模块指针删除，它链接顶层的
-  `peglib` 目标；它的 CI 矩阵并入本仓库的 CI。
-- 合并时它仍然用 v1 的 API 构建；v1 头文件保留到第 5 阶段末尾。
-- `/utf-8`：peglib 自己的测试目标 PRIVATE。yueshi 只在 POSIX 系统上构建（见下面的合并记录），
-  MSVC 下没有它的目标，这个问题对它不成立。
-- 合并后 README 的 "Application-specific work lives in consumer projects" 一段改写。
-
-共存期的布局（第 3、4 阶段）：v2 的头文件和测试各在自己的子目录里，v1 的原样保留。
-
-```
-include/peglib/
-  （v1 的 15 个头文件，不变；v1 的伞头文件是上一级的 include/peglib.h）
-  v2/                   第 5 阶段末尾上移，替换 v1；现在用 #include "peglib/v2/peglib.h"
-    peglib.h            伞头文件
+  peglib/
     diagnostic.h        ExpectedItem、Diagnostic、ParseError、RecoverSpec
     input.h             Span、InputSourceBase、SpanSource、FileSource、from_file
-    sourcemap.h
+    sourcemap.h         字节偏移 ↔ (行, 列)
     context.h           引擎内核：memo、LR、cut、arena、诊断状态、UserData；RuleEntity
     leaves.h            叶子与运算数协议（PegExpr）
     expr.h              表达式类型、子表达式的存储（child_list）、result_type、produces_node、运算符、规则绑定
     fold.h              静态 fold（parse_ast 的值的来源）
     grammar.h           RULE / ACT / PEG_* 宏、叶子的注入、parse / parse_tree / parse_ast / to_dot / parse_string 入口
 test/
-  （v1 的测试，不变）
-  v2/                   引擎层和值这一侧的测试（可执行文件 peglib_v2_test）、tidy_check.cpp
-    compile_fail/       "必须编译失败"的用例（8.3），每个文件一个 ctest 测试
-    （例子各自一个可执行文件：json_test、lua_test）
+  *_test.cpp            库测试，一个可执行文件 peglib_test；support.hpp
+  json_test.cpp         例子：JSON（带 skipper 的 DOM），自己的可执行文件
+  lua_test.cpp          例子：Lua 词法器和一小块语法，自己的可执行文件
+  compile_fail/         "必须编译失败"的用例（8.3），每个文件一个 ctest 测试
+  tidy_check.cpp        给 clang-tidy 的翻译单元，不是测试
+  perf/                 bench.cpp、BASELINE.md、compile_time.cmake，不是测试
+third_party/            doctest
+yueshi/                 词法器、语法、AST、求值器、CLI、它自己的测试
+docs/DESIGN.md          本文
 ```
 
-- **命名空间仍是 `peg`**，所以一个翻译单元不能同时包含 v1 和 v2 的头文件：两者的
-  `Context`、`TreeNode` 等同名。v2 的测试和 tidy 各有自己的目标；yueshi 在第 5 阶段之前只包含 v1。
-- **v2 放在子目录里**是因为 Windows 的文件系统不分大小写：v1 的 `Context.h`、`Grammar.h` 和
-  v2 的 `context.h`、`grammar.h` 在同一目录里会互相覆盖。
-- v2 头文件只含 ASCII，CI 的检查递归覆盖 `include/peglib`；`clang-format` 检查覆盖 `test/v2`。
+- 第 5 阶段末尾（2026-12-04）删除了 v1：`include/peglib/` 里 15 个头文件、`include/peglib.h`、
+  `test/` 下 v1 的 27 个测试文件。`include/peglib/v2/*` 上移到 `include/peglib/`，伞头文件回到
+  `include/peglib.h`（`#include "peglib.h"` 与 v1 相同），`test/v2/*` 并进 `test/`：一个
+  `peglib_test`、一个 `peglib_tidy_check`，目标名里的 `_v2` 去掉。命名空间始终是 `peg`。
+- 共存期（第 3、4 阶段）v2 放在 `include/peglib/v2/`，原因是 Windows 的文件系统不分大小写：
+  v1 的 `Context.h`、`Grammar.h` 和 v2 的 `context.h`、`grammar.h` 放在同一目录里会互相覆盖。
+  上移前先删 v1，也是为了这个。
+- yueshi 作为子目录并入，带自己的 CMake 目标，测试注册进同一个 ctest。它的两个语法是
+  `yueshi/include/lua/lex_grammar.h` 和 `parser_grammar.h`（3.8）。
+- 合并时 yueshi 的 `.gitmodules` 和 `include/peglib` 子模块指针删除，它链接顶层的
+  `peglib` 目标；它的 CI 矩阵并入本仓库的 CI。
+- `/utf-8`：peglib 自己的测试目标 PRIVATE。yueshi 只在 POSIX 系统上构建（见下面的合并记录），
+  MSVC 下没有它的目标，这个问题对它不成立。
+- 合并后 README 的 "Application-specific work lives in consumer projects" 一段改写。
+- 头文件只含 ASCII，CI 的检查覆盖整个 `include/`（伞头文件在 `include/peglib/` 的上一级）；
+  `clang-format` 检查覆盖 `include/` 和 `test/`。
 
 合并记录（第 2 阶段）：
 
@@ -640,6 +663,8 @@ test/
 ---
 
 ## 7. 迁移对照表
+
+v1 的 API 已经删除（第 6 节）。这张表留给还在用它写的代码：左边是它们现在的样子。
 
 | v1 | v2 |
 |---|---|
@@ -671,7 +696,7 @@ test/
 2. **回归测试**：review 里复现的 6 个问题（fold 游标错位、recovery + fold、`0*e`、
    吞异常后 Context、`+e` 的 cut、别名改名），加上第 4.5 节的每一项（含移植中新发现的三项）。
 3. **不变量测试**：
-   - I1 的"必须编译失败"用例在 `test/v2/compile_fail/`：引用拼错的规则名、重复的 `RULE`、没有
+   - I1 的"必须编译失败"用例在 `test/compile_fail/`：引用拼错的规则名、重复的 `RULE`、没有
      start、`ACT` / `PEG_START` / `PEG_LABEL` 指向不存在的规则或写在 `RULE` 之前、被引用规则里的
      动作签名错误（不是 start 本身）、动作返回类型不对、无动作规则的类型不符、alternation 分支
      类型不同、带捕获的动作、`recover_predicate` 的元素类型不符、别的语法的规则句柄和 skipper、
@@ -689,6 +714,27 @@ test/
    MetaGrammar、PEG_RULE 等 20 余处）的章节删除。
 8. **头文件只含 ASCII**：CI 里加一条检查，不依赖 runner 的 locale。
 
+**状态（2026-12-04，第 5 阶段结束）**，逐条：
+
+1. 库测试：GCC 15.2 Release 和 Debug + ASan/UBSan，整棵树含 yueshi，各 48/48，零警告；
+   MSVC 14.51 Release 和 Debug，各 21/21，零警告（Visual Studio 生成器和 CI 用的 Ninja 各
+   跑了一遍；yueshi 需要 POSIX，在 Windows 上不建）。传统预处理器下全部测试单元可编译。
+   Clang 17/22 只在本机跑了前端（clang-tidy，严格开关）：19 个测试单元干净，18 个反例都被
+   拒绝；真实的 Clang 构建和 CI 本身要等推送（第 9 节）。
+2. 回归测试都在 `test/`：review 的六个问题和第 4.5 节的每一项随第 3、4 阶段移植；第 5 阶段
+   在 4.5 里加的三项各有用例——左递归 + cut 的第二种形状、规则体只跑一次、回退越过已提交的
+   cut 之后 memo 还在。
+3. `peglib_test` 175 个用例，`peglib_json_test` 11 个，`peglib_lua_test` 22 个；
+   `test/compile_fail/` 18 个反例，GCC 和 MSVC（两种生成器）下每个都按点名的诊断被拒绝。
+   节点数在 benchmark 里量（`node_count()`），是 v1 的 1/6 到 1/3。
+4. yueshi：27 个测试在 Debug + ASan/UBSan 下通过；与 v1 的逐字节比对见 3.8；`yueshi`
+   解释器能解析并求值 Lua 样例。
+5. 性能：五个负载在 GCC 和 MSVC 上都比 v1 快（每次解析的时间 GCC 少 32.5% 到 91.5%，
+   MSVC 少 31.4% 到 84.9%），没有回退。编译时间和栈的数字在 `test/perf/BASELINE.md`。
+6. API 门槛：公开 API 里没有 `std::string` 规则名；`Context` 的右值构造已删除。
+7. 文档：README 按 v2 重写（每个例子都编译并运行过），TODO.md 里指向已删除组件的章节已删。
+8. ASCII：检查改成覆盖整个 `include/`。`include/` 的行覆盖 96.6%（CI 的 gcovr 门槛是 80%）。
+
 ---
 
 ## 9. 阶段计划
@@ -699,7 +745,7 @@ test/
 | 2 | yueshi 并入仓库（仍用 v1 API）；头文件注释改 ASCII、peglib 测试目标加 `/utf-8`、C4702 修复、CI 加 Debug 配置 | monorepo 在 CI 上全绿。状态（2026-12-02）：本地已通过 MSVC 14.51 Debug/Release（只有 peglib，yueshi 仅 POSIX）和 GCC 15.2 Debug + ASan/UBSan、Release（整棵树，各 31/31）；Clang 和 CI 本身待推送后确认 |
 | 3 | 引擎内核移植到新接口后面，修第 4.5 节；移植引擎层测试（context、parser、LR、streaming、file_source、sourcemap、error、recover）。边界按"结构 / 值"划：表达式类型的 parse 侧、结构宏（`PEG_GRAMMAR`、`RULE`、`PEG_START`、`PEG_SKIPPER`、`PEG_LABEL`、`PEG_RECOVER`）和结构入口（`parse`、`parse_tree`、`parse_string`）都在这一阶段 | 这些测试在 v2 接口下全绿；v1 头文件仍在。已完成（2026-12-03）：`peglib_v2_test` 97 个用例，本地 MSVC 14.51 Debug/Release、GCC 15.2 Debug + ASan/UBSan、Release（整棵树各 32/32，MSVC 5/5），传统预处理器下全部 v2 测试单元可编译，clang-format 22、clang-tidy 22 干净。Clang 17/22 和 CI 本身待推送后确认 |
 | 4 | 前端的值的一半：`ACT`、动作签名检查、按 tag 类型静态派发的 fold、`parse_ast`、`to_dot`、"必须编译失败"的用例（8.3）；移植 typed_action、alias_action、parse_tree、skipper、to_dot、matcher、token_char 和 json/lua 例子 | 全部库测试全绿。已完成（2026-12-03）：`peglib_v2_test` 169 个用例，json 11 个、lua 10 个，18 个"必须编译失败"的用例（每个都要求输出里有文件点名的那段诊断）；本地 MSVC 14.51 Debug/Release（整个解决方案，各 25/25，零警告）、GCC 15.2 Release 和 Debug + ASan/UBSan（整棵树，各 52/52，零警告）、传统预处理器下全部 20 个 v2 测试单元可编译、clang-format 22 干净、clang-tidy 22 干净。Clang 22 只跑了前端（本机没有编译器，4.5）：严格开关下 20 个单元干净，18 个反例都按点名的诊断被拒绝。CI 的覆盖率门槛（`include/` 的行覆盖 ≥ 80%；本机没有 gcovr，用 `gcov -j` 逐行累加量的）：v2 头文件 96%，`include/` 合计 95%。Clang 17/22 和 CI 本身待推送后确认 |
-| 5 | yueshi 迁移到 v2；benchmark 对比；README/TODO 重写；删除 v1 头文件 | 第 8 节全部满足 |
+| 5 | yueshi 迁移到 v2；benchmark 对比；README/TODO 重写；删除 v1 头文件 | 第 8 节全部满足。已完成（2026-12-04），逐条的状态在第 8 节末尾：GCC 15.2 Release 和 Debug + ASan/UBSan（整棵树含 yueshi，各 48/48）、MSVC 14.51 Release/Debug（各 21/21，Visual Studio 生成器和 Ninja 各一遍），零警告；传统预处理器、Clang 前端（19 个单元干净，18 个反例被拒绝）、clang-tidy、clang-format、ASCII 检查都过，`include/` 行覆盖 96.6%。五个负载在 GCC 上比 v1 快 32.5% 到 91.5%，MSVC 上 31.4% 到 84.9%。Clang 17/22 的真实构建和 CI 本身待推送后确认 |
 
 每一步在新分支上做，旧实现直到第 5 阶段末尾才删。（实际做法：第 3 阶段直接做在 `peg-neon` 上，
 没有另开分支。）
@@ -707,26 +753,38 @@ test/
 第 3 阶段留给后面的事（第 4 阶段的处置）：
 
 - 第 5 节第 9 条：`RULE` 行在 clang-format 下的排法——已定，`struct PEG_GRAMMAR(G, T)`。
-- `recover_predicate` 元素类型不符的"必须编译失败"用例——已加（`test/v2/compile_fail/`），
+- `recover_predicate` 元素类型不符的"必须编译失败"用例——已加（`test/compile_fail/`），
   顺手抓到那个 `static_assert` 是死的（4.5）。
-- v1 头文件没有第 4.5 节的修复（包括左递归 + cut、输入末尾的恢复）；yueshi 在第 5 阶段迁到
-  v2 之前仍带着它们。
-- `test/v2/tidy_check.cpp` 和目标 `peglib_v2_tidy_check` 在 v1 删除时并回 `test/tidy_check.cpp`。
+- v1 头文件没有第 4.5 节的修复（包括左递归 + cut、输入末尾的恢复）——yueshi 随第 5 阶段迁到
+  v2，不再带着它们。
+- `test/v2/tidy_check.cpp` 和目标 `peglib_v2_tidy_check` 在 v1 删除时并回 `test/tidy_check.cpp`
+  ——已做（第 6 节）。
 
-第 4 阶段留给后面的事：
+第 4 阶段留给后面的事（第 5 阶段的处置）：
 
-- yueshi 迁移时，整套语法（67 条规则）和词法器放进同一个翻译单元编译一次，确认离 MSVC 的
-  实例化上限还远（4.5）；benchmark harness 记录编译时间（第 5 节第 4 条）。
-- 节点数的门槛（第 5 节第 1 条）在 benchmark 里量。
-- `test/v2/compile_fail/` 的用例只在默认的预处理器下跑；传统预处理器下只验证正例。Clang 下
+- yueshi 迁移时，整套语法和词法器放进同一个翻译单元编译一次，确认离 MSVC 的实例化上限还远
+  （4.5）——已做：两个语法在一个单元里，MSVC `/W4 /WX /O2` 下几秒编过，两种预处理器都是
+  （第 5 节第 4 条）。
+- benchmark harness 记录编译时间（第 5 节第 4 条）——`test/perf/compile_time.cmake`，数字在
+  `BASELINE.md`。
+- 节点数的门槛（第 5 节第 1 条）在 benchmark 里量——量了：`Context::node_count()`，是 v1 的
+  1/6 到 1/3。
+- `test/compile_fail/` 的用例只在默认的预处理器下跑；传统预处理器下只验证正例。Clang 下
   只在本机用前端验证过（18 个都被拒绝，输出里有各自点名的那段诊断），Clang 的 ctest 要等 CI。
+
+第 5 阶段留给后面的事：
+
+- Clang 17/22 的真实构建、CI 本身：要等推送。Clang 下的 benchmark 数字也没有量（本机没有
+  Clang 编译器）；`peglib_bench` 的 `--depth` 在 Clang 下的行为同样没有跑过。
+- `test/lua_syntax` 和 `meta/peg.peg` 是更早的文本语法（GrammarCompiler）留下的数据，没有
+  任何代码引用它们；删不删由仓库的主人决定。
 
 ---
 
 ## 附录 A：已验证的宏
 
 来自原型 `sketch9`（MSVC 14.51 两套预处理器、GCC 15.2）。`PEG_GRAMMAR`、`RULE`、`PEG_START`、
-`PEG_SKIPPER`、`PEG_LABEL`、`PEG_RECOVER` 已在第 3 阶段进头文件（`include/peglib/v2/grammar.h`），
+`PEG_SKIPPER`、`PEG_LABEL`、`PEG_RECOVER` 已在第 3 阶段进头文件（`include/peglib/grammar.h`），
 `ACT` 在第 4 阶段，下面的清单就是头文件里的原文；相对原型改了五处（4.5：`label()` 返回引用，
 `PEG_RECOVER` 保留精确类型；第 5 节第 9 条：`PEG_GRAMMAR` 不再带 `struct`；4.5 的最后两行：
 宏不以 `;` 结尾、生成的成员带 `[[maybe_unused]]`），并且带着解析重新在 MSVC 14.51 的两套
@@ -767,17 +825,32 @@ test/
         template<class G>                                                                          \
         static constexpr bool has_action()                                                         \
         {                                                                                          \
-            return requires { G::PEG_CAT(PEG_HEAD(__VA_ARGS__), _act); };                          \
+            if constexpr (requires { G::PEG_CAT(PEG_HEAD(__VA_ARGS__), _act); }) {                 \
+                using M = decltype(G::PEG_CAT(PEG_HEAD(__VA_ARGS__), _act));                       \
+                return !::peg::detail::is_rule_handle_v<M>;                                        \
+            } else {                                                                               \
+                return false;                                                                      \
+            }                                                                                      \
         }                                                                                          \
         template<class G>                                                                          \
         static constexpr bool has_label()                                                          \
         {                                                                                          \
-            return requires { G::PEG_CAT(PEG_HEAD(__VA_ARGS__), _label); };                        \
+            if constexpr (requires { G::PEG_CAT(PEG_HEAD(__VA_ARGS__), _label); }) {               \
+                using M = decltype(G::PEG_CAT(PEG_HEAD(__VA_ARGS__), _label));                     \
+                return !::peg::detail::is_rule_handle_v<M>;                                        \
+            } else {                                                                               \
+                return false;                                                                      \
+            }                                                                                      \
         }                                                                                          \
         template<class G>                                                                          \
         static constexpr bool has_recover()                                                        \
         {                                                                                          \
-            return requires { G::PEG_CAT(PEG_HEAD(__VA_ARGS__), _recover); };                      \
+            if constexpr (requires { G::PEG_CAT(PEG_HEAD(__VA_ARGS__), _recover); }) {             \
+                using M = decltype(G::PEG_CAT(PEG_HEAD(__VA_ARGS__), _recover));                   \
+                return !::peg::detail::is_rule_handle_v<M>;                                        \
+            } else {                                                                               \
+                return false;                                                                      \
+            }                                                                                      \
         }                                                                                          \
         template<class G>                                                                          \
         static constexpr auto action()                                                             \
@@ -831,7 +904,7 @@ static constexpr auto sum_body() { return number >> number; };
 
 ```cpp
 // clang-format off
-#define PEG_GRAMMAR(Name, NodeType) Name : ::peg::grammar<Name, NodeType>
+#define PEG_GRAMMAR(...) PEG_HEAD(__VA_ARGS__) : ::peg::grammar<PEG_HEAD(__VA_ARGS__), PEG_TAIL(__VA_ARGS__)>
 // clang-format on
 
 // The per-rule extra lines name their rule, so they come after its RULE line.
@@ -895,8 +968,8 @@ static constexpr auto sum_body() { return number >> number; };
 ### A.4 验证过的行为
 
 正例（MSVC 14.51 Debug/Release 和 GCC 15.2 Debug/Release 都通过，`-Wall -Wextra -Wpedantic` 下
-GCC 无与本设计相关的警告；Clang 22 的前端在 `-Wall -Wextra -Wpedantic -Werror` 下对全部 v2
-测试单元干净——4.5 的最后两行是它找出来的。CI 的 Clang 17/22 待推送后确认）：
+GCC 无与本设计相关的警告；Clang 22 的前端在 `-Wall -Wextra -Wpedantic -Werror` 下对全部测试
+单元干净——4.5 的最后两行是它找出来的。CI 的 Clang 17/22 待推送后确认）：
 
 - 任意顺序、左递归、start 之后的左递归环；`RULE(name)` 与 `RULE(name, T)`（T 带逗号）；
   语法体内的 `ACT` / `PEG_START` / `PEG_SKIPPER` / `PEG_LABEL` / `PEG_RECOVER`；按句柄取得
@@ -909,7 +982,7 @@ GCC 无与本设计相关的警告；Clang 22 的前端在 `-Wall -Wextra -Wpeda
   子项的序列；`ACT` 的参数按值或 `const T&`，`Context&` / `Span` 省略与不省略的三种形式。
 - 被引用规则里的错误能被传递检查抓到（坏规则不是 start 本身）。
 
-反例（各自编译失败，错误指向用户的那一行）。第 4 阶段起每一行都是 `test/v2/compile_fail/`
+反例（各自编译失败，错误指向用户的那一行）。第 4 阶段起每一行都是 `test/compile_fail/`
 里的一个测试（8.3）：
 
 | 反例 | 结果 |

@@ -6,6 +6,63 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed — the redesign is complete: this is the library (phase 5)
+
+- **`#include "peglib.h"` is peglib.** The grammar interface of
+  [docs/DESIGN.md](docs/DESIGN.md) — `struct PEG_GRAMMAR(Name, NodeType)` with
+  `RULE`, `ACT` and the `PEG_*` lines — is the library, and the previous API
+  is gone (below). The headers that lived in `include/peglib/v2/` moved up to
+  `include/peglib/`.
+- **`PEG_GRAMMAR(Name, NodeType)` takes a node type with commas**
+  (`PEG_GRAMMAR(KeyValues, std::map<std::string, std::string>)`), as a
+  `RULE`'s declared result type always did. The README's first draft did not
+  compile because of it.
+- **yueshi's lexer and parser are peglib grammars**:
+  `yueshi/include/lua/lex_grammar.h` (13 rules, result type `Token`, the
+  whole input in one parse) and `parser_grammar.h` (65 rules, the same rules
+  in the same order as before). Over the official Lua 5.4.8 test suite and
+  35 other files, the token streams and the ASTs are byte for byte what the
+  old front end produced, and the diagnostics keep their positions and their
+  `near '...'` texts. What differs on purpose: an out-of-range escape in a
+  string stops the lexing right there, so the tokens read before it are not
+  returned; and the `expected ...` lists name rules (`ws`, `string_short`,
+  ...) where they said `<terminal>`.
+- **The benchmark harness is written with grammars** and reports a third
+  number next to ns/parse and MB/s: the nodes one parse allocated. On MSVC
+  it links with an 8 MB stack, because the default 1 MB overflows on the
+  json deep nest workload. `peglib_bench --depth N [N ...]` runs that
+  workload at the given depths and so measures time per nesting level and
+  where the C++ stack runs out; `test/perf/paired.sh` runs two benchmark
+  builds alternately and prints the medians. A build with AddressSanitizer,
+  and MSVC's unoptimized Debug configuration, takes a 500-level nest by
+  default: 1500 overflows even with 8 MB there.
+- `test/perf/compile_time.cmake` measures how long the grammars of this
+  repository take to compile. `test/perf/BASELINE.md` holds those numbers,
+  the comparison with the previous API, and the C++ stack a nesting level
+  takes.
+- **`test/compile_fail/check.cmake` is in the repository.** The `*.cmake`
+  ignore rule had kept it out since phase 4, so the must-not-compile tests
+  could not have run from a checkout.
+- README.md and TODO.md are rewritten for this API, DESIGN.md records how
+  every phase ended, and the CI check that the headers are ASCII-only now
+  covers all of `include/` (the umbrella header sits outside `include/peglib/`).
+
+### Removed — the previous API (v1)
+
+- `Grammar.h`, `Rule.h`, `NonTerminal.h`, `Terminals.h`, `Combinators.h`,
+  `Parser.h`, `ParserFwd.h`, `Context.h`, `InputSource.h`, `FileSource.h`,
+  `ParseError.h`, `Recover.h`, `ResultType.h`, `SourceMap.h`, `Concepts.h`
+  under `include/peglib/`: the runtime `Grammar<>` builder, `g["name"] = body`,
+  `set_action`, `on_match`, `set_skipper`, `set_recovery`,
+  `undefined_rules()`, `unreachable_rules()`. DESIGN.md section 7 lists what
+  replaces each of them.
+- Their tests (the ones about the engine were ported; the ones about the
+  builder itself have no subject left), and the separate `peglib_v2_*`
+  targets. There is one `peglib_test`, `peglib_json_test`, `peglib_lua_test`
+  and `peglib_tidy_check`; the must-not-compile cases are
+  `peglib_compile_fail_<case>` under `test/compile_fail/`.
+- yueshi's `lex_conv.h` and `parser_conv.h`.
+
 ### Fixed — the engine, found while measuring phase 5
 
 - **A cut could still truncate left recursion.** The phase-3 fix kept the
@@ -18,11 +75,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   yueshi was not affected: its expressions use repetition, not recursion.
 - **Every cut swept the whole memo**, and on deeply nested input each sweep
   walked the LR stack. Time grew with the third power of the nesting depth:
-  the json deep nest benchmark took 30 ms at depth 1500 and 8 s at 12000
-  (v1: 16 ms and 4.7 s). The sweep is now amortized — the memo is swept
-  when it has doubled since the last sweep — and the same parse takes
-  1.2 ms and 14 ms, linear in the depth. The input pages are still released
-  at every cut.
+  parsing the json deep nest input alone (a probe in a translation unit of
+  its own) took 30 ms at depth 1500 and 8 s at depth 12000 (v1: 16 ms and
+  4.7 s). The sweep is now amortized — the memo is swept when it has doubled
+  since the last sweep — and the same probe takes 1.2 ms and 14 ms, linear in
+  the depth. The input pages are still released at every cut.
 - **Every rule ran its body twice** (v1 did too): the second run could only
   confirm the first, and after a cut it could re-parse a subtree whose
   entries the eviction had just released. An ordinary rule now runs its
