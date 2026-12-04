@@ -40,6 +40,7 @@ option(PEGLIB_BUILD_BENCHMARKS "Build the peglib_bench performance harness (not 
 option(PEGLIB_COVERAGE "Enable coverage instrumentation (GCC/Clang)" OFF)
 option(PEGLIB_ENABLE_CLANG_TIDY "Run clang-tidy during build" OFF)
 option(PEGLIB_ENABLE_SANITIZERS "Enable ASan/UBSan (GCC/Clang)" OFF)
+option(PEGLIB_BUILD_YUESHI "Build yueshi, the Lua 5.4 frontend living in this repository (needs POSIX)" ON)
 
 if(PEGLIB_ENABLE_SANITIZERS)
     if(NOT CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
@@ -75,12 +76,12 @@ if(PEGLIB_ENABLE_CLANG_TIDY)
         set(peglib_clang_tidy
             "${CLANG_TIDY_EXE};--quiet;--extra-arg=-Wno-#warnings")
 
+        # Not a test — it has no test assertions, it exists solely so tidy
+        # has a TU to analyze. Don't register it with ctest.
         add_executable(peglib_tidy_check "${CMAKE_CURRENT_SOURCE_DIR}/test/tidy_check.cpp")
         target_link_libraries(peglib_tidy_check PRIVATE peglib)
         set_target_properties(peglib_tidy_check PROPERTIES
             CXX_CLANG_TIDY "${peglib_clang_tidy}")
-        # Not a test — it has no test assertions, it exists solely so tidy
-        # has a TU to analyze. Don't register it with ctest.
     else()
         message(WARNING "clang-tidy not found")
     endif()
@@ -92,4 +93,14 @@ endif()
 if(PEGLIB_BUILD_TESTS)
     enable_testing()
     add_subdirectory(test)
+endif()
+
+# ---------------------------------------------------------------------------
+# yueshi: the Lua 5.4 frontend built on peglib, living in this repository.
+# Added after the sanitizer/coverage blocks so those directory-wide options
+# reach its targets. Consumers embedding peglib turn this off along with
+# PEGLIB_BUILD_TESTS.
+# ---------------------------------------------------------------------------
+if(PEGLIB_BUILD_YUESHI)
+    add_subdirectory(yueshi)
 endif()

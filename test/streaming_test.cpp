@@ -1,316 +1,235 @@
-// ---------------------------------------------------------------------------
-// Streaming-parse + cut-driven eviction end-to-end tests.
+// Streaming parse + cut-driven eviction end-to-end, on the v2 engine.
+// Ported from the v1 streaming_test.cpp (the structural cases; the ones that
+// needed actions are covered by reading the tree instead).
 //
-// Coverage gap flagged in negative_path_test.cpp: no test drives a real parser
-// with cut over a FileSource-backed Context (the existing FileSource tests only
-// walk iterators; context_test drives release_before by hand). These tests
-// close that gap and verify the "eviction transparency" contract: a parse over
-// a paged FileSource must produce a tree (and typed AST) identical to the same
-// parse over a contiguous SpanSource, even when cut-driven release_before
-// evicts the pages holding earlier offsets.
+// Contract under test: a parse over a paged FileSource produces a tree
+// identical to the same parse over a contiguous span, even when cut-driven
+// release_before evicts the pages holding earlier offsets. Every FileSource
+// case is paired with a span reference parse of the same input. Both
+// Contexts stay alive while the trees are compared: each owns its nodes.
 //
-// Strategy: every FileSource case is paired with a SpanSource reference parse
-// of the same input, and the two are compared for exact equality. Child-
-// filtering rules (terminal = void, token = kept) are source-independent, so
-// the comparison needs no a-priori knowledge of the tree shape. Any corruption
-// from eviction (stale memo, offset desync, dangling read) surfaces as a
-// mismatch against the reference.
-//
-// cut semantics reminder (see Combinators.h / Context.h):
-//   - cut commits to the nearest enclosing Alternation/Repetition scope only;
-//     a cut with no such scope (e.g. directly in a Sequence at the top of a
-//     rule body) is a no-op (Context.h:316-318).
-//   - eviction fires in remove_cut (scope exit), at the position where cut was
-//     set (m_cut.top().pos), NOT at the position where the parse eventually
-//     finishes. release_before(pos) drops pages whose m_buf_to <= pos
-//     (FileSource.h:103). To actually evict the first page, the cut must be
-//     reached AFTER consuming at least PageSize elements.
-//   - cut does NOT mean "syntactically complete" or "never rewindable"; it is
-//     a choice-commitment, weaker than what a codegen commit point would need.
-// ---------------------------------------------------------------------------
-
-#include "peglib.h"
-#include "peglib/FileSource.h"
-
+// cut semantics reminder:
+//   - cut commits to the nearest enclosing alternation / repetition scope
+//     only; with no such scope it is a no-op.
+//   - eviction fires when the scope closes, at the position where the cut was
+//     set - NOT where the parse finishes. release_before(pos) drops pages
+//     that end at or before pos, so the cut must be reached after at least
+//     PageSize elements to evict the first page.
 #include "doctest.h"
 
-#include <cstdio>
-#include <fstream>
-#include <memory>
 #include <string>
-#include <string_view>
 
-using namespace peg;
+#include "support.hpp"
 
-namespace
-{
-// RAII temp file: writes content on construction, removes on destruction.
-// Mirrors the pattern in negative_path_test.cpp so leftover files are cleaned
-// even when a REQUIRE aborts the case.
-struct TmpFile
-{
-    std::string path;
-    explicit TmpFile(std::string_view name, std::string_view content)
-        : path{std::string(PEGLIB_TEST_DATA_DIR) + "/" + std::string{name}}
-    {
-        std::ofstream out(path, std::ios::binary | std::ios::trunc);
-        out.write(content.data(), static_cast<std::streamsize>(content.size()));
-    }
-    ~TmpFile()
-    {
-        if (!path.empty()) {
-            std::remove(path.c_str());
-        }
-    }
-    TmpFile(const TmpFile&) = delete;
-    TmpFile& operator=(const TmpFile&) = delete;
-};
-
-// Recursive structural equality of two parse trees. Compares name, offsets,
-// alt-branch index, and (recursively) children. Producer pointers are identical
-// across two parses of the same Grammar, so they are not compared.
-template<typename NodePtr>
-bool trees_equal(const NodePtr& a, const NodePtr& b)
-{
-    if (!a && !b)
-        return true;
-    if (!a || !b)
-        return false;
-    if (a->name != b->name)
-        return false;
-    if (a->start_offset != b->start_offset)
-        return false;
-    if (a->end_offset != b->end_offset)
-        return false;
-    if (a->alt_winner != b->alt_winner)
-        return false;
-    if (a->children.size() != b->children.size())
-        return false;
-    for (std::size_t i = 0; i < a->children.size(); ++i) {
-        if (!trees_equal(a->children[i], b->children[i]))
-            return false;
-    }
-    return true;
-}
-
-// NodeType for the typed-action cases.
-struct Node
-{
-    char ch = 0;
-};
-using Ctx = Context<char, Node>;
-using NodePtr = Ctx::ParseTreeNodePtr;
-
-// Shared cut-driven grammar for the structural cases (1, 2, 5). Two
-// alternatives, each consuming a discriminator token, a run of padding (which
-// pushes the cut position past the first page so release_before actually
-// evicts page 0), a cut, then a tail.
+// Two alternatives, each consuming a discriminator token, a run of padding
+// (which pushes the cut position past the first page so release_before
+// actually evicts page 0), a cut, then a tail.
 //
-// Input shape for branch 0:  'a' + pppp... + xxxx...
-//   token('a')@0  +'p'@1..N  cut@N+1  +'x'@N+1..
-// On a PageSize-P source, release_before(N+1) evicts page [0,P) when N+1 >= P.
-struct CutGrammar
+// Tree of a match (I3): the rule node, the alternation, the winning sequence,
+// and the tok node as the sequence's only child - the runs of rng are void,
+// so they produce no node.
+struct PEG_GRAMMAR(Stream, void)
 {
-    Grammar<> g;
-    CutGrammar()
+    RULE(line, char)
     {
-        g["line"] = (g.token('a') >> +g.terminal('p') >> g.cut() >> +g.terminal('x')) |
-                    (g.token('b') >> +g.terminal('q') >> g.cut() >> +g.terminal('y'));
-        g.set_start("line");
-    }
+        return (tok('a') >> +rng('p', 'p') >> cut >> +rng('x', 'x')) |
+               (tok('b') >> +rng('q', 'q') >> cut >> +rng('y', 'y'));
+    };
+    // Same shape with NO cut: never evicts. Negative control.
+    RULE(line_nocut, char)
+    {
+        return (tok('a') >> +rng('p', 'p') >> +rng('x', 'x')) |
+               (tok('b') >> +rng('q', 'q') >> +rng('y', 'y'));
+    };
+    RULE(word) { return +rng('a', 'a'); };
+    RULE(g) { return (word >> cut >> ';') | (word >> ','); };
+    // Same without the cut: the first branch may backtrack over `word`.
+    RULE(g_nocut) { return (word >> ';') | (word >> ','); };
+    PEG_START(line);
 };
-} // namespace
 
 // ---------------------------------------------------------------------------
-// Case 1: end-to-end cut-driven parse over FileSource matches the SpanSource
-// reference tree. PageSize=4, input spans 3 pages; cut at pos 5 evicts page 0.
+// Case 1: cut-driven parse over FileSource matches the span reference.
+// PageSize=4, input spans 3 pages; cut at 5 evicts page 0.
 // ---------------------------------------------------------------------------
 TEST_CASE("streaming: cut-driven parse over FileSource matches span reference")
 {
-    CutGrammar cg;
-    const std::string input_a = "appppxxxxx"; // 10 chars, cut@5
-    const std::string input_b = "bqqqqyyyyy";
-
-    for (const auto& input : {input_a, input_b}) {
-        // Span reference.
-        Context ref_ctx(input);
-        auto ref = cg.g.parse_tree("line", ref_ctx);
-        REQUIRE(ref);
-        CHECK(ref_ctx.ended());
+    for (const std::string& input : {std::string("appppxxxxx"), std::string("bqqqqyyyyy")}) {
+        v2test::Parsed<Stream> ref{Stream::line, input};
+        REQUIRE(ref.t != nullptr);
+        CHECK(ref.pos == input.size());
 
         // FileSource with PageSize=4: cut@5 -> release_before(5) evicts [0,4).
-        TmpFile tmp{"streaming_case1.tmp", input};
-        auto fctx = from_file<char, 4>(tmp.path);
-        auto tree = cg.g.parse_tree("line", fctx);
-        REQUIRE(tree);
-        CHECK(fctx.ended());
-        CHECK(trees_equal(ref, tree));
+        v2test::TmpFile tmp{"streaming_case1.tmp", input};
+        auto ctx = peg::from_file<char, 4>(tmp.path);
+        peg::TreeNode* tree = Stream::parse_tree(Stream::line, ctx);
+        REQUIRE(tree != nullptr);
+        CHECK(ctx.mark() == input.size());
+        // The rule node wraps the alternation that wraps the winning branch.
+        CHECK(v2test::trees_equal(ref.t, tree));
+        CHECK(v2test::tree_to_string(tree) == v2test::tree_to_string(ref.t));
     }
 }
 
 // ---------------------------------------------------------------------------
-// Case 2: small-page stress. PageSize=8 over an 80-char input amplifies the
-// disk-re-read path; cut at pos 40 evicts pages [0,8), [8,16), ... [32,40).
-// Tree must still equal the span reference and input must be fully consumed.
+// Case 2: small-page stress. PageSize=8 over an 80-element input amplifies
+// the disk re-read path; cut at 40 evicts pages [0,8), ..., [32,40).
 // ---------------------------------------------------------------------------
 TEST_CASE("streaming: small-page stress triggers eviction, still equivalent")
 {
-    CutGrammar cg;
-
     const std::string padding(39, 'p');
     const std::string tail(40, 'x');
     const std::string input = "a" + padding + tail; // 80 chars, cut@40
 
-    Context ref_ctx(input);
-    auto ref = cg.g.parse_tree("line", ref_ctx);
-    REQUIRE(ref);
-    CHECK(ref_ctx.ended());
+    v2test::Parsed<Stream> ref{Stream::line, input};
+    REQUIRE(ref.t != nullptr);
+    CHECK(ref.pos == input.size());
 
-    TmpFile tmp{"streaming_case2.tmp", input};
-    auto fctx = from_file<char, 8>(tmp.path);
-    auto tree = cg.g.parse_tree("line", fctx);
-    REQUIRE(tree);
-    CHECK(fctx.ended());
-    CHECK(fctx.mark() == input.size());
-    CHECK(trees_equal(ref, tree));
+    v2test::TmpFile tmp{"streaming_case2.tmp", input};
+    auto ctx = peg::from_file<char, 8>(tmp.path);
+    peg::TreeNode* tree = Stream::parse_tree(Stream::line, ctx);
+    REQUIRE(tree != nullptr);
+    CHECK(ctx.mark() == input.size());
+    CHECK(v2test::trees_equal(ref.t, tree));
 }
 
 // ---------------------------------------------------------------------------
-// Case 3: TokenExpr capture read after eviction.
-// The typed fold for TokenExpr calls ctx.at(node->start_offset) (ResultType.h:344)
-// to recover the matched element. The root node starts at pos 0, whose page has
-// been evicted by the time the fold runs (eviction happened during parse, in
-// remove_cut at scope exit; the fold runs after parse in parse_ast). ctx.at(0)
-// must re-read from disk and return the original byte.
+// Case 3: a captured token is read back from an evicted page. The tok node at
+// offset 0 survives in the tree; its element is fetched with ctx.at() after
+// the parse, i.e. after eviction, and must re-read from disk.
 // ---------------------------------------------------------------------------
-TEST_CASE("streaming: TokenExpr capture read after eviction")
+TEST_CASE("streaming: tok capture read after eviction")
 {
-    Grammar<char, Node> g;
-    auto h =
-        (g["g"] = (g.token('a') >> +g.terminal('p') >> g.cut() >> +g.terminal('x')) | g.token('z'));
-    // token('a') is the only non-void child of the winning sequence branch, so
-    // the action receives the captured char. Branch 1 (token('z')) shares the
-    // same result type, keeping the alternation well-formed.
-    h.set_action([](Ctx& ctx, Span /*sp*/, char ch) -> Node {
-        // Touch the evicted offset too, to force the re-read path explicitly.
-        (void)ctx.at(0);
-        return Node{.ch = ch};
-    });
-
     const std::string input = "appppxxxxx"; // cut@5, PageSize=4 -> [0,4) evicted
 
-    // Reference (SpanSource): Ctx is Context<char, Node>, matching the Grammar.
-    Ctx ref_ctx(input);
-    auto ref = g.parse_ast("g", ref_ctx);
-    REQUIRE(ref);
-    CHECK(ref->ch == 'a');
+    v2test::Parsed<Stream> ref{Stream::line, input};
+    REQUIRE(ref.t != nullptr);
+    CHECK(ref.pos == input.size());
+    REQUIRE(ref.t->children.size() == 1);
+    REQUIRE(ref.t->children[0]->children.size() == 1); // the winning sequence
+    const peg::TreeNode* branch = ref.t->children[0]->children[0];
+    REQUIRE(branch->children.size() == 1); // tok('a') is all the sequence contributes
+    CHECK(branch->children[0]->start == 0);
 
-    // FileSource-backed Ctx: must be Context<char, Node> too — from_file returns
-    // Context<char, monostate>, so build the Context directly from the FileSource.
-    TmpFile tmp{"streaming_case3.tmp", input};
-    FileSource<char, 4> fs(tmp.path);
-    Ctx fctx(std::move(fs));
-    auto ast = g.parse_ast("g", fctx);
-    REQUIRE(ast);
-    CHECK(fctx.ended());
-    CHECK(ast->ch == 'a');
-    CHECK(ast->ch == ref->ch);
+    v2test::TmpFile tmp{"streaming_case3.tmp", input};
+    auto ctx = peg::from_file<char, 4>(tmp.path);
+    peg::TreeNode* tree = Stream::parse_tree(Stream::line, ctx);
+    REQUIRE(tree != nullptr);
+    REQUIRE(v2test::trees_equal(ref.t, tree));
+    const peg::TreeNode* tok = tree->children[0]->children[0]->children[0];
+    CHECK(tok->start == 0);
+    CHECK(tok->end == 1);
+    CHECK(ctx.at(tok->start) == 'a'); // the page was evicted: re-read
+    CHECK(ctx.slice(0, 1) == "a");
 }
 
 // ---------------------------------------------------------------------------
-// Case 4: on_match hook reads via ctx.at() after eviction.
-// fire_on_match walks the committed tree pre-order and fires each producer's
-// hook (ResultType.h:557). The root node's start_offset is 0 (evicted page);
-// the hook's ctx.at(0) must re-read and return the original byte.
-// ---------------------------------------------------------------------------
-TEST_CASE("streaming: on_match hook reads via ctx.at() after eviction")
-{
-    Grammar<char, Node> g;
-    g["g"] = (g.token('a') >> +g.terminal('p') >> g.cut() >> +g.terminal('x')) | g.token('z');
-
-    char captured = 0;
-    g["g"].on_match([&captured](Ctx& ctx, const NodePtr& n) {
-        captured = ctx.at(n->start_offset); // root starts at pos 0 -> evicted
-    });
-
-    const std::string input = "appppxxxxx"; // cut@5, PageSize=4 -> [0,4) evicted
-
-    // Span reference: hook fires, reads ctx.at(0) from the contiguous buffer.
-    Ctx ref_ctx(input);
-    auto ref = g.parse_ast("g", ref_ctx);
-    REQUIRE(ref);
-    CHECK(ref_ctx.ended());
-    const char ref_captured = captured;
-    CHECK(ref_captured == 'a');
-
-    // FileSource pass: same hook, but ctx.at(0) now re-reads from disk.
-    captured = 0;
-    TmpFile tmp{"streaming_case4.tmp", input};
-    FileSource<char, 4> fs(tmp.path);
-    Ctx fctx(std::move(fs));
-    auto ast = g.parse_ast("g", fctx);
-    REQUIRE(ast);
-    CHECK(fctx.ended());
-    CHECK(captured == 'a');
-    CHECK(captured == ref_captured);
-}
-
-// ---------------------------------------------------------------------------
-// Case 5: negative control. Same grammar shape with NO cut -> no init_cut /
-// remove_cut -> no release_before calls. Tree must still match the span
-// reference. Isolates "FileSource path is broken independently of cut" from
-// "cut eviction is broken": if cases 1-4 fail but this passes, the bug lives
-// in the eviction path.
+// Case 4: negative control. No cut -> no eviction. Tree must still match the
+// span reference. If the cut cases failed but this passed, the bug would be
+// in the eviction path rather than in the paged reader itself.
 // ---------------------------------------------------------------------------
 TEST_CASE("streaming: no-cut grammar never evicts; equivalent to span")
 {
-    Grammar<> g;
-    g["line"] = (g.token('a') >> +g.terminal('p') >> +g.terminal('x')) |
-                (g.token('b') >> +g.terminal('q') >> +g.terminal('y'));
-    g.set_start("line");
+    for (const std::string& input : {std::string("appppxxxxx"), std::string("bqqqqyyyyy")}) {
+        v2test::Parsed<Stream> ref{Stream::line_nocut, input};
+        REQUIRE(ref.t != nullptr);
+        CHECK(ref.pos == input.size());
 
-    const std::string input = "appppxxxxx"; // 10 chars, PageSize=4
-
-    Context ref_ctx(input);
-    auto ref = g.parse_tree("line", ref_ctx);
-    REQUIRE(ref);
-    CHECK(ref_ctx.ended());
-
-    TmpFile tmp{"streaming_case5.tmp", input};
-    auto fctx = from_file<char, 4>(tmp.path);
-    auto tree = g.parse_tree("line", fctx);
-    REQUIRE(tree);
-    CHECK(fctx.ended());
-    CHECK(trees_equal(ref, tree));
+        v2test::TmpFile tmp{"streaming_case4.tmp", input};
+        auto ctx = peg::from_file<char, 4>(tmp.path);
+        peg::TreeNode* tree = Stream::parse_tree(Stream::line_nocut, ctx);
+        REQUIRE(tree != nullptr);
+        CHECK(ctx.mark() == input.size());
+        CHECK(v2test::trees_equal(ref.t, tree));
+    }
 }
 
 // ---------------------------------------------------------------------------
-// Case 6: memo table pruned across cut on FileSource.
-// The first alternative matches "word" (greedily), commits via cut, then
-// matches the terminator. At remove_cut, memo entries at positions < cut are
-// erased (Context.h:335-337). The first alternative succeeds outright, so the
-// pruned memo is not re-read here; the observable guarantee is that the
-// memo+eviction interaction on a FileSource does not corrupt the result. This
-// is the FileSource analogue of negative_path_test's span-only case.
+// Case 5: memo pruned across cut on FileSource. The first alternative matches
+// "word" greedily, commits via cut, then matches the terminator. At scope
+// close, memo entries before the cut are erased; the memo + eviction
+// interaction on a FileSource must not corrupt the result.
 // ---------------------------------------------------------------------------
 TEST_CASE("streaming: memo pruned across cut on FileSource; re-parse equivalent")
 {
-    Grammar<> g;
-    g["word"] = +g.terminal('a');
-    g["g"] = (g["word"] >> g.cut() >> g.terminal(';')) | (g["word"] >> g.terminal(','));
-    g.set_start("g");
-
     const std::string input = "aaaaaaaa;"; // 8 'a's + ';', cut@8
 
-    Context ref_ctx(input);
-    auto ref = g.parse_tree("g", ref_ctx);
-    REQUIRE(ref);
-    CHECK(ref_ctx.ended());
+    v2test::Parsed<Stream> ref{Stream::g, input};
+    REQUIRE(ref.t != nullptr);
+    CHECK(ref.pos == input.size());
 
-    TmpFile tmp{"streaming_case6.tmp", input};
-    auto fctx = from_file<char, 4>(tmp.path);
-    auto tree = g.parse_tree("g", fctx);
-    REQUIRE(tree);
-    CHECK(fctx.ended());
-    CHECK(trees_equal(ref, tree));
+    v2test::TmpFile tmp{"streaming_case5.tmp", input};
+    auto ctx = peg::from_file<char, 4>(tmp.path);
+    peg::TreeNode* tree = Stream::parse_tree(Stream::g, ctx);
+    REQUIRE(tree != nullptr);
+    CHECK(ctx.mark() == input.size());
+    CHECK(v2test::trees_equal(ref.t, tree));
+
+    // Re-parsing after the cut still gives the same answer: `word` was evicted
+    // from the memo (it is not on the call stack any more) and re-parses from
+    // scratch, reading the evicted pages back from disk.
+    ctx.reset(0);
+    CHECK(Stream::parse(Stream::word, ctx));
+    CHECK(ctx.mark() == 8);
+    ctx.reset(0);
+    peg::TreeNode* again = Stream::parse_tree(Stream::g, ctx);
+    REQUIRE(again != nullptr);
+    CHECK(v2test::trees_equal(tree, again));
+}
+
+// ---------------------------------------------------------------------------
+// Case 6: backtracking across an evicted page. The first alternative consumes
+// "word" and fails on ';' *without* a cut, so the second one re-reads the
+// same positions - through evicted-or-not pages, with memo entries intact.
+// ---------------------------------------------------------------------------
+TEST_CASE("streaming: backtracking over a FileSource re-reads consistently")
+{
+    const std::string input = "aaaaaaa,"; // 7 'a's + ','
+    v2test::Parsed<Stream> ref{Stream::g_nocut, input};
+    REQUIRE(ref.t != nullptr);
+    CHECK(ref.pos == input.size());
+
+    v2test::TmpFile tmp{"streaming_case6.tmp", input};
+    auto ctx = peg::from_file<char, 4>(tmp.path);
+    peg::TreeNode* tree = Stream::parse_tree(Stream::g_nocut, ctx);
+    REQUIRE(tree != nullptr);
+    CHECK(ctx.mark() == input.size());
+    CHECK(v2test::trees_equal(ref.t, tree));
+}
+
+// ---------------------------------------------------------------------------
+// Case 7: values. The fold reads every captured element of the final tree
+// after the parse - i.e. after the cut released the pages those elements lie
+// in. tok yields the element through ctx.at(), which re-reads from the file.
+// ---------------------------------------------------------------------------
+struct PEG_GRAMMAR(StreamVals, std::vector<char>)
+{
+    RULE(line) { return tok('a') >> +tok(rng('p', 'p')) >> cut >> +tok(rng('x', 'x')); };
+    ACT(line) = [](auto&, peg::Span, char first, std::vector<char> padding, std::vector<char> tail)
+        -> std::vector<char> {
+        std::vector<char> out{first};
+        out.insert(out.end(), padding.begin(), padding.end());
+        out.insert(out.end(), tail.begin(), tail.end());
+        return out;
+    };
+    PEG_START(line);
+};
+
+TEST_CASE("streaming: values are read back from evicted pages")
+{
+    // 80 elements, cut@40, pages of 8: [0,40) is released before the fold.
+    const std::string input = "a" + std::string(39, 'p') + std::string(40, 'x');
+
+    const std::string owned{input};
+    peg::Context span_ctx{owned};
+    auto want = StreamVals::parse_ast(StreamVals::line, span_ctx);
+
+    v2test::TmpFile tmp{"streaming_case7.tmp", input};
+    auto ctx = peg::from_file<char, 8>(tmp.path);
+    auto got = StreamVals::parse_ast(StreamVals::line, ctx);
+    REQUIRE(got.has_value());
+    REQUIRE(want.has_value());
+    CHECK(*got == *want);
+    CHECK(std::string(got->begin(), got->end()) == input);
+    CHECK(ctx.mark() == input.size());
 }

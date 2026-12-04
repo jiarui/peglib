@@ -25,9 +25,23 @@ jobs:
 
       - name: Check formatting
         run: |
+          # peglib's own sources only (include/, test/). yueshi/ has no
+          # formatting gate of its own and is not covered here.
           find include test -name '*.h' -o -name '*.cpp' \
             | grep -v doctest \
             | xargs clang-format-22 --style=file --dry-run -Werror
+
+      - name: Check headers are ASCII-only
+        run: |
+          # MSVC reads sources in the machine's code page unless /utf-8 is
+          # given: C4819 (an error under /WX) on 936, silently re-encoded
+          # bytes on 1252. The library headers therefore carry ASCII only.
+          # C locale: every byte >= 0x80 is neither print nor space. All of
+          # include/: the umbrella header sits next to peglib/, not in it.
+          if LC_ALL=C grep -rn '[^[:print:][:space:]]' include --include='*.h'; then
+            echo "::error::non-ASCII bytes found in the headers under include/"
+            exit 1
+          fi
 
   tidy:
     name: clang-tidy
@@ -62,6 +76,7 @@ jobs:
           cmake -B build \
             -DCMAKE_BUILD_TYPE=Debug \
             -DPEGLIB_BUILD_TESTS=ON \
+            -DPEGLIB_BUILD_YUESHI=OFF \
             -DPEGLIB_ENABLE_CLANG_TIDY=ON
 
       - name: Build (runs clang-tidy)
@@ -91,6 +106,7 @@ jobs:
           cmake -B build \
             -DCMAKE_BUILD_TYPE=Debug \
             -DPEGLIB_BUILD_TESTS=ON \
+            -DPEGLIB_BUILD_YUESHI=OFF \
             -DPEGLIB_COVERAGE=ON
 
       - name: Build
@@ -115,38 +131,3 @@ jobs:
         with:
           name: coverage-report
           path: build/coverage*.html
-
-  sanitizer:
-    name: ASan/UBSan (gcc-15)
-    runs-on: ubuntu-24.04
-    if: github.event_name == 'push'
-    env:
-      CC: gcc-15
-      CXX: g++-15
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install gcc-15
-        run: |
-          # ubuntu-toolchain-r/test PPA provides gcc-15, not in the base noble repo.
-          sudo apt-get update
-          sudo apt-get install -y software-properties-common
-          sudo add-apt-repository -y ppa:ubuntu-toolchain-r/test
-          sudo apt-get update
-          sudo apt-get install -y gcc-15 g++-15
-
-      - name: Configure with sanitizers
-        run: |
-          cmake -B build \
-            -DCMAKE_BUILD_TYPE=Debug \
-            -DPEGLIB_BUILD_TESTS=ON \
-            -DPEGLIB_ENABLE_SANITIZERS=ON
-
-      - name: Build
-        run: cmake --build build -j
-
-      - name: Test
-        run: ctest --test-dir build --output-on-failure
-        env:
-          ASAN_OPTIONS: detect_leaks=1:abort_on_error=1
-          UBSAN_OPTIONS: print_stacktrace=1

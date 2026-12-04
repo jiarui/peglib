@@ -1,242 +1,232 @@
-// ---------------------------------------------------------------------------
-// Auto-skip (Grammar::set_skipper + lexeme) test suite.
+// The skipper (PEG_SKIPPER) and lexeme(e), ported from v1's skipper_test.cpp.
 //
-// Covers:
-//   - Basic inter-token whitespace elimination between adjacent sequence
-//     children and between repetition iterations.
-//   - Pest-style leading whitespace at the Grammar::parse boundary.
-//   - "No skipper" fallback (strict adjacency) preserved.
-//   - clear_skipper restoring strict behaviour.
-//   - g.lexeme() locally disabling skip for token-internal adjacency.
-//   - Nested lexeme (idempotent flag save/restore).
-//   - Backtracking does not leak the skipper's position advance.
-//   - Recursive rule + skipper (memoization key consistency).
-//   - char32_t context: the skipper is not char-specific.
-//
-// See json_skipper_test.cpp for a real-world grammar comparison.
-// ---------------------------------------------------------------------------
-
-#include "peglib.h"
-
+// The skipper fires between adjacent children of a sequence and between the
+// iterations of a repetition, and nowhere else: not before the first child,
+// not inside lexeme(e), and never for a rule on its own. The parse entry
+// consumes leading whitespace once, so no rule has to start with `ws >>`.
+// The skipper belongs to the grammar (v1: to the Grammar object, and
+// clear_skipper() could remove it again).
 #include "doctest.h"
 
+#include <optional>
 #include <string>
+#include <vector>
 
-using namespace peg;
+#include "support.hpp"
 
 namespace
 {
-// Whitespace: space, tab, CR, LF. Returned as a freshly-built rule body so
-// the caller can assign it to g["ws"] (or any name) in their own Grammar.
-// Takes the Grammar so the terminal factory carries the Grammar's Context.
-auto ws_body(const Grammar<char>& g)
+
+constexpr auto is_space = [](char c) {
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r';
+};
+
+constexpr auto is_space32 = [](char32_t c) {
+    return c == U' ' || c == U'\t' || c == U'\n';
+};
+
+// How many times an action ran.
+struct Runs
 {
-    return *g.terminal([](char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r'; });
-}
+    int runs = 0;
+};
+
 } // namespace
 
-// ===========================================================================
-// Basic behaviour
-// ===========================================================================
-
-TEST_CASE("skipper: sequence children separated by whitespace")
+struct PEG_GRAMMAR(SkAb, void)
 {
-    Grammar<char> g;
-    g["ws"] = ws_body(g);
-    g["abc"] = g.terminal('a') >> g.terminal('b') >> g.terminal('c');
-    g.set_start("abc");
-    g.set_skipper(g["ws"]);
+    RULE(abc) { return ch('a') >> 'b' >> 'c'; };
+    RULE(ab) { return ch('a') >> 'b'; };
+    PEG_START(abc);
+};
 
-    CHECK(g.parse_string("abc"));
-    CHECK(g.parse_string("a b c"));
-    CHECK(g.parse_string("a\tb\nc"));
-    CHECK(g.parse_string("  a   b c  "));
-}
-
-TEST_CASE("skipper: leading whitespace consumed at grammar boundary")
+struct PEG_GRAMMAR(SkAbSkip, void)
 {
-    // Pest-style: Grammar::parse runs the skipper once before the start
-    // rule, so leading whitespace does not need an explicit `ws >>` prefix.
-    Grammar<char> g;
-    g["ws"] = ws_body(g);
-    g["ab"] = g.terminal('a') >> g.terminal('b');
-    g.set_start("ab");
-    g.set_skipper(g["ws"]);
+    RULE(ws) { return *pred(is_space); };
+    RULE(abc) { return ch('a') >> 'b' >> 'c'; };
+    RULE(ab) { return ch('a') >> 'b'; };
+    PEG_SKIPPER(ws);
+    PEG_START(abc);
+};
 
-    CHECK(g.parse_string("ab"));
-    CHECK(g.parse_string("  ab"));
-    CHECK(g.parse_string("\t\n  a b"));
-}
-
-TEST_CASE("skipper: no skipper configured => strict adjacency")
+struct PEG_GRAMMAR(SkList, void)
 {
-    Grammar<char> g;
-    g["abc"] = g.terminal('a') >> g.terminal('b') >> g.terminal('c');
-    g.set_start("abc");
-    // Deliberately no set_skipper.
-    CHECK(g.parse_string("abc"));
-    CHECK_FALSE(g.parse_string("a b c"));
-    CHECK_FALSE(g.parse_string(" ab"));
-}
+    RULE(ws) { return *pred(is_space); };
+    RULE(list) { return *ch('a') >> ';'; };
+    PEG_SKIPPER(ws);
+    PEG_START(list);
+};
 
-TEST_CASE("skipper: clear_skipper restores strict behaviour")
+struct PEG_GRAMMAR(SkTwo, void)
 {
-    Grammar<char> g;
-    g["ws"] = ws_body(g);
-    g["abc"] = g.terminal('a') >> g.terminal('b') >> g.terminal('c');
-    g.set_start("abc");
-    g.set_skipper(g["ws"]);
-    CHECK(g.parse_string("a b c"));
+    RULE(ws) { return *pred(is_space); };
+    RULE(number) { return lexeme(+rng('0', '9')); };
+    RULE(two_nums) { return number >> number; };
+    RULE(word) { return lexeme(lexeme(+rng('a', 'z'))); };
+    RULE(two_words) { return word >> word; };
+    PEG_SKIPPER(ws);
+    PEG_START(two_nums);
+};
 
-    g.clear_skipper();
-    CHECK_FALSE(g.parse_string("a b c"));
-    CHECK(g.parse_string("abc"));
-    CHECK_FALSE(g.has_skipper());
-}
-
-// ===========================================================================
-// Repetition + skipper
-// ===========================================================================
-
-TEST_CASE("skipper: repetition iterations separated by whitespace")
+struct PEG_GRAMMAR(SkBack, void)
 {
-    Grammar<char> g;
-    g["ws"] = ws_body(g);
-    g["list"] = *g.terminal('a') >> g.terminal(';');
-    g.set_start("list");
-    g.set_skipper(g["ws"]);
+    RULE(ws) { return *pred(is_space); };
+    RULE(root) { return (ch('a') >> 'b') | 'x'; };
+    RULE(elem) { return rng('a', 'z'); };
+    RULE(list) { return elem >> -(';' >> list); };
+    PEG_SKIPPER(ws);
+    PEG_START(root);
+};
 
-    CHECK(g.parse_string("aaa;"));
-    CHECK(g.parse_string("a a a ;"));
-    CHECK(g.parse_string("  a   a  a  ;"));
-    CHECK(g.parse_string("a;a;a")); // partial match: matches first "a;"
-}
-
-TEST_CASE("skipper: has_skipper reflects configuration")
+struct PEG_GRAMMAR(Sk32, void)
 {
-    Grammar<char> g;
-    CHECK_FALSE(g.has_skipper());
-    g["ws"] = ws_body(g);
-    g.set_skipper(g["ws"]);
-    CHECK(g.has_skipper());
-    g.clear_skipper();
-    CHECK_FALSE(g.has_skipper());
-}
+    RULE(ws) { return *pred(is_space32); };
+    RULE(ab) { return ch(U'a') >> ch(U'b'); };
+    PEG_SKIPPER(ws);
+    PEG_START(ab);
+};
 
-// ===========================================================================
-// g.lexeme()
-// ===========================================================================
-
-TEST_CASE("skipper: lexeme suppresses skip for token body")
+// A skipper is a recognizer: its matches are not part of the final tree, so
+// an action on the skipper rule never runs.
+struct PEG_GRAMMAR(SkAct, int)
 {
-    Grammar<char> g;
-    g["ws"] = ws_body(g);
-    // A number is a contiguous run of digits — internal whitespace splits it.
-    g["number"] = g.lexeme(+g.terminal('0', '9'));
-    g["two_nums"] = g["number"] >> g["number"];
-    g.set_start("two_nums");
-    g.set_skipper(g["ws"]);
-
-    // "12 34" -> two numbers separated by whitespace.
-    CHECK(g.parse_string("12 34"));
-    // "1234" -> ONE number "1234" (greedy), then no second number at EOF.
-    // The whole rule (two numbers) fails — correct.
-    CHECK_FALSE(g.parse_string("1234"));
-    // "1 2 3 4" -> partial match returns true after the first two numbers.
-    CHECK(g.parse_string("1 2 3 4"));
-}
-
-TEST_CASE("skipper: nested lexeme is safe")
-{
-    Grammar<char> g;
-    g["ws"] = ws_body(g);
-    g["word"] = g.lexeme(g.lexeme(+g.terminal('a', 'z')));
-    g["two_words"] = g["word"] >> g["word"];
-    g.set_start("two_words");
-    g.set_skipper(g["ws"]);
-
-    CHECK(g.parse_string("hello world"));
-    CHECK_FALSE(g.parse_string("hello")); // one word, then no second -> FAIL
-}
-
-TEST_CASE("skipper: lexeme forwarding collect_rule_refs")
-{
-    // lexeme should not hide rule references from to_dot / unreachable_rules.
-    Grammar<char> g;
-    g["inner"] = g.terminal('x');
-    g["outer"] = g.lexeme(g["inner"]);
-    g.set_start("outer");
-
-    auto dot = g.to_dot();
-    CHECK(dot.find("outer") != std::string::npos);
-    CHECK(dot.find("inner") != std::string::npos);
-    CHECK(dot.find("outer\" -> \"inner") != std::string::npos);
-}
-
-// ===========================================================================
-// Backtracking & memoization interaction
-// ===========================================================================
-
-TEST_CASE("skipper: failed branch backtracks to pre-skip position")
-{
-    Grammar<char> g;
-    g["ws"] = ws_body(g);
-    // First alt: 'a' matches, skip advances past whitespace, 'b' must fail
-    // if the next non-ws char is not 'b'. Backtracking must restore to the
-    // position BEFORE 'a' (not the post-skip position).
-    g["root"] = (g.terminal('a') >> g.terminal('b')) | g.terminal('x');
-    g.set_start("root");
-    g.set_skipper(g["ws"]);
-
-    // "a x" — alt1: a@0 ok, skip to @2 (x), b@2 fails, rollback to @0,
-    // alt2: x@0 fails (a is there). Whole rule fails.
-    CHECK_FALSE(g.parse_string("a x"));
-    // "x" — alt1: a fails, alt2: x@0 ok.
-    CHECK(g.parse_string("x"));
-    // "ab" — alt1: a@0 ok, b@1 ok.
-    CHECK(g.parse_string("ab"));
-}
-
-TEST_CASE("skipper: recursive rule preserves memoization invariants")
-{
-    // list := elem (';' list)?  with skipper for the ';'
-    // Memoization keys by (start_pos, NonTerminal*). The skipper must not
-    // corrupt the key: each NonTerminal::parse takes its start_pos AFTER
-    // any skip, so re-parses at the same position see the same memo entry.
-    Grammar<char> g;
-    g["ws"] = ws_body(g);
-    g["elem"] = g.terminal('a', 'z');
-    g["list"] = g["elem"] >> -(g.terminal(';') >> g["list"]);
-    g.set_start("list");
-    g.set_skipper(g["ws"]);
-
-    CHECK(g.parse_string("a;b;c"));
-    CHECK(g.parse_string("a ; b ; c"));
-    CHECK(g.parse_string("  x ;  y ;z"));
-    CHECK_FALSE(g.parse_string(";a")); // empty list not allowed (elem required)
-}
-
-// ===========================================================================
-// CharT generality
-// ===========================================================================
-
-TEST_CASE("skipper: char32_t context supports set_skipper")
-{
-    Grammar<char32_t> g;
-    g["ws"] = *g.terminal([](char32_t c) { return c == U' ' || c == U'\t' || c == U'\n'; });
-    g["ab"] = g.terminal(U'a') >> g.terminal(U'b');
-    g.set_start("ab");
-    g.set_skipper(g["ws"]);
-
-    // parse_string is char-only; for char32_t, build a Context from a
-    // u32string and call parse(ctx) directly.
-    auto parse_u32 = [&g](const char32_t* s) {
-        std::u32string input{s};
-        Grammar<char32_t>::Context ctx{input};
-        return g.parse(ctx);
+    RULE(ws) { return *pred(is_space); };
+    ACT(ws) = [](auto& c, peg::Span) -> int {
+        ++c.user().runs;
+        return 0;
     };
+    RULE(n) { return lexeme(+tok(digit)); };
+    ACT(n) = [](auto& c, peg::Span sp, std::vector<char>) -> int {
+        return std::stoi(c.slice(sp));
+    };
+    RULE(sum) { return n >> +('+' >> n); };
+    ACT(sum) = [](auto&, peg::Span, int first, std::vector<int> rest) -> int {
+        for (int v : rest) {
+            first += v;
+        }
+        return first;
+    };
+    PEG_SKIPPER(ws);
+    PEG_START(sum);
+};
 
-    CHECK(parse_u32(U"ab"));
-    CHECK(parse_u32(U"a b"));
-    CHECK(parse_u32(U"  a  b  "));
+TEST_CASE("skipper: sequence children may be separated by whitespace")
+{
+    CHECK(SkAbSkip::parse_string(SkAbSkip::abc, "abc"));
+    CHECK(SkAbSkip::parse_string(SkAbSkip::abc, "a b c"));
+    CHECK(SkAbSkip::parse_string(SkAbSkip::abc, "a\tb\nc"));
+    CHECK(SkAbSkip::parse_string(SkAbSkip::abc, "  a   b c  ")); // partial match
+}
+
+TEST_CASE("skipper: leading whitespace is consumed at the grammar boundary")
+{
+    CHECK(SkAbSkip::parse_string(SkAbSkip::ab, "ab"));
+    CHECK(SkAbSkip::parse_string(SkAbSkip::ab, "  ab"));
+    CHECK(SkAbSkip::parse_string(SkAbSkip::ab, "\t\n  a b"));
+    const std::string in{"  ab"};
+    peg::Context ctx{in};
+    CHECK(SkAbSkip::parse(SkAbSkip::ab, ctx));
+    CHECK(ctx.mark() == in.size());
+    // The whitespace was not part of the match: ab's own node starts at 2.
+    ctx.reset(0);
+    const peg::TreeNode* t = SkAbSkip::parse_tree(SkAbSkip::ab, ctx);
+    REQUIRE(t != nullptr);
+    CHECK(t->start == 2);
+    CHECK(t->end == 4);
+}
+
+TEST_CASE("skipper: a grammar without PEG_SKIPPER is strict")
+{
+    CHECK(SkAb::parse_string("abc"));
+    CHECK_FALSE(SkAb::parse_string("a b c"));
+    CHECK_FALSE(SkAb::parse_string(" ab"));
+    // The skipper is the grammar's, not the Context's.
+    const std::string in{"  ab"};
+    peg::Context ctx{in};
+    CHECK_FALSE(SkAb::parse(SkAb::ab, ctx));
+    CHECK_FALSE(ctx.has_skipper());
+    CHECK(SkAbSkip::parse(SkAbSkip::ab, ctx));
+    CHECK(ctx.has_skipper());
+}
+
+TEST_CASE("skipper: repetition iterations may be separated by whitespace")
+{
+    CHECK(SkList::parse_string(SkList::list, "aaa;"));
+    CHECK(SkList::parse_string(SkList::list, "a a a ;"));
+    CHECK(SkList::parse_string(SkList::list, "  a   a  a  ;"));
+    CHECK(SkList::parse_string(SkList::list, "a;a;a")); // partial: the first "a;"
+    // The skipper runs before the ';' too, and the list stops at it.
+    const std::string in{"a a ;a"};
+    peg::Context ctx{in};
+    CHECK(SkList::parse(SkList::list, ctx));
+    CHECK(ctx.mark() == 5);
+    CHECK_FALSE(SkList::parse_string(SkList::list, "a a a")); // no ';'
+}
+
+TEST_CASE("skipper: lexeme keeps a token contiguous")
+{
+    CHECK(SkTwo::parse_string(SkTwo::two_nums, "12 34"));
+    CHECK_FALSE(SkTwo::parse_string(SkTwo::two_nums, "1234")); // one number, then nothing
+    CHECK(SkTwo::parse_string(SkTwo::two_nums, "1 2 3 4"));    // partial: the first two
+    CHECK(SkTwo::parse_string(SkTwo::two_nums, "  12   34 "));
+    // Nested lexeme restores the flag once per level. Outside a lexeme the
+    // skipper still separates the two words, so "h e llo" is "h" and "e".
+    const std::string in{"h e llo"};
+    peg::Context ctx{in};
+    CHECK(SkTwo::parse(SkTwo::two_words, ctx));
+    CHECK(ctx.mark() == 3);
+    ctx.reset(0);
+    CHECK(SkTwo::parse(SkTwo::word, ctx));
+    CHECK(ctx.mark() == 1);    // lexeme: "h", not "h e llo"
+    CHECK(ctx.skip_enabled()); // and still on afterwards
+    CHECK_FALSE(SkTwo::parse_string(SkTwo::two_words, "hello"));
+}
+
+TEST_CASE("skipper: a failed branch backtracks to the position before the skip")
+{
+    CHECK_FALSE(SkBack::parse_string("a x")); // 'a' matched, 'b' failed, 'x' is not at 0
+    CHECK_FALSE(SkBack::parse_string("a "));
+    CHECK(SkBack::parse_string("x"));
+    CHECK(SkBack::parse_string("ab"));
+    CHECK(SkBack::parse_string("a  b"));
+    CHECK(SkBack::parse_string("x y"));
+}
+
+TEST_CASE("skipper: a recursive rule keeps its memoization consistent")
+{
+    CHECK(SkBack::parse_string(SkBack::list, "a;b;c"));
+    CHECK(SkBack::parse_string(SkBack::list, "a ; b ; c"));
+    CHECK(SkBack::parse_string(SkBack::list, "  x ;  y ;z"));
+    CHECK_FALSE(SkBack::parse_string(SkBack::list, ";a")); // an element is required
+    // An empty element ends the list: the match stops before the second ';'.
+    const std::string in{"a;;b"};
+    peg::Context ctx{in};
+    CHECK(SkBack::parse(SkBack::list, ctx));
+    CHECK(ctx.mark() == 1);
+}
+
+TEST_CASE("skipper: a char32_t grammar has one too")
+{
+    for (const char32_t* s : {U"ab", U"a b", U"  a  b  "}) {
+        const std::u32string in{s};
+        peg::Context ctx{in};
+        CHECK(Sk32::parse(ctx));
+        // Leading and inner whitespace is skipped, trailing whitespace is not.
+        CHECK(ctx.mark() == in.find(U'b') + 1);
+    }
+    const std::u32string in{U"ab c"};
+    peg::Context ctx{in};
+    CHECK(Sk32::parse(ctx));
+    CHECK(ctx.mark() == 2);
+}
+
+TEST_CASE("skipper: the skipper's own action never runs")
+{
+    const std::string in{"  1 +  2 "};
+    peg::Context<char, Runs> ctx{in, Runs{}};
+    auto sum = SkAct::parse_ast(ctx);
+    REQUIRE(sum.has_value());
+    CHECK(*sum == 3);
+    CHECK(ctx.user().runs == 0);
+    CHECK(ctx.has_skipper());
 }

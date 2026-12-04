@@ -6,33 +6,55 @@ on:
   pull_request:
     branches: [main, master]
 
+# Every compiler in Debug and Release. Debug matters: MSVC reports C4702 (an
+# error under the tests' /W4 /WX) only in Debug builds, and iterator
+# assertions are live there.
+#
+# yueshi/ needs POSIX (ucontext.h, unistd.h, sys/wait.h) and is skipped on
+# Windows, so the MSVC jobs build peglib's tests only.
+#
+# Matrix pinned to the local development toolchains so a CI run can be
+# reproduced exactly on a developer machine before pushing:
+#   - GCC 15        (local: gcc 15.2)
+#   - Clang 22      (the clang-format / clang-tidy version, see quality.yml)
+#   - MSVC v145     (VS 2026 / Build Tools 14.51, the latest MSVC on GHA)
+#
+# GitHub has no openSUSE runner, so ubuntu-24.04 stands in for the OS while
+# keeping the compiler majors identical to the local toolchain.
+
 jobs:
   build-test:
-    name: ${{ matrix.config.name }}
+    name: ${{ matrix.config.name }} / ${{ matrix.build_type }}
     runs-on: ${{ matrix.config.os }}
     strategy:
       fail-fast: false
       matrix:
+        build_type: [Debug, Release]
         config:
           # --- Linux / GCC ---
           - name: "GCC 15 (ubuntu-24.04)"
             os: ubuntu-24.04
             cc: gcc-15
             cxx: g++-15
-            packages: "gcc-15 g++-15"
+            setup: gnu
           # --- Linux / Clang ---
           # clang-XX package provides both clang-XX and clang++-XX binaries.
           - name: "Clang 17 (ubuntu-24.04)"
             os: ubuntu-24.04
             cc: clang-17
             cxx: clang++-17
-            packages: "clang-17"
+            setup: apt-clang-17
+          - name: "Clang 22 (ubuntu-24.04)"
+            os: ubuntu-24.04
+            cc: clang-22
+            cxx: clang++-22
+            setup: llvm
           # --- Windows / MSVC ---
-          - name: "MSVC latest (windows-2022)"
-            os: windows-2022
+          - name: "MSVC v145 (windows-2025)"
+            os: windows-2025
             cc: cl
             cxx: cl
-            packages: ""
+            setup: msvc
 
     steps:
       - uses: actions/checkout@v4
@@ -40,27 +62,86 @@ jobs:
       - name: Install compiler (Linux)
         if: runner.os == 'Linux'
         run: |
-          # ubuntu-toolchain-r/test PPA provides gcc-15, which is not in the
-          # base noble repo.
+          case "${{ matrix.config.setup }}" in
+            gnu)
+              # ubuntu-toolchain-r/test PPA provides gcc-15, which is not in
+              # the base noble repo.
+              sudo apt-get update
+              sudo apt-get install -y software-properties-common
+              sudo add-apt-repository -y ppa:ubuntu-toolchain-r/test
+              sudo apt-get update
+              sudo apt-get install -y gcc-15 g++-15
+              ;;
+            apt-clang-17)
+              # clang-17 is in the base noble repo.
+              sudo apt-get update
+              sudo apt-get install -y clang-17
+              ;;
+            llvm)
+              # llvm.sh adds the apt.llvm.org source + keyring for the requested
+              # major and installs clang-22. It is the LLVM-recommended way to
+              # pin a specific major on Ubuntu and tolerates minor-version churn.
+              # A hand-written llvm-toolchain-noble-22 apt source has had
+              # intermittent 404 / missing-package issues.
+              sudo apt-get update
+              sudo apt-get install -y wget gnupg lsb-release software-properties-common
+              wget -qO llvm.sh https://apt.llvm.org/llvm.sh
+              sudo chmod +x llvm.sh
+              sudo ./llvm.sh 22
+              ;;
+          esac
+
+      - name: Configure
+        env:
+          CC: ${{ matrix.config.cc }}
+          CXX: ${{ matrix.config.cxx }}
+        run: >
+          cmake -S . -B build
+          -DCMAKE_BUILD_TYPE=${{ matrix.build_type }}
+          -DPEGLIB_BUILD_TESTS=ON
+          ${{ runner.os == 'Windows' && '-G Ninja' || '' }}
+
+      - name: Build
+        run: cmake --build build --config ${{ matrix.build_type }} -j
+
+      - name: Test
+        run: ctest --test-dir build --build-config ${{ matrix.build_type }} --output-on-failure
+
+  # The sanitizer gate: GCC 15, Debug, ASan+UBSan, on every push and PR. The
+  # flags come from PEGLIB_ENABLE_SANITIZERS, which covers the whole tree
+  # (peglib's tests and yueshi's, whose ctest timeouts are tuned for it).
+  sanitizer:
+    name: "GCC 15 ASan+UBSan (ubuntu-24.04)"
+    runs-on: ubuntu-24.04
+    env:
+      CC: gcc-15
+      CXX: g++-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install gcc-15
+        run: |
+          # ubuntu-toolchain-r/test PPA provides gcc-15, not in the base noble repo.
           sudo apt-get update
           sudo apt-get install -y software-properties-common
           sudo add-apt-repository -y ppa:ubuntu-toolchain-r/test
           sudo apt-get update
-          sudo apt-get install -y ${{ matrix.config.packages }}
+          sudo apt-get install -y gcc-15 g++-15
 
-      - name: Configure (Linux)
-        if: runner.os == 'Linux'
-        env:
-          CC: ${{ matrix.config.cc }}
-          CXX: ${{ matrix.config.cxx }}
-        run: cmake -B build -DCMAKE_BUILD_TYPE=Release -DPEGLIB_BUILD_TESTS=ON
-
-      - name: Configure (Windows)
-        if: runner.os == 'Windows'
-        run: cmake -B build -DCMAKE_BUILD_TYPE=Release -DPEGLIB_BUILD_TESTS=ON
+      - name: Configure with sanitizers
+        run: |
+          cmake -S . -B build \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DPEGLIB_BUILD_TESTS=ON \
+            -DPEGLIB_ENABLE_SANITIZERS=ON
 
       - name: Build
-        run: cmake --build build --config Release -j
+        run: cmake --build build -j
 
       - name: Test
-        run: ctest --test-dir build --build-config Release --output-on-failure
+        env:
+          # Surface sanitizer diagnostics inline; abort on the first error so
+          # CI fails fast rather than masking later issues.
+          ASAN_OPTIONS: detect_leaks=1:abort_on_error=1
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+        run: ctest --test-dir build --output-on-failure

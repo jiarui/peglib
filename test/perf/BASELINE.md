@@ -1,196 +1,211 @@
-# peglib benchmark baseline & profiling evidence
+# peglib performance baseline
 
-This directory holds the measurement infrastructure for performance work on
-peglib. **Nothing here is a test** — `peglib_bench` is a standalone executable
-gated behind `-DPEGLIB_BUILD_BENCHMARKS=ON` and is deliberately NOT registered
-with ctest.
+The numbers behind the performance criterion of
+[docs/DESIGN.md](../../docs/DESIGN.md) section 8 (a regression over 5% must be
+explained or removed), and the tools that take them. Nothing here is a test:
+the benchmark target is off by default (`-DPEGLIB_BUILD_BENCHMARKS=ON`) and is
+not registered with ctest.
+
+| question | tool | numbers |
+|---|---|---|
+| How long does a parse take? | `peglib_bench` | [Parse time](#parse-time) |
+| How much C++ stack does deep nesting take? | `peglib_bench --depth` | [Deep nesting and the stack](#deep-nesting-and-the-stack) |
+| How long does a grammar take to compile? | `compile_time.cmake` | [Compile time](#compile-time) |
 
 ## How to reproduce
 
 ```sh
 cmake -S . -B build-bench -DPEGLIB_BUILD_BENCHMARKS=ON
-cmake --build build-bench -j2 --target peglib_bench
-./build-bench/test/peglib_bench           # measurement run (~10s)
-./build-bench/test/peglib_bench --quick   # smoke run (links + parses ok)
+cmake --build build-bench --target peglib_bench
+build-bench/test/peglib_bench            # a measurement run
+build-bench/test/peglib_bench --quick    # a smoke run: a tenth of the iterations
+cmake -DBUILD_DIR=build-bench/ct -P test/perf/compile_time.cmake
 ```
 
-Profiling (this sandbox blocks `perf` PMU access, so callgrind is the tool):
+Build it in Release. On GCC and Clang the target adds `-O2` in every
+configuration; MSVC's Debug configuration stays unoptimized, and it, like any
+build with AddressSanitizer, takes a 500-level nest by default instead of 1500
+([below](#deep-nesting-and-the-stack)).
+
+`peglib_bench` reports the mean over a batch of parses, each on a fresh
+`Context`, so memo and node allocation are in every number; and `nodes`: how
+many nodes one parse allocated (`Context::node_count()`).
+
+Every number here is from one machine, and numbers from two machines are not
+comparable. What the next change is compared against is a run on the same
+machine, with the two builds alternated:
 
 ```sh
-valgrind --tool=callgrind --callgrind-out-file=/tmp/cg.out \
-    ./build-bench/test/peglib_bench --quick
-callgrind_annotate /tmp/cg.out | head -40
+sh test/perf/paired.sh <old>/test/peglib_bench <new>/test/peglib_bench
 ```
+
+seven runs of each, and per workload the median of each and the ratio:
+whatever the machine does meanwhile (thermal state, background load) then
+happens to both builds alike. On most machines a difference under about 5% is
+noise, and a difference that matters is still there in a second run.
+
+The machine behind the numbers below: a Core i5-1340P (12 cores, 16 threads);
+GCC 15.2 under WSL2 (Linux 6.18, 7 GB), MSVC 19.51 (Visual Studio 18 2026) on
+Windows 11 build 26300. Measured on 2026-12-04 with nothing else running.
 
 ## Workloads
 
-| name | grammar | what it stresses |
-|------|---------|------------------|
-| `json wide array` | JSON | flat repetition, node allocation, memo |
-| `json deep nest` | JSON | recursion + per-level node (capped at depth 1500 — see below) |
-| `arith dense (backtrack)` | arithmetic PEG | ordered-choice backtracking, failure-path churn |
-| `expr left-recursive` | `expr = expr "+" num / num` | Warth seed-grow loop, LR-stack scan |
-| `lua chunk` | Lua 5.4 subset | real-world grammar breadth, recursive `expr` |
+| workload | grammar | input | iters | what it stresses | nodes |
+|---|---|---|---:|---|---:|
+| `json wide array` | `Json` | `[{"k":0},{"k":0},...]`, 4000 members, 32001 B | 100 | repetition; memo and node allocation | 52,006 |
+| `json deep nest` | `Json` | `[[[...42...]]]`, depth 1500, 3002 B | 100 | recursion: a memo entry and a node per level | 7,505 |
+| `arith dense (backtrack)` | `Arith` | `a+b-c*d/...`, 5000 operands, 9999 B | 300 | ordered choice and its failure paths | 7,501 |
+| `expr left-recursive` | `ExprLR` | `0+1+2+...`, 5000 operands, 9999 B | 300 | the seed-and-grow loop of a left-recursive rule | 5,002 |
+| `lua chunk` | `Lua` | `a=10+10+10+10;` 2000 times, 28000 B | 100 | many rules; a left-recursive expression | 42,002 |
 
-### Recursion-depth ceiling (important)
+The grammars are in `bench.cpp`, the inputs in `fixtures.hpp`. A parse counts
+only when it consumed the whole input (`ok` is 1).
 
-peglib is a **recursive-descent** engine: nested input drives one C++ stack
-frame per nesting level (`array → value → array → …`), each level spanning
-several frames (`NonTerminal::parseImpl → parse → Rule::parse →
-SequenceExpr::parse …`). Under the default 8 MB stack, **depth ~2000 parses
-cleanly and depth ~4000 overflows the stack (SIGSEGV).** The `json deep nest`
-workload is therefore capped at 1500. This is an inherent property of the
-library, not a bug — the harness documents it rather than papering over it with
-a larger stack.
+## Parse time
 
-## Baseline numbers (GCC 15, -O2, this machine)
+### This baseline
 
-Numbers are ns/parse (mean over the batch) and MB/s. Run-to-run noise is
-~3–5%; treat differences below ~5% as noise.
+Medians of 7 runs: ns/parse, and MB of input per second.
 
-| workload | size(B) | iters | ns/parse | MB/s | ok |
-|----------|--------:|------:|---------:|-----:|---:|
-| json wide array | 32001 | 100 | ~26,000,000 | ~1.2 | 1 |
-| json deep nest | 3002 | 100 | ~26,000,000 | ~0.1 | 1 |
-| arith dense (backtrack) | 9999 | 300 | ~5,900,000 | ~1.6 | 1 |
-| expr left-recursive | 9999 | 300 | ~4,000,000 | ~2.3 | 1 |
-| lua chunk | 28000 | 100 | ~98,000,000 | ~0.3 | 1 |
+| workload | GCC 15.2 `-O2` | MB/s | MSVC 19.51 Release | MB/s |
+|---|---:|---:|---:|---:|
+| json wide array | 8,908,841 | 3.4 | 22,598,148 | 1.4 |
+| json deep nest | 1,434,226 | 2.0 | 3,194,797 | 0.9 |
+| arith dense (backtrack) | 744,545 | 12.8 | 1,730,951 | 5.5 |
+| expr left-recursive | 698,805 | 13.7 | 1,395,088 | 6.8 |
+| lua chunk | 20,422,158 | 1.3 | 41,017,698 | 0.7 |
 
-## Profiling evidence (callgrind, `--quick`, self instruction refs)
+### The previous API, for the record
 
-Aggregated by hotspot cluster. These are the **measured** dominants — they
-confirm (and slightly reorder) the predicted hotspot list.
+The criterion was checked against the previous API: its headers as they were
+in commit a1d6188, built with the benchmark harness of that commit (plus one
+accessor, so that it could count its nodes too). `paired.sh`, 7 rounds each,
+medians in ns/parse.
 
-| ~% of Ir | cluster | representative functions |
-|---------:|---------|--------------------------|
-| ~30% | **packrat memo `std::map` machinery** | `update_rule_state` 8.96%, inner-map `_Rb_tree emplace_hint` 1.53%, outer-map `emplace` folded into `NonTerminal::parse` |
-| ~18% | **heap alloc / free** | `_int_malloc` 5.77%, `free` 5.14%, `malloc` 4.20%, `_int_free_*` 4.35% |
-| ~17% | **`NonTerminal::parse` + `parseImpl`** (dispatch core, memo lookup) | 12.55% + 4.39% |
-| ~12% | **failure-path diagnostics** | `_M_get_insert_unique_pos` 4.11%, `record_expected` 3.74%, `string::push_back` 2.74%, `ExpectedItem` insert 2.02% |
-| ~7% | **`shared_ptr<ParseTreeNode>` churn** | `_Sp_counted_base::_M_release` 1.73%, `shared_ptr` ctor 1.59%, `vector::push_back` 1.66% |
+GCC 15.2 `-O2`:
 
-### What the profile changes vs. the predicted order
+| workload | previous | this | time | nodes |
+|---|---:|---:|---:|---|
+| json wide array | 13,201,252 | 8,908,841 | -32.5% | 164,015 to 52,006 |
+| json deep nest | 16,816,448 | 1,434,226 | -91.5% | 22,521 to 7,505 |
+| arith dense (backtrack) | 2,147,944 | 744,545 | -65.3% | 30,004 to 7,501 |
+| expr left-recursive | 1,768,645 | 698,805 | -60.5% | 15,003 to 5,002 |
+| lua chunk | 38,917,989 | 20,422,158 | -47.5% | 246,025 to 42,002 |
 
-The predicted top-3 (node alloc, memo DS, diagnostics) all show up. The
-**profile elevated two things**:
+MSVC 19.51 Release:
 
-1. **Packrat memo `std::map`** is the single largest cluster (~30%), even
-   before counting the `NonTerminal::parse` time that is itself dominated by
-   map lookup. → **Pass B (memo data structures) is the highest-ROI target.**
-2. **Failure-path diagnostics (~12%)** is larger than predicted —
-   `record_expected` builds a `std::string` on *every* failed terminal-seq
-   match (the `string::push_back` + `record_expected` lines), most of which is
-   discarded by the furthest-position filter. → Pass C is well-justified.
+| workload | previous | this | time | nodes |
+|---|---:|---:|---:|---|
+| json wide array | 32,930,476 | 22,598,148 | -31.4% | 164,015 to 52,006 |
+| json deep nest | 21,093,058 | 3,194,797 | -84.9% | 22,521 to 7,505 |
+| arith dense (backtrack) | 4,877,705 | 1,730,951 | -64.5% | 30,004 to 7,501 |
+| expr left-recursive | 3,319,149 | 1,395,088 | -58.0% | 15,003 to 5,002 |
+| lua chunk | 70,465,795 | 41,017,698 | -41.8% | 246,025 to 42,002 |
 
-The **`shared_ptr<ParseTreeNode>` churn (~7%)** is real but secondary; Pass A
-(node arena) is still worth doing but is not the top target.
+Every workload is faster on both compilers; there is no regression to explain.
+What is known about where the time went (nothing was profiled line by line for
+this engine; TODO.md's "The memo allocates" is where to start):
 
-## Optimization log
+- **Nodes.** The previous engine built a node on entering every sequence,
+  alternation and repetition; this one builds one per rule match, and one per
+  alternation whose result is not void.
+- **Deep nesting.** Every cut swept the whole memo, and on nested input each
+  sweep walked the LR stack: time grew with about the third power of the
+  depth. The sweep is amortized now, and a rule that is being evaluated keeps
+  its memo entry wherever it is (CHANGELOG, "the engine, found while measuring
+  phase 5").
+- **Every rule ran its body twice**; now an ordinary rule runs it once.
+- **Memo entries are handed to rules by reference**, which removed the hash
+  lookup every memo hit made to write its state back.
 
-Each pass records before/after here. A pass that doesn't move the measured
-number is reverted (we keep only what the evidence supports).
+## Deep nesting and the stack
 
-| pass | date | workloads affected | ns/parse delta | kept? |
-|------|------|--------------------|---------------:|:-----:|
-| (baseline) | 2026-07-01 | — | — | — |
-| Pass B: two-level `std::map` → `std::unordered_map` for the packrat memo | 2026-07-01 | all | lua chunk −22% (98M→76M ns/parse); arith −16%; LR −12%; json −6..8%. Callgrind total Ir −10.4% (1.49B→1.34B); `update_rule_state` self-Ir 8.96%→3.00%. | ✓ |
-| Pass C-step1: lazy string construction in failure path | 2026-07-01 | backtracking-heavy (arith, LR, lua) | modest. Callgrind total Ir −1.5% (1.34B→1.32B); `string::push_back` self-Ir 3.06%→2.46%. Wall-clock within noise. | ✓ |
-| Pass C-step2: `std::set<ExpectedItem>` → flat sorted-vector `ExpectedSet` | 2026-07-01 | all backtracking-heavy | Callgrind total Ir −2.8% more (1.32B→1.28B); **−14.2% cumulative** from baseline. `_Rb_tree_insert_and_rebalance` (1.17%) gone (no per-insert node alloc). Wall-clock: lua chunk −19% (76M→61M ns/parse), arith −9%. | ✓ |
-| Pass A-step1: move (don't copy) child trees into parent `children` | 2026-07-01 | all | Callgrind total Ir −0.7% (1.28B→1.274B). `_Sp_counted_base::_M_release` (1.81%) dropped out of the top 20 — the gratuitous refcount inc/dec pair per sequence/repetition child is gone. Preparatory; superseded by step 2 below (same sites became plain pointer copies). | ✓ |
-| Pass A-step2: drop `shared_ptr<ParseTreeNode>` — Context arena owns all nodes, observers are raw pointers | 2026-07-01 | all | Callgrind total Ir **−14.8%** (1.274B→1.085B); **−27.4% cumulative** from baseline (1.49B→1.09B). `make_shared` ctor + `_Sp_counted_base` refcount machinery gone from the top 20; node allocation is now `deque::emplace_back` at 1.97% with no per-node free. Wall-clock: expr left-recursive 1.64×, arith 1.41×, lua 1.59×, json wide 1.20×. | ✓ |
-| Pass A-step3: intern node names (`std::string name` → `std::string_view` into the producer NonTerminal's name) | 2026-07-01 | all (most on name-heavy grammars) | Callgrind total Ir −3.9% (1.085B→1.043B); **−30.2% cumulative** from baseline. Each committed node no longer copies its producer's rule name (a small fixed set in the Grammar) — it observes it. The remaining string costs (operator=(string&&) 3.36%, push_back 3.11%) are in the failure-path diagnostics (retained ExpectedItem text), not node names. | ✓ |
-| Pass D: dispatch & traversal — investigated, **nothing kept** | 2026-07-01 | — | Re-profiled after Pass A. Two of the three planned sub-items target functions that are NOT in the profile: `lr_in_progress` (LR-stack scan) and `symbolConsumable`/`set<char>` (char-class) don't appear at all — the benchmark grammars use the already-O(1) range/single-char terminal paths, and the LR scan isn't hot. Virtual dispatch (item #8) stays ruled out (TODO.md:641, low ROI). `children.reserve()` was tried and **regressed** (+17% Ir): the per-node reserve cost (most nodes have 0–2 children and many are discarded on failure) exceeds the reallocation savings — `vector::reserve` alone was 2.26% of the post-reserve profile. Reverted. | ✗ |
+peglib is recursive descent: a rule reference is a C++ call. Input nested N
+levels deep puts N frame chains on the C++ stack, one per level for the rules
+it descends through (here `value`, `array`, `value_list`, then `value` again).
+Two things follow.
 
-### Pass D notes — the negative result
+**Time is linear in the depth.** `peglib_bench --depth` on the json deep nest
+input (GCC `-O2`, stack unlimited):
 
-Pass D was the planned "dispatch & traversal" pass: char-class bitmap,
-LR-stack-scan fast-path, and `children.reserve()`. After re-profiling post-Pass-A,
-**none of it was justified**:
+| depth | ns/parse | per level |
+|---:|---:|---:|
+| 1500 | 1,436,376 | 958 |
+| 3000 | 3,364,222 | 1121 |
+| 6000 | 7,327,104 | 1221 |
+| 12000 | 15,688,238 | 1307 |
+| 24000 | 33,769,022 | 1407 |
 
-- **Char-class bitmap** (`terminal(set<char>)` → 256-bit bitmap, TODO.md:441): the
-  `set<char>` path is not in the profile. The benchmark grammars (JSON, Lua,
-  arithmetic) use `terminal('a','z')` (the `array<elem,2>` range path, already
-  O(1)) and single-char terminals. Optimizing the `set<char>` path would be
-  work on an unexercised code path. A real grammar that builds char classes as
-  `set<char>` would benefit, but that's speculative.
-- **LR-stack-scan fast-path** (`lr_in_progress`): not in the profile. The
-  left-recursive workload's cost is the seed-grow loop and memo, not the stack
-  scan (which is empty for non-LR grammars and short for LR ones).
-- **`children.reserve()`**: tried, measured a **+17% Ir regression**, reverted.
-  The intuition (reserve avoids reallocs) fails because (a) most nodes have 0–2
-  children, (b) many nodes are speculative — created on entry to a combinator
-  and discarded on failure (Combinators.h:42-43) — so their reserved capacity is
-  pure waste. `vector::reserve` was 2.26% of the post-reserve profile vs the
-  ~1.7% it saved on `push_back`.
+**The stack is finite, and how deep it goes is a property of the binary.**
+How many bytes a level takes depends on what the compiler inlines: compare
+`-O0` with `-O2` below. It depends on the rest of the translation unit too:
+a one-off probe with the json grammar alone in a translation unit of its own
+took 1554 bytes per level under GCC `-O2`, where `peglib_bench`, with four
+grammars in its translation unit, takes 1775. So measure the binary at hand,
+with `--depth` and one depth per call: past the ceiling the process dies.
 
-The current top hotspots (post-Pass-A-step3) are mostly irreducible:
-`NonTerminal::parse`/`parseImpl` (dispatch core, ~12% combined), the failure-
-path string building for retained diagnostics (~11%, already made lazy + flat),
-and `_int_malloc`/`free` (~12%, now driven by the diagnostics strings and deque
-growth, not nodes). Further gains would need structural algorithmic changes
-(e.g. the bytecode VM, TODO.md:645) rather than the localized optimizations
-Pass D targeted.
+Each cell is the depth that parses / the next one measured, which does not.
 
-### Pass B notes
+| binary | about, per level | 1 MB | 8 MB |
+|---|---:|---|---|
+| GCC 15.2 `-O2` | 1.8 KB | 575 / 600 | 4750 / 5000 |
+| GCC 15.2 `-O0` | 3.2 KB | 300 / 325 | 2500 / 2750 |
+| GCC 15.2 `-O2`, AddressSanitizer + UBSan | 13 KB | 75 / 100 | 600 / 700 |
+| MSVC 19.51 Release (`/O2`) | 3.3 KB | 350 / 375 | 2500 / 2750 |
+| MSVC 19.51 Debug (`/Od`) | 8.4 KB | 175 / 200 | 1000 / 1250 |
 
-Replaced both layers of the packrat memo (`std::map<pos, std::map<rule*,
-RuleState>>`) with `std::unordered_map`. The method bodies are unchanged
-(they use only `find`/`try_emplace`/`emplace`/`erase`, which both containers
-support identically) — a one-line container-type swap, plus `rule_state`
-switched to `try_emplace(pos)` so it doesn't name the (now hash-map) inner
-type.
+8 MB is Linux's default stack (`ulimit -s 8192`) and what the CMake target
+links on MSVC (`/STACK:8388608`); 1 MB is MSVC's link default, measured with
+`bench.cpp` compiled directly. The two MSVC Debug cells therefore come from
+two builds, the CMake Debug target and a direct `cl /Od` one, which differ in
+`/RTC1` and in the debug CRT.
+On GCC the bytes per level are from a bisection over `ulimit -s` at depth
+1000; on MSVC, where the stack size is fixed at link time, 8 MB divided by
+the depth that parses.
 
-**Why two-level and not a single flat `(pos, rule*)` map:** a flat map was
-tried first and *hung* the benchmark. `clear_siblings_at(pos, keep)` — called
-every left-recursion growth iteration — must iterate every rule *at a given
-position*. With a flat map keyed by the pair, that becomes a full-table scan
-(O(total entries) per growth step), which is **quadratic** on left-recursive
-grammars (the lua `expr = expr binop expr` workload enters the growth loop at
-many positions over a large table). The two-level shape preserves
-O(entries-at-pos) locality for that path while still removing the RB-tree node
-allocations from the hot lookup path. All four ctest targets stay green,
-including the left-recursion suite (`lr_triangle_repro_test`,
-`lr_token_triangle_test`).
+On MSVC Release with 8 MB, time per level is flat too: 2276 ns at depth
+1500, 2150 at 2000, 2343 at 2500.
 
-The new top hotspot (post Pass B+C) is heap allocation — `_int_malloc`/
-`free`/`malloc`/`operator new` together ~18% of instruction refs, dominated by
-`make_shared<ParseTreeNode>` firing on every successful match. That is the
-**Pass A target** — addressed by the ownership refactor below.
+What there is to do about it:
 
-### Pass A notes — the ownership refactor
+- **A bigger stack**: `/STACK:` on MSVC, or a thread with one; `ulimit -s` on
+  Linux.
+- **Keep flat input flat in the grammar**: repetition, not right recursion
+  (`item >> *(',' >> item)`, not `item >> (',' >> list) | item`). A
+  right-recursive rule turns input length into stack depth.
+- **AddressSanitizer multiplies the frames**: a parse that fits in a normal
+  build can overflow under it, and a test that is fine otherwise fails with
+  `AddressSanitizer: stack-overflow`.
+- **Untrusted input can be nested deeper than any stack allows**, and that is
+  a crash today, not a diagnostic. No depth limit exists (TODO.md, "Ideas").
+- Frames on the heap would be a different engine. It is ruled out.
 
-This was the largest single win and the most important design decision. The
-starting point was a `shared_ptr<ParseTreeNode>` model where the memo cached a
-successful `(rule,pos)` tree and that same tree was also linked into the live
-parse tree (memo ↔ tree aliasing), plus a parent's `children` vector held each
-child. Refcounting reconciled "who owns this node."
+## Compile time
 
-**The key realization**: the sharing was *lifetime-only*, never mutation-after-
-build. The fold and `on_match` only read nodes; nothing mutates a cached node.
-So `shared_ptr` was solving a lifetime question that a single owner + observers
-answers directly:
+A grammar is C++, so what it costs to compile is part of what it costs.
+`compile_time.cmake` builds each translation unit below three times from
+scratch, reports the best, and subtracts the time the build tool takes by
+itself (about 0.9 s on this machine).
 
-- The **Context owns every node** via a monotonic arena (`std::deque<ParseTreeNode>`,
-  stable addresses, no per-node free).
-- The memo (`RuleState::m_cached_result`), each node's `children`, and the
-  `parse_tree()` return value all hold **raw `ParseTreeNode*` observers**.
-- The arena outlives the entire parse + fold + the caller's in-scope use of the
-  returned tree, so every observer is valid for its purpose.
+| translation unit | GCC 15.2 `-O3` | MSVC 19.51 Release |
+|---|---:|---:|
+| `#include "peglib.h"` in an empty unit | 661 ms | 1360 ms |
+| `test/perf/bench.cpp`: four grammars over `char`, no actions | 6936 ms | 5977 ms |
+| `test/json_test.cpp`: a DOM through typed actions, a skipper | 5316 ms | 4984 ms |
+| `test/lua_test.cpp`: a `Token` grammar; a grammar with left recursion | 8352 ms | 9267 ms |
+| `yueshi/src/lua/lex.cpp`: yueshi's lexer, 13 rules | 4730 ms | 6492 ms |
+| `yueshi/src/lua/parser.cpp`: yueshi's token grammar, 65 rules | 13,701 ms | 14,816 ms |
 
-`ParseTreeNodePtr` became a `using`-alias to `ParseTreeNode*`, so existing
-`tree->name` / `if (tree)` call sites compile unchanged. `parse_ast` is
-unaffected (it returns `optional<NodeType>`, fully owned and context-
-independent). The one observable contract change: a tree returned by
-`parse_tree()` is now valid only for its Context's lifetime (previously a
-`shared_ptr` could keep a node alive past the Context) — but no caller ever
-used that capability (parse_ast folds the tree away; parse_tree is always used
-in-scope), so it was purely theoretical.
+GCC's Release is `-O3`; MSVC's is `/O2`. Samples of one translation unit
+differ by up to a third on MSVC, and on GCC the first sample, taken right
+after the sources were copied, was up to four times slower than the best: the
+best of three is reported, and a difference of a few hundred milliseconds
+means nothing. The largest grammar of the repository takes about 14 s on both
+compilers. The limit to watch on MSVC is not time but C1202, the instantiation
+limit (docs/DESIGN.md 4.5), and yueshi is far from it.
 
-**Lifecycle safety** (all verified by the ASan/UBSan suite — 187/187 pass):
-- Backtracking discards: failed-branch nodes become unreachable arena garbage,
-  freed wholesale at parse end. Correctness-neutral high-water-mark tradeoff.
-- Cut-eviction (`remove_cut`) drops memo *records* (cache pointers), not nodes.
-- LR growth loop: superseded seeds overwritten in the memo; old seeds are
-  unreachable garbage.
-- No cross-parse aliasing: memo and arena both live in the per-parse Context.
+## History
 
+The optimization log of the previous API (callgrind profiles and passes A to
+D, July 2026) is in this file's git history, at the commit before the
+redesign was completed. None of it was measured again for this engine.

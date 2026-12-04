@@ -1,0 +1,525 @@
+#pragma once
+
+// yueshi tree-walking evaluator: AstNode -> LuaValue.
+//
+// The evaluator is the bridge between the move-only AST (parser output) and the
+// GC'd runtime value model (value.h/heap.h). It walks the tree, allocating
+// objects on the Heap and binding names in Environments. Control flow uses a
+// plain Control struct (no exceptions for break/return); runtime *errors* throw
+// LuaError, caught at the top level.
+//
+// Ownership: the Evaluator does not own the AST or the Heap — it borrows both
+// for the duration of run(). The Heap is owned by the State; the AST root is
+// moved into run() by value (the caller yields ownership for the run).
+
+#include <cstddef>
+#include <iosfwd>
+#include <list>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+#include "lua/ast.h"
+#include "lua/free_vars.h"
+#include "lua/heap.h"
+#include "lua/value.h"
+#include "peglib.h"   // peg::SourceMap (for error location rendering)
+
+namespace ys
+{
+    namespace lua
+    {
+        // A runtime error: type errors, bad index, arity, non-function call,
+        // depth limit, etc. Carries a source byte offset for position rendering.
+        // Also carries an optional error OBJECT: when error() is called with a
+        // non-string value, pcall/xpcall must return that exact object, not its
+        // string rendering. For all other error sites, the object is nil.
+        class LuaError : public std::runtime_error {
+        public:
+            LuaError(std::string what, std::size_t src_off)
+                : std::runtime_error(std::move(what)), m_off(src_off) {}
+            std::size_t offset() const noexcept { return m_off; }
+            // The error object: non-nil only for error() with a non-string
+            // value. pcall/xpcall return this; falls back to what() as a string.
+            const LuaValue& obj() const noexcept { return m_obj; }
+            void obj(LuaValue v) noexcept { m_obj = v; }
+            // True if this error was thrown by the error() builtin (vs. a
+            // runtime error like a type check). When error() is called with
+            // nil/no args, pcall must return nil (not a string); the flag
+            // distinguishes "error(nil)" from "runtime type error".
+            bool from_error() const noexcept { return m_from_error; }
+            void from_error(bool b) noexcept { m_from_error = b; }
+        private:
+            std::size_t m_off;
+            LuaValue    m_obj{LuaValue::nil()};
+            bool        m_from_error{false};
+        };
+
+        // Non-local control flow carried out of statement evaluation. Normal
+        // completion is Flow::Normal; loops catch Break; call frames catch
+        // Return and extract its values; eval_block catches Goto and resumes at
+        // the matching Label (or propagates it outward to be caught by an
+        // enclosing block, or reported as "no visible label" at a frame/chunk
+        // boundary in call_value/run).
+        enum class Flow : std::uint8_t { Normal, Break, Return, Goto };
+        struct Control {
+            Flow flow{Flow::Normal};
+            ValueVec vals;          // populated only for Return
+            std::string label;      // populated only for Goto
+            std::size_t off{0};     // Goto's source offset (for diagnostics)
+        };
+
+        class Evaluator {
+        public:
+            // Borrows the Heap (allocations) and the output stream (for print).
+            // The Heap must outlive the Evaluator.
+            explicit Evaluator(Heap& heap, std::ostream& out);
+
+            // Execute a chunk (the AST root). The main chunk is a vararg
+            // function whose `...` is empty. Returns the chunk's
+            // return values (empty if it fell off the end).
+            ValueVec run(AstNode root);
+
+            // Output sink accessors (for tests that inject a stringstream).
+            std::ostream& out() noexcept { return *m_out; }
+
+            Heap& heap() noexcept { return m_heap; }
+
+            // The global table (_G / the root _ENV). All builtins and stdlib
+            // tables are registered here. Per-scope _ENV tables are derived
+            // from this root (see Environment::env_table).
+            Table& globals() noexcept { return *m_G; }
+
+            // Register builtins into globals(). Called once at
+            // construction; idempotent.
+            void install_builtins();
+
+            // Convert a value to a string value, consulting __tostring if the
+            // value has one (used by the tostring/print builtins). Allocates the
+            // result String on the heap. `off` is attached to any error raised.
+            LuaValue stringify(const LuaValue& v, std::size_t off);
+
+            // Call a callable value (closure/builtin, or anything with __call)
+            // with args. Public so builtins like pcall/xpcall/table.sort can
+            // drive function calls.
+            ValueVec call_value(const LuaValue& f, ValueVec args, std::size_t off);
+            // Tail-call form: `tail=true` fires the hook as "tail call" (not
+            // "call") and marks the caller's frame suppress_return so the
+            // matching "return" event is suppressed. Used by the Return
+            // handler for `return f(...)` / `return o:m(...)`.
+            ValueVec call_value(const LuaValue& f, ValueVec args, std::size_t off,
+                                bool tail);
+            // Named-tier form declared after NameDesc below.
+
+            // RAII guard that pins a LuaValue as a temporary GC root. Use when
+            // C++ code holds a value (closure, table, ...) across an operation
+            // that may allocate (and thus may trigger gc_step): without this,
+            // the value is invisible to the collector and may be freed. The
+            // referenced value must outlive the guard.
+            struct RootGuard {
+                Evaluator& ev;
+                const LuaValue& v;
+                explicit RootGuard(Evaluator& e, const LuaValue& val) noexcept
+                    : ev(e), v(val) { ev.m_tmp_roots.push_back(&v); }
+                // Removes its own entry, not the last one. Guards are not
+                // LIFO across coroutines: a coroutine that yields while holding
+                // guards freezes with its entries still listed, and the
+                // resuming thread's next ~RootGuard would then pop one of
+                // those and leave its own entry pointing at a dead stack slot,
+                // which the next collection reads (nextvar.lua:393-415).
+                ~RootGuard()
+                {
+                    auto& roots = ev.m_tmp_roots;
+                    for (std::size_t i = roots.size(); i-- > 0;) {
+                        if (roots[i] == &v) {
+                            roots.erase(roots.begin() +
+                                        static_cast<std::ptrdiff_t>(i));
+                            break;
+                        }
+                    }
+                }
+                RootGuard(const RootGuard&) = delete;
+                RootGuard& operator=(const RootGuard&) = delete;
+            };
+
+            // Drive a garbage collection now: enumerate roots (the active
+            // environment chain + globals + the string metatable) and run the
+            // Heap's mark-sweep. Safe to call at statement boundaries; calling
+            // it mid-expression is forbidden (locals may be half-bound). The
+            // optional `run_finalizers` path is wired in; for now this
+            // is a plain collect() with no finalization.
+            void gc_step();
+            // Force a collection unconditionally (ignores the threshold and the
+            // m_depth "outermost-chunk-only" guard). Used by collectgarbage().
+            // Still safe because the root walker covers m_env_stack (all active
+            // frames) + m_tmp_roots (C++-held values like the pinned callee).
+            void gc_force();
+
+            // Metamethod-aware ordering: a < b (honors __lt). Public so
+            // table.sort can use it for its default comparator.
+            bool lt_meta(const LuaValue& a, const LuaValue& b, std::size_t off);
+
+            // Per-type string metatable accessor. strlib installs
+            // __index = string-lib-table so ("hi"):upper() works.
+            Table*& string_metatable() noexcept { return m_string_mt; }
+
+            // Retain an AST root so closures created by load() can safely
+            // reference its FuncBody nodes. The AST is not GC'd (Closure::body
+            // is a raw pointer), so it must live for the Evaluator's lifetime.
+            // Returns a stable const FuncBody* into the retained tree.
+            const FuncBody* retain_chunk_ast(AstNode chunk_root,
+                                             std::string source_text = "",
+                                             std::string source_name = "");
+
+            // --- coroutine support ---
+            // The currently-running coroutine (nullptr = main thread). Set by
+            // coroutine.resume, read by coroutine.yield/status/running.
+            Thread* m_running{nullptr};
+            // Main-thread singleton: returned by b_running when m_running == nullptr.
+            Thread* m_main_thread{nullptr};
+            // m_depth save/restore for coroutine swaps (public so corolib
+            // can access it).
+            std::size_t& depth_ref() noexcept { return m_depth; }
+            // The builtin currently being executed (nullptr for Lua closures).
+            // Set by call_value before invoking a builtin, so the builtin can
+            // discover its own identity (used by coroutine.wrap's resume fn).
+            Builtin* m_current_builtin{nullptr};
+            // Cached ipairs iterator (created once so ipairs{} == ipairs{} —
+            // reference Lua's ipairs returns the same iterator function each
+            // call; nextvar.lua asserts this identity). Lazily allocated.
+            Builtin* m_ipairs_iter{nullptr};
+
+            // --- debug library support ---
+            // A call-frame record: one per Lua closure call + the main chunk.
+            // Builtins are NOT pushed (they run in C++); level 1 from a debug
+            // builtin = the Lua function that called it.
+            struct FrameInfo {
+                LuaValue     func;        // the closure (or nil for the main chunk)
+                Environment* env;         // the frame's local scope
+                std::size_t  cur_off{0};  // source offset of the current statement
+                std::size_t  call_off{0}; // source offset of the call site
+                std::string  name;        // call-site name (e.g. "f"), or ""
+                std::string  namewhat;    // "local"/"field"/"global"/"method"/"hook"/""
+                std::string  source;      // chunk source name (e.g. "filename" or "?")
+                const std::string* source_text{nullptr}; // chunk source text
+                bool         suppress_return{false}; // tail-call: no return hook
+            };
+            // Set the current chunk's source text + name (for currentline and
+            // source/short_src in debug.getinfo). Called by State before run()
+            // and by load()/dofile().
+            void set_debug_source(std::string text, std::string name)
+            { m_source_text = std::move(text); m_source = std::move(name); }
+            // The call-frame stack (read-only view for debug.getinfo/getlocal/
+            // traceback). Level 0 = the debug builtin itself is NOT in here
+            // (builtins don't push frames); level 1 from a debug builtin =
+            // m_frames.back() (the Lua function that called it).
+            const std::vector<FrameInfo>& frames() const noexcept { return m_frames; }
+            // Convert a byte offset to a 1-based line number via the retained
+            // source text. Returns 0 if no source text was set.
+            std::size_t offset_to_line(std::size_t off) const noexcept;
+            // Upvalue info for a FuncBody: the ordered list of free-
+            // variable names + whether globals are referenced. Returns nullptr
+            // if the FuncBody has no recorded info (shouldn't happen for any
+            // closure actually in flight).
+            const UpvalueInfo* upvalue_info(const FuncBody* fb) const noexcept
+            {
+                auto it = m_upvalue_info.find(fb);
+                return it == m_upvalue_info.end() ? nullptr : &it->second;
+            }
+            // Eagerly build a closure's upvalue cell vector. Called at closure
+            // BIRTH (not lazily on first debug access) so each cell resolves
+            // against the Environment's vars map AS IT IS at birth: a closure
+            // created before a shadowing `local x` in the same block captures
+            // the OUTER x (Lua §3.3.7 — a local is in scope only after its
+            // declaration). Idempotent (no-op if already built); the debug
+            // library delegates here.
+            void materialize_upvalues(Closure* clo);
+            // Find/create the shared UpValCell for `name` reachable from `env`.
+            // The first scope in the parent chain that DECLARES `name` owns the
+            // cell; sibling closures get the same cell via upval_cache. Returns
+            // nullptr for a global (name not declared anywhere).
+            UpValCell* shared_upval(Environment* env, const std::string& name);
+
+            // --- debug hooks ---
+            // The ACTIVE hook (main thread's, or the running coroutine's).
+            // debug.sethook/gethook read/write this; corolib swaps it on
+            // resume/yield so each coroutine carries its own hook.
+            HookState m_hook;
+            // Re-entrancy guard: >0 means we're inside a hook callback, so
+            // suppress further hook firing (model on m_gc_depth).
+            int       m_hook_depth{0};
+            // True while the hook closure is being invoked. call_value checks
+            // this to set namewhat="hook" on the hook closure's own frame
+            // (so debug.getinfo(1).namewhat == "hook" inside a hook).
+            bool      m_hook_active{false};
+            // Fire a hook event ("call"/"return"/"tail call"/"line"/"count").
+            // line >= 0 attaches a line number (line events only). No-op when
+            // no hook is installed, the mask bit is clear, or re-entering.
+            void fire_hook(const char* event, int line = -1);
+
+            // Format a runtime error with position prefix: renders
+            // "source:line: msg" from the error's offset using the current
+            // frame's source text. For error()-generated errors (already
+            // prefixed), returns the message unchanged. Public so the pcall/
+            // xpcall builtins can call it.
+            std::string format_runtime_error(const LuaError& e) const;
+
+            // --- Variable-name descriptor for error messages ---
+            // Reference Lua produces "attempt to index global 'x' (a nil value)"
+            // by reconstructing the variable name from bytecode debug info. The
+            // tree-walker reconstructs it from the AST node at the error site.
+            enum class NameKind : std::uint8_t {
+                None, Global, Local, Upvalue, Field, Method, Metamethod
+            };
+            struct NameDesc {
+                NameKind   kind{NameKind::None};
+                std::string name;
+                bool is_some() const noexcept { return kind != NameKind::None; }
+            };
+            // Classify a prefixexp base node for error messages. A Name is
+            // resolved to Global/Local/Upvalue via the scope chain; a Field is
+            // {Field, name}; a MethodCall is {Method, name}; else None.
+            NameDesc describe_prefix(const AstNode& node, Environment* env);
+            // Build the named-tier error suffix for an index/call error.
+            std::string index_err_msg(const LuaValue& obj, const NameDesc& nd);
+            // Named-tier call form: when the call-site's AST node
+            // is available, pass a NameDesc so the "attempt to call" error can
+            // name the variable ("global 'x'", "field 'y'", etc.).
+            ValueVec call_value(const LuaValue& f, ValueVec args, std::size_t off,
+                                const NameDesc& nd);
+            // Active call-site NameDesc for named-tier call errors.
+            // Set by the NameDesc call_value overload before dispatching into
+            // the 4-arg form, cleared on return. nullptr = degrade to type-only.
+            const NameDesc* m_call_nd{nullptr};
+
+            // The metatable of a table/closure/userdata value, or nullptr.
+            Table* metatable_of(const LuaValue& v) noexcept;
+
+        private:
+            Heap&          m_heap;
+            std::ostream*  m_out;
+            Table*         m_G;             // _G: the root _ENV table
+            Table*         m_string_mt{nullptr};  // per-type string metatable
+            std::size_t    m_depth{0};
+            const peg::SourceMap* m_map{nullptr};  // optional, for error locations
+
+            // GC roots: a stack of every active Environment (chunk frame,
+            // closure call frames, and block/loop/if scopes). At a statement
+            // boundary — the only place gc_step() runs — every live local is
+            // bound in some Environment on this stack, so walking each entry's
+            // parent chain yields the complete root set. Maintained by EnvGuard
+            // (RAII) at every scope entry. A single m_current_env pointer would
+            // miss suspended caller frames: when f() calls g(), g's frame
+            // parent is g's closure-capture env, NOT f's frame, so f's locals
+            // would be invisible without the full stack.
+            std::vector<Environment*> m_env_stack;
+            // Temporary GC roots: values pinned by C++ code that holds them
+            // across allocations (e.g. a comparator closure held by table.sort,
+            // a handler held by xpcall, a replacement function held by gsub).
+            // These are invisible to the environment-chain root walk, so they
+            // must be explicitly registered via RootGuard (RAII). gc_step()
+            // walks this vector in addition to m_env_stack.
+            std::vector<const LuaValue*> m_tmp_roots;
+            // Re-entrancy guard: >0 means we're inside gc_step() (or running a
+            // finalizer), so suppress further triggers.
+            int            m_gc_depth{0};
+
+            // The call-frame stack: one entry per Lua closure call +
+            // the main chunk. Used by debug.getinfo/getlocal/setlocal/traceback.
+            // Builtins are NOT pushed (they run in C++); level 1 from a debug
+            // builtin = the Lua function that called it. cur_off is updated as
+            // eval_stat walks each statement, for currentline.
+            std::vector<FrameInfo> m_frames;
+            // The current chunk's source name (for debug.getinfo source/
+            // short_src). Set by run()/load()/dofile().
+            // single name shared by all closures (the common case: one source
+            // per run); load()-created closures could override per-frame later.
+            std::string m_source{"?"};
+            // The current chunk's source text (for debug.getinfo currentline —
+            // byte offsets are mapped to line numbers by counting newlines).
+            // Retained for the Evaluator's lifetime so debug can resolve lines
+            // at any point. Set by State before run(); load()/dofile() update it.
+            std::string m_source_text;
+            // Per-block label cache: maps a Block* to {name -> index in
+            // stmts}. Built lazily on first eval_block entry, then preserved for
+            // the run so re-entered loop/function bodies don't rescan. Cleared
+            // at the top of run() so successive chunks can't observe stale
+            // pointers (a freed AST would dangle). Last-wins on duplicate labels
+            // (matches the runtime-only v1 stance; Lua rejects at compile time).
+            struct LabelCache {
+                std::unordered_map<std::string, std::size_t> m;
+                bool built{false};
+            };
+            std::unordered_map<const Block*, LabelCache> m_labels;
+
+            // AST roots from load()/dofile(). These are kept alive because
+            // Closure::body is a raw pointer (not GC'd). Each entry is a
+            // synthesized FuncBody wrapping the parsed chunk's Block.
+            std::vector<AstNode> m_loaded_chunks;
+            // Per-chunk source info: maps a loaded chunk's FuncBody
+            // to its source text + name (stored in m_chunk_sources for stable
+            // addresses). Used to resolve runtime error line numbers + source
+            // names in load()'d chunks (the global m_source/m_source_text is the
+            // outer chunk's, not the loaded chunk's).
+            struct ChunkSource {
+                std::string text;
+                std::string name;
+            };
+            std::unordered_map<const FuncBody*, const ChunkSource*> m_chunk_source;
+            std::list<ChunkSource> m_chunk_sources;  // stable-address store
+            // analyze_free_vars, and for load()-created chunks in
+            // retain_chunk_ast. Used by debug.getinfo/getupvalue/setupvalue.
+            std::unordered_map<const FuncBody*, UpvalueInfo> m_upvalue_info;
+
+            // Statement/expression evaluation (defined in evaluator.cpp).
+            Control  eval_block(const Block&, Environment*);
+            // Evaluate a Box that holds a Block (the common body-shape: the
+            // parser wraps statement blocks in an AstNode variant).
+            Control  eval_block_box(const Box& body, Environment* env)
+            { return body ? eval_block(get<Block>(*body), env) : Control{}; }
+            Control  eval_block_box(const std::optional<Box>& body, Environment* env)
+            { return body ? eval_block_box(*body, env) : Control{}; }
+            Control  eval_stat(const AstNode&, Environment*);
+            ValueVec eval_expr(const AstNode&, Environment*);          // multires
+            LuaValue eval_scalar(const AstNode&, Environment*);        // one value
+
+            // Evaluate an explist/arglist: all-but-last produce one value each;
+            // the LAST expands via multires if it is a call/method/vararg.
+            ValueVec eval_explist(const std::vector<Box>& exprs, Environment* env);
+
+            // Bind/resolve helpers.
+            LuaValue lookup(Environment* env, std::string_view name);
+            void     assign(Environment* env, std::string_view name,
+                            LuaValue v, std::size_t off);
+
+            // Close all <close> locals declared in `env`, in reverse
+            // declaration order. Each non-nil/non-false value with a
+            // __close metamethod is closed via call_value. Errors propagate
+            // (a <close> that errors inside a pcall surfaces to the pcall).
+            void close_scope(Environment* env, std::size_t off);
+
+            // Tick the count hook. Called at each statement boundary
+            // AND at each loop-iteration top so tight loops still progress.
+            inline void tick_count_hook() {
+                if ((m_hook.mask & HOOK_COUNT) && ++m_hook.counter >= m_hook.count) {
+                    m_hook.counter = 0;
+                    fire_hook("count");
+                }
+            }
+
+            // Assign to an lvalue (Name / Index / Field). Implemented in Step 6
+            // for Index/Field; Name goes through assign().
+            void assign_target(const AstNode& target, Environment* env,
+                               LuaValue v, std::size_t off);
+
+            // Evaluate a Call node: func + args -> result values. `node` is
+            // the enclosing Call AST node (for describe_prefix error naming).
+            ValueVec eval_call(const Call& c, Environment* env,
+                               const AstNode& node);
+            // Core MethodCall dispatch: obj:method(args) → obj.method(obj, args).
+            // Returns the full result vector. Sets m_call_nd for named-tier
+            // errors. Callers handle cur_off and return shaping. Pass tail=true
+            // for `return o:m(...)` tail calls.
+            ValueVec eval_method_call(const MethodCall& mc, Environment* env,
+                                      const AstNode& node, bool tail = false);
+            // Table/string indexing by a string key (for Field access and
+            // method lookup). Step 6 handles the table store; reads are here.
+            LuaValue index_get(const LuaValue& obj, std::string_view key,
+                               std::size_t off);
+            LuaValue index_get(const LuaValue& obj, const LuaValue& key,
+                               std::size_t off);
+            // Overloads that accept a NameDesc (from describe_prefix)
+            // to produce named-tier error messages ("global 'x' (a nil value)").
+            LuaValue index_get(const LuaValue& obj, const LuaValue& key,
+                               std::size_t off, const NameDesc& nd);
+            LuaValue index_get(const LuaValue& obj, std::string_view key,
+                               std::size_t off, const NameDesc& nd);
+            // Table store: t[key] = v. Computes the border cache invalidation
+            // lazily (# recomputes when needed).
+            void index_set(const LuaValue& obj, const LuaValue& key,
+                           LuaValue v, std::size_t off);
+            void index_set(const LuaValue& obj, std::string_view key,
+                           LuaValue v, std::size_t off);
+            void index_set(const LuaValue& obj, const LuaValue& key,
+                           LuaValue v, std::size_t off, const NameDesc& nd);
+            void index_set(const LuaValue& obj, std::string_view key,
+                           LuaValue v, std::size_t off, const NameDesc& nd);
+
+            // --- Metatable support ---
+            // Metatable-aware type name. For tables/userdata with a
+            // string __name in their metatable, returns __name (e.g. "FILE*",
+            // "My Type"). For everything else, delegates to the free type_name.
+            std::string type_name_meta(const LuaValue& v);
+            // Comparison error message: collapses identical types to
+            // "two X values", else "X with Y". Uses __name-aware type names.
+            std::string compare_error(const LuaValue& a, const LuaValue& b);
+            // Look up a metamethod `ev` (e.g. "__add") on v's metatable. Raw
+            // lookup (no recursion), returns nil if absent. Allocation-free:
+            // builds a temporary LuaKey, not a String object.
+            LuaValue getmetamethod(const LuaValue& v, std::string_view ev);
+            // For binary ops: Lua checks the left operand's metamethod first,
+            // then the right's. Returns the first present, else nil.
+            LuaValue getmetamethod_bin(const LuaValue& a, const LuaValue& b,
+                                       std::string_view ev);
+            // Call a metamethod value and return its first result (nil if it
+            // returns nothing). The caller has already verified `mm` is present.
+            LuaValue call_metamethod(const LuaValue& mm, ValueVec args,
+                                     std::size_t off);
+            // Equality/ordering WITH metamethods. raw paths for
+            // numbers/strings/nil/bool; __eq (table/closure pairs not raw-equal),
+            // __lt, and __le (with the `not (b<a)` fallback via __lt).
+            bool eq_meta(const LuaValue& a, const LuaValue& b, std::size_t off);
+            bool le_meta(const LuaValue& a, const LuaValue& b, std::size_t off);
+            // Lua 5.4 §3.4.3 implicit string-to-number coercion for arithmetic
+            // and ordering operators: if `v` is a numeric string AND has no
+            // metamethod for `ev` (a string metatable override suppresses
+            // coercion — see bwcoercion.lua), return the parsed number. Returns
+            // nullopt for non-strings, non-numeric strings, or strings that
+            // carry the metamethod. Bitwise operators do NOT call this.
+            std::optional<LuaValue>
+            coerce_str_number(const LuaValue& v, std::string_view ev) noexcept;
+
+            // RAII guard that pushes a scope onto m_env_stack on construction
+            // and pops it on destruction. Install one at every scope entry so
+            // the GC root walker can reach the active environment chain at any
+            // suspension point.
+            struct EnvGuard {
+                Evaluator& ev;
+                explicit EnvGuard(Evaluator& e, Environment* next) noexcept
+                    : ev(e) { ev.m_env_stack.push_back(next); }
+                ~EnvGuard() { ev.m_env_stack.pop_back(); }
+                EnvGuard(const EnvGuard&) = delete;
+                EnvGuard& operator=(const EnvGuard&) = delete;
+            };
+
+            // RAII guard for a debug frame (and its m_depth unit when
+            // with_depth): pops it on every exit path. A LuaError escaping a
+            // closure body is caught further out (pcall), so a hand-written
+            // pop after eval_block never runs and the dead closure's frame
+            // stays on m_frames. lookup()/assign() resolve a name through the
+            // top frame's closure first, so an upvalue of the failed closure
+            // then shadows a same-named local of the caller, and m_depth
+            // creeps towards a spurious "stack overflow".
+            struct FrameGuard {
+                Evaluator& ev;
+                bool with_depth;
+                bool armed{true};
+                FrameGuard(Evaluator& e, bool depth) noexcept
+                    : ev(e), with_depth(depth) {}
+                void pop() noexcept
+                {
+                    if (!armed) return;
+                    armed = false;
+                    ev.m_frames.pop_back();
+                    if (with_depth) --ev.m_depth;
+                }
+                ~FrameGuard() { pop(); }
+                FrameGuard(const FrameGuard&) = delete;
+                FrameGuard& operator=(const FrameGuard&) = delete;
+            };
+        };
+
+    } // namespace lua
+} // namespace ys

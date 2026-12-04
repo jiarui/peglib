@@ -6,6 +6,281 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed — the redesign is complete: this is the library (phase 5)
+
+- **`#include "peglib.h"` is peglib.** The grammar interface of
+  [docs/DESIGN.md](docs/DESIGN.md) — `struct PEG_GRAMMAR(Name, NodeType)` with
+  `RULE`, `ACT` and the `PEG_*` lines — is the library, and the previous API
+  is gone (below). The headers that lived in `include/peglib/v2/` moved up to
+  `include/peglib/`.
+- **`PEG_GRAMMAR(Name, NodeType)` takes a node type with commas**
+  (`PEG_GRAMMAR(KeyValues, std::map<std::string, std::string>)`), as a
+  `RULE`'s declared result type always did. The README's first draft did not
+  compile because of it.
+- **yueshi's lexer and parser are peglib grammars**:
+  `yueshi/include/lua/lex_grammar.h` (13 rules, result type `Token`, the
+  whole input in one parse) and `parser_grammar.h` (65 rules, the same rules
+  in the same order as before). Over the official Lua 5.4.8 test suite and
+  35 other files, the token streams and the ASTs are byte for byte what the
+  old front end produced, and the diagnostics keep their positions and their
+  `near '...'` texts. What differs on purpose: an out-of-range escape in a
+  string stops the lexing right there, so the tokens read before it are not
+  returned; and the `expected ...` lists name rules (`ws`, `string_short`,
+  ...) where they said `<terminal>`.
+- **The benchmark harness is written with grammars** and reports a third
+  number next to ns/parse and MB/s: the nodes one parse allocated. On MSVC
+  it links with an 8 MB stack, because the default 1 MB overflows on the
+  json deep nest workload. `peglib_bench --depth N [N ...]` runs that
+  workload at the given depths and so measures time per nesting level and
+  where the C++ stack runs out; `test/perf/paired.sh` runs two benchmark
+  builds alternately and prints the medians. A build with AddressSanitizer,
+  and MSVC's unoptimized Debug configuration, takes a 500-level nest by
+  default: 1500 overflows even with 8 MB there.
+- `test/perf/compile_time.cmake` measures how long the grammars of this
+  repository take to compile. `test/perf/BASELINE.md` holds those numbers,
+  the comparison with the previous API, and the C++ stack a nesting level
+  takes.
+- **`test/compile_fail/check.cmake` is in the repository.** The `*.cmake`
+  ignore rule had kept it out since phase 4, so the must-not-compile tests
+  could not have run from a checkout.
+- README.md and TODO.md are rewritten for this API, DESIGN.md records how
+  every phase ended, and the CI check that the headers are ASCII-only now
+  covers all of `include/` (the umbrella header sits outside `include/peglib/`).
+
+### Removed — the previous API (v1)
+
+- `Grammar.h`, `Rule.h`, `NonTerminal.h`, `Terminals.h`, `Combinators.h`,
+  `Parser.h`, `ParserFwd.h`, `Context.h`, `InputSource.h`, `FileSource.h`,
+  `ParseError.h`, `Recover.h`, `ResultType.h`, `SourceMap.h`, `Concepts.h`
+  under `include/peglib/`: the runtime `Grammar<>` builder, `g["name"] = body`,
+  `set_action`, `on_match`, `set_skipper`, `set_recovery`,
+  `undefined_rules()`, `unreachable_rules()`. DESIGN.md section 7 lists what
+  replaces each of them.
+- Their tests (the ones about the engine were ported; the ones about the
+  builder itself have no subject left), and the separate `peglib_v2_*`
+  targets. There is one `peglib_test`, `peglib_json_test`, `peglib_lua_test`
+  and `peglib_tidy_check`; the must-not-compile cases are
+  `peglib_compile_fail_<case>` under `test/compile_fail/`.
+- yueshi's `lex_conv.h` and `parser_conv.h`.
+
+### Fixed — the engine, found while measuring phase 5
+
+- **A cut could still truncate left recursion.** The phase-3 fix kept the
+  memo entry of a rule that was being evaluated, but decided which
+  positions could hold one from the LR stack, and that inference was wrong
+  as soon as the cut's choice sat in a sub-rule of the left-recursive body
+  (`E = (E '+' C) | n` with `C = (B cut) | n`: `"1+2+3+4"` parsed as
+  `"1+2"`). A memo entry now says itself whether its rule is being
+  evaluated, and eviction leaves such entries alone wherever they are.
+  yueshi was not affected: its expressions use repetition, not recursion.
+- **Every cut swept the whole memo**, and on deeply nested input each sweep
+  walked the LR stack. Time grew with the third power of the nesting depth:
+  parsing the json deep nest input alone (a probe in a translation unit of
+  its own) took 30 ms at depth 1500 and 8 s at depth 12000 (v1: 16 ms and
+  4.7 s). The sweep is now amortized — the memo is swept when it has doubled
+  since the last sweep — and the same probe takes 1.2 ms and 14 ms, linear in
+  the depth. The input pages are still released at every cut.
+- **Every rule ran its body twice** (v1 did too): the second run could only
+  confirm the first, and after a cut it could re-parse a subtree whose
+  entries the eviction had just released. An ordinary rule now runs its
+  body once; a left-recursive head once per growth step. A `matcher` in a
+  rule body is therefore called once per match.
+- Memo entries are handed to rules by reference (`MemoHit::state`):
+  `update_rule_state`, `memo_get` and the growing-head index are gone, with
+  them the hash lookup every memo hit made in that index.
+
+### Changed — found while moving yueshi to the new API
+
+- **A rule may be named like another rule's label, action or recovery
+  spec.** yueshi's grammar has `stat` and `stat_label`; the tag found the
+  rule where it looked for `stat`'s label. A rule handle is now told from
+  those members by its type. (`stat_label` still cannot be a rule next to
+  a `PEG_LABEL(stat, ...)` line: that is a redefinition.)
+- `Context::node_count()`: how many nodes a Context has allocated. The
+  benchmark harness reports it.
+
+### Added — the value side of v2: typed actions, `parse_ast`, `to_dot` (phase 4 of the redesign)
+
+- **`ACT(name) = lambda;`** gives a rule a typed action. It is called with
+  the body's results positionally
+  (`[](auto& ctx, peg::Span, A first, std::vector<A> rest) -> Result`; the
+  `Context&` and `Span` parameters may be omitted), and only for the matches
+  of the final tree, never for a backtracked one. The signature is checked
+  where the rule is used, by invocability, so `const T&` parameters are
+  fine. An action may throw; `parse_ast` clears the memo first and the
+  Context stays reusable.
+- **`G::parse_ast(G::rule, ctx)` and `G::parse_ast(ctx)`** return
+  `std::optional<the rule's result type>`. The tree is parsed as pure
+  structure and folded once afterwards, dispatched on types: no
+  `std::function`, no `on_match`, no producer pointer. Move-only result
+  types compose. A rule without `ACT` is its body's value; a helper rule
+  with another type declares it (`RULE(elements, std::tuple<...>)`).
+- **`G::to_dot()` and `G::to_dot(G::rule)`**: the Graphviz picture of the
+  rules reachable from the start rule, in v1's format.
+- **`struct PEG_GRAMMAR(Name, NodeType)`**: the user writes the `struct`.
+  clang-format then sees a class and keeps `RULE` lines on one line.
+- **Long chains are linear.** `a | b | c ...` and `a >> b >> ...` can be as
+  long as a lexer's operator table, and far beyond it (the tests have a
+  64-branch alternation and a sequence of 40 children): children are stored
+  in a flat list, where appending copies the old list as it is.
+- **`test/v2/`**: typed actions, aliases, the skipper, `to_dot`, matchers,
+  token-stream grammars, `char32_t` and streamed values ported to v2, and
+  the examples as v2 grammars — `peglib_v2_json_test` (a JSON DOM through
+  actions, with a skipper) and `peglib_v2_lua_test` (a Lua lexer as a
+  `Token` grammar, and a subset of Lua's grammar with left recursion).
+- **"Must not compile" tests** (`test/v2/compile_fail/`): a rule referenced
+  under a wrong name, a rule defined twice, a missing start, `ACT` /
+  `PEG_START` / `PEG_LABEL` before or without their rule, an action that
+  does not fit its rule (also when the rule is not the start), an
+  alternation whose branches disagree, a capturing action, a
+  `recover_predicate` for another element type, another grammar's rule
+  handle, a lone character as a body, a value leaf without `fold`. Each is
+  built by its own ctest test, which wants the failure and the diagnostic
+  the file names.
+
+### Fixed — found while building the value side
+
+- The `static_assert` that compares a `recover_predicate`'s element type
+  with the Context's never ran: the spec comes back by reference, the
+  reference was not stripped, and the check was skipped. A must-not-compile
+  test caught it.
+- A recoverable rule that failed at the very end of the input made an empty
+  "recovered" match and reported a diagnostic for it. Inside `*` or `+`
+  that was a false error at the end of every input (v1 behaves the same).
+  At the end of the input a rule now fails plainly instead of recovering.
+- MSVC gave `C1202` ("recursive type or function dependency context too
+  complex") on a 32-branch operator table as soon as the translation unit
+  held one more grammar of ordinary size. `std::tuple_cat` rebuilt the
+  children through a constructor that recurses over every element at every
+  `>>` and `|`, and that cost accumulates per translation unit. Children
+  now live in a flat list, with no recursion; the same lexer compiles next
+  to sixteen such grammars.
+- The fold called `fold_expr` ahead of its declaration, which Clang rejects
+  (argument-dependent lookup cannot find it). clang-tidy found it.
+- Two more that only Clang sees (the test targets are `-Werror` there, as
+  on the GCC/Clang CI builds). `PEG_LABEL` and `PEG_RECOVER` ended in a
+  semicolon of their own, so the user's semicolon made an empty declaration
+  in the class (`-Wextra-semi`). A `static constexpr` member of the macros'
+  that was never read was reported as unused
+  (`-Wunused-const-variable`) in a grammar with internal linkage, as in an
+  anonymous namespace. No macro ends in a semicolon now, and the data
+  members the macros generate carry `[[maybe_unused]]`. There is no Clang
+  compiler on the machine these were built on: they were found by running
+  Clang 22's front end (clang-tidy with its checks off) over every v2 test
+  file.
+
+### Added — the v2 engine kernel, behind the new interface (phase 3 of the redesign)
+
+- **`include/peglib/v2/`**: the engine kernel ported behind the compile-time
+  grammar interface of [docs/DESIGN.md](docs/DESIGN.md). A grammar is a
+  class — `struct PEG_GRAMMAR(Name, NodeType) { RULE(r) { return body; }; PEG_START(r); };`
+  with `PEG_SKIPPER`, `PEG_LABEL` and `PEG_RECOVER` as extra lines — and
+  bodies use `>>`, `|`, `*` `+` `-` `n*e`, `!`, `&`, `cut`, `lexeme()` and
+  constexpr leaves. The entries are `G::parse`, `G::parse_tree` and
+  `G::parse_string`. Rules go in any order and need no name list; a rule
+  referenced under a wrong name, or an alternation whose branches disagree
+  on a result type, does not compile. The value side (`ACT`, `parse_ast`,
+  `to_dot`) came with phase 4, above.
+- **Node contract (invariants I3 and I4 of the design).** An expression
+  produces a node iff its result type is non-void, a container's children
+  are exactly the nodes of its non-void children, every rule match owns its
+  node and a memoized node is never rewritten. A recovered match is a
+  flagged marker node instead of a null tree.
+- **`RecoverSpec` no longer depends on the element type.** `sync_set`,
+  `recover_eol`, `recover_eof` and `recover_predicate` can be written in a
+  grammar, which does not know the Context's element type yet.
+  `recover_predicate` keeps that type in its own type
+  (`RecoverPredicateSpec<E>`), so a predicate written for another element
+  type is a compile error.
+- **`test/v2/`**: the engine-level tests (context, parser, error, recovery,
+  both left-recursion suites, streaming, file source, source map, negative
+  paths) ported to the v2 interface as `peglib_v2_test`, plus the invariant
+  tests for I3 to I6 and regressions for the fixes below.
+  `test/v2/tidy_check.cpp` (target `peglib_v2_tidy_check`) gives clang-tidy
+  a v2 translation unit.
+- The two generations coexist: same namespace `peg`, so no translation unit
+  includes both; v2 sits in a subdirectory because Windows file systems do
+  not distinguish `Context.h` from `context.h`.
+
+### Fixed — in the v2 engine kernel
+
+The v1 headers keep these bugs until they are deleted in phase 5.
+
+- **A cut inside a left-recursive rule's body truncated growth.** Closing
+  the cut's scope evicted every memo entry before the cut, including the
+  head rule's own seed, so the growth loop stopped after its first
+  iteration: `E = (E '+' cut n) | n` parsed `"1+2+3+4"` as `"1+2"`. Entries
+  of rules still being evaluated at their position now stay.
+- `0*e` ran its child like `*e` instead of matching empty.
+- `+e` swallowed a cut-committed failure of its first iteration where
+  `e e*` escalated it.
+- A cut inside `!e` or `&e` committed the enclosing branch.
+- After the entry swallowed a cut-committed `ParseError`, or an exception
+  left a parse, the Context kept left-recursion frames, a growing head and
+  partial seeds. It is now consistent and reusable.
+- `SourceMap::offset_of(line, 0)` underflowed; it returns `npos`.
+
+### Changed — yueshi lives in this repository; headers are ASCII-only
+
+- **yueshi merged in.** The Lua 5.4 frontend built on peglib moves from its
+  own repository (where it consumed peglib as a submodule) to `yueshi/` in
+  this one, as a single squashed commit of jiarui/yueshi @ 2fb8b36. It still
+  uses the current API. It links the top-level `peglib` target, and
+  `PEGLIB_BUILD_YUESHI` (default `ON`) skips it for consumers embedding
+  peglib. It needs POSIX (`ucontext.h` for coroutines, `unistd.h`,
+  `sys/wait.h`) and has no Windows port, so its directory contributes no
+  targets under MSVC and the Windows CI jobs build peglib's tests only.
+  Its `YUESHI_ENABLE_SANITIZERS` option is gone —
+  `PEGLIB_ENABLE_SANITIZERS` covers the whole tree — and its CI matrix is
+  merged into `build-test`: GCC 15, Clang 17, Clang 22 and MSVC v145, each
+  in Debug and Release, plus a GCC 15 Debug + ASan/UBSan job on every push
+  and pull request (replacing the push-only sanitizer job).
+- **Library headers are ASCII-only.** MSVC reads source files in the
+  machine's code page unless `/utf-8` is given; an em-dash in a header
+  comment is C4819 on a zh-CN machine (code page 936), an error under
+  `/WX`. They are now `-`, `->`, `=>`, `<->`, `>=`, and CI rejects non-ASCII
+  bytes in `include/peglib/*.h`. `/utf-8` is set on peglib's test targets
+  (their UTF-8 literals are then the same bytes on every machine), not on
+  the INTERFACE library: consumers decide for their own targets.
+
+### Fixed — C4702 (unreachable code) in Debug builds
+
+`SequenceExpr::parseSeq` and `AlternationExpr::parseAlt` ended with a
+`return` placed after an `if constexpr` block whose taken branch always
+returns. MSVC reports C4702 for that statement in Debug builds only — an
+error under the tests' `/W4 /WX`, which Release CI never saw. Both `return`s
+now sit in the `else` branch.
+
+### Fixed — yueshi: four latent bugs the merged sanitizer job surfaced
+
+None of these is about parsing; they are in yueshi's evaluator and GC and
+predate the merge. They stayed invisible because the corpus tests that reach
+them stopped earlier, at the first of them.
+
+- **A caught error left the failing closure's debug frame on the stack.**
+  `Evaluator::call_value` popped `m_frames` and decremented `m_depth` by
+  hand after the body returned, which never ran when the body threw a
+  `LuaError` that an enclosing `pcall` caught. Name lookups resolve through
+  the top frame's closure first, so an upvalue of the dead closure then
+  shadowed a same-named local of the caller: `utf8.lua` failed in
+  `checkerror`, where `local s, err = pcall(f, ...)` got back the `s` the
+  closure had captured. Frames and depth are now released by an RAII guard.
+  This was also the "global-state leak" recorded against `nextvar.lua`.
+- **The `ipairs` iterator did `++i` on an `LLONG_MAX` index**: signed
+  overflow, and a UBSan abort (`nextvar.lua:77` requires the wrap-around).
+  The index now wraps through unsigned arithmetic, as the arithmetic
+  operators already do.
+- **`RootGuard` popped the last temporary GC root instead of its own.** A
+  coroutine that yields while holding guards leaves its entries listed; the
+  resuming thread's next `~RootGuard` removed one of those and left its own
+  entry pointing at a dead stack slot, which the next collection read
+  (`nextvar.lua:393-415`).
+- **`coroutine.wrap`'s thread was invisible to the collector.** It lived in
+  a static `std::unordered_map<Builtin*, Thread*>`, so a collection while
+  the coroutine was suspended freed the thread and its stack under the wrap
+  function. `Builtin` now carries a traced `refs` list and the thread lives
+  there.
+
 ### Fixed — indirect / mutual left-recursion now grows correctly
 
 The seed-grow left-recursion support previously only handled **direct**

@@ -2,51 +2,54 @@
 // peglib benchmark harness.
 //
 // Measures end-to-end parse time on representative workloads, reported as
-// ns/parse and MB/s. NOT a pass/fail test — never registered with ctest. Gated
-// behind -DPEGLIB_BUILD_BENCHMARKS=ON so it never perturbs the normal test
-// build. Uses std::chrono::steady_clock (no external dependency).
+// ns/parse, MB/s and the nodes one parse allocated. NOT a pass/fail test:
+// never registered with ctest. Gated behind -DPEGLIB_BUILD_BENCHMARKS=ON so it
+// never perturbs the normal test build. Uses std::chrono::steady_clock (no
+// external dependency).
 //
 // Each workload:
-//   1. builds the Grammar once (outside the timed loop — grammar construction
-//      is not what we're measuring),
+//   1. names a grammar: a type, so there is nothing to build,
 //   2. warms up a few iterations (stabilize caches / branch predictor),
 //   3. times a batch of parses, each over a FRESH Context (so memo state and
-//      tree allocation are measured per-parse, which is the hot path under
+//      node allocation are measured per-parse, which is the hot path under
 //      optimization),
-//   4. asserts the parse succeeded (a failed parse would silently lower the
-//      number — guard against it),
-//   5. reports min ns/parse and MB/s over the batch.
+//   4. checks that the whole input parsed (a failed parse would silently
+//      lower the number: guard against it),
+//   5. reports the mean ns/parse, MB/s and ctx.node_count() of the batch.
 //
 // Output is plain columns for easy before/after diffing:
 //
-//   workload                            size(B)  iters   ns/parse    MB/s   ok
-//   json wide (N=2000)                    18002   200      40123   448.7   1
+//   workload                            size(B)  iters   ns/parse    MB/s   nodes   ok
+//   json wide array                        32001    100   13023490     2.3  164015   1
 //   ...
 //
 // Pass --quick for a fast smoke run (fewer iters). Default is a measurement
 // run sized to keep total wall time under ~30s on a modern laptop.
+//
+// Pass --depth N [N ...] for the json deep nest workload alone, at those
+// depths.
+//
+// What the compile of these grammars costs is measured by compile_time.cmake
+// next to this file; both go into BASELINE.md.
 // ---------------------------------------------------------------------------
 #include "peglib.h"
 
+#include <charconv>
 #include <chrono>
+#include <cstddef>
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <string_view>
+#include <system_error>
 
 #include "fixtures.hpp"
-
-using namespace peg;
 
 namespace
 {
 
-// The default Context instantiation used by every workload here (char input,
-// monostate node type) — matches what Grammar<> builds. All bench code refers
-// to this alias rather than the bare Context class template (which has no
-// default for CharT, so Context<> is ill-formed).
-using Ctx = Context<char>;
+// The Context instantiation used by every workload here: char input.
+using Ctx = peg::Context<char>;
 
 // -------------------------------------------------------------------------
 // Result reporting.
@@ -59,29 +62,38 @@ struct BenchResult
     double ns_per_parse;
     double mb_per_s;
     bool ok;
+    std::size_t nodes; // allocated in the Context's node arena by one parse
 };
 
 void print_header()
 {
-    std::printf(
-        "%-36s %8s %6s %11s %9s %4s\n", "workload", "size(B)", "iters", "ns/parse", "MB/s", "ok");
-    std::printf("%-36s %8s %6s %11s %9s %4s\n",
+    std::printf("%-36s %8s %6s %11s %9s %10s %4s\n",
+                "workload",
+                "size(B)",
+                "iters",
+                "ns/parse",
+                "MB/s",
+                "nodes",
+                "ok");
+    std::printf("%-36s %8s %6s %11s %9s %10s %4s\n",
                 "------------------------------------",
                 "--------",
                 "------",
                 "-----------",
                 "---------",
+                "----------",
                 "----");
 }
 
 void print_result(const BenchResult& r)
 {
-    std::printf("%-36s %8zu %6d %11.0f %9.1f %4d\n",
+    std::printf("%-36s %8zu %6d %11.0f %9.1f %10zu %4d\n",
                 r.name,
                 r.bytes,
                 r.iters,
                 r.ns_per_parse,
                 r.mb_per_s,
+                r.nodes,
                 r.ok ? 1 : 0);
 }
 
@@ -97,11 +109,13 @@ BenchResult run(const char* name, std::string_view input, int warmup, int iters,
     }
 
     bool all_ok = true;
+    std::size_t nodes = 0;
     auto t0 = std::chrono::steady_clock::now();
     for (int i = 0; i < iters; ++i) {
         Ctx ctx{input};
         if (!body(ctx))
             all_ok = false;
+        nodes = ctx.node_count();
     }
     auto t1 = std::chrono::steady_clock::now();
 
@@ -109,67 +123,64 @@ BenchResult run(const char* name, std::string_view input, int warmup, int iters,
     double ns_per_parse = (secs / static_cast<double>(iters)) * 1e9;
     double mb_per_s = (static_cast<double>(input.size()) / (1024.0 * 1024.0)) /
                       (secs / static_cast<double>(iters));
-    return {name, input.size(), iters, ns_per_parse, mb_per_s, all_ok};
+    return {name, input.size(), iters, ns_per_parse, mb_per_s, all_ok, nodes};
 }
 
 // -------------------------------------------------------------------------
-// Grammars. Built once per program, outside the timed loop.
+// The grammars. Each is a type: `G::parse(ctx)` matches from its PEG_START.
 // -------------------------------------------------------------------------
 
-// Verbatim copy of the JSON grammar from test/json_test.cpp (manual ws
-// threading variant — exercises the core parse path without the skipper).
-struct JsonWorkload
+// The JSON grammar of test/json_test.cpp, the manual ws threading variant: it
+// exercises the core parse path without the skipper.
+struct PEG_GRAMMAR(Json, void)
 {
-    Grammar<> g;
-    JsonWorkload()
+    RULE(ws)
     {
-        auto cut_ = g.cut();
-        g["ws"] =
-            *g.terminal([](char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r'; });
-        auto escape_seq = g.terminal('\\') >> g.terminal([](char c) {
-            return c == '"' || c == '\\' || c == '/' || c == 'b' || c == 'f' || c == 'n' ||
-                   c == 'r' || c == 't' || c == 'u';
-        });
-        auto string_char = g.terminal(
-            [](char c) { return c != '"' && c != '\\' && static_cast<unsigned char>(c) >= 0x20; });
-        g["string"] = g.terminal('"') >> *(escape_seq | string_char) >> g.terminal('"');
-        auto digit = g.terminal('0', '9');
-        auto nonzero_digit = g.terminal('1', '9');
-        auto sign = g.terminal('-') | g.terminal('+');
-        auto integer = (-g.terminal('-')) >> (g.terminal('0') | (nonzero_digit >> *digit));
-        auto frac = g.terminal('.') >> +digit;
-        auto exp = (g.terminal('e') | 'E') >> -sign >> +digit;
-        g["number"] = integer >> -frac >> -exp;
-        g["keyword"] = g.terminalSeq("true") | g.terminalSeq("false") | g.terminalSeq("null");
-        auto comma_sep = g["ws"] >> g.terminal(',') >> g["ws"];
-        g["value_list"] = g["value"] >> *(comma_sep >> g["value"]);
-        g["array"] = g.terminal('[') >> g["ws"] >> -g["value_list"] >> g["ws"] >> g.terminal(']');
-        g["key_value"] = g["string"] >> g["ws"] >> g.terminal(':') >> g["ws"] >> g["value"];
-        g["member_list"] = g["key_value"] >> *(comma_sep >> g["key_value"]);
-        g["object"] = g.terminal('{') >> g["ws"] >> -g["member_list"] >> g["ws"] >> g.terminal('}');
-        g["value"] = (g["keyword"] >> cut_) | (g["number"] >> cut_) | (g["object"] >> cut_) |
-                     (g["array"] >> cut_) | (g["string"] >> cut_);
-        g["json"] = g["ws"] >> g["value"] >> g["ws"];
-        g.set_start("json");
+        return *pred([](char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r'; });
+    };
+    static constexpr auto escape_seq()
+    {
+        return ch('\\') >> pred([](char c) {
+                   return c == '"' || c == '\\' || c == '/' || c == 'b' || c == 'f' || c == 'n' ||
+                          c == 'r' || c == 't' || c == 'u';
+               });
     }
+    static constexpr auto string_char()
+    {
+        return pred(
+            [](char c) { return c != '"' && c != '\\' && static_cast<unsigned char>(c) >= 0x20; });
+    }
+    RULE(string) { return ch('"') >> *(escape_seq() | string_char()) >> ch('"'); };
+    static constexpr auto integer() { return -ch('-') >> (ch('0') | (rng('1', '9') >> *digit)); }
+    static constexpr auto frac() { return ch('.') >> +digit; }
+    static constexpr auto exp() { return (ch('e') | ch('E')) >> -(ch('-') | ch('+')) >> +digit; }
+    RULE(number) { return integer() >> -frac() >> -exp(); };
+    RULE(keyword) { return lit("true") | lit("false") | lit("null"); };
+    static constexpr auto comma_sep() { return ws >> ch(',') >> ws; }
+    RULE(value_list) { return value >> *(comma_sep() >> value); };
+    RULE(array) { return ch('[') >> ws >> -value_list >> ws >> ch(']'); };
+    RULE(key_value) { return string >> ws >> ch(':') >> ws >> value; };
+    RULE(member_list) { return key_value >> *(comma_sep() >> key_value); };
+    RULE(object) { return ch('{') >> ws >> -member_list >> ws >> ch('}'); };
+    RULE(value)
+    {
+        return (keyword >> cut) | (number >> cut) | (object >> cut) | (array >> cut) |
+               (string >> cut);
+    };
+    RULE(json) { return ws >> value >> ws; };
+    PEG_START(json);
 };
 
 // A compact left-recursive expression grammar for the LR workloads:
 //   expr   = expr "+" num / num
 //   num    = [0-9]+
 // `expr` is direct-left-recursive, exercising the Warth seed-grow loop and
-// the lr_in_progress stack scan. Built fresh so it stays independent of the
-// lua grammar's expr1.
-struct ExprLRWorkload
+// the lr_in_progress stack scan.
+struct PEG_GRAMMAR(ExprLR, void)
 {
-    Grammar<> g;
-    ExprLRWorkload()
-    {
-        auto digit = g.terminal('0', '9');
-        g["num"] = +digit;
-        g["expr"] = (g["expr"] >> g.terminal('+') >> g["num"]) | g["num"];
-        g.set_start("expr");
-    }
+    RULE(num) { return +digit; };
+    RULE(expr) { return (expr >> ch('+') >> num) | num; };
+    PEG_START(expr);
 };
 
 // An arithmetic grammar in the more typical non-left-recursive (PEG) form:
@@ -177,87 +188,162 @@ struct ExprLRWorkload
 //   term   = factor (("*"|"/") factor)*
 //   factor = [a-z] | "(" expr ")"
 // Backtracking here is what stresses the ordered-choice failure path.
-struct ArithWorkload
+struct PEG_GRAMMAR(Arith, void)
 {
-    Grammar<> g;
-    ArithWorkload()
+    RULE(factor)
     {
-        g["factor"] = g.terminal([](char c) { return c >= 'a' && c <= 'z'; }) |
-                      (g.terminal('(') >> g["expr"] >> g.terminal(')'));
-        g["term"] = g["factor"] >> *((g.terminal('*') | g.terminal('/')) >> g["factor"]);
-        g["expr"] = g["term"] >> *((g.terminal('+') | g.terminal('-')) >> g["term"]);
-        g.set_start("expr");
-    }
+        return pred([](char c) { return c >= 'a' && c <= 'z'; }) | (ch('(') >> expr >> ch(')'));
+    };
+    RULE(term) { return factor >> *((ch('*') | ch('/')) >> factor); };
+    RULE(expr) { return term >> *((ch('+') | ch('-')) >> term); };
+    PEG_START(expr);
 };
 
-// Verbatim copy of the Lua 5.4 (subset) grammar from test/lua.cpp.
-struct LuaWorkload
+// The Lua 5.4 subset grammar of test/lua.cpp and test/lua_test.cpp (the latter
+// adds a skipper; this one threads no spaces, as the fixture has none).
+// `stat` is a function of the Windows CRT, so the rule is stat_rule.
+struct PEG_GRAMMAR(Lua, void)
 {
-    Grammar<> g;
-    LuaWorkload()
+    RULE(Name) { return ch('a'); };
+    RULE(LiteralString) { return lit("\"hello\""); };
+    RULE(Numeral) { return lit("10"); };
+    RULE(unop) { return ch('-') | lit("not") | ch('#') | ch('~'); };
+    RULE(binop) { return lit("//") | ch('+'); };
+    RULE(fieldsep) { return ch(',') | ch(';'); };
+    RULE(field)
     {
-        g["Name"] = g.terminal('a');
-        g["LiteralString"] = g.terminalSeq("\"hello\"");
-        g["Numeral"] = g.terminalSeq("10");
-        g["unop"] = g.terminal('-') | g.terminalSeq("not") | g.terminal('#') | g.terminal('~');
-        g["binop"] = g.terminalSeq("//") | g.terminal('+');
-        g["fieldsep"] = g.terminal(',') | g.terminal(';');
-        g["field"] =
-            (g.terminal('[') >> g["expr"] >> g.terminal(']') >> g.terminal('=') >> g["expr"]) |
-            (g["Name"] >> g.terminal('=') >> g["expr"]) | g["expr"];
-        g["fieldlist"] = g["field"] >> *(g["fieldsep"] >> g["field"]) >> -g["fieldsep"];
-        g["tableconstructor"] = g.terminal('{') >> -g["fieldlist"] >> g.terminal('}');
-        g["parlist"] =
-            g["namelist"] >> (-(g.terminal(',') >> g.terminalSeq("...")) | g.terminalSeq("..."));
-        g["funcbody"] = g.terminal('(') >> -(g["parlist"]) >> g.terminal(')') >> g["block"] >>
-                        g.terminalSeq("end");
-        g["functiondef"] = g.terminalSeq("function") >> g["funcbody"];
-        g["args"] = (g.terminal('(') >> -g["explist"] >> g.terminal(')')) | g["tableconstructor"] |
-                    g["LiteralString"];
-        g["functioncall"] = (g["prefixexp"] >> g["args"]) |
-                            (g["prefixexp"] >> g.terminal(':') >> g["Name"] >> g["args"]);
-        g["varlist"] = g["var"] >> *(g.terminal(',') >> g["var"]);
-        g["funcname"] =
-            g["Name"] >> *(g.terminal('.') >> g["Name"]) >> -(g.terminal(':') >> g["Name"]);
-        g["label"] = g.terminalSeq("::") >> g["Name"] >> g.terminalSeq("::");
-        g["retstat"] = g.terminalSeq("return") >> -g["explist"] >> g.terminal(';');
-        g["attrib"] = -(g.terminal('<') >> g["Name"] >> g.terminal('.'));
-        g["attnamlist"] =
-            g["Name"] >> g["attrib"] >> *(g.terminal(',') >> g["Name"] >> g["attrib"]);
-        g["stat_rule"] =
-            g.terminal(';') | (g["varlist"] >> g.terminal('=') >> g["explist"]) |
-            g["functioncall"] | g["label"] | g.terminalSeq("break") |
-            (g.terminalSeq("goto") >> g["Name"]) |
-            (g.terminalSeq("do") >> g["block"] >> g.terminalSeq("end")) |
-            (g.terminalSeq("while") >> g["expr"] >> g.terminalSeq("do") >> g["block"] >>
-             g.terminalSeq("end")) |
-            (g.terminalSeq("repeat") >> g["block"] >> g.terminalSeq("until") >> g["expr"]) |
-            (g.terminalSeq("if") >> g["expr"] >> g.terminalSeq("then") >> g["block"] >>
-             *(g.terminalSeq("elseif") >> g["expr"] >> g.terminalSeq("then") >> g["block"]) >>
-             -(g.terminalSeq("else") >> g["block"]) >> g.terminalSeq("end")) |
-            (g.terminalSeq("for") >> g["Name"] >> g.terminal('=') >> g["expr"] >> g.terminal(',') >>
-             g["expr"] >> -(g.terminal(',') >> g["expr"]) >> g.terminalSeq("do") >> g["block"] >>
-             g.terminalSeq("end")) |
-            (g.terminalSeq("for") >> g["namelist"] >> g.terminalSeq("in") >> g["explist"] >>
-             g.terminalSeq("do") >> g["block"] >> g.terminalSeq("end")) |
-            (g.terminalSeq("function") >> g["funcname"] >> g["funcbody"]) |
-            (g.terminalSeq("local") >> g.terminalSeq("function") >> g["Name"] >> g["funcbody"]) |
-            (g.terminalSeq("local") >> g["attnamlist"] >> -(g.terminal('-') >> g["explist"]));
-        g["chunk"] = g["block"];
-        g["expr"] = g.terminalSeq("nil") | g.terminalSeq("false") | g.terminalSeq("true") |
-                    g.terminalSeq("...") | g["functiondef"] | g["prefixexp"] |
-                    g["tableconstructor"] | (g["expr"] >> g["binop"] >> g["expr"]) |
-                    (g["unop"] >> g["expr"]) | g["Numeral"] | g["LiteralString"];
-        g["explist"] = g["expr"] >> *(g.terminal(',') >> g["expr"]);
-        g["namelist"] = g["Name"] >> *(g.terminal(',') >> g["Name"]);
-        g["var"] = g["Name"] | (g["prefixexp"] >> g.terminal('[') >> g["expr"] >> g.terminal(']')) |
-                   (g["prefixexp"] >> g.terminal('.') >> g["Name"]);
-        g["prefixexp"] =
-            g["var"] | g["functioncall"] | (g.terminal('(') >> g["expr"] >> g.terminal(')'));
-        g["block"] = *g["stat_rule"] >> -g["retstat"];
-        g.set_start("chunk");
-    }
+        return (ch('[') >> expr >> ch(']') >> ch('=') >> expr) | (Name >> ch('=') >> expr) | expr;
+    };
+    RULE(fieldlist) { return field >> *(fieldsep >> field) >> -fieldsep; };
+    RULE(tableconstructor) { return ch('{') >> -fieldlist >> ch('}'); };
+    RULE(parlist) { return namelist >> (-(ch(',') >> lit("...")) | lit("...")); };
+    RULE(retstat) { return lit("return") >> -explist >> ch(';'); };
+    RULE(block) { return *stat_rule >> -retstat; };
+    RULE(funcbody) { return ch('(') >> -parlist >> ch(')') >> block >> lit("end"); };
+    RULE(functiondef) { return lit("function") >> funcbody; };
+    RULE(args) { return (ch('(') >> -explist >> ch(')')) | tableconstructor | LiteralString; };
+    RULE(functioncall) { return (prefixexp >> args) | (prefixexp >> ch(':') >> Name >> args); };
+    RULE(var)
+    {
+        return Name | (prefixexp >> ch('[') >> expr >> ch(']')) | (prefixexp >> ch('.') >> Name);
+    };
+    RULE(prefixexp) { return var | functioncall | (ch('(') >> expr >> ch(')')); };
+    RULE(varlist) { return var >> *(ch(',') >> var); };
+    RULE(funcname) { return Name >> *(ch('.') >> Name) >> -(ch(':') >> Name); };
+    RULE(label) { return lit("::") >> Name >> lit("::"); };
+    RULE(attrib) { return -(ch('<') >> Name >> ch('.')); };
+    RULE(attnamlist) { return Name >> attrib >> *(ch(',') >> Name >> attrib); };
+    RULE(stat_rule)
+    {
+        return ch(';') | (varlist >> ch('=') >> explist) | functioncall | label | lit("break") |
+               (lit("goto") >> Name) | (lit("do") >> block >> lit("end")) |
+               (lit("while") >> expr >> lit("do") >> block >> lit("end")) |
+               (lit("repeat") >> block >> lit("until") >> expr) |
+               (lit("if") >> expr >> lit("then") >> block >>
+                *(lit("elseif") >> expr >> lit("then") >> block) >> -(lit("else") >> block) >>
+                lit("end")) |
+               (lit("for") >> Name >> ch('=') >> expr >> ch(',') >> expr >> -(ch(',') >> expr) >>
+                lit("do") >> block >> lit("end")) |
+               (lit("for") >> namelist >> lit("in") >> explist >> lit("do") >> block >>
+                lit("end")) |
+               (lit("function") >> funcname >> funcbody) |
+               (lit("local") >> lit("function") >> Name >> funcbody) |
+               (lit("local") >> attnamlist >> -(ch('-') >> explist));
+    };
+    RULE(chunk) { return block; };
+    RULE(expr)
+    {
+        return lit("nil") | lit("false") | lit("true") | lit("...") | functiondef | prefixexp |
+               tableconstructor | (expr >> binop >> expr) | (unop >> expr) | Numeral |
+               LiteralString;
+    };
+    RULE(explist) { return expr >> *(ch(',') >> expr); };
+    RULE(namelist) { return Name >> *(ch(',') >> Name); };
+    PEG_START(chunk);
 };
+
+// Parses all of `input` with G::parse: false when the match stops early.
+template<class G>
+bool whole(Ctx& ctx)
+{
+    return G::parse(ctx) && ctx.ended();
+}
+
+// A depth as given on the command line: a whole positive number, or -1.
+int depth_arg(const char* text)
+{
+    int depth = 0;
+    const char* last = text + std::strlen(text);
+    const auto r = std::from_chars(text, last, depth);
+    if (r.ec != std::errc{} || r.ptr != last || depth < 1) {
+        return -1;
+    }
+    return depth;
+}
+
+// --depth N [N ...]: the json deep nest workload alone, at the given depths
+// instead of its default, the mean of 7 parses at each. Time per level should
+// stay flat as the depth grows. Where the process dies is the ceiling of the
+// C++ stack (BASELINE.md): one C++ frame chain per nesting level, so look for
+// that ceiling with one depth per call. Exits with 1 when a depth did not
+// parse whole.
+int depth_run(int count, char** depths)
+{
+    if (count < 1) {
+        std::fprintf(stderr, "--depth needs at least one depth\n");
+        return 2;
+    }
+    for (int i = 0; i < count; ++i) {
+        if (depth_arg(depths[i]) < 1) {
+            std::fprintf(stderr, "not a depth: %s\n", depths[i]);
+            return 2;
+        }
+    }
+    std::printf(
+        "%8s %8s %6s %11s %9s %4s\n", "depth", "size(B)", "iters", "ns/parse", "ns/level", "ok");
+    bool all_ok = true;
+    for (int i = 0; i < count; ++i) {
+        const int depth = depth_arg(depths[i]);
+        auto input = peglib_bench::fixtures::deeply_nested_json(static_cast<std::size_t>(depth));
+        auto r = run("json deep nest", input, 1, 7, whole<Json>);
+        all_ok = all_ok && r.ok;
+        std::printf("%8d %8zu %6d %11.0f %9.0f %4d\n",
+                    depth,
+                    r.bytes,
+                    r.iters,
+                    r.ns_per_parse,
+                    r.ns_per_parse / static_cast<double>(depth),
+                    r.ok ? 1 : 0);
+    }
+    return all_ok ? 0 : 1;
+}
+
+// A build with AddressSanitizer. GCC says so by a macro; Clang only through
+// __has_feature, which is asked in a group of its own: MSVC's preprocessor
+// (it has no __has_feature) cannot parse the call next to `defined(...)`.
+#if defined(__SANITIZE_ADDRESS__)
+#define PEGLIB_BENCH_ASAN 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define PEGLIB_BENCH_ASAN 1
+#endif
+#endif
+
+// The json deep nest workload's default depth. One nesting level is one C++
+// frame chain, so how deep a build can go depends on how large its frames
+// are. With an 8 MB stack an optimized build takes 1500 levels with room to
+// spare; an unoptimized MSVC build does not (about 1000), and neither does
+// a build with AddressSanitizer (about 600): BASELINE.md has the numbers.
+// Those builds take a shallower nest, which costs nothing: their times are
+// not comparable with a baseline anyway.
+constexpr int deep_nest_depth()
+{
+#if defined(PEGLIB_BENCH_ASAN) || (defined(_MSC_VER) && !defined(NDEBUG))
+    return 500;
+#else
+    return 1500;
+#endif
+}
 
 } // namespace
 
@@ -270,6 +356,9 @@ int main(int argc, char** argv)
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--quick") == 0)
             quick = true;
+        if (std::strcmp(argv[i], "--depth") == 0) {
+            return depth_run(argc - i - 1, argv + i + 1);
+        }
     }
 
     // Iteration counts. Sized so a default run stays around a few seconds:
@@ -277,15 +366,14 @@ int main(int argc, char** argv)
     // total batch keeps the process short. --quick divides by 10 for a smoke
     // check that everything links and parses.
     //
-    // json_deep_n is capped well below the recursion ceiling: peglib is a
-    // recursive-descent engine and deeply-nested input drives one C++ stack
-    // frame per nesting level (array → value → array → …), each level spanning
-    // several frames (NonTerminal::parseImpl → parse → Rule::parse →
-    // SequenceExpr::parse …). Depth ~2000 parses cleanly under the default 8MB
-    // stack; 4000 overflows it (SIGSEGV). 1500 keeps comfortable headroom while
-    // still producing enough node/allocation work to measure.
+    // json_deep_n is kept below the recursion ceiling: peglib is a
+    // recursive-descent engine and deeply nested input drives one C++ frame
+    // chain per nesting level (array -> value -> array -> ...), each level
+    // spanning several frames (the rule's match, its body holder, the
+    // sequence's parse, the next rule's match, ...). How many levels fit is a
+    // property of the binary and of the stack (deep_nest_depth).
     const int json_wide_n = quick ? 400 : 4000;
-    const int json_deep_n = quick ? 300 : 1500;
+    const int json_deep_n = quick ? 300 : deep_nest_depth();
     const int arith_n = quick ? 500 : 5000;
     const int lr_n = quick ? 500 : 5000;
     const int lua_n = quick ? 200 : 2000;
@@ -298,51 +386,36 @@ int main(int argc, char** argv)
 
     // --- JSON: wide array (allocation + memo pressure) ---
     {
-        JsonWorkload w;
         auto input = peglib_bench::fixtures::wide_json_array(json_wide_n);
-        auto r = run("json wide array", input, warmup, iters_small, [&](Ctx& ctx) {
-            return w.g.parse(ctx) && ctx.ended();
-        });
+        auto r = run("json wide array", input, warmup, iters_small, whole<Json>);
         print_result(r);
     }
 
     // --- JSON: deep nesting (recursion + per-level node) ---
     {
-        JsonWorkload w;
         auto input = peglib_bench::fixtures::deeply_nested_json(json_deep_n);
-        auto r = run("json deep nest", input, warmup, iters_small, [&](Ctx& ctx) {
-            return w.g.parse(ctx) && ctx.ended();
-        });
+        auto r = run("json deep nest", input, warmup, iters_small, whole<Json>);
         print_result(r);
     }
 
     // --- Arithmetic (ordered-choice backtracking / failure churn) ---
     {
-        ArithWorkload w;
         auto input = peglib_bench::fixtures::dense_arithmetic(arith_n);
-        auto r = run("arith dense (backtrack)", input, warmup, iters_large, [&](Ctx& ctx) {
-            return w.g.parse(ctx) && ctx.ended();
-        });
+        auto r = run("arith dense (backtrack)", input, warmup, iters_large, whole<Arith>);
         print_result(r);
     }
 
     // --- Left-recursive (seed-grow loop + LR scan) ---
     {
-        ExprLRWorkload w;
         auto input = peglib_bench::fixtures::left_recursive_chain(lr_n);
-        auto r = run("expr left-recursive", input, warmup, iters_large, [&](Ctx& ctx) {
-            return w.g.parse(ctx) && ctx.ended();
-        });
+        auto r = run("expr left-recursive", input, warmup, iters_large, whole<ExprLR>);
         print_result(r);
     }
 
     // --- Lua-like chunk (real-world grammar breadth) ---
     {
-        LuaWorkload w;
         auto input = peglib_bench::fixtures::lua_like_chunk(lua_n);
-        auto r = run("lua chunk", input, warmup, iters_small, [&](Ctx& ctx) {
-            return w.g.parse(ctx) && ctx.ended();
-        });
+        auto r = run("lua chunk", input, warmup, iters_small, whole<Lua>);
         print_result(r);
     }
 

@@ -1,186 +1,264 @@
-#include "peglib.h"
+// matcher(fn): the match-time primitive, ported from v1's matcher_test.cpp.
+//
+// `fn` reads the Context and returns the span it consumed, or nullopt to
+// reject; the level of a Lua long bracket or the length of a balanced run
+// are decided at match time, which no static expression can express. In v2
+// the matcher yields that span (a value), where v1 left observing it to
+// on_match.
+#include "doctest.h"
 
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
-#include <doctest.h>
+#include "support.hpp"
 
-using namespace peg;
-
-// ---------------------------------------------------------------------------
-// MatcherExpr tests: the match-time primitive (weakened lpeg.Cmt).
-//
-// A matcher fn reads the context read-only and returns the span it consumed;
-// MatcherExpr::parse advances the position and builds a node. Its result is
-// void — it is a recognizer. Observation of what it matched flows through
-// on_match reading the node's span.
-//
-// These exercise:
-//   - g.matcher(fn) composing with >> (it participates in combinators)
-//   - on_match firing with the matcher's correct offsets
-//   - the committed-tree guarantee: a matcher whose match is backtracked away
-//     does NOT fire on_match
-//   - rejection (fn returning std::nullopt) failing the parse
-//   - a realistic mini long-bracket (count a repeat char, verify the close)
-// ---------------------------------------------------------------------------
-
-using Ctx = Context<char, int>;
-using NodePtr = Ctx::ParseTreeNodePtr;
-
-// Mini long-bracket: matches `<n><body<n>` — an opening run of N identical
-// chars, then any body, then a closing run of the same N chars. The level N is
-// decided at match time (not statically), which is exactly what a static
-// combinator tree cannot express and a matcher can. Returns the full span.
-//
-// This mirrors the shape of Lua's [==[ ... ]==] without the bracket noise.
-// Templated on the context type so it works under any NodeType.
-template<typename C>
-static auto match_balanced(char delim)
+namespace
 {
-    return [delim](C& c, Span /*start*/) -> std::optional<Span> {
-        std::size_t pos = c.mark();
-        // Count the opening run of `delim`.
-        std::size_t open_end = pos;
-        while (open_end < c.input_size() && c.at(open_end) == delim)
+
+// A run of N identical opening characters, any body, then the same N again:
+// "<n><body<n>".
+template<char D>
+struct Balanced
+{
+    template<class Ctx>
+    constexpr auto operator()(Ctx& c, peg::Span sp) const -> std::optional<peg::Span>
+    {
+        std::size_t open_end = sp.start;
+        while (open_end < c.input_size() && c.at(open_end) == D) {
             ++open_end;
-        std::size_t level = open_end - pos;
-        if (level == 0)
+        }
+        const std::size_t level = open_end - sp.start;
+        if (level == 0) {
             return std::nullopt;
-        // Scan for a closing run of the same length, all `delim`.
-        std::size_t scan = open_end;
-        while (scan + level <= c.input_size()) {
+        }
+        for (std::size_t scan = open_end; scan + level <= c.input_size(); ++scan) {
             bool close = true;
-            for (std::size_t i = 0; i < level; ++i)
-                if (c.at(scan + i) != delim) {
-                    close = false;
-                    break;
-                }
-            if (close)
-                return Span{pos, scan + level};
-            ++scan;
+            for (std::size_t i = 0; i < level; ++i) {
+                close = close && c.at(scan + i) == D;
+            }
+            if (close) {
+                return peg::Span{sp.start, scan + level};
+            }
         }
         return std::nullopt;
-    };
+    }
+};
+
+// Accepts exactly one 'y'.
+struct OnlyY
+{
+    template<class Ctx>
+    constexpr auto operator()(Ctx& c, peg::Span sp) const -> std::optional<peg::Span>
+    {
+        if (sp.start < c.input_size() && c.at(sp.start) == 'y') {
+            return peg::Span{sp.start, sp.start + 1};
+        }
+        return std::nullopt;
+    }
+};
+
+// A Lua long bracket: "[", any number of "=", "[", a body, "]" with as many
+// "=", "]". The level is known only once the input is read.
+struct LongBracket
+{
+    template<class Ctx>
+    constexpr auto operator()(Ctx& c, peg::Span sp) const -> std::optional<peg::Span>
+    {
+        if (sp.start + 2 > c.input_size() || c.at(sp.start) != '[') {
+            return std::nullopt;
+        }
+        std::size_t pos = sp.start + 1;
+        while (pos < c.input_size() && c.at(pos) == '=') {
+            ++pos;
+        }
+        const std::size_t level = pos - sp.start - 1;
+        if (pos >= c.input_size() || c.at(pos) != '[') {
+            return std::nullopt;
+        }
+        ++pos;
+        while (pos + level + 2 <= c.input_size()) {
+            if (c.at(pos) == ']' && c.at(pos + level + 1) == ']') {
+                bool equals = true;
+                for (std::size_t i = 0; i < level; ++i) {
+                    equals = equals && c.at(pos + 1 + i) == '=';
+                }
+                if (equals) {
+                    return peg::Span{sp.start, pos + level + 2};
+                }
+            }
+            ++pos;
+        }
+        return std::nullopt;
+    }
+};
+
+struct Runs
+{
+    int runs = 0;
+    peg::Span inner{};
+    char tail = '\0';
+};
+
+// The body of a long bracket, from the bracket's own span.
+std::string body(const peg::Context<char>& ctx, peg::Span bracket)
+{
+    std::size_t level = 0;
+    while (ctx.at(bracket.start + 1 + level) == '=') {
+        ++level;
+    }
+    return ctx.slice(peg::Span{bracket.start + 2 + level, bracket.end - 2 - level});
 }
 
-TEST_CASE("matcher-composes-in-sequence")
-{
-    // matcher >> token: the matcher's node is in the tree; the token's value
-    // flows through the typed fold. Both compose because MatcherExpr inherits
-    // ParsingExpr.
-    // Input "xxaxxa": match_balanced('x') consumes "xxaxx" (level-2 pair:
-    // "xx", body "a", "xx"), then token('a') consumes the trailing 'a'.
-    Grammar<char, int> g;
-    auto h = (g["rule"] = g.matcher(match_balanced<Ctx>('x')) >> g.token('a'));
-    (void)h;
+} // namespace
 
-    std::string input = "xxaxxa";
-    Ctx ctx(input);
-    REQUIRE(g.parse_ast("rule", ctx));
+struct PEG_GRAMMAR(MSeq, int)
+{
+    RULE(rule) { return matcher(Balanced<'x'>{}) >> tok('a'); };
+    ACT(rule) = [](auto& c, peg::Span, peg::Span inner, char tail) -> int {
+        c.user().runs += 1;
+        c.user().inner = inner;
+        c.user().tail = tail;
+        return 0;
+    };
+    PEG_START(rule);
+};
+
+TEST_CASE("matcher: composes in a sequence and yields its span")
+{
+    // "xxaxxa": a level-2 pair "xxaxx", then 'a'.
+    const std::string in{"xxaxxa"};
+    peg::Context<char, Runs> ctx{in, Runs{}};
+    auto v = MSeq::parse_ast(ctx);
+    REQUIRE(v.has_value());
     CHECK(ctx.mark() == 6);
     CHECK(ctx.ended());
+    CHECK(ctx.user().runs == 1);
+    CHECK(ctx.user().inner.start == 0);
+    CHECK(ctx.user().inner.end == 5);
+    CHECK(ctx.user().tail == 'a');
 }
 
-TEST_CASE("matcher-on-match-observes-span")
+struct PEG_GRAMMAR(MSpan, peg::Span)
 {
-    // on_match fires once for the matcher's node, with the matcher's offsets.
-    Grammar<char, int> g;
-    struct Capture
-    {
-        std::size_t start = 0;
-        std::size_t end = 0;
-        int hits = 0;
-    } cap;
-    g["balanced"] = g.matcher(match_balanced<Ctx>('x'));
-    g["balanced"].on_match([&cap](Ctx&, const NodePtr& n) {
-        cap.start = n->start_offset;
-        cap.end = n->end_offset;
-        ++cap.hits;
-    });
+    RULE(bal) { return matcher(Balanced<'x'>{}); }; // transparent: the span
+    PEG_START(bal);
+};
 
-    // "xxx body xxx" is 12 chars: a level-3 pair (xxx ... xxx) with body
-    // " body ". The matcher consumes the whole thing.
-    std::string input = "xxx body xxx";
-    Ctx ctx(input);
-    REQUIRE(g.parse_ast("balanced", ctx));
-    CHECK(cap.start == 0);
-    CHECK(cap.end == 12);
-    CHECK(cap.hits == 1);
+TEST_CASE("matcher: a rule that is a matcher yields the matched span")
+{
+    const std::string in{"xxx body xxx"};
+    peg::Context ctx{in};
+    auto sp = MSpan::parse_ast(ctx);
+    static_assert(std::is_same_v<decltype(sp), std::optional<peg::Span>>);
+    REQUIRE(sp.has_value());
+    CHECK(sp->start == 0);
+    CHECK(sp->end == in.size());
+    CHECK(ctx.slice(*sp) == in);
+    // A level-1 pair in the middle: from the first 'x' to the next one.
+    ctx.reset(2);
+    auto mid = MSpan::parse_ast(ctx);
+    REQUIRE(mid.has_value());
+    CHECK(ctx.slice(*mid) == "x body x");
+    CHECK(mid->start == 2);
+    CHECK(mid->end == 10);
 }
 
-TEST_CASE("matcher-backtracking-does-not-fire-on-match")
+struct PEG_GRAMMAR(MBack, peg::Span)
 {
-    // Committed-tree guarantee: an alternation whose first branch matches via
-    // a matcher but is then backtracked away (because a later sequence element
-    // fails) must NOT fire on_match for that speculative match.
-    //
-    // Grammar: rule = (balanced >> terminal('!')) / terminal('a')
-    // Input:   "xxaxx" — balanced matches the whole input (level-2 pair), but
-    //          the following '!' is absent (EOF), so branch 1 fails and
-    //          backtracks; branch 2 fails too (input isn't 'a').
-    // The matcher's on_match must NOT have fired for the speculative match.
-    Grammar<char, int> g;
-    int hits = 0;
-    g["balanced"] = g.matcher(match_balanced<Ctx>('x'));
-    g["balanced"].on_match([&hits](Ctx&, const NodePtr&) { ++hits; });
-    // Force backtrack: balanced succeeds but the following terminal fails, so
-    // the whole sequence fails and the matcher's match is discarded.
-    g["rule"] = (g["balanced"] >> g.terminal('!')) | g.terminal('a');
-
-    std::string input = "xxaxx";
-    Ctx ctx(input);
-    // Parse fails: '!' absent (EOF after the matcher) and input isn't 'a'.
-    CHECK_FALSE(g.parse_ast("rule", ctx));
-    // The matcher matched the whole input speculatively, but that match was
-    // backtracked away — on_match must not have fired.
-    CHECK(hits == 0);
-}
-
-TEST_CASE("matcher-reject-fails-parse")
-{
-    // fn returning std::nullopt rejects; the parse fails and on_match does not
-    // fire.
-    Grammar<char, int> g;
-    int hits = 0;
-    g["rule"] = g.matcher([](Ctx& c, Span) -> std::optional<Span> {
-        // Reject unless the first char is 'y'.
-        if (!c.ended() && c.at(c.mark()) == 'y')
-            return Span{c.mark(), c.mark() + 1};
-        return std::nullopt;
-    });
-    g["rule"].on_match([&hits](Ctx&, const NodePtr&) { ++hits; });
-
-    std::string input_n = "n";
-    Ctx ctx(input_n);
-    CHECK_FALSE(g.parse_ast("rule", ctx));
-    CHECK(hits == 0);
-
-    std::string input_y = "y";
-    Ctx ctx2(input_y);
-    REQUIRE(g.parse_ast("rule", ctx2));
-    CHECK(hits == 1);
-}
-
-TEST_CASE("matcher-result-is-void-filtered-from-sequence")
-{
-    // A matcher in a sequence contributes no typed argument: the action
-    // receives only the token's value, not a matcher slot. This confirms
-    // result_of<MatcherExpr> is void (filtered like terminal).
-    struct Node
-    {
-        char matched = '\0';
+    RULE(bal) { return matcher(Balanced<'x'>{}); };
+    ACT(bal) = [](auto& c, peg::Span, peg::Span matched) -> peg::Span {
+        ++c.user().runs;
+        return matched;
     };
-    using NCtx = Context<char, Node>;
-    Grammar<char, Node> g;
-    auto h = (g["rule"] = g.matcher(match_balanced<NCtx>('x')) >> g.token('a'));
-    // The action takes just (Context&, Span, char) — no matcher argument.
-    h.set_action([](NCtx&, Span, char ch) -> Node { return Node{ch}; });
+    RULE(rule) { return (bal >> '!') | tok_lit("a"); };
+    PEG_START(rule);
+};
 
-    // Input "xxaxxa": match_balanced('x') consumes "xxaxx", token('a') the 'a'.
-    std::string input = "xxaxxa";
-    NCtx ctx(input);
-    auto ast = g.parse_ast("rule", ctx);
-    REQUIRE(ast);
-    CHECK(ast->matched == 'a');
+TEST_CASE("matcher: a backtracked match runs no action")
+{
+    // "xxaxx": bal matches the whole input, then '!' is missing, the branch
+    // is backtracked - and "a" is not there either.
+    {
+        const std::string in{"xxaxx"};
+        peg::Context<char, Runs> ctx{in, Runs{}};
+        CHECK_FALSE(MBack::parse_ast(ctx).has_value());
+        CHECK(ctx.user().runs == 0);
+    }
+    // And once it stays in the final tree, it runs exactly once.
+    {
+        const std::string in{"xxaxx!"};
+        peg::Context<char, Runs> ctx{in, Runs{}};
+        auto sp = MBack::parse_ast(ctx);
+        REQUIRE(sp.has_value());
+        CHECK(sp->end == 5);
+        CHECK(ctx.user().runs == 1);
+        CHECK(ctx.ended());
+    }
+    {
+        const std::string in{"a"};
+        peg::Context<char, Runs> ctx{in, Runs{}};
+        auto sp = MBack::parse_ast(ctx);
+        REQUIRE(sp.has_value());
+        CHECK(sp->start == 0);
+        CHECK(sp->end == 1);
+        CHECK(ctx.user().runs == 0); // the second branch won
+    }
+}
+
+struct PEG_GRAMMAR(MReject, peg::Span)
+{
+    RULE(r) { return matcher(OnlyY{}); };
+    PEG_START(r);
+};
+
+TEST_CASE("matcher: nullopt rejects, and consumes nothing")
+{
+    {
+        const std::string in{"n"};
+        peg::Context ctx{in};
+        CHECK_FALSE(MReject::parse_ast(ctx).has_value());
+        CHECK(ctx.mark() == 0);
+        CHECK(ctx.take_error().has_value());
+    }
+    {
+        const std::string in{"yz"};
+        peg::Context ctx{in};
+        auto sp = MReject::parse_ast(ctx);
+        REQUIRE(sp.has_value());
+        CHECK(sp->start == 0);
+        CHECK(sp->end == 1);
+        CHECK(ctx.mark() == 1);
+    }
+}
+
+struct PEG_GRAMMAR(MBracket, std::string)
+{
+    RULE(str) { return matcher(LongBracket{}); };
+    ACT(str) = [](auto& c, peg::Span, peg::Span bracket) -> std::string {
+        return body(c, bracket);
+    };
+    PEG_START(str);
+};
+
+TEST_CASE("matcher: a Lua long bracket, its level decided at match time")
+{
+    for (auto [in, want] : {std::pair{"[==[ body ]==] tail", " body "},
+                            std::pair{"[[nested]]", "nested"},
+                            std::pair{"[=[x]=]x", "x"},
+                            std::pair{"[[]]", ""}}) {
+        const std::string input{in};
+        peg::Context ctx{input};
+        auto s = MBracket::parse_ast(ctx);
+        REQUIRE(s.has_value());
+        CHECK(*s == want);
+    }
+    // A short close does not close a long open; an unterminated one rejects.
+    for (std::string_view in : {"[==[ x ]=]", "[==[ x ", "=] x ]=]", "x ]=]"}) {
+        const std::string input{in};
+        peg::Context ctx{input};
+        CHECK_FALSE(MBracket::parse_ast(ctx).has_value());
+        CHECK(ctx.mark() == 0);
+    }
 }

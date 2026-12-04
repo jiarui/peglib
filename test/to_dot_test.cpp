@@ -1,195 +1,197 @@
-// ---------------------------------------------------------------------------
-// Grammar::to_dot() — Graphviz DOT export tests.
+// G::to_dot(): the rules reachable from the start rule, as a Graphviz digraph.
 //
-// The DOT format is structural text; these tests assert on substrings
-// rather than exact output, so cosmetic changes (spacing, ordering) do
-// not break the suite. What matters is:
-//   - digraph header + closing brace
-//   - every defined rule appears as a node
-//   - the start rule is marked with peripheries=2
-//   - rule-reference edges are emitted (via collect_rule_refs)
-//   - undefined references appear as dangling edge targets (typo detection)
-//   - rule names with DOT-special characters are escaped
-//   - an empty / unset-start grammar does not crash
-// ---------------------------------------------------------------------------
-
-#include "peglib.h"
-
+// There is no list of a grammar's rules, so the picture is what is reachable
+// from the rule it is drawn from: a node per rule, an edge per reference, the
+// start rule with a double border. A rule that nothing reachable references
+// is not in the picture. The walk follows the references in order, so the
+// output is deterministic. Same format as v1's Grammar::to_dot().
 #include "doctest.h"
 
 #include <string>
+#include <string_view>
 
-using namespace peg;
+#include "support.hpp"
 
-TEST_CASE("to_dot: emits digraph with header and closing brace")
+namespace
 {
-    Grammar<char> g;
-    g["a"] = g.terminal('a');
-    g.set_start("a");
 
-    const auto dot = g.to_dot();
-    CHECK(dot.starts_with("digraph peglib_grammar {"));
-    CHECK(dot.find("}\n", dot.size() - 2) != std::string::npos);
-}
-
-TEST_CASE("to_dot: every defined rule appears as a node")
+std::size_t count(std::string_view text, std::string_view part)
 {
-    Grammar<char> g;
-    g["a"] = g.terminal('a');
-    g["b"] = g.terminal('b');
-    g["c"] = g.terminal('c');
-    g.set_start("a");
-
-    const auto dot = g.to_dot();
-    CHECK(dot.find("\"a\"") != std::string::npos);
-    CHECK(dot.find("\"b\"") != std::string::npos);
-    CHECK(dot.find("\"c\"") != std::string::npos);
-}
-
-TEST_CASE("to_dot: start rule marked with peripheries=2")
-{
-    Grammar<char> g;
-    g["start"] = g.terminal('s');
-    g["other"] = g.terminal('o');
-    g.set_start("start");
-
-    const auto dot = g.to_dot();
-    // The start rule gets the double-border marker.
-    CHECK(dot.find("\"start\" [peripheries=2]") != std::string::npos);
-    // Non-start rules do not.
-    CHECK(dot.find("\"other\" [peripheries=2]") == std::string::npos);
-}
-
-TEST_CASE("to_dot: rule references become edges")
-{
-    Grammar<char> g;
-    // expr references term; term references factor.
-    g["factor"] = g.terminal('0', '9');
-    g["term"] = g["factor"];
-    g["expr"] = g["term"];
-    g.set_start("expr");
-
-    const auto dot = g.to_dot();
-    CHECK(dot.find("\"expr\" -> \"term\"") != std::string::npos);
-    CHECK(dot.find("\"term\" -> \"factor\"") != std::string::npos);
-}
-
-TEST_CASE("to_dot: recursive rule emits a self-loop edge")
-{
-    Grammar<char> g;
-    // Forward-declare then assign — the only safe form for self-reference.
-    g["a"] = g.terminal('x');
-    g["a"] = g.terminal('x') >> g["a"];
-    g.set_start("a");
-
-    const auto dot = g.to_dot();
-    CHECK(dot.find("\"a\" -> \"a\"") != std::string::npos);
-}
-
-TEST_CASE("to_dot: undefined reference appears as dangling edge target")
-{
-    Grammar<char> g;
-    // Reference a rule that is never defined — useful for spotting typos.
-    // NB: g["typo"] below lazily inserts "typo" as a forward-declared rule
-    // (body == nullptr, so is_defined() == false). to_dot must still emit
-    // the edge, but must NOT emit a standalone node declaration line for
-    // "typo" (only defined rules get node lines).
-    g["a"] = g["typo"];
-    g.set_start("a");
-
-    const auto dot = g.to_dot();
-    // The edge is emitted; the target name appears between quotes.
-    CHECK(dot.find("\"a\" -> \"typo\"") != std::string::npos);
-    // The rule "typo" is undefined, so it must not get its own node
-    // declaration. A node declaration is "  \"name\";" or "  \"name\" [...];"
-    // at the start of a line (2-space indent + quote). The edge line
-    // "  \"a\" -> \"typo\";" also contains "typo\";", so a naive substring
-    // search would false-positive. Instead, check that "typo" does not
-    // appear as the leading token of any line.
-    bool typo_has_node_line = false;
-    size_t pos = 0;
-    while ((pos = dot.find("\n  \"typo\"", pos)) != std::string::npos) {
-        // After the quoted name, the next non-space char should be ';' or
-        // '[' for a node declaration, or '-' for an edge (->). Node decl
-        // iff ';"' or '['.
-        size_t after = pos + std::string{"\n  \"typo\""}.size();
-        // Skip past the closing quote.
-        if (after < dot.size() && dot[after] == ';') {
-            typo_has_node_line = true;
-            break;
-        }
-        if (after < dot.size() && dot[after] == ' ') {
-            // Could be " [peripheries=2]" (node) or " ->" (edge).
-            size_t k = after;
-            while (k < dot.size() && dot[k] == ' ')
-                ++k;
-            if (k < dot.size() && (dot[k] == '[' || dot[k] == ';')) {
-                typo_has_node_line = true;
-                break;
-            }
-        }
-        ++pos;
+    std::size_t n = 0;
+    for (std::size_t pos = text.find(part); pos != std::string_view::npos;
+         pos = text.find(part, pos + part.size())) {
+        ++n;
     }
-    CHECK_FALSE(typo_has_node_line);
+    return n;
 }
 
-TEST_CASE("to_dot: special characters in rule names are escaped")
+// Position of the node declaration of rule `name` (its line starts with it).
+std::size_t node_line(std::string_view dot, std::string_view name)
 {
-    Grammar<char> g;
-    // Rule names containing DOT-special characters.
-    g["quote\"name"] = g.terminal('a');
-    g["back\\slash"] = g.terminal('b');
-    g.set_start("quote\"name");
-
-    const auto dot = g.to_dot();
-    // " should be emitted as \" inside the DOT string.
-    CHECK(dot.find("\"quote\\\"name\"") != std::string::npos);
-    // Backslash should be emitted as \\.
-    CHECK(dot.find("\"back\\\\slash\"") != std::string::npos);
+    return dot.find("  \"" + std::string{name} + "\"");
 }
 
-TEST_CASE("to_dot: empty grammar does not crash")
+} // namespace
+
+struct PEG_GRAMMAR(DotCalc, void)
 {
-    Grammar<char> g;
-    const auto dot = g.to_dot();
-    // Still emits a valid (empty) digraph body.
-    CHECK(dot.starts_with("digraph peglib_grammar {"));
-    CHECK(dot.find("}\n", dot.size() - 2) != std::string::npos);
+    RULE(expr) { return term >> *(tok('+') >> term); }; // term twice: one arrow
+    RULE(term) { return factor >> *(tok('*') >> factor); };
+    RULE(factor) { return '(' >> expr >> ')' | number; };
+    RULE(number) { return +digit; };
+    RULE(dead) { return lit("unused"); }; // referenced by nothing
+    PEG_START(expr);
+};
+
+struct PEG_GRAMMAR(DotLoop, void)
+{
+    RULE(a) { return a >> 'x' | 'y'; };
+    RULE(b) { return lit("bb"); };
+    RULE(c) { return b >> a; };
+    PEG_START(a);
+};
+
+struct PEG_GRAMMAR(DotMutual, void)
+{
+    RULE(even) { return tok('0') | (tok('1') >> odd); };
+    RULE(odd) { return tok('1') | (tok('0') >> even); };
+    PEG_START(even);
+};
+
+struct PEG_GRAMMAR(DotLexeme, void)
+{
+    RULE(inner) { return ch('x'); };
+    RULE(outer) { return lexeme(inner); };
+    PEG_START(outer);
+};
+
+struct PEG_GRAMMAR(DotSkip, void)
+{
+    RULE(ws) { return *blank; }; // referenced by no body: only the skipper uses it
+    RULE(word) { return lexeme(alpha >> *alnum); };
+    RULE(words) { return +word; };
+    PEG_SKIPPER(ws);
+    PEG_START(words);
+};
+
+TEST_CASE("to_dot: a digraph with header and closing brace")
+{
+    const std::string dot = DotCalc::to_dot();
+    CHECK(dot.starts_with("digraph peglib_grammar {\n"));
+    CHECK(dot.ends_with("}\n"));
+    CHECK(dot.find("  node [shape=box];\n") != std::string::npos);
+    CHECK(dot.find("  rankdir=LR;\n") != std::string::npos);
 }
 
-TEST_CASE("to_dot: start rule unset still produces valid output")
+TEST_CASE("to_dot: every reachable rule is a node, and only those")
 {
-    Grammar<char> g;
-    g["a"] = g.terminal('a');
-    // No set_start — no rule should get peripheries=2.
-    const auto dot = g.to_dot();
-    CHECK(dot.find("\"a\";") != std::string::npos);
-    CHECK(dot.find("[peripheries=2]") == std::string::npos);
+    const std::string dot = DotCalc::to_dot();
+    for (std::string_view name : {"expr", "term", "factor", "number"}) {
+        CHECK(node_line(dot, name) != std::string::npos);
+    }
+    CHECK(node_line(dot, "dead") == std::string::npos);
+    // All node lines come before all edge lines.
+    CHECK(dot.find(" -> ") > node_line(dot, "number"));
+}
+
+TEST_CASE("to_dot: the start rule has a double border, and only it")
+{
+    const std::string dot = DotCalc::to_dot();
+    CHECK(dot.find("\"expr\" [peripheries=2];\n") != std::string::npos);
+    CHECK(count(dot, "[peripheries=2]") == 1);
+    CHECK(dot.find("\"number\";\n") != std::string::npos);
+}
+
+TEST_CASE("to_dot: rule references are edges, one per referenced rule")
+{
+    const std::string dot = DotCalc::to_dot();
+    CHECK(dot.find("\"expr\" -> \"term\";\n") != std::string::npos);
+    CHECK(dot.find("\"term\" -> \"factor\";\n") != std::string::npos);
+    CHECK(dot.find("\"factor\" -> \"expr\";\n") != std::string::npos);
+    CHECK(dot.find("\"factor\" -> \"number\";\n") != std::string::npos);
+    CHECK(count(dot, "\"expr\" -> \"term\";") == 1);
+    // Edges point along references: nothing refers back to expr but factor.
+    CHECK(dot.find("\"number\" -> ") == std::string::npos);
+    CHECK(dot.find("\"term\" -> \"number\";") == std::string::npos);
+}
+
+TEST_CASE("to_dot: nodes come in reference order, breadth-first")
+{
+    const std::string dot = DotCalc::to_dot();
+    CHECK(node_line(dot, "expr") < node_line(dot, "term"));
+    CHECK(node_line(dot, "term") < node_line(dot, "factor"));
+    CHECK(node_line(dot, "factor") < node_line(dot, "number"));
+}
+
+TEST_CASE("to_dot: a recursive rule has a self-loop")
+{
+    const std::string dot = DotLoop::to_dot();
+    CHECK(dot.find("\"a\" -> \"a\";\n") != std::string::npos);
+    // b and c are not reachable from a.
+    CHECK(node_line(dot, "b") == std::string::npos);
+    CHECK(node_line(dot, "c") == std::string::npos);
 }
 
 TEST_CASE("to_dot: mutually recursive rules render fully")
 {
-    Grammar<char> g;
-    g["even"] = g.terminal('0') | (g.terminal('1') >> g["odd"]);
-    g["odd"] = g.terminal('1') | (g.terminal('0') >> g["even"]);
-    g.set_start("even");
-
-    const auto dot = g.to_dot();
-    CHECK(dot.find("\"even\" -> \"odd\"") != std::string::npos);
-    CHECK(dot.find("\"odd\" -> \"even\"") != std::string::npos);
+    const std::string dot = DotMutual::to_dot();
+    CHECK(dot.find("\"even\" -> \"odd\";\n") != std::string::npos);
+    CHECK(dot.find("\"odd\" -> \"even\";\n") != std::string::npos);
 }
 
-TEST_CASE("to_dot: unreachable defined rules still render as nodes")
+TEST_CASE("to_dot: lexeme does not hide the rules inside it")
 {
-    // Dead code should be visible in the diagram for inspection, not
-    // silently dropped. to_dot visits every defined rule, not just those
-    // reachable from start.
-    Grammar<char> g;
-    g["used"] = g.terminal('a');
-    g["dead"] = g.terminal('b');
-    g.set_start("used");
+    const std::string dot = DotLexeme::to_dot();
+    CHECK(dot.find("\"outer\" -> \"inner\";\n") != std::string::npos);
+    CHECK(node_line(dot, "inner") != std::string::npos);
+}
 
-    const auto dot = g.to_dot();
-    CHECK(dot.find("\"used\"") != std::string::npos);
-    CHECK(dot.find("\"dead\"") != std::string::npos);
+TEST_CASE("to_dot: the skipper is drawn, on a dashed edge from the start")
+{
+    const std::string dot = DotSkip::to_dot();
+    CHECK(node_line(dot, "ws") != std::string::npos);
+    CHECK(dot.find("\"words\" -> \"ws\" [style=dashed];\n") != std::string::npos);
+    CHECK(dot.find("\"words\" -> \"word\";\n") != std::string::npos);
+}
+
+TEST_CASE("to_dot: from a given rule, that rule is the start")
+{
+    // A leaf rule: a digraph of one node.
+    CHECK(DotCalc::to_dot(DotCalc::number) == "digraph peglib_grammar {\n"
+                                              "  node [shape=box];\n"
+                                              "  rankdir=LR;\n"
+                                              "  \"number\" [peripheries=2];\n"
+                                              "}\n");
+    // Everything reachable from term, term included, and nothing else marked.
+    const std::string dot = DotCalc::to_dot(DotCalc::term);
+    CHECK(dot.find("\"term\" [peripheries=2];\n") != std::string::npos);
+    CHECK(count(dot, "[peripheries=2]") == 1);
+    for (std::string_view name : {"term", "factor", "expr", "number"}) {
+        CHECK(node_line(dot, name) != std::string::npos);
+    }
+    CHECK(node_line(dot, "dead") == std::string::npos);
+    // c = b >> a reaches a only through its body: b and a, in that order.
+    const std::string c = DotLoop::to_dot(DotLoop::c);
+    CHECK(node_line(c, "b") < node_line(c, "a"));
+    CHECK(c.find("\"c\" -> \"b\";\n") != std::string::npos);
+    CHECK(c.find("\"c\" -> \"a\";\n") != std::string::npos);
+}
+
+struct PEG_GRAMMAR(Tiny, void)
+{
+    RULE(a) { return b >> 'x'; };
+    RULE(b) { return digit; };
+    PEG_START(a);
+};
+
+TEST_CASE("to_dot: the exact text for a small grammar")
+{
+    CHECK(Tiny::to_dot() == R"(digraph peglib_grammar {
+  node [shape=box];
+  rankdir=LR;
+  "a" [peripheries=2];
+  "b";
+  "a" -> "b";
+}
+)");
 }

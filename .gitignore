@@ -11,7 +11,9 @@ cmake_install.cmake
 compile_commands.json
 *.cmake
 !CMakeLists.txt
-!test/CMakeLists.txt
+# Scripts that are part of the tree (tracked regardless of the rule above).
+!test/compile_fail/check.cmake
+!test/perf/compile_time.cmake
 
 # Test / coverage artifacts
 Testing/Temporary/
