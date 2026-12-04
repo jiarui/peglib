@@ -272,78 +272,78 @@ public:
         void (*walk)(DotGraph&);
     };
 
-    explicit DotGraph(std::string_view start) : m_start{start} {}
+    explicit DotGraph(std::string_view start_) : m_start{start_} {}
 
     // Draws rule `name` (once) and queues the walk of its body.
-    void rule(std::string_view name, void (*walk)(DotGraph&))
+    void rule(std::string_view name_, void (*walk_)(DotGraph&))
     {
-        if (std::find(m_drawn.begin(), m_drawn.end(), name) == m_drawn.end()) {
-            m_drawn.push_back(name);
-            m_pending.push_back({name, walk});
+        if (std::find(m_drawn.begin(), m_drawn.end(), name_) == m_drawn.end()) {
+            m_drawn.push_back(name_);
+            m_pending.push_back({name_, walk_});
         }
     }
 
     // A reference, from the rule being drawn, to rule `to`.
-    void reference(std::string_view to, void (*walk)(DotGraph&))
+    void reference(std::string_view to_, void (*walk_)(DotGraph&))
     {
         // A rule that references another one twice gets one arrow.
-        for (std::size_t i = m_first_edge; i < m_edges.size(); ++i) {
-            if (m_edges[i].second == to) {
+        for (std::size_t i_ = m_first_edge; i_ < m_edges.size(); ++i_) {
+            if (m_edges[i_].second == to_) {
                 return;
             }
         }
-        m_edges.emplace_back(m_current, to);
-        rule(to, walk);
+        m_edges.emplace_back(m_current, to_);
+        rule(to_, walk_);
     }
 
     // The skipper: drawn like any other rule, with a dashed edge from the start.
-    void skipper(std::string_view name, void (*walk)(DotGraph&))
+    void skipper(std::string_view name_, void (*walk_)(DotGraph&))
     {
-        m_dashed.emplace_back(m_start, name);
-        rule(name, walk);
+        m_dashed.emplace_back(m_start, name_);
+        rule(name_, walk_);
     }
 
     void walk()
     {
-        for (std::size_t i = 0; i < m_pending.size(); ++i) {
-            m_current = m_pending[i].name;
+        for (std::size_t i_ = 0; i_ < m_pending.size(); ++i_) {
+            m_current = m_pending[i_].name;
             m_first_edge = m_edges.size();
-            m_pending[i].walk(*this);
+            m_pending[i_].walk(*this);
         }
     }
 
     // Same format as v1's Grammar::to_dot().
     [[nodiscard]] std::string finish() const
     {
-        std::string out;
-        out += "digraph peglib_grammar {\n";
-        out += "  node [shape=box];\n";
-        out += "  rankdir=LR;\n";
-        for (const std::string_view name : m_drawn) {
-            out += "  \"";
-            out += name;
-            if (name == m_start) {
-                out += "\" [peripheries=2];\n";
+        std::string out_;
+        out_ += "digraph peglib_grammar {\n";
+        out_ += "  node [shape=box];\n";
+        out_ += "  rankdir=LR;\n";
+        for (const std::string_view name_ : m_drawn) {
+            out_ += "  \"";
+            out_ += name_;
+            if (name_ == m_start) {
+                out_ += "\" [peripheries=2];\n";
             } else {
-                out += "\";\n";
+                out_ += "\";\n";
             }
         }
-        for (const auto& [from, to] : m_edges) {
-            out += "  \"";
-            out += from;
-            out += "\" -> \"";
-            out += to;
-            out += "\";\n";
+        for (const auto& [from_, to_] : m_edges) {
+            out_ += "  \"";
+            out_ += from_;
+            out_ += "\" -> \"";
+            out_ += to_;
+            out_ += "\";\n";
         }
-        for (const auto& [from, to] : m_dashed) {
-            out += "  \"";
-            out += from;
-            out += "\" -> \"";
-            out += to;
-            out += "\" [style=dashed];\n";
+        for (const auto& [from_, to_] : m_dashed) {
+            out_ += "  \"";
+            out_ += from_;
+            out_ += "\" -> \"";
+            out_ += to_;
+            out_ += "\" [style=dashed];\n";
         }
-        out += "}\n";
-        return out;
+        out_ += "}\n";
+        return out_;
     }
 
 private:

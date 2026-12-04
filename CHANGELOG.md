@@ -6,6 +6,32 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed — after the first run of CI
+
+- **The workflows work on GitHub's runners.** `cmake --build -j` without a
+  number is unbounded for Makefiles: every translation unit at once, about
+  1 GB each and more under the sanitizers, more than a 16 GB runner has. No
+  Linux job of `build-test` got through Build in the first run. The builds
+  take `-j 3`, the sanitizer and clang-tidy jobs `-j 2`. The Windows job set
+  `CC=cl` without a developer environment and failed in Configure; it uses
+  the Visual Studio generator now, which finds the toolchain itself. coverage
+  runs on pull requests too, so its gate holds before a merge. What that
+  first run did show: `clang-format` and `coverage` pass on CI.
+- **Parameters and locals of the headers' non-template functions end in an
+  underscore** (`SourceMap::locate(std::size_t offset_)`). MSVC `/W4`
+  reports C4459 when one hides a global object of the including translation
+  unit, an error under `/WX`. Measured with every lower-case identifier of
+  `include/` as a global in front of all 20 test units: only non-template
+  functions are reported, 74 places in `sourcemap.h`, `diagnostic.h`,
+  `grammar.h`, `context.h` and `leaves.h`; templates never are, so `ctx`,
+  `node` and `sp` stay as they were. All 74 are renamed, together with the
+  rest of their functions' parameters and locals, and the same reproducer
+  reports none. README's portability notes no longer ask anything of the
+  user's global objects.
+- **`meta/peg.peg` and `test/lua_syntax` are deleted.** They were data for
+  the text grammar compiler that the previous API removed (below); nothing
+  referred to them.
+
 ### Changed — the redesign is complete: this is the library (phase 5)
 
 - **`#include "peglib.h"` is peglib.** The grammar interface of

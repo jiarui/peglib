@@ -25,6 +25,11 @@ peglib.
 - yueshi's lexer and parser are peglib grammars.
 - Faster than the previous API on every benchmark workload
   (`test/perf/BASELINE.md`).
+- Parameters and locals of the headers' non-template functions end in an
+  underscore (`offset_`), so that no global object of the user's translation
+  unit can collide with one under MSVC `/W4 /WX` (DESIGN.md 5.13).
+- The data files of the text-grammar era (`meta/peg.peg`,
+  `test/lua_syntax`) are gone.
 
 ## Open
 
@@ -36,14 +41,11 @@ peglib.
    reachable from the start rule: without a name list the library does not
    know the other rules exist (DESIGN.md 3.2, 5.6). An optional list macro
    would serve introspection alone.
-3. **Parameter names of the headers** (`ctx`, `node`, `sp`, ...) collide with
-   a user's global objects under MSVC `/W4` (C4459, an error with `/WX`).
-   Renaming them costs nothing and has not been done (DESIGN.md 5.13).
-4. **The memo allocates.** Two `std::unordered_map`s, one allocation per
+3. **The memo allocates.** Two `std::unordered_map`s, one allocation per
    (position, rule) entry. An open-addressing table would cut parse time
    further. Nothing has been profiled since the rewrite: profile before
    touching it.
-5. **Deep nesting needs C++ stack.** The engine is recursive descent: one
+4. **Deep nesting needs C++ stack.** The engine is recursive descent: one
    frame chain per nesting level, about 1.8 KB under GCC `-O2`, 3.3 KB under
    MSVC Release, 13 KB under AddressSanitizer (`test/perf/BASELINE.md`).
    With the json deep nest grammar an 8 MB stack takes about 4750 levels
@@ -52,15 +54,22 @@ peglib.
    answers are a bigger stack (`/STACK` on MSVC, or a thread with one) and
    repetitions instead of right recursion where the grammar allows. Frames on
    the heap would be an engine rewrite; it is not planned.
-6. **Clang, and CI itself.** Clang 17 and 22 were run only as a front end on
-   the development machine (clang-tidy with its checks off): the test units
-   compile there, and the 18 must-not-compile cases are refused. A real Clang
-   build, and those cases going through ctest, has to wait for CI, and none
-   of it has run on CI for this branch yet. MSVC's traditional preprocessor
-   is not on CI at all; the test units compile under it locally.
-7. **Leftovers of the text-grammar era**: `meta/peg.peg` and
-   `test/lua_syntax` are data for a grammar compiler that no longer exists.
-   Nothing refers to them.
+5. **Clang, and CI.** CI ran for the first time on 2026-12-04 (pull request
+   #1, then the push to `main`): `clang-format` and `coverage` (the gcovr
+   gate) passed. Every other job failed for what the workflow did, not for
+   what the code is: `cl` was not on PATH on the Windows runner (Configure),
+   and `cmake --build -j` without a number started every translation unit at
+   once, and the Linux jobs were shut down in Build. The workflow is fixed
+   (`-j 3` and `-j 2`, the Visual Studio generator on Windows, coverage on
+   pull requests too) and waits for its rerun. What that rerun has to show:
+   a real Clang 17/22 build, which has never completed; so far those units
+   compile under Clang's front end on the development machine only
+   (clang-tidy with its checks off), and the 18 must-not-compile cases are
+   refused. The `clang-tidy` job failed in that first run for a reason not
+   known yet; if it fails again, its log says which. Clang's benchmark
+   numbers, and `peglib_bench --depth` under Clang, have not been measured.
+   MSVC's traditional preprocessor is not on CI at all; the test units
+   compile under it locally.
 
 ## Ruled out
 

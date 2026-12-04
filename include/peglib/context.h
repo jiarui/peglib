@@ -87,25 +87,30 @@ struct Empty
 // The rule-name registry: rule numbers index into it. One mutex guards both
 // the registry and the names; it is only taken when a rule entity is created
 // (once per program) or a name is looked up (introspection only).
+//
+// Parameters and locals of a non-template function end in an underscore
+// (`name_`): under MSVC /W4 a plain one that hides a global object of the
+// including translation unit is C4459, an error under /WX. MSVC reports
+// nothing of the kind for templates, so those keep plain names.
 inline std::mutex& rule_names_mutex()
 {
-    static std::mutex mtx;
-    return mtx;
+    static std::mutex mtx_;
+    return mtx_;
 }
 inline std::vector<std::string_view>& rule_names()
 {
-    static std::vector<std::string_view> names;
-    return names;
+    static std::vector<std::string_view> names_;
+    return names_;
 }
 
 // Rule numbers are handed out sequentially as rule entities are created.
 // Returns the new number and remembers the name behind it.
-inline std::uint32_t register_rule(std::string_view name)
+inline std::uint32_t register_rule(std::string_view name_)
 {
-    const std::lock_guard lock{rule_names_mutex()};
-    auto& names = rule_names();
-    names.push_back(name);
-    return static_cast<std::uint32_t>(names.size() - 1);
+    const std::lock_guard lock_{rule_names_mutex()};
+    auto& names_ = rule_names();
+    names_.push_back(name_);
+    return static_cast<std::uint32_t>(names_.size() - 1);
 }
 
 } // namespace detail
@@ -129,14 +134,14 @@ struct TreeNode
     [[nodiscard]] bool recovered() const noexcept { return (flags & node_recovered) != 0; }
 };
 
-// Name of the rule that builds nodes with this tag. `tag` must be a rule
+// Name of the rule that builds nodes with this tag. `tag_` must be a rule
 // number (not combinator_tag).
-[[nodiscard]] inline std::string_view rule_name(std::uint32_t tag)
+[[nodiscard]] inline std::string_view rule_name(std::uint32_t tag_)
 {
-    const std::lock_guard lock{detail::rule_names_mutex()};
-    const auto& names = detail::rule_names();
-    assert(tag < names.size() && "rule_name: not a rule tag");
-    return tag < names.size() ? names[tag] : std::string_view{};
+    const std::lock_guard lock_{detail::rule_names_mutex()};
+    const auto& names_ = detail::rule_names();
+    assert(tag_ < names_.size() && "rule_name: not a rule tag");
+    return tag_ < names_.size() ? names_[tag_] : std::string_view{};
 }
 
 template<class CharT, class UserData = void>

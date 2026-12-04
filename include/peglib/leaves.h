@@ -38,16 +38,16 @@ struct fixed_string
     char v[N]{};
 
     constexpr fixed_string() = default;
-    constexpr fixed_string(const char (&s)[N])
+    constexpr fixed_string(const char (&s_)[N])
     {
-        for (std::size_t i = 0; i < N; ++i) {
-            v[i] = s[i];
+        for (std::size_t i_ = 0; i_ < N; ++i_) {
+            v[i_] = s_[i_];
         }
     }
     constexpr operator std::string_view() const { return {v, N - 1}; }
 
     [[nodiscard]] constexpr std::size_t size() const noexcept { return N - 1; }
-    constexpr char operator[](std::size_t i) const { return v[i]; }
+    constexpr char operator[](std::size_t i_) const { return v[i_]; }
     [[nodiscard]] constexpr const char* begin() const noexcept { return v; }
     [[nodiscard]] constexpr const char* end() const noexcept { return v + (N - 1); }
 };
@@ -64,17 +64,17 @@ constexpr std::uint32_t code_of(const E& e) noexcept
     return static_cast<std::uint32_t>(e);
 }
 
-inline constexpr std::uint32_t code_of(char e) noexcept
+inline constexpr std::uint32_t code_of(char e_) noexcept
 {
-    return static_cast<std::uint8_t>(e);
+    return static_cast<std::uint8_t>(e_);
 }
-inline constexpr std::uint32_t code_of(signed char e) noexcept
+inline constexpr std::uint32_t code_of(signed char e_) noexcept
 {
-    return static_cast<std::uint8_t>(e);
+    return static_cast<std::uint8_t>(e_);
 }
-inline constexpr std::uint32_t code_of(unsigned char e) noexcept
+inline constexpr std::uint32_t code_of(unsigned char e_) noexcept
 {
-    return e;
+    return e_;
 }
 
 // Compare an element with a leaf's carried value without signed/unsigned

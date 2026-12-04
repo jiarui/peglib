@@ -36,7 +36,7 @@ class SourceMap
 {
 public:
     // Non-owning: caller must keep `source` alive while line_view() is used.
-    explicit SourceMap(std::string_view source) : m_contiguous{source} { prescan(); }
+    explicit SourceMap(std::string_view source_) : m_contiguous{source_} { prescan(); }
 
     // The FileSource must outlive this SourceMap. PageSize is deduced; the
     // source is held type-erased so SourceMap stays non-templated.
@@ -55,81 +55,81 @@ public:
 
     // Offsets past EOF stay on the last line; column reflects the raw
     // (unclamped) offset.
-    [[nodiscard]] SourceLocation locate(std::size_t offset) const noexcept
+    [[nodiscard]] SourceLocation locate(std::size_t offset_) const noexcept
     {
-        auto it = std::upper_bound(m_line_starts.begin(), m_line_starts.end(), offset);
-        std::size_t line_idx = static_cast<std::size_t>(it - m_line_starts.begin()) - 1;
-        std::size_t line_start = m_line_starts[line_idx];
-        std::size_t col = offset - line_start + 1;
-        std::size_t line = line_idx + 1;
-        return SourceLocation{.offset = offset, .line = line, .column = col};
+        auto it_ = std::upper_bound(m_line_starts.begin(), m_line_starts.end(), offset_);
+        std::size_t line_idx_ = static_cast<std::size_t>(it_ - m_line_starts.begin()) - 1;
+        std::size_t line_start_ = m_line_starts[line_idx_];
+        std::size_t col_ = offset_ - line_start_ + 1;
+        std::size_t line_ = line_idx_ + 1;
+        return SourceLocation{.offset = offset_, .line = line_, .column = col_};
     }
 
     // Returns npos if line is out of range or column is 0. Both args are
     // 1-based. A column past the end of the line is allowed (it yields the
     // offset, past the content).
-    [[nodiscard]] std::size_t offset_of(std::size_t line, std::size_t column) const noexcept
+    [[nodiscard]] std::size_t offset_of(std::size_t line_, std::size_t column_) const noexcept
     {
-        if (line == 0 || line > m_line_starts.size() || column == 0) {
+        if (line_ == 0 || line_ > m_line_starts.size() || column_ == 0) {
             return npos;
         }
-        std::size_t line_start = m_line_starts[line - 1];
-        return line_start + (column - 1);
+        std::size_t line_start_ = m_line_starts[line_ - 1];
+        return line_start_ + (column_ - 1);
     }
 
     // Contiguous-source only.
-    [[nodiscard]] std::string_view line_view(std::size_t line) const
+    [[nodiscard]] std::string_view line_view(std::size_t line_) const
     {
         assert(m_file_source == nullptr && "line_view requires a contiguous SourceMap");
-        if (line == 0 || line > m_line_starts.size()) {
+        if (line_ == 0 || line_ > m_line_starts.size()) {
             return {};
         }
-        std::size_t start = m_line_starts[line - 1];
-        std::size_t end;
-        if (line < m_line_starts.size()) {
-            end = m_line_starts[line] - 1; // skip \n
-            if (end > start && m_contiguous[end - 1] == '\r') {
-                --end; // skip \r in \r\n
+        std::size_t start_ = m_line_starts[line_ - 1];
+        std::size_t end_;
+        if (line_ < m_line_starts.size()) {
+            end_ = m_line_starts[line_] - 1; // skip \n
+            if (end_ > start_ && m_contiguous[end_ - 1] == '\r') {
+                --end_; // skip \r in \r\n
             }
         } else {
-            end = m_contiguous.size();
-            if (end > start && m_contiguous[end - 1] == '\r') {
-                --end;
+            end_ = m_contiguous.size();
+            if (end_ > start_ && m_contiguous[end_ - 1] == '\r') {
+                --end_;
             }
         }
-        return m_contiguous.substr(start, end - start);
+        return m_contiguous.substr(start_, end_ - start_);
     }
 
     // Works for both contiguous and FileSource-backed maps (latter re-reads
     // the line from disk).
-    [[nodiscard]] std::string line_content(std::size_t line) const
+    [[nodiscard]] std::string line_content(std::size_t line_) const
     {
-        if (line == 0 || line > m_line_starts.size()) {
+        if (line_ == 0 || line_ > m_line_starts.size()) {
             return {};
         }
         if (m_file_source == nullptr) {
-            return std::string{line_view(line)};
+            return std::string{line_view(line_)};
         }
-        std::size_t start = m_line_starts[line - 1];
-        std::size_t end;
-        std::size_t source_size = m_file_size(m_file_source);
-        if (line < m_line_starts.size()) {
-            end = m_line_starts[line] - 1;
-            if (end > start && m_file_at(m_file_source, end - 1) == '\r') {
-                --end;
+        std::size_t start_ = m_line_starts[line_ - 1];
+        std::size_t end_;
+        std::size_t source_size_ = m_file_size(m_file_source);
+        if (line_ < m_line_starts.size()) {
+            end_ = m_line_starts[line_] - 1;
+            if (end_ > start_ && m_file_at(m_file_source, end_ - 1) == '\r') {
+                --end_;
             }
         } else {
-            end = source_size;
-            if (end > start && m_file_at(m_file_source, end - 1) == '\r') {
-                --end;
+            end_ = source_size_;
+            if (end_ > start_ && m_file_at(m_file_source, end_ - 1) == '\r') {
+                --end_;
             }
         }
-        std::string result;
-        result.reserve(end - start);
-        for (std::size_t i = start; i < end; ++i) {
-            result.push_back(m_file_at(m_file_source, i));
+        std::string result_;
+        result_.reserve(end_ - start_);
+        for (std::size_t i_ = start_; i_ < end_; ++i_) {
+            result_.push_back(m_file_at(m_file_source, i_));
         }
-        return result;
+        return result_;
     }
 
     [[nodiscard]] std::size_t num_lines() const noexcept { return m_line_starts.size(); }
@@ -142,9 +142,9 @@ private:
     {
         m_line_starts.clear();
         m_line_starts.push_back(0);
-        for (std::size_t i = 0; i < m_contiguous.size(); ++i) {
-            if (m_contiguous[i] == '\n') {
-                m_line_starts.push_back(i + 1);
+        for (std::size_t i_ = 0; i_ < m_contiguous.size(); ++i_) {
+            if (m_contiguous[i_] == '\n') {
+                m_line_starts.push_back(i_ + 1);
             }
         }
     }
@@ -153,11 +153,11 @@ private:
     {
         m_line_starts.clear();
         m_line_starts.push_back(0);
-        std::size_t end_pos = m_file_size(m_file_source);
-        for (std::size_t i = 0; i < end_pos; ++i) {
-            char c = m_file_at(m_file_source, i);
-            if (c == '\n') {
-                m_line_starts.push_back(i + 1);
+        std::size_t end_pos_ = m_file_size(m_file_source);
+        for (std::size_t i_ = 0; i_ < end_pos_; ++i_) {
+            char c_ = m_file_at(m_file_source, i_);
+            if (c_ == '\n') {
+                m_line_starts.push_back(i_ + 1);
             }
         }
     }

@@ -508,12 +508,9 @@ std::cout << Calc::to_dot(); // | dot -Tsvg > calc.svg
 ## Portability notes
 
 Tested on GCC 15, Clang 17 and 22, MSVC (VS 2026), in Debug and Release, with
-`-Wall -Wextra -Wpedantic -Werror` and `/W4 /WX`. Three things are MSVC's
+`-Wall -Wextra -Wpedantic -Werror` and `/W4 /WX`. Two things are MSVC's
 `/W4` only:
 
-- Name your own global objects something other than a parameter name of the
-  headers (`ctx`, `node`, `sp` ...): MSVC warns when a global declaration
-  hides one (C4459).
 - In a grammar, an `ACT` lambda and the rule bodies are members of the same
   class as the rule handles, so a local or parameter named like a rule is
   C4458 (`args` in a grammar with a rule `args`).

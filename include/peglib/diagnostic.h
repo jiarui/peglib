@@ -34,15 +34,15 @@ struct ExpectedItem
     ExpectedKind kind;
     std::string text; // already escaped for display
 
-    bool operator==(const ExpectedItem& rhs) const noexcept
+    bool operator==(const ExpectedItem& rhs_) const noexcept
     {
-        return kind == rhs.kind && text == rhs.text;
+        return kind == rhs_.kind && text == rhs_.text;
     }
-    bool operator<(const ExpectedItem& rhs) const noexcept
+    bool operator<(const ExpectedItem& rhs_) const noexcept
     {
-        if (kind != rhs.kind)
-            return kind < rhs.kind;
-        return text < rhs.text;
+        if (kind != rhs_.kind)
+            return kind < rhs_.kind;
+        return text < rhs_.text;
     }
 };
 
@@ -62,10 +62,10 @@ public:
     using const_iterator = typename std::vector<ExpectedItem>::const_iterator;
 
     ExpectedSet() = default;
-    explicit ExpectedSet(std::vector<ExpectedItem> v) : m_items{std::move(v)} {}
+    explicit ExpectedSet(std::vector<ExpectedItem> v_) : m_items{std::move(v_)} {}
     // initializer_list ctor: convenience for tests / explicit construction.
     // Sorts + dedups (callers may pass unsorted).
-    ExpectedSet(std::initializer_list<ExpectedItem> il) : m_items{il}
+    ExpectedSet(std::initializer_list<ExpectedItem> il_) : m_items{il_}
     {
         std::sort(m_items.begin(), m_items.end());
         m_items.erase(std::unique(m_items.begin(), m_items.end()), m_items.end());
@@ -82,13 +82,13 @@ public:
 
     // Insert keeping sorted + deduped. Returns an iterator to the item (new or
     // existing) plus whether a new element was inserted, mirroring std::set.
-    std::pair<iterator, bool> insert(ExpectedItem item)
+    std::pair<iterator, bool> insert(ExpectedItem item_)
     {
-        auto it = std::lower_bound(m_items.begin(), m_items.end(), item);
-        if (it != m_items.end() && *it == item) {
-            return {it, false};
+        auto it_ = std::lower_bound(m_items.begin(), m_items.end(), item_);
+        if (it_ != m_items.end() && *it_ == item_) {
+            return {it_, false};
         }
-        return {m_items.insert(it, std::move(item)), true};
+        return {m_items.insert(it_, std::move(item_)), true};
     }
 
 private:
@@ -215,40 +215,40 @@ std::string escape_char_for_expected(CharT c)
     }
 }
 
-inline std::string escape_string_for_expected(std::string_view s)
+inline std::string escape_string_for_expected(std::string_view s_)
 {
-    std::string out;
-    out += '"';
-    for (char c : s) {
-        switch (c) {
+    std::string out_;
+    out_ += '"';
+    for (char c_ : s_) {
+        switch (c_) {
         case '\t':
-            out += "\\t";
+            out_ += "\\t";
             break;
         case '\n':
-            out += "\\n";
+            out_ += "\\n";
             break;
         case '\r':
-            out += "\\r";
+            out_ += "\\r";
             break;
         case '\\':
-            out += "\\\\";
+            out_ += "\\\\";
             break;
         case '"':
-            out += "\\\"";
+            out_ += "\\\"";
             break;
         default:
-            if (static_cast<unsigned char>(c) >= 0x20 && static_cast<unsigned char>(c) <= 0x7E) {
-                out += c;
+            if (static_cast<unsigned char>(c_) >= 0x20 && static_cast<unsigned char>(c_) <= 0x7E) {
+                out_ += c_;
             } else {
-                char buf[8];
-                std::snprintf(buf, sizeof(buf), "\\x%02X", static_cast<unsigned char>(c));
-                out += buf;
+                char buf_[8];
+                std::snprintf(buf_, sizeof(buf_), "\\x%02X", static_cast<unsigned char>(c_));
+                out_ += buf_;
             }
             break;
         }
     }
-    out += '"';
-    return out;
+    out_ += '"';
+    return out_;
 }
 
 // Overload for wider / non-integral basic_strings.
@@ -300,33 +300,34 @@ std::string escape_string_for_expected(const std::basic_string<CharT>& s)
 class Diagnostic
 {
 public:
-    Diagnostic(std::size_t pos, ExpectedSet expected) : m_pos{pos}, m_expected{std::move(expected)}
+    Diagnostic(std::size_t pos_, ExpectedSet expected_)
+        : m_pos{pos_}, m_expected{std::move(expected_)}
     {}
 
     [[nodiscard]] std::size_t position() const noexcept { return m_pos; }
     [[nodiscard]] const ExpectedSet& expected() const noexcept { return m_expected; }
 
     // "filename:line:col: error: expected A or B or C"; empty set -> "unexpected input".
-    [[nodiscard]] std::string format(const SourceMap& map, std::string_view filename) const
+    [[nodiscard]] std::string format(const SourceMap& map_, std::string_view filename_) const
     {
-        auto loc = map.locate(m_pos);
-        std::ostringstream oss;
-        oss << filename << ':' << loc.line << ':' << loc.column << ": error: ";
+        auto loc_ = map_.locate(m_pos);
+        std::ostringstream oss_;
+        oss_ << filename_ << ':' << loc_.line << ':' << loc_.column << ": error: ";
         if (m_expected.empty()) {
-            oss << "unexpected input";
+            oss_ << "unexpected input";
         } else {
-            oss << "expected ";
-            const std::size_t n = m_expected.size();
-            std::size_t i = 0;
-            for (const auto& item : m_expected) {
-                if (i > 0) {
-                    oss << (i + 1 == n ? " or " : ", ");
+            oss_ << "expected ";
+            const std::size_t n_ = m_expected.size();
+            std::size_t i_ = 0;
+            for (const auto& item_ : m_expected) {
+                if (i_ > 0) {
+                    oss_ << (i_ + 1 == n_ ? " or " : ", ");
                 }
-                oss << item.text;
-                ++i;
+                oss_ << item_.text;
+                ++i_;
             }
         }
-        return oss.str();
+        return oss_.str();
     }
 
 private:
@@ -338,23 +339,23 @@ private:
 class ParseError : public std::runtime_error
 {
 public:
-    ParseError(std::size_t pos, ExpectedSet expected)
-        : std::runtime_error{"peg::ParseError: cut-committed branch failed"}, m_pos{pos},
-          m_expected{std::move(expected)}
+    ParseError(std::size_t pos_, ExpectedSet expected_)
+        : std::runtime_error{"peg::ParseError: cut-committed branch failed"}, m_pos{pos_},
+          m_expected{std::move(expected_)}
     {
-        std::ostringstream oss;
-        oss << "parse error at offset " << m_pos;
+        std::ostringstream oss_;
+        oss_ << "parse error at offset " << m_pos;
         if (!m_expected.empty()) {
-            oss << ": expected ";
-            bool first = true;
-            for (const auto& item : m_expected) {
-                if (!first)
-                    oss << " or ";
-                first = false;
-                oss << item.text;
+            oss_ << ": expected ";
+            bool first_ = true;
+            for (const auto& item_ : m_expected) {
+                if (!first_)
+                    oss_ << " or ";
+                first_ = false;
+                oss_ << item_.text;
             }
         }
-        m_what = oss.str();
+        m_what = oss_.str();
     }
 
     [[nodiscard]] std::size_t position() const noexcept { return m_pos; }
@@ -478,15 +479,15 @@ public:
     }
 
     // Internal. Use the builders below (sync_set, recover_eol, recover_eof,
-    // recover_predicate); `pred` takes a `const E*` for the predicate's
-    // element type E and `element_key` is detail::type_key<E>().
-    RecoverSpec(Kind kind,
-                std::vector<std::int64_t> sync,
-                bool (*pred)(const void*) = nullptr,
-                const void* element_key = nullptr,
-                std::string label = {})
-        : m_kind{kind}, m_sync{std::move(sync)}, m_pred{pred}, m_element_key{element_key},
-          m_label{std::move(label)}
+    // recover_predicate); `pred_` takes a `const E*` for the predicate's
+    // element type E and `element_key_` is detail::type_key<E>().
+    RecoverSpec(Kind kind_,
+                std::vector<std::int64_t> sync_,
+                bool (*pred_)(const void*) = nullptr,
+                const void* element_key_ = nullptr,
+                std::string label_ = {})
+        : m_kind{kind_}, m_sync{std::move(sync_)}, m_pred{pred_}, m_element_key{element_key_},
+          m_label{std::move(label_)}
     {}
 
 private:
@@ -512,16 +513,16 @@ RecoverSpec sync_set(std::initializer_list<T> sync, std::string label = {})
     return RecoverSpec{RecoverSpec::Kind::set, std::move(keys), nullptr, nullptr, std::move(label)};
 }
 
-inline RecoverSpec recover_eol(std::string label = {})
+inline RecoverSpec recover_eol(std::string label_ = {})
 {
-    return RecoverSpec{RecoverSpec::Kind::eol, {}, nullptr, nullptr, std::move(label)};
+    return RecoverSpec{RecoverSpec::Kind::eol, {}, nullptr, nullptr, std::move(label_)};
 }
 
 // Predicate that never matches: forces the scanner to EOF, then reports
 // recovered success.
-inline RecoverSpec recover_eof(std::string label = {})
+inline RecoverSpec recover_eof(std::string label_ = {})
 {
-    return RecoverSpec{RecoverSpec::Kind::eof, {}, nullptr, nullptr, std::move(label)};
+    return RecoverSpec{RecoverSpec::Kind::eof, {}, nullptr, nullptr, std::move(label_)};
 }
 
 // A predicate spec that still knows its element type. recover_predicate
