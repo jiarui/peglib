@@ -50,10 +50,11 @@ jobs:
             cxx: clang++-22
             setup: llvm
           # --- Windows / MSVC ---
+          # No cc/cxx here: cl is not on PATH in the runner's shell, and
+          # CMake refuses CC=cl before it looks for a toolchain. The default
+          # generator on Windows is Visual Studio's, which finds it itself.
           - name: "MSVC v145 (windows-2025)"
             os: windows-2025
-            cc: cl
-            cxx: cl
             setup: msvc
 
     steps:
@@ -91,18 +92,25 @@ jobs:
               ;;
           esac
 
+      # The generator is each platform's default: Unix Makefiles, and on
+      # Windows Visual Studio's (multi-config: --build-config and --config
+      # below carry the configuration).
       - name: Configure
         env:
+          # Empty on Windows, where the matrix has no cc/cxx.
           CC: ${{ matrix.config.cc }}
           CXX: ${{ matrix.config.cxx }}
         run: >
           cmake -S . -B build
           -DCMAKE_BUILD_TYPE=${{ matrix.build_type }}
           -DPEGLIB_BUILD_TESTS=ON
-          ${{ runner.os == 'Windows' && '-G Ninja' || '' }}
 
+      # -j takes a number. Without one, make starts every translation unit at
+      # once; the grammar-heavy ones take about 1 GB each (more under the
+      # sanitizers), which is more than a runner's 16 GB. The job then ends
+      # as a runner shutdown, not as a compiler error.
       - name: Build
-        run: cmake --build build --config ${{ matrix.build_type }} -j
+        run: cmake --build build --config ${{ matrix.build_type }} -j 3
 
       - name: Test
         run: ctest --test-dir build --build-config ${{ matrix.build_type }} --output-on-failure
@@ -136,7 +144,7 @@ jobs:
             -DPEGLIB_ENABLE_SANITIZERS=ON
 
       - name: Build
-        run: cmake --build build -j
+        run: cmake --build build -j 2
 
       - name: Test
         env:
