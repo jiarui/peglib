@@ -656,7 +656,9 @@ docs/DESIGN.md          本文
   Release（MSVC 下只有 peglib 的测试，见下）。Clang 17 起初也在矩阵里，2026-12-04 删掉：
   它拒绝语法基类里的 `lexeme(e)`，库不支持它。`quality.yml` 里只在 push 时跑的 sanitizer job
   （GCC 15 Debug + ASan/UBSan）挪到 `ci.yml`，对 PR 也生效，现在覆盖整棵树。tidy 和 coverage
-  只构建 peglib；format-check 增加头文件 ASCII 检查，暂不覆盖 `yueshi/`。
+  只构建 peglib；format-check 增加头文件 ASCII 检查，暂不覆盖 `yueshi/`。tidy job 用
+  `CLANG_TIDY_EXE` 指名 `clang-tidy-22`：镜像自带不带版本号的 `clang-tidy`，是个旧版，不指名的话
+  CMake 找到的是它（第 9 节）。失败的 job 会把最早的诊断作为注解附在运行上。
 - **yueshi 需要 POSIX**（合并时才发现）：协程是 ucontext 换栈（`corolib.cpp`、`heap.cpp`），
   io 和 os 用 `unistd.h`、`sys/wait.h`，没有 Windows 移植。MSVC 下 `yueshi/CMakeLists.txt` 打印
   一条 STATUS 后 `return()`，不产生任何目标，CI 的 MSVC 作业因此只构建 peglib 的测试。yueshi
@@ -731,8 +733,8 @@ v1 的 API 已经删除（第 6 节）。这张表留给还在用它写的代码
    以及 GCC 15 的 Debug + ASan/UBSan，全部通过。Clang 22 在本机也跑过前端（clang-tidy，
    严格开关）。Clang 17 不支持：它拒绝语法基类里的 `lexeme(e)`——类模板的实参靠带括号的
    聚合初始化推导（C++20）——已从矩阵里删掉。clang-tidy job 此前跑的不是装的那个二进制（第 9 节），
-   已指名 `clang-tidy-22`；clang-tidy 22.1.3 在本机（MSVC 的 STL）对头文件干净，CI 上要等下一次
-   推送确认。
+   已指名 `clang-tidy-22`：2026-12-05 推送后在 CI 上通过（Linux，libstdc++），本机的 clang-tidy 22.1.3
+   （MSVC 的 STL）对头文件也干净。至此 CI 的十个 job 全部通过。
 2. 回归测试都在 `test/`：review 的六个问题和第 4.5 节的每一项随第 3、4 阶段移植；第 5 阶段
    在 4.5 里加的三项各有用例——左递归 + cut 的第二种形状、规则体只跑一次、回退越过已提交的
    cut 之后 memo 还在。
@@ -801,10 +803,10 @@ v1 的 API 已经删除（第 6 节）。这张表留给还在用它写的代码
   构造规则实体，构造函数可能抛）；`to_dot` 的遍历循环和 `elem_eq` 的比较是误报，带 `NOLINT`
   保留。这五处本机此前看不到：`.clang-tidy` 的 `HeaderFilterRegex` 是 `include/.*`，而 Windows
   上头文件路径的第一个分隔符是反斜杠（`include\peglib/grammar.h`），一条都匹配不上，所以上面
-  第 3、4、5 阶段写的"clang-tidy 22 干净"对头文件是空的；现在是 `include[\\/].*`。还开着的：
-  clang-tidy 22 在 CI 上（Linux，libstdc++）是否还报别的，要等下一次推送；Clang 下的 benchmark
-  数字没有量（本机没有 Clang 编译器）；`peglib_bench` 的 `--depth` 在 Clang 下的行为同样没有
-  跑过。
+  第 3、4、5 阶段写的"clang-tidy 22 干净"对头文件是空的；现在是 `include[\\/].*`。改完推送
+  （2026-12-05）：十个 job 全部通过，clang-tidy 22 在 Linux 上没有再报别的。还开着的：Clang 下的
+  benchmark 数字没有量（本机没有 Clang 编译器）；`peglib_bench` 的 `--depth` 在 Clang 下的行为
+  同样没有跑过。
 - 第 5 节第 13 条的头文件参数名——已关闭：实测只有非模板函数里的声明会报 C4459，74 处
   改成了 `name_`。
 - `test/lua_syntax` 和 `meta/peg.peg` 是更早的文本语法（GrammarCompiler）留下的数据，没有

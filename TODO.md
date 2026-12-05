@@ -54,29 +54,18 @@ peglib.
    answers are a bigger stack (`/STACK` on MSVC, or a thread with one) and
    repetitions instead of right recursion where the grammar allows. Frames on
    the heap would be an engine rewrite; it is not planned.
-5. **CI.** The first run on 2026-12-04 failed for what the workflow did, not
-   for what the code is: `cl` was not on PATH on the Windows runner, and
-   `cmake --build -j` without a number started every translation unit at
-   once. With that fixed, GCC 15, Clang 22 and MSVC v145 pass in Debug and
-   Release on CI, the GCC 15 ASan/UBSan job passes, and so do `clang-format`
-   and `coverage`. Clang 17 is not
-   supported and no longer built: it rejects `lexeme(e)`, a class template
-   argument deduced from a parenthesized aggregate initialization (C++20);
-   where between 17 and 22 the library starts to compile has not been tested.
-   The `clang-tidy` job is fixed, on two levels (2026-12-04). It had been
-   running the runner image's own clang-tidy, an older one that the plain
-   name `clang-tidy` resolves to, not the `clang-tidy-22` the workflow
-   installs (it reported a deleted constructor as hiding the move
-   constructor, which the check stopped doing in LLVM 19); the workflow names
-   the binary now. And clang-tidy 22 has five places in the headers, all
-   fixed: two `lock_guard`s, a `noexcept` on a function whose first call
-   builds a rule entity and can throw, and two false positives kept with
-   `NOLINT` (`to_dot`'s worklist loop, `elem_eq`). None of them was visible
-   locally before: `.clang-tidy`'s header filter did not match a Windows
-   path (`include\peglib/grammar.h`), so a local run showed no header
-   diagnostic at all. The filter takes both separators now and the headers
-   are clean on clang-tidy 22.1.3 with MSVC's STL; the job on CI (Linux,
-   libstdc++) is the next push.
+5. **CI.** All ten jobs pass (2026-12-05): GCC 15, Clang 22 and MSVC v145 in
+   Debug and Release, GCC 15 ASan/UBSan, `clang-format` with the ASCII
+   check, `clang-tidy` and `coverage`. Getting there took fixes to the
+   workflow and to the headers, which CHANGELOG has. Two of them are worth
+   knowing. Clang 17 is not supported and not built: it rejects `lexeme(e)`,
+   a class template argument deduced from a parenthesized aggregate
+   initialization (C++20); where between 17 and 22 the library starts to
+   compile has not been tested. And the `clang-tidy` job had been running
+   the runner image's older `clang-tidy`, not the installed `clang-tidy-22`,
+   while `.clang-tidy`'s header filter matched no Windows path, so no local
+   run had ever shown a header diagnostic; clang-tidy 22 then had five
+   places in the headers, all fixed.
    Still open: MSVC's traditional preprocessor is not on CI at
    all, though the test units compile under it locally; and Clang's benchmark
    numbers, `peglib_bench --depth` included, have not been measured.

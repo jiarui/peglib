@@ -45,7 +45,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   the image's own, older copy: it reported a deleted constructor as hiding
   the move constructor, which the check stopped doing in LLVM 19. The
   workflow names the binary (`CLANG_TIDY_EXE`), and the configure step
-  prints the one the build runs.
+  prints the one the build runs. With that and the five places below, all
+  ten jobs of the two workflows pass on CI (2026-12-05).
 - **clang-tidy 22's findings in the headers, five places.** Two
   `std::lock_guard`s are `std::scoped_lock`s; `skipper_of` is no longer
   `noexcept`, since its first call builds a rule entity and that constructor
