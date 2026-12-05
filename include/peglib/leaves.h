@@ -78,13 +78,17 @@ inline constexpr std::uint32_t code_of(unsigned char e_) noexcept
 }
 
 // Compare an element with a leaf's carried value without signed/unsigned
-// surprises (a char bound against a char32_t element, a negative char).
+// surprises (a char bound against a char32_t element, a negative char): in
+// the unsigned counterpart of their common type, not by the usual arithmetic
+// conversions.
 template<class A, class B>
 constexpr bool elem_eq(const A& a, const B& b) noexcept
 {
     if constexpr (std::is_integral_v<A> && std::is_integral_v<B>) {
         using U = std::make_unsigned_t<std::common_type_t<A, B>>;
-        return static_cast<U>(a) == static_cast<U>(b);
+        // bugprone-signed-char-misuse reads the operands' own types (a signed
+        // against an unsigned char), not the cast that is the point here.
+        return static_cast<U>(a) == static_cast<U>(b); // NOLINT(bugprone-signed-char-misuse)
     } else {
         return a == b;
     }

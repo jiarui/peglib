@@ -107,7 +107,7 @@ inline std::vector<std::string_view>& rule_names()
 // Returns the new number and remembers the name behind it.
 inline std::uint32_t register_rule(std::string_view name_)
 {
-    const std::lock_guard lock_{rule_names_mutex()};
+    const std::scoped_lock lock_{rule_names_mutex()};
     auto& names_ = rule_names();
     names_.push_back(name_);
     return static_cast<std::uint32_t>(names_.size() - 1);
@@ -138,7 +138,7 @@ struct TreeNode
 // number (not combinator_tag).
 [[nodiscard]] inline std::string_view rule_name(std::uint32_t tag_)
 {
-    const std::lock_guard lock_{detail::rule_names_mutex()};
+    const std::scoped_lock lock_{detail::rule_names_mutex()};
     const auto& names_ = detail::rule_names();
     assert(tag_ < names_.size() && "rule_name: not a rule tag");
     return tag_ < names_.size() ? names_[tag_] : std::string_view{};

@@ -40,6 +40,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **`meta/peg.peg` and `test/lua_syntax` are deleted.** They were data for
   the text grammar compiler that the previous API removed (below); nothing
   referred to them.
+- **The `clang-tidy` job runs the clang-tidy it installs.** It installed
+  `clang-tidy-22` and then took the first `clang-tidy` on the runner's PATH,
+  the image's own, older copy: it reported a deleted constructor as hiding
+  the move constructor, which the check stopped doing in LLVM 19. The
+  workflow names the binary (`CLANG_TIDY_EXE`), and the configure step
+  prints the one the build runs.
+- **clang-tidy 22's findings in the headers, five places.** Two
+  `std::lock_guard`s are `std::scoped_lock`s; `skipper_of` is no longer
+  `noexcept`, since its first call builds a rule entity and that constructor
+  can throw; and two reports are false positives that stay, with `NOLINT`:
+  `to_dot`'s walk is an index loop because a walker appends to the vector
+  being walked, and `elem_eq` already casts both operands to one unsigned
+  type.
+- **`.clang-tidy`'s header filter matches on Windows.** The first separator
+  of a header path is a backslash there (`include\peglib/grammar.h`), which
+  `include/.*` did not match, so a local run on Windows showed no header
+  diagnostic at all, through the whole redesign. The filter is
+  `include[\\/].*` now.
 
 ### Changed — the redesign is complete: this is the library (phase 5)
 

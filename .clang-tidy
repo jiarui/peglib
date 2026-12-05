@@ -56,6 +56,10 @@ Checks: >
 
 WarningsAsErrors: '*'
 
-HeaderFilterRegex: 'include/.*'
+# Diagnostics in the library headers, wherever the headers are included
+# from. The first separator is a backslash on Windows (include\peglib/leaves.h)
+# and `include/.*` matched none of them there: a local run on Windows showed
+# no header diagnostic at all.
+HeaderFilterRegex: 'include[\\/].*'
 
 FormatStyle: file

@@ -63,9 +63,21 @@ peglib.
    supported and no longer built: it rejects `lexeme(e)`, a class template
    argument deduced from a parenthesized aggregate initialization (C++20);
    where between 17 and 22 the library starts to compile has not been tested.
-   Still open: the `clang-tidy` job fails within seconds for a reason not
-   read yet (a failed job now attaches its first diagnostics to the run, so
-   the next one says which); MSVC's traditional preprocessor is not on CI at
+   The `clang-tidy` job is fixed, on two levels (2026-12-04). It had been
+   running the runner image's own clang-tidy, an older one that the plain
+   name `clang-tidy` resolves to, not the `clang-tidy-22` the workflow
+   installs (it reported a deleted constructor as hiding the move
+   constructor, which the check stopped doing in LLVM 19); the workflow names
+   the binary now. And clang-tidy 22 has five places in the headers, all
+   fixed: two `lock_guard`s, a `noexcept` on a function whose first call
+   builds a rule entity and can throw, and two false positives kept with
+   `NOLINT` (`to_dot`'s worklist loop, `elem_eq`). None of them was visible
+   locally before: `.clang-tidy`'s header filter did not match a Windows
+   path (`include\peglib/grammar.h`), so a local run showed no header
+   diagnostic at all. The filter takes both separators now and the headers
+   are clean on clang-tidy 22.1.3 with MSVC's STL; the job on CI (Linux,
+   libstdc++) is the next push.
+   Still open: MSVC's traditional preprocessor is not on CI at
    all, though the test units compile under it locally; and Clang's benchmark
    numbers, `peglib_bench --depth` included, have not been measured.
 

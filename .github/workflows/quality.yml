@@ -59,11 +59,12 @@ jobs:
           # bugprone-unchecked-optional-access: clang-tidy's flow analysis
           # cannot prove optionals are engaged after a doctest REQUIRE macro,
           # producing false positives that varied between v17 and v22. CI and
-          # local are now both v22 so results match exactly. clang-tidy is
-          # scoped to a dedicated TU (test/tidy_check.cpp) that only includes
-          # the library umbrella header, so the doctest macro limitation never
-          # comes into play and the check stays fully enabled there. The
-          # canonical version for this repo is 22.x.
+          # local are both v22 with the binary the configure step below names,
+          # so results match. clang-tidy is scoped to a dedicated TU
+          # (test/tidy_check.cpp) that only includes the library umbrella
+          # header, so the doctest macro limitation never comes into play and
+          # the check stays fully enabled there. The canonical version for
+          # this repo is 22.x.
           wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | \
             sudo gpg --dearmor -o /etc/apt/keyrings/llvm.gpg
           echo "deb [signed-by=/etc/apt/keyrings/llvm.gpg] http://apt.llvm.org/noble/ llvm-toolchain-noble-22 main" | \
@@ -73,11 +74,20 @@ jobs:
 
       - name: Configure with clang-tidy
         run: |
+          # The plain name clang-tidy resolves to the image's own copy, an
+          # older one: that is what this job ran until it reported a deleted
+          # constructor as hiding the move constructor, which the check stopped
+          # doing in LLVM 19. CLANG_TIDY_EXE names the binary installed above
+          # (find_program keeps a value it is given).
           cmake -B build \
             -DCMAKE_BUILD_TYPE=Debug \
             -DPEGLIB_BUILD_TESTS=ON \
             -DPEGLIB_BUILD_YUESHI=OFF \
-            -DPEGLIB_ENABLE_CLANG_TIDY=ON
+            -DPEGLIB_ENABLE_CLANG_TIDY=ON \
+            -DCLANG_TIDY_EXE:FILEPATH="$(command -v clang-tidy-22)"
+          # The binary the build runs, and its version, in the log.
+          "$(sed -n 's/^CLANG_TIDY_EXE:FILEPATH=//p' build/CMakeCache.txt)" --version |
+            sed -n '1,2p'
 
       - name: Build (runs clang-tidy)
         run: cmake --build build -j 2

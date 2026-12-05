@@ -581,7 +581,7 @@ notice and only peglib is built. To embed peglib, add this directory with
 | `PEGLIB_BUILD_BENCHMARKS` | `OFF` | `peglib_bench`, not a test |
 | `PEGLIB_COVERAGE` | `OFF` | coverage instrumentation (GCC/Clang) |
 | `PEGLIB_ENABLE_SANITIZERS` | `OFF` | ASan/UBSan (GCC/Clang), whole tree |
-| `PEGLIB_ENABLE_CLANG_TIDY` | `OFF` | run clang-tidy on `test/tidy_check.cpp` |
+| `PEGLIB_ENABLE_CLANG_TIDY` | `OFF` | run clang-tidy on `test/tidy_check.cpp`; `CLANG_TIDY_EXE` names the binary |
 
 ## Layout
 

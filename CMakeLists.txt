@@ -59,6 +59,9 @@ if(PEGLIB_COVERAGE)
 endif()
 
 if(PEGLIB_ENABLE_CLANG_TIDY)
+    # The first clang-tidy on the PATH, or the binary CLANG_TIDY_EXE names
+    # (find_program keeps a value it is given). CI names it: its image has an
+    # older clang-tidy under the plain name.
     find_program(CLANG_TIDY_EXE NAMES clang-tidy)
     if(CLANG_TIDY_EXE)
         # clang-tidy is scoped to a single TU that includes the umbrella
