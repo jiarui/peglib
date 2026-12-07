@@ -222,13 +222,16 @@ namespace detail
 // The grammar's skipper rule entity, or null when there is no PEG_SKIPPER.
 // PEG_SKIPPER's static_assert checks that its argument is a rule handle; a
 // handle of another grammar fails in rule_entity (see there). The entity is
-// built on the first call and its constructor can throw, so this is not
-// noexcept: the exception reaches the caller as a rule entity's does.
+// the one bound to skip nothing: the skipper does not skip inside itself,
+// whatever its body, and needs no guard against it. It is built on the first
+// call and its constructor can throw, so this is not noexcept: the exception
+// reaches the caller as a rule entity's does.
 template<class G, class Ctx>
 const RuleEntity<Ctx>* skipper_of()
 {
     if constexpr (requires { G::_peg_skipper; }) {
-        return std::addressof(rule_entity<G, typename decltype(G::_peg_skipper)::tag, Ctx>());
+        return std::addressof(
+            rule_entity<G, typename decltype(G::_peg_skipper)::tag, Ctx, false>());
     } else {
         return nullptr;
     }

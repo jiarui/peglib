@@ -49,6 +49,7 @@ clang-tidy 22 的前端代替（4.5）。Clang 17 不支持：它拒绝 `lexeme(
 | I5 | Context 的每个栈（LR 帧、cut）都用 ScopeGuard 展开；入口在异常离开前清空 memo——cut 的 `ParseError` 被吞掉并返回失败，其它异常（包括动作抛出的）清理后原样重抛。Context 可以重用 | 吞掉 ParseError 后 Context 损坏（#5）；动作抛异常后 Context 不可重用 |
 | I6 | `0*e` 匹配空；`+e` 与 `e e*` 的 cut 语义一致；谓词内部的 cut 不泄漏到外层作用域 | #6、#7，以及 review 的谓词 cut 泄漏 |
 | I7 | 编译期诊断带位置和规则名：拼错的名字由名字查找报错，类型检查的 `static_assert` 带 `name_tag` | 诊断只说"有规则引用了未定义的名字" |
+| I8 | 规则的匹配只取决于规则和位置：跳过模式在绑定后的表达式的类型里（`seq<Skip, A...>`、`rule_entity<G, Tag, Ctx, Skip>`，4.4），Context 不为它保存状态；skipper 自己的实体按不跳过绑定 | `lexeme()` 去拨 Context 上的开关，而 memo 只按 (位置, 实体) 键入：同一条规则在 `lexeme()` 内外的匹配互相带偏；skipper 要靠重入保护才不会调用自己 |
 
 ---
 
@@ -374,7 +375,7 @@ auto tokens = Lex::parse_ast(ctx);          // std::optional<std::vector<Token>>
 | 表达式类型 | seq/alt/star/... 叶子 | 不含 Context，全是字面类型，可携带数据 |
 | 规则引用 | `rule_ref<Tag>` | Tag 是语法类里 `RULE` 生成的 `name_tag`；结果类型 = 规则的结果类型 |
 | 语法类型 | `struct Name : peg::grammar<Name, NodeType>` | 每条规则一个 `name_tag`、一个句柄、一个 `name_body()`，以及可选的 `name_act` / `name_label` / `name_recover` |
-| 规则实体 | `detail::RuleEntity<Ctx>` | 每组 (语法, tag, Context) 一个函数局部 static |
+| 规则实体 | `detail::RuleEntity<Ctx>` | 每组 (语法, tag, Context, 跳过模式) 一个函数局部 static（4.4） |
 | Context | memo / LR / cut / arena / 诊断 | 从 v1 移植 |
 | 输入 | SpanSource / FileSource | 从 v1 移植，不改 |
 
@@ -393,7 +394,7 @@ auto tokens = Lex::parse_ast(ctx);          // std::optional<std::vector<Token>>
 
 ```cpp
 struct TreeNode {
-    std::uint32_t tag;        // 规则编号：规则实体首次创建时顺序分配；组合子节点为一个保留值
+    std::uint32_t tag;        // 规则编号：规则首次出现时顺序分配，它的各实体共用；组合子节点为一个保留值
     std::uint32_t flags;      // bit 0: recovered
     std::size_t start, end;
     std::vector<TreeNode*> children;
@@ -446,9 +447,21 @@ struct TreeNode {
 
 ### 4.4 规则实体与 memo
 
-- `template <class G, class Tag, class Ctx> const RuleEntity<Ctx>& rule_entity()`：
-  函数局部 static，首次使用时用 `Tag::body<G>()` 的返回值构造 body holder。值不走指针：
-  fold 是按表达式类型静态派发的（4.3），实体里没有 fold 指针。
+- `template <class G, class Tag, class Ctx, bool Skip = true> const RuleEntity<Ctx>&
+  rule_entity()`：函数局部 static，首次使用时把 `Tag::body<G>()` 绑定成 `bind_t<G, Expr, Skip>`
+  （`bind_expr<G, Skip>`）并构造 body holder。值不走指针：fold 是按表达式类型静态派发的
+  （4.3），实体里没有 fold 指针。
+- **跳过模式是绑定后的类型的参数，不是 Context 的状态。** 有接缝的容器（`seq`、`star`、
+  `plus`、`opt`、`times`）带一个前导的 `bool Skip`，决定接缝处（序列的相邻子项之间、重复的
+  各轮之间）是否调用 skipper。参数包之后不能再跟参数，所以它在最前面（`seq<true, A...>`）。
+  `bind_expr<G, Skip>` 把 `lexeme(e)` 在绑定期展开成按 `Skip = false` 绑定的 `e`，把规则引用
+  换成 `bound_rule<G, Tag, Skip>`。一条规则在 `lexeme()` 里被引用、又在别处被引用，是**两个
+  实体**，规则体各绑定一份。memo 和 LR 栈都按 `RuleEntity*`，两种模式的条目互不相干：同一
+  位置上同一条规则在 `lexeme()` 内外的匹配不会串，规则的匹配只取决于规则和位置。skipper
+  自己的实体按 `Skip = false` 绑定（`skipper_of`），它的接缝不会再调用它，不需要重入保护；
+  Context 没有跳过开关。代价（被 `lexeme()` 覆盖到的规则有两份解析代码）见第 5 节第 16 条。
+- 规则编号按规则发（`detail::rule_number<Tag>()`），一条规则的各实体共用；节点的形状与
+  跳过模式无关，fold 按跳过打开的形状折叠，所以同一个节点由哪个模式的实体解析出来都一样。
 - memo 仍按 `(位置 → RuleEntity*)` 两层 `unordered_map`，LR 栈仍按 `RuleEntity*`。
   种子增长循环、cut 栈、恢复都来自 v1 的 `NonTerminal`，只是 `NonTerminal` 改名 `RuleEntity`、
   去掉 `std::string` 成员、动作改为静态对象。第 5 阶段改了其中三处（4.5）。
@@ -547,7 +560,8 @@ Clang 构建会在同样的单元上做同样的检查）。同一轮还抓到�
    `peglib.h` 要 0.7 s（GCC 15.2）/ 1.4 s（MSVC 19.51）；从入口实例化一个语法是几秒，仓库里
    最贵的是 yueshi 的语法分析器单元（65 条规则的 token 语法，带动作），两个编译器上都要约 14 s。
    长链是线性的（4.1）；MSVC 另有一个按翻译单元累积的实例化上限（4.5 的 C1202），把词法器
-   语法和 token 语法放进同一个单元也编得过（两种预处理器都是），离它还很远。
+   语法和 token 语法放进同一个单元也编得过（两种预处理器都是），离它还很远；目标文件的节数
+   上限见第 16 条。
 5. **规则行多一对 `{ return ...; }`**，相对早期原型的 `= body;`。换来的是没有名字列表、
    没有规则数上限、规则顺序任意（附录 C 解释了为什么 `= body;` 做不到这三点）。
 6. **不可达的规则不被检查**，`unreachable_rules()` 和整图 `to_dot()` 做不了；`to_dot()`
@@ -599,6 +613,18 @@ Clang 构建会在同样的单元上做同样的检查）。同一轮还抓到�
     构建 175 层）。超过就是崩溃，不是诊断。现有的办法是加大栈、平的输入用重复而不是右递归
     （TODO.md 第 5 条）；堆上的帧是另一个引擎，不做。一个语法能读的深度计数器在 TODO.md 的
     "Ideas" 里。数字和量法（`peglib_bench --depth`）在 `test/perf/BASELINE.md`。
+16. **`lexeme()` 覆盖到的规则有两份解析代码。** 跳过模式进了类型（4.4）：一条规则在 `lexeme()`
+    里被引用、又在别处被引用时，是两个实体，规则体各绑定一份。不用 `lexeme()` 的语法不受
+    影响。代价的上界是两倍，用生成的互相引用的压力语法量过（每条规则体都有序列、选择、
+    重复、可选和谓词，入口是 `lexeme(r0) >> eof`，即全部规则都在两种模式下）：60 条规则时
+    MSVC 1.75 倍、GCC 1.72 倍，150 条时 GCC 1.9–2.1 倍、MSVC 1.6 倍（带 `/bigobj`）；同一
+    语法不带 `lexeme()` 时 0.99。仓库里的语法在 0.92–1.03 之间（少数编得更快；yueshi 不用
+    `lexeme()`）。
+    运行时间没有系统性变化：五个工作负载在两种编译器上都在 0.96–1.06 之间，符号随函数对齐
+    改变。**MSVC 上先到的上限是目标文件的节数**（C1128，不带 `/bigobj` 时 32767 节）：这种
+    压力语法在 60–150 条规则之间撞线（跳过模式还是 Context 开关时是 150–200 条）；加了
+    `/bigobj` 到 300 条两种设计都能编，没有出现 C1202。真实的翻译单元离线还远：`action_test`
+    66%，yueshi 的语法分析器单元 70%，`lua_test` 54%。
 
 ---
 
@@ -717,6 +743,9 @@ v1 的 API 已经删除（第 6 节）。这张表留给还在用它写的代码
      还得把生成器、编译器、平台一个个传进去（附录 C）。附录 A.4 是反例的清单。
    - I3 的"产生节点"契约对每种表达式类型各一条；I4 一条（别名不改写共享节点）；
      I5 两条（cut 失败后、动作抛异常后，各重用 Context 得到正确结果）。
+   - I8 一条（`skipper_test.cpp`）：同一条规则在 `lexeme()` 里匹配过之后，它在 `lexeme()`
+     外的匹配还是它自己的。同一文件里还有一条多规则的 skipper（体里有接缝、引用别的规则），
+     它的接缝不调用它自己。
 4. **yueshi 迁移完成**：它自己的测试全绿，CLI 能解析并求值 Lua 5.4 样例。
 5. **性能**：`test/perf` 对比 `BASELINE.md`。任何超过 5% 的回退必须解释或消除。
 6. **API 门槛**：公开 API 里没有 `std::string` 规则名；`Context` 的右值构造已删除。

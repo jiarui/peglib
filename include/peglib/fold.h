@@ -74,6 +74,9 @@ R action_mismatch();
 template<class G, class Tag, class Ctx>
 auto fold_rule(Ctx& ctx, const TreeNode* node)
 {
+    // The body as bound with skipping on. The entity that parsed the node may
+    // be the rule's for the other skip mode (expr.h): a node's shape does not
+    // depend on the mode, and the rule's number is the same for both.
     using Body = bind_t<G, decltype(Tag::template body<G>())>;
     using BodyResult = expr_result_t<Ctx, Body>;
     using Result = rule_result<typename G::node_type, Tag>;
@@ -228,7 +231,8 @@ auto fold_rep(Ctx& ctx, const TreeNode* node)
 }
 
 // How each container folds. The primary template is the error message for an
-// expression type outside the protocol.
+// expression type outside the protocol. A container's skip mode (expr.h) is
+// in the pattern and plays no part: a node's shape does not depend on it.
 template<class E, class Ctx>
 struct folder
 {
@@ -237,10 +241,10 @@ struct folder
                   "library's containers, a value leaf with a static fold(), or a rule");
 };
 
-template<class... A, class Ctx>
-struct folder<seq<A...>, Ctx>
+template<bool Skip, class... A, class Ctx>
+struct folder<seq<Skip, A...>, Ctx>
 {
-    static expr_result_t<Ctx, seq<A...>> run(Ctx& ctx, const TreeNode* node)
+    static expr_result_t<Ctx, seq<Skip, A...>> run(Ctx& ctx, const TreeNode* node)
     {
         using Producers = typename node_children<Ctx, typelist<>, A...>::type;
         return fold_seq<Ctx, Producers>::run(ctx, node);
@@ -258,38 +262,38 @@ struct folder<alt<A...>, Ctx>
     }
 };
 
-template<class A, class Ctx>
-struct folder<star<A>, Ctx>
+template<bool Skip, class A, class Ctx>
+struct folder<star<Skip, A>, Ctx>
 {
-    static expr_result_t<Ctx, star<A>> run(Ctx& ctx, const TreeNode* node)
+    static expr_result_t<Ctx, star<Skip, A>> run(Ctx& ctx, const TreeNode* node)
     {
         return fold_rep<A>(ctx, node);
     }
 };
 
-template<class A, class Ctx>
-struct folder<plus<A>, Ctx>
+template<bool Skip, class A, class Ctx>
+struct folder<plus<Skip, A>, Ctx>
 {
-    static expr_result_t<Ctx, plus<A>> run(Ctx& ctx, const TreeNode* node)
+    static expr_result_t<Ctx, plus<Skip, A>> run(Ctx& ctx, const TreeNode* node)
     {
         return fold_rep<A>(ctx, node);
     }
 };
 
-template<class A, class Ctx>
-struct folder<times<A>, Ctx>
+template<bool Skip, class A, class Ctx>
+struct folder<times<Skip, A>, Ctx>
 {
-    static expr_result_t<Ctx, times<A>> run(Ctx& ctx, const TreeNode* node)
+    static expr_result_t<Ctx, times<Skip, A>> run(Ctx& ctx, const TreeNode* node)
     {
         return fold_rep<A>(ctx, node);
     }
 };
 
-template<class A, class Ctx>
-struct folder<opt<A>, Ctx>
+template<bool Skip, class A, class Ctx>
+struct folder<opt<Skip, A>, Ctx>
 {
     // -e: no child (absent) or exactly one.
-    static expr_result_t<Ctx, opt<A>> run(Ctx& ctx, const TreeNode* node)
+    static expr_result_t<Ctx, opt<Skip, A>> run(Ctx& ctx, const TreeNode* node)
     {
         if (node->children.empty()) {
             return std::nullopt;
@@ -299,20 +303,10 @@ struct folder<opt<A>, Ctx>
     }
 };
 
-template<class A, class Ctx>
-struct folder<lexeme<A>, Ctx>
+template<class G, class Tag, bool Skip, class Ctx>
+struct folder<bound_rule<G, Tag, Skip>, Ctx>
 {
-    // lexeme(e) is e's node.
-    static expr_result_t<Ctx, lexeme<A>> run(Ctx& ctx, const TreeNode* node)
-    {
-        return fold_expr<A>(ctx, node);
-    }
-};
-
-template<class G, class Tag, class Ctx>
-struct folder<bound_rule<G, Tag>, Ctx>
-{
-    static expr_result_t<Ctx, bound_rule<G, Tag>> run(Ctx& ctx, const TreeNode* node)
+    static expr_result_t<Ctx, bound_rule<G, Tag, Skip>> run(Ctx& ctx, const TreeNode* node)
     {
         return fold_rule<G, Tag, Ctx>(ctx, node);
     }

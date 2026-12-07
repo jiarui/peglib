@@ -541,7 +541,8 @@ constexpr auto lit(const char (&s)[N])
 //   template<class Ctx> static constexpr bool produces_node = ...;
 //   template<class Ctx> detail::ParseResult parse(Ctx&) const;
 // and the library's containers additionally `map_children(f)` (f over their
-// children as a pack) and `rebuild(kids...)` (themselves over new children).
+// children as a pack) and `rebuild(kids...)` (themselves over new children;
+// lexeme, which the binding opens up, has only the first).
 //
 // The value side (fold.h) is structural for the library's containers. A leaf
 // whose result type is non-void says what its node yields:

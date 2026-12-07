@@ -6,6 +6,46 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed — a rule's match depends on nothing but the rule and the position
+
+- **A rule's match no longer depends on the state of the Context.** `lexeme()`
+  switched a flag on the Context, and the memo is keyed by
+  `(position, rule entity)`: a rule matched inside `lexeme()` and the same
+  rule matched outside it read each other's entries. One parse of
+  `(lexeme(word) >> '!') | (word >> ';')` on `"ab cd;"` failed: the first
+  branch left `word`'s match under `lexeme()` ("ab") in the memo, and the
+  second branch found it. Whether a joint skips is now part of the type of
+  the bound expression: the containers with joints take a leading
+  `bool Skip` (`seq<Skip, A...>`, `star<Skip, A>`, `plus`, `opt`, `times`),
+  `bind_expr<G, Skip>` opens `lexeme(e)` into `e` bound to skip nothing, and
+  a rule reached inside `lexeme()` and elsewhere is two rule entities, so
+  two memo namespaces. The skipper's own entity is bound to skip nothing:
+  its joints cannot call it again, and the reentrancy guard is gone. A rule
+  has one rule number for all its entities (`detail::rule_number`). DESIGN.md
+  I8 is the invariant, 4.4 says how, 5.16 what it costs. Regression test in
+  `skipper_test.cpp` (a rule inside `lexeme()` and outside it does not share
+  a memo entry).
+- **No test had a skipper with a joint or a rule reference in its body**,
+  which is what the guard was for. `skipper_test.cpp` has one now
+  (`skip = *(space | comment)`, block comments); it passes on the old
+  headers too.
+- **Interface.** `Context::skip_enabled()` and `skip_enabled(bool)` are gone.
+  The containers' type names take the leading `bool Skip`, and `lexeme` has
+  `map_children` but no `rebuild`. What a grammar writes is unchanged:
+  yueshi builds without a source change.
+- **What it costs.** A rule that `lexeme()` covers has its body bound twice,
+  so the bound on compile time and code is two times; a grammar that does
+  not use `lexeme()` pays nothing. Measured on a generated grammar of
+  mutually referencing rules with every rule inside `lexeme(r0)`: MSVC 1.75
+  and GCC 1.72 at 60 rules, GCC 1.9-2.1 at 150; the grammars of this
+  repository compile in 0.92 to 1.03 of the time. Parse time has no
+  systematic change (five workloads, both compilers, 0.96-1.06, the sign
+  moves with function alignment). On MSVC the limit that comes first is
+  the object file's 32767 sections (C1128): that grammar hits it between
+  60 and 150 rules, where the flag took it to 150-200; `-bigobj` lifts
+  it, and nothing reached C1202 up to 300 rules. The repository's own
+  units are at 32-70 percent of the limit.
+
 ### Fixed — after the first run of CI
 
 - **The workflows work on GitHub's runners.** `cmake --build -j` without a

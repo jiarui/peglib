@@ -35,8 +35,9 @@ peglib.
 
 1. **Expected sets mention the skipper's leaves.** With a skipper, a failure
    reads "expected `<blank>` or `<digit>`". The engine could ignore the
-   failures recorded while the skipper itself runs (a flag of its own:
-   `skip_enabled` is also off inside `lexeme()`).
+   failures recorded while the skipper itself runs (a flag of its own: the
+   Context keeps none for skipping, the mode is in the types, DESIGN.md 4.4;
+   `run_skipper()` would set it for the time the skipper matches).
 2. **Unreachable rules are not checked**, and `to_dot()` draws only what is
    reachable from the start rule: without a name list the library does not
    know the other rules exist (DESIGN.md 3.2, 5.6). An optional list macro

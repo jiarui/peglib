@@ -5,8 +5,9 @@
 //                              diagnostics, user data
 //   TreeNode                 : parse tree node, immutable once published to
 //                              the memo (DESIGN.md I3 / I4)
-//   detail::RuleEntity<Ctx>  : one per (grammar, rule, Context type); its
-//                              body holder is the only virtual call boundary
+//   detail::RuleEntity<Ctx>  : one per (grammar, rule, Context type, skip
+//                              mode); its body holder is the only virtual
+//                              call boundary
 //
 // The engine of the previous API, ported behind compile-time grammars. What
 // changed on purpose:
@@ -19,7 +20,12 @@
 //     truncated the growth loop of a left-recursive rule whose body led to a
 //     cut (DESIGN.md 4.5), and charged every cut a pass over the memo;
 //   - a rule that nothing re-entered while its body ran runs its body once
-//     (v1 ran every rule's body twice, see RuleEntity::grow).
+//     (v1 ran every rule's body twice, see RuleEntity::grow);
+//   - whether a joint skips is not Context state but the type of the bound
+//     expression (expr.h, the skip mode): a rule's entity is per mode, so
+//     run_skipper has no flag to consult and no reentrancy guard to keep, and
+//     a rule's match depends on nothing but the rule and the position
+//     (DESIGN.md I8).
 #pragma once
 #include "peglib/diagnostic.h"
 #include "peglib/input.h"
@@ -103,14 +109,24 @@ inline std::vector<std::string_view>& rule_names()
     return names_;
 }
 
-// Rule numbers are handed out sequentially as rule entities are created.
-// Returns the new number and remembers the name behind it.
+// Rule numbers are handed out sequentially as they are asked for. Returns
+// the new number and remembers the name behind it.
 inline std::uint32_t register_rule(std::string_view name_)
 {
     const std::scoped_lock lock_{rule_names_mutex()};
     auto& names_ = rule_names();
     names_.push_back(name_);
     return static_cast<std::uint32_t>(names_.size() - 1);
+}
+
+// The rule number of the rule `Tag`: one per rule. It is handed out when the
+// rule's first entity is built, and every later one (the entity for another
+// Context type, or the one for the other skip mode, expr.h) takes the same.
+template<class Tag>
+std::uint32_t rule_number()
+{
+    static const std::uint32_t number_ = register_rule(Tag::name);
+    return number_;
 }
 
 } // namespace detail
@@ -469,29 +485,21 @@ public:
     // -----------------------------------------------------------------------
     // Auto-skip. The skipper fires between adjacent sequence children and
     // between repetition iterations; nowhere else. The parse entry installs
-    // the grammar's skipper rule (PEG_SKIPPER); lexeme() switches it off for
-    // a subtree.
+    // the grammar's skipper rule (PEG_SKIPPER). Whether a joint fires is
+    // settled when the grammar is bound (the skip mode, expr.h): on, and off
+    // below lexeme(e). The Context keeps no state for it.
     // -----------------------------------------------------------------------
     void run_skipper()
     {
-        if (!m_skip_enabled || m_skipper == nullptr) {
-            return;
+        // The skipper's own entity is bound to skip nothing (grammar.h,
+        // skipper_of), so none of its joints can call it again.
+        if (m_skipper != nullptr) {
+            m_skipper->match(*this);
         }
-        // Reentrancy guard: while the skipper runs, skipping is off, so the
-        // skipper's own sequence / repetition children do not invoke it
-        // again. Restored by guard: a skipper that throws must not leave
-        // skipping off for the rest of the Context's life.
-        const bool prev = m_skip_enabled;
-        m_skip_enabled = false;
-        const detail::ScopeGuard restore{[this, prev] { m_skip_enabled = prev; }};
-        m_skipper->match(*this);
     }
 
     void set_skipper(const Entity* s) noexcept { m_skipper = s; }
     [[nodiscard]] bool has_skipper() const noexcept { return m_skipper != nullptr; }
-
-    void skip_enabled(bool e) noexcept { m_skip_enabled = e; }
-    [[nodiscard]] bool skip_enabled() const noexcept { return m_skip_enabled; }
 
     // -----------------------------------------------------------------------
     // Error tracking: furthest-failure position + expected set
@@ -639,7 +647,6 @@ private:
     std::vector<Diagnostic> m_diagnostics;
 
     const Entity* m_skipper = nullptr;
-    bool m_skip_enabled = true;
 
     std::conditional_t<std::is_void_v<UserData>, detail::Empty, UserData> m_user;
 };
@@ -700,14 +707,17 @@ public:
     // `body` is the grammar-bound body expression. `produces_node` says
     // whether the body's result type is non-void (I3): then the rule node's
     // single child is the body's node, otherwise the rule node has none.
+    // `tag` is the rule's number (detail::rule_number), the same for every
+    // entity the rule has.
     template<class E>
     RuleEntity(std::string_view name,
                std::string_view label,
                const RecoverSpec* recover,
                bool produces_node,
+               std::uint32_t tag,
                E body)
         : m_name{name}, m_label{label}, m_recover{recover}, m_produces_node{produces_node},
-          m_tag{register_rule(name)}, m_body{std::make_unique<Body<E, Ctx>>(std::move(body))}
+          m_tag{tag}, m_body{std::make_unique<Body<E, Ctx>>(std::move(body))}
     {
         // Fallback for a predicate spec that was converted to plain
         // RecoverSpec and so lost its element type: a spec kept in its own

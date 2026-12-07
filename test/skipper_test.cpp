@@ -169,16 +169,18 @@ TEST_CASE("skipper: lexeme keeps a token contiguous")
     CHECK_FALSE(SkTwo::parse_string(SkTwo::two_nums, "1234")); // one number, then nothing
     CHECK(SkTwo::parse_string(SkTwo::two_nums, "1 2 3 4"));    // partial: the first two
     CHECK(SkTwo::parse_string(SkTwo::two_nums, "  12   34 "));
-    // Nested lexeme restores the flag once per level. Outside a lexeme the
-    // skipper still separates the two words, so "h e llo" is "h" and "e".
+    // Nested lexeme is lexeme once. Outside a lexeme the skipper still
+    // separates the two words, so "h e llo" is "h" and "e".
     const std::string in{"h e llo"};
     peg::Context ctx{in};
     CHECK(SkTwo::parse(SkTwo::two_words, ctx));
     CHECK(ctx.mark() == 3);
     ctx.reset(0);
     CHECK(SkTwo::parse(SkTwo::word, ctx));
-    CHECK(ctx.mark() == 1);    // lexeme: "h", not "h e llo"
-    CHECK(ctx.skip_enabled()); // and still on afterwards
+    CHECK(ctx.mark() == 1); // lexeme: "h", not "h e llo"
+    ctx.reset(0);
+    CHECK(SkTwo::parse(SkTwo::two_words, ctx)); // and the lexeme left skipping on
+    CHECK(ctx.mark() == 3);
     CHECK_FALSE(SkTwo::parse_string(SkTwo::two_words, "hello"));
 }
 
@@ -229,4 +231,65 @@ TEST_CASE("skipper: the skipper's own action never runs")
     CHECK(*sum == 3);
     CHECK(ctx.user().runs == 0);
     CHECK(ctx.has_skipper());
+}
+
+// A rule that lexeme() wraps and the same rule in a body outside one are the
+// same body under two skip modes. The memo keeps their matches apart: an
+// alternation tries its next branch fresh, and a later parse on the same
+// Context finds what its own mode matched.
+struct PEG_GRAMMAR(SkLexMemo, void)
+{
+    RULE(ws) { return *pred(is_space); };
+    RULE(word) { return +rng('a', 'z'); };
+    RULE(two) { return (lexeme(word) >> '!') | (word >> ';'); };
+    RULE(lexed) { return lexeme(word) >> ';'; };
+    RULE(bare) { return word >> ';'; };
+    PEG_SKIPPER(ws);
+    PEG_START(two);
+};
+
+TEST_CASE("skipper: a rule inside lexeme() and outside it does not share a memo entry")
+{
+    // One parse. The first branch leaves word's match under lexeme() ("ab")
+    // behind; the second still finds the bare one ("ab cd").
+    CHECK(SkLexMemo::parse_string("ab!"));
+    CHECK(SkLexMemo::parse_string("ab cd;"));
+
+    // Two parses on one Context, in both orders.
+    const std::string in{"ab cd;"};
+    peg::Context ctx{in};
+    CHECK_FALSE(SkLexMemo::parse(SkLexMemo::lexed, ctx)); // "ab", then ';' expected at 'c'
+    ctx.reset(0);
+    CHECK(SkLexMemo::parse(SkLexMemo::bare, ctx)); // "ab cd;"
+    CHECK(ctx.mark() == in.size());
+
+    peg::Context ctx2{in};
+    CHECK(SkLexMemo::parse(SkLexMemo::bare, ctx2));
+    ctx2.reset(0);
+    CHECK_FALSE(SkLexMemo::parse(SkLexMemo::lexed, ctx2));
+}
+
+// A skipper that is a body of its own, over rules of its own. Nothing inside
+// it skips: its sequence and repetition joints do not call it again, and the
+// rules it reaches do not either. A skipper that skipped would not stop.
+struct PEG_GRAMMAR(SkComment, void)
+{
+    RULE(space) { return +pred(is_space); };
+    RULE(comment) { return lit("/*") >> *(!lit("*/") >> any) >> lit("*/"); };
+    RULE(skip) { return *(space | comment); };
+    RULE(pair) { return lexeme(+rng('a', 'z')) >> lexeme(+rng('0', '9')); };
+    PEG_SKIPPER(skip);
+    PEG_START(pair);
+};
+
+TEST_CASE("skipper: a skipper of several rules skips nothing inside itself")
+{
+    CHECK(SkComment::parse_string("ab12"));
+    CHECK(SkComment::parse_string(" /**/ ab /* between */ 12"));
+    CHECK(SkComment::parse_string("/* a */ /* b */ ab/**/12"));
+    // At the joints of a lexeme the skipper does not run, comment or not.
+    CHECK_FALSE(SkComment::parse_string("a/**/b12")); // the digits are expected at '/'
+    // A comment that does not close is not whitespace: it ends the skip where
+    // it starts, and the digits are expected there.
+    CHECK_FALSE(SkComment::parse_string("ab /* open 12"));
 }

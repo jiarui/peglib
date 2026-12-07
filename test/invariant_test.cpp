@@ -624,6 +624,16 @@ struct PEG_GRAMMAR(SkipBoom, void)
     PEG_START(two);
 };
 
+// A skipper that works, on a grammar of its own: what the Context is used
+// with afterwards.
+struct PEG_GRAMMAR(SkipAfter, void)
+{
+    RULE(ws) { return *blank; };
+    RULE(abc) { return ch('a') >> 'b' >> 'c'; };
+    PEG_SKIPPER(ws);
+    PEG_START(abc);
+};
+
 TEST_CASE("I5: a swallowed cut-committed failure leaves a reusable Context")
 {
     const std::string in{"y"};
@@ -664,13 +674,17 @@ TEST_CASE("I5: an exception thrown out of a growth loop unwinds every stack")
     CHECK_FALSE(ctx.has_error());
 }
 
-TEST_CASE("I5: a throwing skipper does not leave skipping disabled")
+TEST_CASE("I5: a throwing skipper leaves a reusable Context")
 {
-    const std::string in{"ab"};
+    const std::string in{"a bc"};
     peg::Context ctx{in};
     CHECK_THROWS_AS(SkipBoom::parse(ctx), std::runtime_error);
-    CHECK(ctx.skip_enabled());
     CHECK(ctx.lr_top() == nullptr);
+
+    // Reuse: the skipper of another grammar runs on the same Context.
+    ctx.reset(0);
+    CHECK(SkipAfter::parse(ctx));
+    CHECK(ctx.mark() == in.size());
 }
 
 // ---------------------------------------------------------------------------
