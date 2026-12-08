@@ -250,6 +250,13 @@ reports when it fails at its start; without one that is the rule's name. Read
 `take_error()` only after a failed parse: a successful one leaves the
 failures of its last backtracks behind, and they mean nothing.
 
+`take_error()` drops the memo with the error, and `take_diagnostics()` does
+the same with the recovery diagnostics. A report is made by running rules, so
+a later parse on the same Context would find in the memo the matches that
+made it, and report nothing or less. It runs its rules again instead, and
+reports what a fresh Context does. Nothing of this shows with one parse per
+Context. Both are for after a parse, not from inside one.
+
 `Diagnostic::position()` and `expected()` are public, so a tool can build its
 own message; `peg::SourceMap` turns an offset into a line and a column.
 
@@ -382,7 +389,8 @@ the next statement starts right after.
 `PEG_LABEL(rule, "text")` names a rule in diagnostics ("expected text") and is
 what a recovery without its own label reports. The diagnostics are read with
 `ctx.diagnostics()` or `ctx.take_diagnostics()`, each a `Diagnostic` with
-`position()` and `format(map, filename)`.
+`position()` and `format(map, filename)`. Taking them drops the memo, as
+taking the error does.
 
 ## Token streams
 

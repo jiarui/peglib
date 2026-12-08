@@ -6,6 +6,29 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed — taking a report drops the memo with it
+
+- **A later parse on the same Context reported nothing, or less, after its
+  report was taken.** A report comes of running rules, and a memo hit runs
+  nothing; `take_error()` and `take_diagnostics()` took the report and left
+  the memo. On one Context, after `take_error()`: the same failing rule
+  reported nothing, where the first parse had said `1:1: expected an
+  assignment or <letter>`; a rule parsed before an enclosing one hid its
+  failures, `1:1: expected a statement` where a fresh Context says `1:3:
+  expected <digit>`; a rule that succeeded hid what the alternatives inside
+  it expected, `1:4: expected <end of input>` where a fresh Context says
+  `expected '!', <digit> or <end of input>`; and after
+  `take_diagnostics()`, a parse with three recoveries reported none. The memo
+  goes with the report now (DESIGN.md I10): a later parse runs its rules
+  again and reports what a fresh Context does. Tagging only the failures
+  would leave the last two.
+- **Interface.** `take_error()` and `take_diagnostics()` drop the memo when
+  they take something, so they are for between parses, as `clear_memo()`
+  is, and a parse that follows them on the same Context finds nothing
+  cached. Nothing changes on the parse path, or for one parse per Context;
+  after a failed parse the memo goes with the report. Tests: two cases in
+  `error_test.cpp`, one in `recover_test.cpp`.
+
 ### Fixed — the memo gives memory back by what can still rewind, not by cuts
 
 - **The memo never shrank inside a repetition.** Entries were swept from the
