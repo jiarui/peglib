@@ -211,3 +211,27 @@ TEST_CASE("recover-predicate-erased-spec-is-checked-when-the-rule-is-first-used"
         CHECK_THROWS_AS(Erased::parse(Erased::item, ctx), std::logic_error);
     }
 }
+
+// A recovered match is a success in the memo, and its diagnostic came of
+// running the rule. The memo goes with the diagnostics that are taken, so a
+// later parse on the same Context recovers, and reports, again.
+struct PEG_GRAMMAR(RecAgain, void)
+{
+    RULE(num) { return rng('0', '9'); };
+    RULE(list) { return *num; };
+    PEG_RECOVER(num, peg::sync_set({';'}));
+    PEG_LABEL(num, "digit");
+    PEG_START(list);
+};
+
+TEST_CASE("recover-a-later-parse-reports-a-memoized-recovery-again")
+{
+    std::string input = "x;y;z";
+    peg::Context ctx{input};
+    REQUIRE(RecAgain::parse(ctx));
+    REQUIRE(ctx.take_diagnostics().size() == 3);
+
+    ctx.reset(0);
+    REQUIRE(RecAgain::parse(ctx));
+    CHECK(ctx.take_diagnostics().size() == 3);
+}

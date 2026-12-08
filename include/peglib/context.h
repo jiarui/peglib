@@ -34,7 +34,10 @@
 //   - the memo's nodes come from a pool of the Context, so that letting them
 //     go and taking new ones is a list operation (DESIGN.md 4.4);
 //   - the skipper's body runs alone: no memo entry and no node at every joint
-//     (DESIGN.md 4.4).
+//     (DESIGN.md 4.4);
+//   - a report comes of running rules, and a memo hit runs nothing: the memo
+//     goes with the report that is taken, so a later parse on the Context
+//     reports what a fresh one does (take_error, DESIGN.md I10).
 #pragma once
 #include "peglib/diagnostic.h"
 #include "peglib/input.h"
@@ -460,9 +463,10 @@ public:
 
     // Drop every memo entry. The parse entry does this whenever an exception
     // leaves a rule: a growth loop cut short leaves partially-grown seeds in
-    // the memo, which later parses must not see (I5). Only call it between
-    // parses: while a rule is being evaluated, its match holds a reference
-    // into the memo (MemoHit::state).
+    // the memo, which later parses must not see (I5). take_error and
+    // take_diagnostics do it when they take a report (I10). Only call it
+    // between parses: while a rule is being evaluated, its match holds a
+    // reference into the memo (MemoHit::state).
     void clear_memo()
     {
         m_mem.clear();
@@ -669,7 +673,13 @@ public:
     [[nodiscard]] const expected_set& expected() const noexcept { return m_expected; }
     [[nodiscard]] bool has_error() const noexcept { return m_has_error; }
 
-    // Move the error out as a Diagnostic. After this call, has_error() is false.
+    // Move the error out as a Diagnostic. After this call, has_error() is
+    // false, and the memo is gone (I10). A report comes of running rules,
+    // and a memo hit runs nothing: a failure found in the memo reports
+    // nothing, and a match found there hides what the alternatives inside
+    // it expected. So the memo goes with the report that is taken, and a
+    // later parse on this Context reports what a fresh one does. Between
+    // parses, like clear_memo().
     [[nodiscard]] std::optional<Diagnostic> take_error()
     {
         if (!m_has_error) {
@@ -679,6 +689,7 @@ public:
         m_has_error = false;
         m_expected.clear();
         m_furthest_failure_pos = 0;
+        clear_memo();
         return diag;
     }
 
@@ -694,9 +705,16 @@ public:
     {
         return m_diagnostics;
     }
+    // Move the recovery diagnostics out. A recovered match is a success in
+    // the memo and its diagnostic came of running the rule, so the memo goes
+    // with what is taken here too (I10, take_error).
     [[nodiscard]] std::vector<Diagnostic> take_diagnostics()
     {
-        return std::exchange(m_diagnostics, std::vector<Diagnostic>{});
+        std::vector<Diagnostic> taken = std::exchange(m_diagnostics, std::vector<Diagnostic>{});
+        if (!taken.empty()) {
+            clear_memo();
+        }
+        return taken;
     }
 
 private:

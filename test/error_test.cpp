@@ -3,6 +3,7 @@
 // channel. Ported from the v1 error_test.cpp.
 #include "doctest.h"
 
+#include <algorithm>
 #include <string>
 #include <string_view>
 
@@ -115,6 +116,59 @@ TEST_CASE("error-context-take-error")
     // After take_error, the context should be clean
     CHECK_FALSE(ctx.has_error());
     CHECK_FALSE(ctx.take_error().has_value());
+}
+
+// A report comes of running rules, and a memo hit runs nothing. The memo goes
+// with the report that is taken: a later parse on the same Context runs its
+// rules again, and reports what the first one did.
+struct PEG_GRAMMAR(ErrNested, void)
+{
+    RULE(expr) { return alpha >> '=' >> digit; };
+    RULE(stat) { return expr >> ';' >> eof; };
+    PEG_LABEL(stat, "a statement");
+    PEG_START(stat);
+};
+
+TEST_CASE("error-a-later-parse-on-the-same-context-reports-again")
+{
+    std::string input = "= 5";
+    peg::Context ctx{input};
+    REQUIRE_FALSE(ErrNested::parse(ErrNested::expr, ctx));
+    const auto first = ctx.take_error();
+    REQUIRE(first.has_value());
+    CHECK(ctx.memo_count() == 0); // the memo went with the report
+
+    ctx.reset(0);
+    REQUIRE_FALSE(ErrNested::parse(ErrNested::expr, ctx));
+    const auto second = ctx.take_error();
+    REQUIRE(second.has_value());
+    CHECK(second->position() == first->position());
+    CHECK(std::ranges::equal(second->expected(), first->expected()));
+}
+
+TEST_CASE("error-rules-parsed-before-an-enclosing-one-do-not-hide-what-they-expected")
+{
+    // expr fails at the digit. stat, parsed after it on the same Context,
+    // used to find that failure in the memo, to run nothing below itself,
+    // and to report its own label at the start, where a fresh Context
+    // reports the digit.
+    std::string input = "x=;";
+    peg::Context ctx{input};
+    REQUIRE_FALSE(ErrNested::parse(ErrNested::expr, ctx));
+    REQUIRE(ctx.take_error().has_value());
+
+    ctx.reset(0);
+    REQUIRE_FALSE(ErrNested::parse(ctx));
+    const auto err = ctx.take_error();
+    REQUIRE(err.has_value());
+
+    peg::Context fresh{input};
+    REQUIRE_FALSE(ErrNested::parse(fresh));
+    const auto reference = fresh.take_error();
+    REQUIRE(reference.has_value());
+    CHECK(err->position() == 2);
+    CHECK(err->position() == reference->position());
+    CHECK(std::ranges::equal(err->expected(), reference->expected()));
 }
 
 TEST_CASE("error-terminal-records-expected-on-failure")
