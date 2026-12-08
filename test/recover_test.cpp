@@ -235,3 +235,132 @@ TEST_CASE("recover-a-later-parse-reports-a-memoized-recovery-again")
     REQUIRE(RecAgain::parse(ctx));
     CHECK(ctx.take_diagnostics().size() == 3);
 }
+
+// What is undone is not reported. Actions run for the matches of the final
+// tree only; the diagnostics follow the same matches. A recovery leaves its
+// diagnostic in the list only if nothing undoes the match: a branch that is
+// given up, an iteration that fails, the operand of a predicate, a rule that
+// fails after it, the run of the skipper.
+struct PEG_GRAMMAR(RecUndone, void)
+{
+    RULE(digit_u) { return rng('0', '9'); };
+    RULE(stmt) { return digit_u >> ';'; };
+    RULE(top) { return (stmt >> '!') | +alpha; };
+    RULE(whole) { return (stmt >> '!') | ('?' >> eof); };
+    RULE(list) { return +(stmt >> ';') | +alpha; };
+    RULE(block) { return stmt >> '#'; };
+    RULE(after_lookahead) { return &(stmt >> '!') >> stmt >> '!' >> eof; };
+    PEG_RECOVER(stmt, peg::sync_set({';'}, "a statement"));
+    PEG_START(top);
+};
+
+TEST_CASE("recover-what-a-backtracked-branch-recovered-is-not-reported")
+{
+    {
+        // stmt recovers, '!' fails, and the other branch matches: nothing of
+        // the first branch is in the parse.
+        std::string input = "ok;";
+        peg::Context ctx{input};
+        REQUIRE(RecUndone::parse(ctx));
+        CHECK(ctx.diagnostics().empty());
+    }
+    {
+        // The branch that recovers is the one that matches: one diagnostic.
+        std::string input = "x;!";
+        peg::Context ctx{input};
+        REQUIRE(RecUndone::parse(ctx));
+        REQUIRE(ctx.diagnostics().size() == 1);
+        CHECK(ctx.diagnostics()[0].position() == 0);
+        CHECK(ctx.diagnostics()[0].expected().begin()->text == "a statement");
+    }
+}
+
+TEST_CASE("recover-a-failed-parse-reports-no-recovery")
+{
+    std::string input = "x;";
+    peg::Context ctx{input};
+    CHECK_FALSE(RecUndone::parse(RecUndone::whole, ctx));
+    CHECK(ctx.diagnostics().empty());
+}
+
+TEST_CASE("recover-a-failing-iteration-is-not-reported")
+{
+    // stmt recovers up past the ';', so ';' finds nothing: the iteration
+    // fails, and the other branch matches.
+    std::string input = "ok;";
+    peg::Context ctx{input};
+    REQUIRE(RecUndone::parse(RecUndone::list, ctx));
+    CHECK(ctx.diagnostics().empty());
+}
+
+TEST_CASE("recover-a-rule-that-fails-after-a-recovery-is-not-reported")
+{
+    {
+        std::string input = "x;#";
+        peg::Context ctx{input};
+        REQUIRE(RecUndone::parse(RecUndone::block, ctx));
+        CHECK(ctx.diagnostics().size() == 1);
+    }
+    {
+        // '#' is not there after the recovered statement.
+        std::string input = "x;%";
+        peg::Context ctx{input};
+        CHECK_FALSE(RecUndone::parse(RecUndone::block, ctx));
+        CHECK(ctx.diagnostics().empty());
+    }
+}
+
+TEST_CASE("recover-a-predicates-operand-is-not-reported-and-its-memo-hit-is")
+{
+    // stmt recovers inside the lookahead, which is undone; the stmt after it
+    // is that match, found in the memo.
+    std::string input = "x;!";
+    peg::Context ctx{input};
+    REQUIRE(RecUndone::parse(RecUndone::after_lookahead, ctx));
+    REQUIRE(ctx.diagnostics().size() == 1);
+    CHECK(ctx.diagnostics()[0].position() == 0);
+}
+
+// A left-recursive head runs its body again for a longer match. A run that
+// fails or does not grow the match is undone with its recoveries; a longer
+// match holds the one before, and its recoveries with it.
+struct PEG_GRAMMAR(RecLr, void)
+{
+    RULE(item) { return rng('0', '9'); };
+    RULE(expr) { return (expr >> '+' >> item) | item; };
+    PEG_RECOVER(item, peg::sync_set({';'}, "an item"));
+    PEG_START(expr);
+};
+
+TEST_CASE("recover-left-recursion-reports-each-recovery-once")
+{
+    for (const std::string input : {"1+?;+2", "1+2+?;"}) {
+        peg::Context ctx{input};
+        REQUIRE(RecLr::parse(ctx));
+        REQUIRE(ctx.diagnostics().size() == 1);
+        CHECK(ctx.diagnostics()[0].position() == input.find('?'));
+        CHECK(ctx.diagnostics()[0].expected().begin()->text == "an item");
+    }
+}
+
+// The skipper's match is over when it returns: nothing it recovered is a
+// recovery of the parse. At the joint the note does not match, and recovers
+// up to the blank; the lookahead keeps it from being tried elsewhere.
+struct PEG_GRAMMAR(RecSkip, void)
+{
+    RULE(note) { return lit("#!"); };
+    RULE(ws) { return -(&ch('#') >> note) >> *blank; };
+    RULE(word) { return lexeme(+alpha); };
+    RULE(pair) { return word >> word; };
+    PEG_RECOVER(note, peg::sync_set({' '}, "a note"));
+    PEG_SKIPPER(ws);
+    PEG_START(pair);
+};
+
+TEST_CASE("recover-what-the-skipper-recovered-is-not-reported")
+{
+    std::string input = "ab#  cd";
+    peg::Context ctx{input};
+    REQUIRE(RecSkip::parse(ctx));
+    CHECK(ctx.diagnostics().empty());
+}

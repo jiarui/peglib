@@ -40,7 +40,10 @@
 //     reports what a fresh one does (take_error, DESIGN.md I10);
 //   - nothing is expected from the operand of !e, nor from the skipper: what
 //     they try is not reported, and a rule evaluated in there runs again
-//     when it is used elsewhere (quiet_failures, DESIGN.md I11).
+//     when it is used elsewhere (quiet_failures, DESIGN.md I11);
+//   - a recovery's diagnostic goes with the match when it is undone: what a
+//     parse leaves is the recoveries of the matches that stand, and a failed
+//     parse leaves none (undo_diagnostics, DESIGN.md I12).
 #pragma once
 #include "peglib/diagnostic.h"
 #include "peglib/input.h"
@@ -266,6 +269,10 @@ public:
         // quiet_failures). Found outside them, the rule runs again, and what
         // it tries is expected there.
         bool quiet = false;
+        // The cached result is a recovered match (RuleEntity::match). A memo
+        // hit reports its diagnostic again: the match was undone, maybe, and
+        // its diagnostic with it (undo_diagnostics).
+        bool recovered = false;
     };
 
     // Transient left-recursion control state, one per rule currently on the
@@ -280,6 +287,13 @@ public:
         std::size_t last_pos;
         bool is_head;
         LRFrame* next;
+        // Where the diagnostics stood when the rule was applied, and when
+        // the body last ran in the growth loop: undone if the rule fails, or
+        // if that run fails or does not grow the match (undo_diagnostics).
+        // Kept once a recovery has happened in the Context (recoveries());
+        // before the first one there is nothing to undo.
+        std::size_t diag_mark = 0;
+        std::size_t tried_mark = 0;
     };
 
     // What an open scope can still rewind to (DESIGN.md I9). The scopes are
@@ -592,6 +606,9 @@ public:
     {
         m_cut.push_back(
             CutRecord{m_position, m_cut.empty() ? m_position : m_cut.back().floor, false, scope});
+        if (m_recovered) {
+            m_marks.emplace_back();
+        }
     }
 
     // A repetition's iteration matched and ended at `end` (repeat_parse,
@@ -610,7 +627,13 @@ public:
     // Close the innermost cut scope. A rule applied where it could have
     // rewound to matches the same, parsed again or found in the memo; the
     // entries no open scope can reach any more go at the next sweep.
-    void remove_cut() { m_cut.pop_back(); }
+    void remove_cut()
+    {
+        m_cut.pop_back();
+        if (m_recovered) {
+            m_marks.pop_back();
+        }
+    }
 
     [[nodiscard]] std::size_t cut_depth() const noexcept { return m_cut.size(); }
 
@@ -630,6 +653,13 @@ public:
             // blank here is not something a failure should offer.
             quiet_failures();
             const detail::ScopeGuard loud_again{[this] { unquiet_failures(); }};
+            // Nothing it recovered is a recovery of the parse: its match is
+            // over as soon as it returns (undo_diagnostics). Skipper runs do
+            // not nest, so one mark does.
+            const detail::ScopeGuard undo{[this] { undo_skip(); }};
+            if (m_recovered) {
+                m_skip_mark = m_diagnostics.size();
+            }
             m_skipper->skip(*this);
         }
     }
@@ -732,8 +762,60 @@ public:
     // -----------------------------------------------------------------------
     // Multi-diagnostic accumulator (parallel to the furthest-failure path
     // above). Recovery reports one diagnostic per resync, so a parser can
-    // report many errors per file.
+    // report many errors per file. record_diagnostic takes one of the
+    // caller's own.
     // -----------------------------------------------------------------------
+
+    // The diagnostics follow the matches. Actions run for the matches that
+    // stand at the end, never for what was backtracked; a recovery's
+    // diagnostic does the same. A match that recovered is undone with its
+    // diagnostic: whatever may be undone takes a mark (where the diagnostics
+    // stood) and puts the list back to it when it is undone - a rule that
+    // fails after it (RuleEntity::match), a branch of an alternation that is
+    // given up, an iteration of a repetition that fails, the operand of a
+    // predicate, the run of the skipper, a run of a left-recursive head's
+    // body that fails or does not grow the match, the whole parse
+    // (grammar.h, run_rule). What the list holds after a parse is what the
+    // matches of that parse recovered, and a failed parse recovers nothing.
+    //
+    // A recovered match found in the memo reports its diagnostic again
+    // (RuleEntity::match): the match was undone, maybe, and the diagnostic
+    // with it. What undid it cannot have left the diagnostic in place for.
+    //
+    // None of this costs anything until a recovery has happened in this
+    // Context (recoveries()): before the first one there is no diagnostic,
+    // and a mark of 0 is right for everything open at that moment.
+
+    // A recovered match was made (RuleEntity::match).
+    void note_recovery()
+    {
+        if (!m_recovered) {
+            m_recovered = true;
+            m_marks.assign(m_cut.size(), {}); // the scopes open now start at 0
+        }
+    }
+    [[nodiscard]] bool recoveries() const noexcept { return m_recovered; }
+
+    [[nodiscard]] std::size_t diagnostic_mark() const noexcept { return m_diagnostics.size(); }
+    void undo_diagnostics(std::size_t mark_) noexcept
+    {
+        if (m_diagnostics.size() > mark_) {
+            m_diagnostics.erase(m_diagnostics.begin() + static_cast<std::ptrdiff_t>(mark_),
+                                m_diagnostics.end());
+        }
+    }
+
+    // The innermost scope's marks: where its diagnostics begin, and where
+    // those of its current iteration begin (a repetition sets the second at
+    // the start of every iteration). One per open scope, kept from the first
+    // recovery on (init_cut, remove_cut).
+    void mark_scope() noexcept { m_marks.back().first = m_diagnostics.size(); }
+    void mark_iteration() noexcept { m_marks.back().second = m_diagnostics.size(); }
+    void undo_scope() noexcept { undo_diagnostics(m_marks.back().first); }
+    void undo_iteration() noexcept { undo_diagnostics(m_marks.back().second); }
+
+    // The skipper's run (run_skipper): skipper runs do not nest.
+    void undo_skip() noexcept { undo_diagnostics(m_skip_mark); }
 
     void record_diagnostic(Diagnostic diag) { m_diagnostics.push_back(std::move(diag)); }
 
@@ -741,9 +823,10 @@ public:
     {
         return m_diagnostics;
     }
-    // Move the recovery diagnostics out. A recovered match is a success in
-    // the memo and its diagnostic came of running the rule, so the memo goes
-    // with what is taken here too (I10, take_error).
+    // Move the diagnostics out. The memo goes with them (I10): a later parse
+    // would find the matches that recovered in it, and a memo hit runs
+    // nothing. Within one parse a recovered match found in the memo reports
+    // again, since what undid it may have taken its diagnostic (undo_diagnostics).
     [[nodiscard]] std::vector<Diagnostic> take_diagnostics()
     {
         std::vector<Diagnostic> taken = std::exchange(m_diagnostics, std::vector<Diagnostic>{});
@@ -1022,6 +1105,12 @@ private:
     std::uint32_t m_quiet = 0; // !e operands and skipper runs being evaluated (quiet_failures)
 
     std::vector<Diagnostic> m_diagnostics;
+    // The bookkeeping of undo_diagnostics, from the first recovery in this
+    // Context on (note_recovery): one (scope's mark, iteration's mark) per
+    // open scope, and the mark of the skipper's run.
+    bool m_recovered = false;
+    std::vector<std::pair<std::size_t, std::size_t>> m_marks;
+    std::size_t m_skip_mark = 0;
 
     const Entity* m_skipper = nullptr;
 
@@ -1188,6 +1277,12 @@ detail::ParseResult RuleEntity<Ctx>::match(Ctx& ctx) const
                 }
             }
         }
+        if (state.recovered) {
+            // The match was undone, maybe, and its diagnostic with it
+            // (Context::undo_diagnostics): used here, it is reported here.
+            ctx.record_diagnostic(
+                Diagnostic{start_pos, {ExpectedItem{ExpectedKind::RuleLabel, recovery_label()}}});
+        }
         ctx.reset(state.last_pos);
         return state.cached;
     }
@@ -1200,6 +1295,10 @@ detail::ParseResult RuleEntity<Ctx>::match(Ctx& ctx) const
     ctx.lr_push(&frame);
     state.in_progress = true;
     state.quiet = ctx.failures_quiet();
+    state.recovered = false; // the body runs; what it recovers is recorded as it goes
+    if (ctx.recoveries()) {
+        frame.diag_mark = ctx.diagnostic_mark(); // undone if the rule fails
+    }
     const ScopeGuard pop_frame{[&ctx, &frame, &state] {
         state.in_progress = false;
         ctx.lr_pop(&frame);
@@ -1208,6 +1307,11 @@ detail::ParseResult RuleEntity<Ctx>::match(Ctx& ctx) const
     auto inner = grow(ctx, start_pos, state, frame);
 
     if (!inner.success) {
+        // What the body matched before it failed is undone, and what that
+        // recovered goes with it (Context::undo_diagnostics).
+        if (ctx.recoveries()) {
+            ctx.undo_diagnostics(frame.diag_mark);
+        }
         if (!m_label.empty()) {
             ctx.record_failure(
                 start_pos,
@@ -1243,6 +1347,8 @@ detail::ParseResult RuleEntity<Ctx>::match(Ctx& ctx) const
             ParseResult recovered{true, node};
             state.cached = recovered;
             state.last_pos = resume_at;
+            state.recovered = true; // a memo hit of it reports the diagnostic again
+            ctx.note_recovery();    // from now on, what undoes a match undoes its diagnostic
             return recovered;
         }
         ParseResult fail{false, nullptr};
@@ -1284,8 +1390,18 @@ detail::ParseResult RuleEntity<Ctx>::grow(Ctx& ctx,
         if (frame.is_head && best.success) {
             ctx.clear_siblings_at(start_pos, this);
         }
+        // A run of the body that fails, or that does not grow the match, is
+        // undone with what it recovered (Context::undo_diagnostics). A run
+        // that grows the match holds the one before: the longer match begins
+        // with the shorter one, found in the memo, and its recoveries stand.
+        if (ctx.recoveries()) {
+            frame.tried_mark = ctx.diagnostic_mark();
+        }
         auto result = m_body->parse(ctx);
         if (!result.success) {
+            if (ctx.recoveries()) {
+                ctx.undo_diagnostics(frame.tried_mark);
+            }
             break;
         }
         const std::size_t end_pos = ctx.mark();
@@ -1298,6 +1414,8 @@ detail::ParseResult RuleEntity<Ctx>::grow(Ctx& ctx,
             // `best` with it silently drops the grown suffix.
             if (!best.success) {
                 best = std::move(result);
+            } else if (ctx.recoveries()) {
+                ctx.undo_diagnostics(frame.tried_mark);
             }
             rule_state.cached = best;
             rule_state.last_pos = frame.last_pos;

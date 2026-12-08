@@ -394,6 +394,12 @@ struct PEG_GRAMMAR(Stats, void)
 The recovery consumes the sync element, so a statement rule ends with it:
 the next statement starts right after.
 
+The diagnostics follow the matches. A recovery reports its diagnostic only if
+nothing undoes the match that recovered: not from a branch that is given up,
+an iteration that fails, the operand of a `!e` or `&e`, or a rule that fails
+after it. A parse that fails reports no recovery at all. What is left after a
+parse is one diagnostic per recovery that stands, in the order of the input.
+
 | spec | syncs at |
 |---|---|
 | `peg::sync_set({';', '}'}, "label")` | any of the elements (integers or enums) |

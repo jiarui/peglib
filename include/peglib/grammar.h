@@ -247,18 +247,28 @@ const RuleEntity<Ctx>* skipper_of()
 // seeds in it, which a later parse must not see. The LR and cut stacks need
 // no cleanup here - every frame on them is owned by a ScopeGuard, which
 // unwinds them as the exception passes.
+//
+// A parse that fails recovers nothing: the diagnostics of what it matched
+// on its way to the failure go with the failure (Context::undo_diagnostics).
 template<class G, class Tag, class Ctx>
 ParseResult run_rule(Ctx& ctx)
 {
     ctx.set_skipper(skipper_of<G, Ctx>());
     ctx.run_skipper();
+    const std::size_t diag_mark = ctx.diagnostic_mark();
     try {
-        return rule_entity<G, Tag, Ctx>().match(ctx);
+        ParseResult r = rule_entity<G, Tag, Ctx>().match(ctx);
+        if (!r.success) {
+            ctx.undo_diagnostics(diag_mark);
+        }
+        return r;
     } catch (const ParseError&) {
         ctx.clear_memo();
+        ctx.undo_diagnostics(diag_mark);
         return {false, nullptr};
     } catch (...) {
         ctx.clear_memo();
+        ctx.undo_diagnostics(diag_mark);
         throw;
     }
 }

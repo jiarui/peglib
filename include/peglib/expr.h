@@ -392,6 +392,11 @@ ParseResult repeat_parse(
     ctx.init_cut(unbounded ? Scope::rep : Scope::bounded);
     const ScopeGuard close_scope{[&ctx] { ctx.remove_cut(); }};
     const std::size_t init_pos = ctx.mark();
+    // The diagnostics of the repetition are undone with it if it fails
+    // (Context::undo_diagnostics).
+    if (ctx.recoveries()) {
+        ctx.mark_scope();
+    }
     TreeNode* node = nullptr;
     if (node_out) {
         node = ctx.make_node();
@@ -416,8 +421,14 @@ ParseResult repeat_parse(
         }
         const std::size_t start_state = ctx.mark();
         ctx.cut(false); // the flag belongs to the current iteration
+        if (ctx.recoveries()) {
+            ctx.mark_iteration(); // an iteration that fails is undone with its diagnostics
+        }
         auto result = parse_child(ctx);
         if (!result.success) {
+            if (ctx.recoveries()) {
+                ctx.undo_iteration();
+            }
             exited_via_failure = true;
             break;
         }
@@ -444,6 +455,9 @@ ParseResult repeat_parse(
         throw ParseError{ctx.furthest_failure_pos(), ctx.expected()};
     }
     if (loop < min_rep) {
+        if (ctx.recoveries()) {
+            ctx.undo_scope(); // the repetition fails: all of it is undone
+        }
         ctx.reset(init_pos);
         return {false, nullptr};
     }
@@ -469,12 +483,24 @@ ParseResult repeat_parse(
 // marked for it, and a rule found in the memo outside a !e operand runs
 // again (RuleEntity::match). &e keeps them: when it fails, e's failures are
 // what was expected.
+//
+// Nothing the operand recovered is a recovery of the parse, whichever way
+// the predicate goes: its match is over when the operand returns
+// (Context::undo_diagnostics).
 template<class Ctx, class ChildFn>
 bool predicate_parse(Ctx& ctx, ChildFn parse_child, bool negate)
 {
     ctx.init_cut(Ctx::Scope::pred);
     const ScopeGuard close_scope{[&ctx] { ctx.remove_cut(); }};
+    const ScopeGuard undo{[&ctx] {
+        if (ctx.recoveries()) {
+            ctx.undo_scope();
+        }
+    }};
     const std::size_t init_pos = ctx.mark();
+    if (ctx.recoveries()) {
+        ctx.mark_scope();
+    }
     if (negate) {
         ctx.quiet_failures();
         const ScopeGuard loud_again{[&ctx] { ctx.unquiet_failures(); }};
@@ -722,9 +748,13 @@ struct alt
     {
         static_assert(sizeof...(A) >= 1, "peglib: an alternation needs at least one branch");
         // The scope can rewind to its start for the next branch, until a cut
-        // commits the branch (Context::Scope::alt).
+        // commits the branch (Context::Scope::alt). A branch that is given
+        // up is undone, and the diagnostics of what it recovered with it.
         ctx.init_cut(Ctx::Scope::alt);
         const detail::ScopeGuard close_scope{[&ctx] { ctx.remove_cut(); }};
+        if (ctx.recoveries()) {
+            ctx.mark_scope();
+        }
         return parse_branch<0>(ctx, ctx.mark());
     }
 
@@ -753,6 +783,9 @@ private:
                 throw ParseError{ctx.furthest_failure_pos(), ctx.expected()};
             }
             ctx.reset(start);
+            if (ctx.recoveries()) {
+                ctx.undo_scope(); // the branch is given up, and what it recovered with it
+            }
             return parse_branch<I + 1>(ctx, start);
         } else {
             return {false, nullptr}; // else, not after the if: see seq::parse_rest

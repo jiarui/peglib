@@ -6,6 +6,40 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed — a recovery's diagnostic goes with the match when it is undone
+
+- **A recovery in a branch that was backtracked left its diagnostic
+  behind.** The diagnostic was recorded when the recovery happened, while
+  actions run for the matches that stand. `(stmt >> '!') | +alpha` on
+  `"ok;"` parsed, with no recovered node in its tree and one diagnostic in
+  `ctx.diagnostics()`. On two sets of 300 random grammars with recovery
+  (72,600 parses), the same recovery was reported twice in 817 parses and
+  the diagnostics were out of the order of the input in 1,286.
+- **The diagnostics follow the matches now** (DESIGN.md I12). A recovery's
+  diagnostic stays only if nothing undoes the match: a branch that is given
+  up, an iteration that fails, the operand of a predicate, a rule that fails
+  after it, a run of a left-recursive head's body that fails or does not
+  grow the match, the run of the skipper, and the whole parse. What is left
+  after a parse is one diagnostic per recovery that stands, in the order of
+  the input; a parse that fails reports none. On the random grammars every
+  outcome is as before, no diagnostic is reported that was not before, and
+  neither happens any more.
+- **A recovered match found in the memo reports again**
+  (`RuleState::recovered`): the match may have been undone since, and its
+  diagnostic with it. Taking the diagnostics still drops the memo (I10).
+- **What it costs.** Nothing until the first recovery in a Context
+  (`recoveries()`); until then each rule application, scope and iteration
+  reads one flag. The marks live on the cut scopes, the LR frames and one
+  member for the skipper, so nothing new stays alive across a recursive
+  call. The five benchmark workloads have no recovery: medians over code
+  layouts are 1.00, 1.01, 1.02, 1.01, 1.00 on GCC (five layouts, the median
+  of eight rounds each) and 1.02, 0.96, 1.01, 0.97, 1.00 on MSVC (four
+  layouts, each run pinned to one processor). A first form that took a mark
+  at every scope unconditionally was a steady 3-6% slower on GCC: one more
+  local alive across each call, in the loops that run once per character.
+- Tests, seven cases in `recover_test.cpp`, one per place a match is undone;
+  five of them fail on the previous headers.
+
 ### Fixed — nothing is expected from the operand of `!e`, nor from the skipper
 
 - **A failure offered what the grammar forbids there.** The failures
