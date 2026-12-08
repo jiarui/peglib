@@ -6,6 +6,101 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed — the memo gives memory back by what can still rewind, not by cuts
+
+- **The memo never shrank inside a repetition.** Entries were swept from the
+  lowest committed cut of the parse on, and a repetition's cut scope is the
+  whole repetition: in `*(statement)` the floor never moved, with a cut in the
+  statement or without. 200,000 statements of `stat = name '=' cut digits ';'`
+  left 79 MB behind, 200,000 entries; yueshi's Lua grammars held 26 KB per
+  statement in the lexer and 2.8 KB per token in the parser. The floor is now
+  the lowest position the parse can still be rewound to (DESIGN.md I9): an
+  alternation to its start until a cut commits it, an unbounded repetition
+  never behind the end of an iteration that matched, a bounded one and a
+  predicate to where they started, a growing left-recursive rule to where it
+  grows from. It is read off the open scopes and the growing heads, and no
+  scope event looks at the memo: it is swept when it has doubled since the
+  last sweep, as before. `*(statement)` drops each statement behind it, cut
+  or no cut: the memo peaks at 66 entries where it held 200,000, the parse
+  holds 12.7 MB instead of 79 and takes about a third of the time, teardown
+  included. Nothing is parsed twice for it: on 700 random grammars (44,100
+  parses over cuts, predicates, bounded and unbounded repetitions and left
+  recursion) every outcome and the number of nodes are the same as on the
+  previous headers, and `rule_state()` asserts in debug builds that a rule is
+  never applied below the floor. A `FileSource` releases its pages at each
+  cut, as before. yueshi's Lua grammars on 20,000 statements: the lexer holds
+  150 MB instead of 500, the parser 385 MB instead of 672. Tests in
+  `invariant_test.cpp` (`I9: …`, three cases).
+- **A choice that could still backtrack past a committed cut lost what lay
+  below the cut.** Those entries were dead for the cut's scope only; when the
+  choice did backtrack there, the rules ran again. They now stay until the
+  choice itself can no longer rewind there (`a choice may backtrack past a
+  committed cut` counts the runs).
+- **The position nodes of the memo come from a pool of the Context.** A sweep
+  now lets positions go during the parse, and on the heap that is a free per
+  node where the whole memo used to be freed at once when the Context died:
+  the arith dense benchmark lets 3,300 positions go per parse and took 12%
+  longer on GCC for it. With the pool (`NodePool`, `PoolAllocator`) taking a
+  position and letting one go are list operations. It pools the position
+  nodes only: the entries at a position keep the ordinary allocator, because
+  giving them the pool's costs a pointer in every position node, 9% more
+  memory on a grammar the floor cannot help, for no measured gain. A block
+  holds a position node (80 bytes with libstdc++, 88 with MSVC's library), so
+  a position takes no more than it took on the heap; the pool keeps its peak,
+  which is bounded with the memo. DESIGN.md 4.4 and 5.19.
+- **What it costs and gains.** The five benchmark workloads against the
+  previous headers, each the median over code layouts (five on GCC, with
+  `-falign-functions` 16 to 128; four on MSVC, with pad functions before the
+  engine's code), each layout the median of alternating runs (three rounds on
+  GCC, five on MSVC): GCC 0.88, 0.91, 0.95, 0.91, 0.98 and MSVC 0.90, 0.88,
+  0.75, 0.94, 0.75, for json wide array, json deep nest, arith dense
+  (backtrack), expr left-recursive and lua chunk. Nothing is slower by more
+  than the noise; the gains that matter are on the grammars that move
+  forward, above. One build's number moves by 10-20% with code placement, on
+  either side, which is why these are medians over layouts; an earlier form
+  of the floor, computed at every scope event, was 10% slower on expr
+  left-recursive and is not the one here. `test/perf/BASELINE.md` is not
+  re-baselined.
+- **Interface.** `Context::init_cut()` takes the kind of scope it opens, an
+  alternation when not said; `Context::reset_cut_floor()` is gone, the floor
+  is read off the open scopes and has nothing to restart. What a grammar
+  writes is unchanged. `memo_count()` and `memo_limit()` are new (below).
+
+### Changed — the skipper's match is not a rule application
+
+- At every joint the skipper went through `RuleEntity::match`: a memo entry
+  (three heap blocks) and a node each time, for a match nothing is read back
+  from. With a skipper of one blank, 200,000 statements held 561 MB where the
+  grammar without a skipper held 79, and took 2.1 s where it took 0.25 s.
+  `run_skipper()` runs the skipper's body alone (`RuleEntity::skip`): no
+  entry, no node. The rules the body refers to are applied as usual. With the
+  memo change above the two grammars now hold the same 12.7 MB, and the one
+  with the skipper takes 0.2 s. On 2.1 MB of JSON, a skipper cost as much as
+  threading an explicit `ws` rule (2.3 s against 2.6 s); the skipper grammar
+  now takes 0.9 s and holds 242 MB instead of 566. DESIGN.md 4.4 says what,
+  5.18 what to know.
+- **Interface.** `node_count()` no longer counts the skipper's matches. A
+  left-recursive skipper rule is not supported: a re-entry is told by the
+  rule's own memo entry, which it does not have now, so it would match one
+  step and stop. What a grammar writes is unchanged, and the tests there were
+  pass as they are.
+
+### Added — `Context::memo_limit`
+
+- `ctx.memo_limit(n)` keeps the memo near `n` entries, `ctx.memo_count()` is
+  how many it holds, `Context::no_memo_limit` is the default. The floor is
+  exact and cannot help a grammar whose outer choice or optional stays open
+  across a whole container, JSON's shape, early cut or not: there the memo
+  still grows with the input. Over the limit the entries at the lowest
+  positions go. That is not exact: a choice that does rewind that far parses
+  the rule again, with the same result, so a limit trades the linear-time
+  bound for memory, for grammars that backtrack farther than the limit. The
+  entries of rules being evaluated stay, and so does everything from the
+  lowest left-recursive head's position on. Tests in `invariant_test.cpp`:
+  under `memo_limit(64)` the tree is the unlimited parse's and the count
+  stays within 64; a growing head runs as often under `memo_limit(1)` as
+  without it. DESIGN.md 5.17.
+
 ### Fixed — a rule's match depends on nothing but the rule and the position
 
 - **A rule's match no longer depends on the state of the Context.** `lexeme()`

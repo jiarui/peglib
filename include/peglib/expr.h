@@ -378,11 +378,18 @@ constexpr bind_t<G, E, Skip> bind_expr(const E& e)
 // cut-committed child failure as peg::ParseError; bounded (? n*e) stops on
 // failure and returns the iterations matched so far, since a bounded
 // repetition legitimately admits fewer matches.
+//
+// The scope the loop opens says where it can still rewind to (Context::Scope,
+// the memo's floor): never behind the end of an iteration that matched when
+// it is unbounded, back to where the failed iteration started when it is
+// bounded.
 template<bool Skip, class Ctx, class ChildFn>
 ParseResult repeat_parse(
     Ctx& ctx, ChildFn parse_child, std::size_t min_rep, std::int64_t max_rep, bool node_out)
 {
-    ctx.init_cut();
+    using Scope = typename Ctx::Scope;
+    const bool unbounded = max_rep < 0;
+    ctx.init_cut(unbounded ? Scope::rep : Scope::bounded);
     const ScopeGuard close_scope{[&ctx] { ctx.remove_cut(); }};
     const std::size_t init_pos = ctx.mark();
     TreeNode* node = nullptr;
@@ -416,6 +423,12 @@ ParseResult repeat_parse(
         }
         ++loop;
         last_success_pos = ctx.mark();
+        if (unbounded) {
+            // Past the last place the loop can rewind to. Not at the start of
+            // the next iteration: the skipper ran there, and a next iteration
+            // that fails gives that back.
+            ctx.iteration_matched(last_success_pos);
+        }
         if (node != nullptr && result.node != nullptr) {
             node->children.push_back(result.node);
         }
@@ -445,11 +458,12 @@ ParseResult repeat_parse(
 
 // The body of ! and &: the operand runs speculatively, its input is rewound,
 // its tree discarded. The predicate pushes its own cut scope, so a cut inside
-// it commits to nothing outside it (I6).
+// it commits to nothing outside it (I6), and the scope's reach is where the
+// predicate started: it always rewinds there.
 template<class Ctx, class ChildFn>
 bool predicate_parse(Ctx& ctx, ChildFn parse_child, bool negate)
 {
-    ctx.init_cut();
+    ctx.init_cut(Ctx::Scope::pred);
     const ScopeGuard close_scope{[&ctx] { ctx.remove_cut(); }};
     const std::size_t init_pos = ctx.mark();
     const bool ok = parse_child(ctx);
@@ -691,7 +705,9 @@ struct alt
     detail::ParseResult parse(Ctx& ctx) const
     {
         static_assert(sizeof...(A) >= 1, "peglib: an alternation needs at least one branch");
-        ctx.init_cut();
+        // The scope can rewind to its start for the next branch, until a cut
+        // commits the branch (Context::Scope::alt).
+        ctx.init_cut(Ctx::Scope::alt);
         const detail::ScopeGuard close_scope{[&ctx] { ctx.remove_cut(); }};
         return parse_branch<0>(ctx, ctx.mark());
     }

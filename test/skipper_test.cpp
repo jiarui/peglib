@@ -233,6 +233,28 @@ TEST_CASE("skipper: the skipper's own action never runs")
     CHECK(ctx.has_skipper());
 }
 
+// The skipper's match is not a rule application: at a joint its body runs, and
+// that is all. No node and no memo entry come of it, however much the input
+// has between its tokens: the nodes and the entries are the grammar's rules'.
+struct PEG_GRAMMAR(SkBare, void)
+{
+    RULE(ws) { return *pred(is_space); };
+    RULE(word) { return lexeme(+rng('a', 'z')); };
+    RULE(pair) { return word >> word; };
+    PEG_SKIPPER(ws);
+    PEG_START(pair);
+};
+
+TEST_CASE("skipper: the skipper's own match makes no node and no memo entry")
+{
+    const std::string in{"  ab  cd "};
+    peg::Context ctx{in};
+    REQUIRE(SkBare::parse(ctx));
+    CHECK(ctx.mark() == in.size() - 1); // the trailing blank is nobody's joint
+    CHECK(ctx.node_count() == 3);       // pair, word, word
+    CHECK(ctx.memo_count() == 3);
+}
+
 // A rule that lexeme() wraps and the same rule in a body outside one are the
 // same body under two skip modes. The memo keeps their matches apart: an
 // alternation tries its next branch fresh, and a later parse on the same

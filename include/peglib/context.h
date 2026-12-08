@@ -15,25 +15,36 @@
 //     so an exception leaving a parse leaves the Context consistent and
 //     reusable (I5);
 //   - each rule match owns its node; nothing rewrites a memoized node (I4);
-//   - cut-driven memo eviction keeps the entries of rules that are being
-//     evaluated, and sweeps lazily. v1 dropped those entries at once, which
-//     truncated the growth loop of a left-recursive rule whose body led to a
-//     cut (DESIGN.md 4.5), and charged every cut a pass over the memo;
+//   - memo eviction keeps the entries of rules that are being evaluated, and
+//     sweeps lazily. v1 dropped those entries at once, which truncated the
+//     growth loop of a left-recursive rule whose body led to a cut (DESIGN.md
+//     4.5), and charged every cut a pass over the memo;
 //   - a rule that nothing re-entered while its body ran runs its body once
 //     (v1 ran every rule's body twice, see RuleEntity::grow);
 //   - whether a joint skips is not Context state but the type of the bound
 //     expression (expr.h, the skip mode): a rule's entity is per mode, so
 //     run_skipper has no flag to consult and no reentrancy guard to keep, and
 //     a rule's match depends on nothing but the rule and the position
-//     (DESIGN.md I8).
+//     (DESIGN.md I8);
+//   - the memo gives memory back by what can still rewind, not by cuts: the
+//     floor is the lowest position an open scope or a growing left-recursive
+//     rule can still rewind to, so a repetition drops its finished iterations
+//     as it goes on, cut or no cut, and nothing is ever parsed twice for it
+//     (DESIGN.md I9);
+//   - the memo's nodes come from a pool of the Context, so that letting them
+//     go and taking new ones is a list operation (DESIGN.md 4.4);
+//   - the skipper's body runs alone: no memo entry and no node at every joint
+//     (DESIGN.md 4.4).
 #pragma once
 #include "peglib/diagnostic.h"
 #include "peglib/input.h"
 
+#include <algorithm>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <ranges>
@@ -261,10 +272,45 @@ public:
         LRFrame* next;
     };
 
+    // What an open scope can still rewind to (DESIGN.md I9). The scopes are
+    // the only places the engine moves the position backwards and parses on
+    // from; a failing sequence rewinds to its start and returns failure, and
+    // nothing is parsed there again.
+    //   alt      its start, to try the next branch; nowhere once a cut
+    //            committed the branch, which now succeeds or fails the parse
+    //   rep      never back into an iteration that matched: it stops where the
+    //            next one was tried; nowhere after a cut, which commits
+    //   bounded  its start: an iteration that fails is just fewer matches,
+    //            and a cut commits nothing there (DESIGN.md 4.6)
+    //   pred     its start, always
+    enum class Scope : std::uint8_t
+    {
+        alt,
+        rep,
+        bounded,
+        pred
+    };
+
+    // One open scope. `floor` is the lowest position this scope and every
+    // scope below it can still rewind to (npos: none of them can), so the
+    // top record's is the floor of the whole stack (lowest_reach).
     struct CutRecord
     {
-        std::size_t pos;
+        std::size_t start; // where the scope opened; rep: where its last iteration that
+                           // matched ended, which is where it rewinds to
+        std::size_t floor;
         bool cut;
+        Scope scope;
+
+        // The lowest position the parse can be rewound to from inside this
+        // scope. A committed alternation or unbounded repetition never
+        // rewinds: its branch either succeeds or fails the parse. A bounded
+        // repetition and a predicate are where they started, cut or not.
+        [[nodiscard]] std::size_t reach() const noexcept
+        {
+            const bool commits = scope == Scope::alt || scope == Scope::rep;
+            return cut && commits ? npos : start;
+        }
     };
 
     // -----------------------------------------------------------------------
@@ -349,13 +395,18 @@ public:
 
     // How many nodes the Context has allocated so far: one per rule match
     // and per expression with a non-void result, the nodes of backtracked
-    // matches included (they stay in the arena). What a parse cost in
-    // memory; the benchmark harness (test/perf) reports it.
+    // matches included (they stay in the arena). The skipper's matches make
+    // none. What a parse cost in memory; the benchmark harness (test/perf)
+    // reports it.
     [[nodiscard]] std::size_t node_count() const noexcept { return m_node_arena.size(); }
 
     // -----------------------------------------------------------------------
     // Packrat memo: (position -> rule entity -> RuleState)
     // -----------------------------------------------------------------------
+
+    // What memo_limit() is unless it was set: the memo may grow with the
+    // input as far as the floor lets it.
+    static constexpr std::size_t no_memo_limit = static_cast<std::size_t>(-1);
 
     // Look up (rule, pos). `fresh` is true when no entry existed: the caller
     // is the first evaluator and must plant a seed. `state` is the memo
@@ -371,10 +422,41 @@ public:
     };
     [[nodiscard]] MemoHit rule_state(const Entity* rule, std::size_t pos)
     {
+        // I9: nothing below the floor can be asked for. Checked where a
+        // wrong floor would show: a rule applied below it is one the floor
+        // declared dead too early.
+        assert(pos >= lowest_reach() && "rule_state: a rule applied below the floor");
+        if (m_mem.size() >= 2 * m_swept + sweep_slack) {
+            sweep();
+        }
+        if (m_entries >= m_memo_limit && m_entries > m_limit_swept) {
+            // Before the insert: the entry it returns has to stay put.
+            evict_lowest();
+        }
         auto& records = m_mem.try_emplace(pos).first->second;
         auto [iter, inserted] = records.emplace(rule, RuleState{});
+        if (inserted) {
+            ++m_entries;
+        }
         return MemoHit{inserted, iter->second};
     }
+
+    // The most entries the memo holds. The floor is exact and some grammars
+    // give it nothing to work with: a grammar of nested containers keeps an
+    // outer choice or an optional open across everything inside it, so every
+    // entry stays reachable (DESIGN.md 5.17). Over the limit the entries at
+    // the lowest positions go, down to half the limit. That is not exact: an
+    // enclosing choice may still rewind there, and the rule is then parsed
+    // again, with the same result. So a limit bounds memory and gives up the
+    // linear-time bound, for grammars that backtrack farther than the limit.
+    // Entries that cannot be dropped stay: those of rules being evaluated,
+    // and everything from the lowest position a left-recursive rule is
+    // growing from on.
+    void memo_limit(std::size_t entries) noexcept { m_memo_limit = entries; }
+    [[nodiscard]] std::size_t memo_limit() const noexcept { return m_memo_limit; }
+
+    // How many entries the memo holds now (the limit counts these).
+    [[nodiscard]] std::size_t memo_count() const noexcept { return m_entries; }
 
     // Drop every memo entry. The parse entry does this whenever an exception
     // leaves a rule: a growth loop cut short leaves partially-grown seeds in
@@ -384,8 +466,9 @@ public:
     void clear_memo()
     {
         m_mem.clear();
+        m_entries = 0;
+        m_limit_swept = 0;
         m_swept = 0;
-        reset_cut_floor();
     }
 
     // -----------------------------------------------------------------------
@@ -408,7 +491,26 @@ public:
         assert(m_lr_stack == frame && "lr_pop out of order");
         assert((!frame->next || frame->next->pos <= frame->pos) &&
                "LR frame positions must not decrease up the stack");
+        if (frame->is_head) {
+            // The lowest head is the first one pushed (frame positions do
+            // not decrease up the stack), so it is the last one popped.
+            if (--m_heads == 0) {
+                m_head_pos = npos;
+            }
+        }
         m_lr_stack = frame->next;
+    }
+
+    // The frame's rule was re-entered at `pos` while being evaluated there
+    // (RuleEntity::match): it is a left-recursive head. Its growth loop
+    // rewinds to `pos` and runs the body again, hitting the memo up to where
+    // the seed grew, so nothing from the lowest head's `pos` on is dead.
+    void lr_head(std::size_t pos) noexcept
+    {
+        if (m_heads == 0 || pos < m_head_pos) {
+            m_head_pos = pos;
+        }
+        ++m_heads;
     }
 
     // Is `rule` already being evaluated at `pos`? Scans the LR stack. True =>
@@ -436,51 +538,70 @@ public:
         if (memos == m_mem.end()) {
             return;
         }
-        std::erase_if(memos->second, [keep](const auto& item) {
+        const auto erased = std::erase_if(memos->second, [keep](const auto& item) {
             return item.first != keep && !item.second.in_progress;
         });
+        m_entries -= erased;
     }
 
     // -----------------------------------------------------------------------
-    // Cut
+    // Cut scopes and the floor
     // -----------------------------------------------------------------------
 
     // Set the current scope's cut flag. No-op when the cut stack is empty (a
     // cut appearing outside any alternation/repetition/predicate scope has
-    // no scope to commit to - the flag is dropped).
+    // no scope to commit to - the flag is dropped). A scope's reach only
+    // moves forward, and it is never below the floor of the scopes below it,
+    // which cannot move while it is open: so a scope's floor is the one it
+    // opened with, except the bottom record's, which is its own reach.
     void cut(bool c) noexcept
     {
         if (m_cut.empty()) {
             return;
         }
-        m_cut.back().cut = c;
-        m_cut.back().pos = m_position;
+        auto& top = m_cut.back();
+        top.cut = c;
+        if (m_cut.size() == 1) {
+            top.floor = top.reach();
+        }
+        if (c) {
+            // What the scope can no longer rewind to is not read again: the
+            // input may let its pages go now (FileSource).
+            m_input->release_before(lowest_reach());
+        }
     }
 
     [[nodiscard]] bool cut() const noexcept { return m_cut.empty() ? false : m_cut.back().cut; }
 
-    void init_cut() { m_cut.emplace_back(m_position, false); }
-
-    // Close the innermost cut scope. If the scope is committed, the memo
-    // entries below the cut position are dead for the rest of it: nothing in
-    // the scope can backtrack to them any more. An enclosing choice still
-    // can (its branch may fail after this scope closed), and a rule applied
-    // there again matches the same, whether it is parsed again or found in
-    // the memo. So the entries are released lazily (evict_before); the input
-    // pages before the cut are released at once.
-    void remove_cut()
+    // Open the innermost scope at the current position, of the kind `scope`
+    // (expr.h: alternation, repetition and predicate; an alternation when not
+    // said). Its reach is where it opens, and nothing lies below the floor of
+    // the scopes that are open already.
+    void init_cut(Scope scope = Scope::alt)
     {
-        if (cut()) {
-            evict_before(m_cut.back().pos);
-        }
-        m_cut.pop_back();
+        m_cut.push_back(
+            CutRecord{m_position, m_cut.empty() ? m_position : m_cut.back().floor, false, scope});
     }
 
-    [[nodiscard]] std::size_t cut_depth() const noexcept { return m_cut.size(); }
+    // A repetition's iteration matched and ended at `end` (repeat_parse,
+    // expr.h): the repetition never rewinds behind it, so from there on the
+    // entries before it are dead if nothing outside the repetition can
+    // rewind there.
+    void iteration_matched(std::size_t end) noexcept
+    {
+        auto& top = m_cut.back();
+        top.start = end;
+        if (m_cut.size() == 1) {
+            top.floor = top.reach(); // the bottom record's floor is its own reach
+        }
+    }
 
-    // The parse entry (grammar.h, run_rule) calls this: in a new parse no
-    // position is dead yet, whatever an earlier parse on this Context cut.
-    void reset_cut_floor() noexcept { m_cut_floor = npos; }
+    // Close the innermost cut scope. A rule applied where it could have
+    // rewound to matches the same, parsed again or found in the memo; the
+    // entries no open scope can reach any more go at the next sweep.
+    void remove_cut() { m_cut.pop_back(); }
+
+    [[nodiscard]] std::size_t cut_depth() const noexcept { return m_cut.size(); }
 
     // -----------------------------------------------------------------------
     // Auto-skip. The skipper fires between adjacent sequence children and
@@ -494,7 +615,7 @@ public:
         // The skipper's own entity is bound to skip nothing (grammar.h,
         // skipper_of), so none of its joints can call it again.
         if (m_skipper != nullptr) {
-            m_skipper->match(*this);
+            m_skipper->skip(*this);
         }
     }
 
@@ -581,14 +702,36 @@ public:
 private:
     static constexpr std::size_t npos = static_cast<std::size_t>(-1);
 
-    // A committed cut closed at `cut_pos`: the memo entries at positions
-    // below it are dead. Let the input release the pages before it, and
-    // sweep the memo only when it pays: a sweep costs a pass over every
-    // entry, and cuts come with every statement of a real grammar, so one
-    // pass per cut made a deep parse cost its nesting depth at every cut
-    // (DESIGN.md 4.5). Sweeping when the memo has doubled since the last
-    // sweep keeps the total sweeping proportional to the memo traffic and
-    // the memo within twice its live size.
+    // The floor (I9): the lowest position the parse can still be rewound to
+    // and go on from. An open scope can rewind to its reach (CutRecord), a
+    // growing left-recursive rule to where it grows from (lr_head); with
+    // neither on the stacks nothing behind the current position can be
+    // reached again. A rule is never applied below it, so a memo entry there
+    // can never be hit.
+    //
+    // It is read off the top of the cut stack: a scope's floor is fixed when
+    // it opens (init_cut), because its reach only moves forward and never
+    // below the floor of the scopes below it, which cannot move while it is
+    // open. Only the bottom record's follows its own reach (cut,
+    // iteration_matched).
+    [[nodiscard]] std::size_t lowest_reach() const noexcept
+    {
+        std::size_t floor = m_cut.empty() ? npos : m_cut.back().floor;
+        if (m_head_pos < floor) {
+            floor = m_head_pos;
+        }
+        return floor == npos ? m_position : floor;
+    }
+
+    // The memo has doubled since its last sweep (rule_state): the entries
+    // below the floor are dead, so drop them and let the input release the
+    // pages before it. A sweep costs a pass over every entry, and the floor
+    // rises with every iteration of every repetition, so sweeping at each
+    // rise made a deep parse cost its nesting depth at every cut (DESIGN.md
+    // 4.5); a scope event does not even look at the memo now. Sweeping when
+    // the memo has doubled since the last sweep keeps the total sweeping
+    // proportional to the memo traffic and the memo within twice its live
+    // size.
     //
     // Entries of rules that are being evaluated stay, whatever their
     // position (the entry's in_progress flag, RuleState). A left-recursive
@@ -596,23 +739,64 @@ private:
     // rule in the same cycle returns its live seed from the memo; without
     // those entries the growth loop stops early or restarts from a failure
     // seed.
-    void evict_before(std::size_t cut_pos)
+    void sweep()
     {
-        m_input->release_before(cut_pos);
-        if (cut_pos < m_cut_floor) {
-            m_cut_floor = cut_pos;
-        }
-        if (m_mem.size() < 2 * m_swept + sweep_slack) {
-            return;
-        }
-        std::erase_if(m_mem, [this](auto& item) {
+        const std::size_t floor = lowest_reach();
+        m_input->release_before(floor);
+        drop_before(floor);
+    }
+
+    // Let go of the memo before `below`: the entries of rules that are not
+    // being evaluated at the positions below it, and the positions left
+    // empty. The entries kept are the ones rules hold references to
+    // (MemoHit::state), so nothing a rule still uses is let go of.
+    void drop_before(std::size_t below)
+    {
+        std::erase_if(m_mem, [this, below](auto& item) {
             auto& [pos, records] = item;
-            if (pos >= m_cut_floor) {
+            if (pos >= below) {
                 return false;
             }
-            std::erase_if(records, [](const auto& entry) { return !entry.second.in_progress; });
+            m_entries -=
+                std::erase_if(records, [](const auto& entry) { return !entry.second.in_progress; });
             return records.empty();
         });
+        m_swept = m_mem.size();
+    }
+
+    // The memo is over its limit (memo_limit). Keep the newest: from the
+    // lowest position on, take positions until half the limit's worth of
+    // entries that can go is left, and drop those; the entries of rules
+    // being evaluated stay, and so does everything from the lowest head's
+    // position on.
+    void evict_lowest()
+    {
+        std::vector<std::pair<std::size_t, std::size_t>>
+            loose; // a position, its entries that can go
+        loose.reserve(m_mem.size());
+        std::size_t going = 0; // how many entries can go, all positions together
+        for (const auto& [pos, records] : m_mem) {
+            const auto here = static_cast<std::size_t>(std::ranges::count_if(
+                records, [](const auto& entry) { return !entry.second.in_progress; }));
+            going += here;
+            loose.emplace_back(pos, here);
+        }
+        std::sort(loose.begin(), loose.end());
+        std::size_t drop = going > m_memo_limit / 2 ? going - m_memo_limit / 2 : 0;
+        std::size_t gone = 0;
+        std::size_t up_to = 0; // the entries below this position go
+        for (const auto& [pos, here] : loose) {
+            if (gone >= drop || pos >= m_head_pos) {
+                break;
+            }
+            gone += here;
+            up_to = pos + 1;
+        }
+        up_to = std::min(up_to, m_head_pos);
+        drop_before(up_to);
+        // Rules being evaluated can keep the memo over the limit. Then look
+        // again once that many more were added, not at every rule application.
+        m_limit_swept = m_entries + (m_entries >= m_memo_limit ? m_memo_limit / 2 : 0);
         m_swept = m_mem.size();
     }
 
@@ -626,19 +810,157 @@ private:
     // gives stable element addresses across growth and frees all nodes on
     // Context destruction with no per-node deallocation.
     std::deque<TreeNode> m_node_arena;
-    // Packrat memo. Two-level, keyed by (position -> rule*). Both layers are
-    // hash maps; the two-level shape (not a single flat (pos, rule) map) is
-    // deliberate: clear_siblings_at and cut eviction must iterate every rule
-    // AT a given position, which a flat map would turn into a full-table scan.
-    std::unordered_map<std::size_t, std::unordered_map<const Entity*, RuleState>> m_mem;
+    // The memo: two hash tables, keyed by (position -> rule*). Two-level on
+    // purpose, not a single flat (pos, rule) map: clear_siblings_at and the
+    // sweeps must iterate every rule AT a given position, which a flat map
+    // would turn into a full-table scan.
+    using InnerMemo = std::unordered_map<const Entity*, RuleState>;
+    using MemoValue = std::pair<const std::size_t, InnerMemo>;
+    template<class T>
+    struct PoolAllocator;
+    using Memo = std::unordered_map<std::size_t,
+                                    InnerMemo,
+                                    std::hash<std::size_t>,
+                                    std::equal_to<>,
+                                    PoolAllocator<MemoValue>>;
+
+    // Where the memo's position nodes come from. A position in the memo is
+    // a node of the outer table, a heap allocation when it opens and a heap
+    // free when a sweep lets it go, and a forward-moving parse opens one
+    // per few rule applications. The pool hands out blocks of one size and
+    // takes them back as they are let go of, so neither is more than a list
+    // operation, and what a sweep lets go of is what the next position
+    // takes. It keeps its peak, which is bounded with the memo (I9,
+    // memo_limit) and goes back to the heap with the Context. The entries
+    // at a position keep the ordinary allocator: giving them this one costs
+    // its pointer in every position node. Anything that fits no block goes
+    // to the heap as before.
+    class NodePool
+    {
+    public:
+        // A block holds a position node: its key, its table of entries and
+        // its links in the table's list, 80 bytes in libstdc++ and 88 in
+        // MSVC's library (104 in a debug build of it: iterator debugging
+        // makes every table bigger). The block is the key and the table plus
+        // two pointers: exactly that in MSVC's library, 8 bytes more than
+        // the one link of libstdc++'s nodes needs. What does not fit a block
+        // goes to the heap, so this is not a limit, only what the pool is
+        // good for.
+        static constexpr std::size_t block = (sizeof(MemoValue) + 2 * sizeof(void*) + 7) / 8 * 8;
+
+        [[nodiscard]] void* take()
+        {
+            if (m_free == nullptr) {
+                grow();
+            }
+            void* taken = m_free;
+            m_free = *static_cast<void**>(taken);
+            return taken;
+        }
+
+        void give(void* back) noexcept
+        {
+            *static_cast<void**>(back) = m_free;
+            m_free = back;
+        }
+
+    private:
+        void grow()
+        {
+            constexpr std::size_t blocks_per_carrier = 256;
+            auto carrier = std::make_unique<unsigned char[]>(blocks_per_carrier * block);
+            for (std::size_t i = blocks_per_carrier; i-- > 0;) {
+                give(carrier.get() + i * block);
+            }
+            m_carriers.push_back(std::move(carrier));
+        }
+
+        std::vector<std::unique_ptr<unsigned char[]>> m_carriers;
+        void* m_free = nullptr;
+    };
+
+    // The outer table's allocator: blocks of the Context's pool, the heap
+    // for the rest. One without a pool (a default-constructed one) goes to
+    // the heap for everything.
+    //
+    // It owns the pool with the Context, not just points at it. A Context
+    // moves (from_file), and the table it leaves behind keeps its allocator
+    // and, in a debug build of MSVC's library, a sentinel node of the pool:
+    // the pool has to outlive every table that took blocks from it.
+    template<class T>
+    struct PoolAllocator
+    {
+        using value_type = T;
+        // A Context moves, pool and all (from_file): its table takes its
+        // allocator with it.
+        using propagate_on_container_move_assignment = std::true_type;
+
+        PoolAllocator() noexcept = default;
+        explicit PoolAllocator(std::shared_ptr<NodePool> pool) noexcept : m_pool{std::move(pool)} {}
+        template<class U>
+        PoolAllocator(const PoolAllocator<U>& other) noexcept : m_pool{other.m_pool}
+        {}
+        // Moving one is copying it: it is a handle to the pool all the way,
+        // and the one moved from stays what it was. A table keeps more than
+        // one copy of its allocator (the list of its nodes, the array of its
+        // buckets) and frees with one what another allocated; a table that
+        // was moved from keeps its copies, and what it still holds.
+        PoolAllocator(const PoolAllocator&) noexcept = default;
+        PoolAllocator& operator=(const PoolAllocator&) noexcept = default;
+        PoolAllocator(PoolAllocator&& other) noexcept : m_pool{other.m_pool} {}
+        PoolAllocator& operator=(PoolAllocator&& other) noexcept
+        {
+            m_pool = other.m_pool;
+            return *this;
+        }
+
+        [[nodiscard]] T* allocate(std::size_t n)
+        {
+            const std::size_t bytes = n * sizeof(T);
+            return static_cast<T*>(bytes <= NodePool::block && m_pool != nullptr
+                                       ? m_pool->take()
+                                       : ::operator new(bytes));
+        }
+
+        void deallocate(T* p, std::size_t n) noexcept
+        {
+            if (n * sizeof(T) <= NodePool::block && m_pool != nullptr) {
+                m_pool->give(p);
+            } else {
+                ::operator delete(p);
+            }
+        }
+
+        template<class U>
+        bool operator==(const PoolAllocator<U>& other) const noexcept
+        {
+            return m_pool == other.m_pool;
+        }
+
+    private:
+        template<class U>
+        friend struct PoolAllocator;
+        std::shared_ptr<NodePool> m_pool;
+    };
+
+    std::shared_ptr<NodePool> m_pool{std::make_shared<NodePool>()};
+    Memo m_mem{PoolAllocator<MemoValue>{m_pool}};
+    std::size_t m_entries = 0; // how many entries m_mem holds (its size counts positions)
+    // The memo limit (memo_limit): no_memo_limit unless set; and the count
+    // the limit last looked at, so that it is enforced when the memo has
+    // grown past it since.
+    std::size_t m_memo_limit = no_memo_limit;
+    std::size_t m_limit_swept = 0;
     std::vector<CutRecord> m_cut;
 
     LRFrame* m_lr_stack = nullptr;
 
-    // Cut eviction bookkeeping: the lowest committed cut position of the
-    // current parse (npos: none), and the memo's size after the last sweep.
-    std::size_t m_cut_floor = npos;
-    std::size_t m_swept = 0;
+    // The left-recursive heads being evaluated (lr_head): how many frames
+    // are heads, and the lowest position one of them grows from (npos: none).
+    std::size_t m_heads = 0;
+    std::size_t m_head_pos = npos;
+
+    std::size_t m_swept = 0; // the memo's size in positions after its last sweep
 
     std::size_t m_furthest_failure_pos = 0;
     expected_set m_expected;
@@ -741,6 +1063,17 @@ public:
     // or a first-time evaluation with seed and growth.
     ParseResult match(Ctx& ctx) const;
 
+    // The skipper at a joint (Context::run_skipper): the body alone. Its
+    // match is over as soon as it returns and nothing is read back - no node
+    // joins a tree, no action folds it - so it makes no memo entry and no
+    // node. It runs at every joint of every rule; as a rule application it
+    // was most of a parse's allocations (DESIGN.md 4.4). The rules the body
+    // refers to are applied as usual. The skipper rule's own entry is what
+    // tells a left-recursive rule that it re-entered itself, so a
+    // left-recursive skipper does not match what it would as a rule
+    // (DESIGN.md 5.18).
+    ParseResult skip(Ctx& ctx) const { return m_body->parse(ctx); }
+
 private:
     // What a recovery diagnostic calls the rule: the spec's label, else the
     // rule's PEG_LABEL, else the rule's name.
@@ -788,7 +1121,10 @@ detail::ParseResult RuleEntity<Ctx>::match(Ctx& ctx) const
         if (state.in_progress) {
             for (auto* f = ctx.lr_top(); f != nullptr; f = f->next) {
                 if (f->pos == start_pos && f->rule == this) {
-                    f->is_head = true;
+                    if (!f->is_head) {
+                        f->is_head = true;
+                        ctx.lr_head(start_pos); // once per frame: it counts
+                    }
                     break;
                 }
             }

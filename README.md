@@ -287,7 +287,10 @@ struct PEG_GRAMMAR(Arith, int)
 ```
 
 - `lexeme(e)` switches the skipper off inside `e`: `"12 34"` is two numbers.
-- The skipper is a rule like any other; the cut inside it stays inside it.
+- The skipper is a rule of the grammar, and the cut inside it stays inside it.
+  Its match is not a rule application, though: at each joint only its body
+  runs, and it leaves no node and no memo entry. So it must not be
+  left-recursive.
 - **The skipper runs between any two children of a sequence, `cut`
   included.** `(number >> cut)` on `"1 "` consumes the trailing space before
   the cut. End the start rule with `>> eof` when the whole input must go.
@@ -476,16 +479,23 @@ extra parameter after the rule's own.
 ```cpp
 peg::Context ctx{input};                 // any contiguous lvalue range (std::string, std::vector)
 peg::Context<char, MyData> ctx{input, MyData{}}; // + data the grammar's actions and matchers reach with c.user()
-auto fctx = peg::from_file<char, 4096>("big.json"); // streamed by pages, cut by cut
+auto fctx = peg::from_file<char, 4096>("big.json"); // streamed by pages
 peg::Context wide{u32text};              // a std::u32string: the grammar is the same type
 ```
 
 - The same grammar type parses a `char`, a `char32_t` or a token input; only
   leaves that name a character (`'a'`, `lit("if")`, `rng`) tie it to one
   element type.
-- A `FileSource` input is paged: every committed cut releases the pages before
-  it, and the memo entries behind it are swept in amortized fashion. A long
-  input parses in bounded memory.
+- A `FileSource` input is paged: the pages before the lowest position the
+  parse can still backtrack to are released at each cut, and the memo entries
+  behind that position are swept in amortized fashion. A grammar that moves
+  forward, a repetition of statements with or without cuts, parses a long
+  input in bounded memory.
+- A grammar of nested containers (JSON is one) can still backtrack to its
+  start until the outermost container closes, so its memo grows with the
+  input. `ctx.memo_limit(n)` caps the memo at about `n` entries, dropping the
+  lowest positions; what it drops is parsed again if the grammar does
+  backtrack there. `ctx.memo_count()` is the current number of entries.
 - `ctx.mark()`, `ctx.reset(pos)`, `ctx.at(i)`, `ctx.current()`, `ctx.next()`,
   `ctx.ended()`, `ctx.slice(span)` are public; `matcher`s and actions may read
   them. `reset` is for the engine's backtracking: a matcher must not move the

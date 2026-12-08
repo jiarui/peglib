@@ -17,9 +17,11 @@ peglib.
   `parse_ast`, `parse_string`, `to_dot`.
 - The operators `>>`, `|`, `*` `+` `-` `n*e`, `!`, `&`, `cut`, `lexeme()`;
   leaves for characters, strings, tokens and match-time predicates.
-- Packrat memoization; cut with amortized memo eviction; direct, indirect and
-  mutual left recursion; streaming `FileSource` input; error recovery with
-  many diagnostics per parse; automatic whitespace; `SourceMap`.
+- Packrat memoization, evicted by what can still rewind (DESIGN.md I9) and
+  capped by `Context::memo_limit`; direct, indirect and mutual left recursion;
+  streaming `FileSource` input; error recovery with
+  many diagnostics per parse; automatic whitespace (the skipper's match makes
+  no node and no memo entry); `SourceMap`.
 - "Must not compile" tests: every grammar the compiler has to reject is a test
   that builds it and wants the failure (`test/compile_fail/`).
 - yueshi's lexer and parser are peglib grammars.
@@ -42,10 +44,16 @@ peglib.
    reachable from the start rule: without a name list the library does not
    know the other rules exist (DESIGN.md 3.2, 5.6). An optional list macro
    would serve introspection alone.
-3. **The memo allocates.** Two `std::unordered_map`s, one allocation per
-   (position, rule) entry. An open-addressing table would cut parse time
-   further. Nothing has been profiled since the rewrite: profile before
-   touching it.
+3. **The memo is still two `std::unordered_map`s.** The position nodes come
+   from the Context's pool (DESIGN.md 4.4), but the entries at a position are
+   still heap nodes, a position with one entry is some 260-300 bytes (the
+   node, the buckets of its table of entries, the entry), and a sweep walks
+   every position. A table that keeps a position's entries together and is
+   ordered by position would make an entry tens of bytes, make the limit's
+   drop proportional to what it drops, and cut parse time further.
+   `MemoHit::state` is a reference held for a whole rule application, so
+   entries must keep their addresses. Nothing has been profiled since the
+   rewrite: profile before touching it.
 4. **Deep nesting needs C++ stack.** The engine is recursive descent: one
    frame chain per nesting level, about 1.8 KB under GCC `-O2`, 3.3 KB under
    MSVC Release, 13 KB under AddressSanitizer (`test/perf/BASELINE.md`).

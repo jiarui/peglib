@@ -3,18 +3,19 @@
 // needed actions are covered by reading the tree instead).
 //
 // Contract under test: a parse over a paged FileSource produces a tree
-// identical to the same parse over a contiguous span, even when cut-driven
-// release_before evicts the pages holding earlier offsets. Every FileSource
-// case is paired with a span reference parse of the same input. Both
-// Contexts stay alive while the trees are compared: each owns its nodes.
+// identical to the same parse over a contiguous span, even when release_before
+// at the memo's floor evicts the pages holding earlier offsets. Every
+// FileSource case is paired with a span reference parse of the same input.
+// Both Contexts stay alive while the trees are compared: each owns its nodes.
 //
 // cut semantics reminder:
 //   - cut commits to the nearest enclosing alternation / repetition scope
 //     only; with no such scope it is a no-op.
-//   - eviction fires when the scope closes, at the position where the cut was
-//     set - NOT where the parse finishes. release_before(pos) drops pages
-//     that end at or before pos, so the cut must be reached after at least
-//     PageSize elements to evict the first page.
+//   - the cut's alternation is the outermost scope here: once it is committed
+//     nothing can rewind any more, so the floor jumps to the cut at once -
+//     NOT where the parse finishes. release_before(pos) drops pages that end
+//     at or before pos, so the cut must be reached after at least PageSize
+//     elements to evict the first page.
 #include "doctest.h"
 
 #include <string>
@@ -146,9 +147,10 @@ TEST_CASE("streaming: no-cut grammar never evicts; equivalent to span")
 
 // ---------------------------------------------------------------------------
 // Case 5: memo pruned across cut on FileSource. The first alternative matches
-// "word" greedily, commits via cut, then matches the terminator. At scope
-// close, memo entries before the cut are erased; the memo + eviction
-// interaction on a FileSource must not corrupt the result.
+// "word" greedily, commits via cut, then matches the terminator. At the cut
+// the entries and the pages before it are dead (nothing can rewind there any
+// more); the entries go in the next sweep. The memo + eviction interaction on
+// a FileSource must not corrupt the result.
 // ---------------------------------------------------------------------------
 TEST_CASE("streaming: memo pruned across cut on FileSource; re-parse equivalent")
 {
@@ -165,9 +167,11 @@ TEST_CASE("streaming: memo pruned across cut on FileSource; re-parse equivalent"
     CHECK(ctx.mark() == input.size());
     CHECK(v2test::trees_equal(ref.t, tree));
 
-    // Re-parsing after the cut still gives the same answer: `word` was evicted
-    // from the memo (it is not on the call stack any more) and re-parses from
-    // scratch, reading the evicted pages back from disk.
+    // Re-parsing from before the cut still gives the same answer. With no
+    // scope open the floor is the position itself, so nothing is dead:
+    // `word` is found in the memo if the lazy sweep has not taken it yet and
+    // parsed again if it has, either way reading the pages released before
+    // the cut back from disk.
     ctx.reset(0);
     CHECK(Stream::parse(Stream::word, ctx));
     CHECK(ctx.mark() == 8);

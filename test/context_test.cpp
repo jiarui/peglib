@@ -133,6 +133,65 @@ TEST_CASE("context-without-user-data")
     CHECK(ctx.mark() == 0);
 }
 
+namespace
+{
+
+struct PEG_GRAMMAR(MvPairs, void)
+{
+    RULE(word) { return +alpha; };
+    RULE(pairs) { return *(word >> ',') >> word; };
+    PEG_START(pairs);
+};
+
+} // namespace
+
+TEST_CASE("context-move-hands-a-parsed-memo-over-whichever-goes-first")
+{
+    const std::string input = "ab,cd,ef";
+    const auto entries_of_a_parse = [&] {
+        peg::Context once{input};
+        REQUIRE(MvPairs::parse(once));
+        return once.memo_count();
+    }();
+    REQUIRE(entries_of_a_parse > 1);
+
+    // The memo travels with the Context, and the one moved from may be
+    // destroyed before or after it: what is left in a moved-from Context
+    // goes back to the memo's storage, and parses go on in the other.
+    {
+        peg::Context from{input};
+        REQUIRE(MvPairs::parse(from));
+        peg::Context into{std::move(from)};
+        CHECK(into.memo_count() == entries_of_a_parse);
+        CHECK(into.ended());
+        into.reset(0);
+        REQUIRE(MvPairs::parse(into));
+        CHECK(into.memo_count() == entries_of_a_parse);
+    }
+    {
+        peg::Context into{input};
+        REQUIRE(MvPairs::parse(into)); // entries of its own before the assignment
+        {
+            peg::Context from{input};
+            REQUIRE(MvPairs::parse(from));
+            into = std::move(from);
+        }
+        CHECK(into.memo_count() == entries_of_a_parse);
+        CHECK(into.ended());
+        into.reset(0);
+        REQUIRE(MvPairs::parse(into));
+        CHECK(into.memo_count() == entries_of_a_parse);
+    }
+    {
+        peg::Context from{input};
+        REQUIRE(MvPairs::parse(from));
+        peg::Context into{input};
+        REQUIRE(MvPairs::parse(into));
+        into = std::move(from);
+        CHECK(into.memo_count() == entries_of_a_parse);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Cut stack
 // ---------------------------------------------------------------------------

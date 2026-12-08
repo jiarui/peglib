@@ -252,7 +252,6 @@ ParseResult run_rule(Ctx& ctx)
 {
     ctx.set_skipper(skipper_of<G, Ctx>());
     ctx.run_skipper();
-    ctx.reset_cut_floor();
     try {
         return rule_entity<G, Tag, Ctx>().match(ctx);
     } catch (const ParseError&) {

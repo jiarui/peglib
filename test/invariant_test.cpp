@@ -8,6 +8,8 @@
 //       included - the Context is consistent and reusable
 //   I6  0*e matches empty; +e and e e* escalate a cut alike; a cut inside a
 //       predicate stays inside it
+//   I9  the memo keeps an entry while something can still rewind to its
+//       position, and no longer: a rule is never applied below the floor
 //   +   a cut inside a left-recursive rule's body no longer truncates growth,
 //       wherever the cut's scope sits; an ordinary rule runs its body once;
 //       a choice may backtrack past a committed cut
@@ -969,13 +971,25 @@ TEST_CASE("an ordinary rule runs its body once; a head once per growth step")
 
 // ---------------------------------------------------------------------------
 // An enclosing choice may backtrack past a committed cut: its branch failed
-// after the cut's scope closed. The memo entries below the cut are dead from
-// then on - v1 released them at once, they are swept lazily now - and a rule
-// applied there again must match the same, be it parsed again or found.
+// after the cut's scope closed. The choice can still rewind to where the cut
+// was, so those entries are not dead (I9): `aa` is found in the memo the
+// second time, not parsed again. (v1 released them at once.)
 // ---------------------------------------------------------------------------
+namespace
+{
+int aa_runs = 0;
+}
+
+// Fails, after counting the run of the body it stands in: behind `!` it ticks
+// and matches nothing.
+constexpr auto tick_fail_fn = [](char) {
+    ++aa_runs;
+    return false;
+};
+
 struct PEG_GRAMMAR(PastCut, void)
 {
-    RULE(aa) { return (ch('a') >> cut >> ch('a')) | ch('b'); };
+    RULE(aa) { return !pred(tick_fail_fn) >> ((ch('a') >> cut >> ch('a')) | ch('b')); };
     RULE(x) { return (aa >> ch('!')) | (aa >> ch('?')); };
     PEG_START(x);
 };
@@ -985,10 +999,13 @@ TEST_CASE("a choice may backtrack past a committed cut")
     for (const char* in : {"aa?", "aa!", "b?", "b!"}) {
         const std::string input{in};
         peg::Context ctx{input};
+        aa_runs = 0;
         if (!PastCut::parse(ctx)) {
             FAIL("failed to parse ", in);
         }
         CHECK(ctx.ended());
+        // `aa` runs once: where the choice can still rewind to, the entry stays
+        CHECK(aa_runs == 1);
     }
     {
         // the cut still commits its own choice: no second 'a', nothing to
@@ -998,4 +1015,158 @@ TEST_CASE("a choice may backtrack past a committed cut")
         CHECK_FALSE(PastCut::parse(ctx));
         CHECK(ctx.cut_depth() == 0);
     }
+}
+
+// ---------------------------------------------------------------------------
+// I9: the memo keeps an entry while something can still rewind to its
+// position, and no longer. The floor is the lowest position an open scope or
+// a growing left-recursive rule can rewind to (DESIGN.md 4.5); a rule is
+// never applied below it. v2 took the floor from committed cuts alone, and a
+// repetition's cut scope is the whole repetition: inside `*stat` it never
+// moved, and the memo grew with the input, cut or no cut.
+// ---------------------------------------------------------------------------
+struct PEG_GRAMMAR(Window, void)
+{
+    RULE(stat) { return +alpha >> '=' >> +digit >> ';'; };
+    RULE(file) { return *stat; };
+    PEG_START(file);
+};
+
+TEST_CASE("I9: a repetition drops the memo behind it, cut or no cut")
+{
+    // One entry per statement, 20,001 for the whole file. What is left is the
+    // last statements' (the sweep is amortized: the memo within twice its live
+    // size). The nodes stay: the tree is the parse's.
+    std::string in;
+    for (int i = 0; i < 20000; ++i) {
+        in += "ab=12;";
+    }
+    peg::Context ctx{in};
+    REQUIRE(Window::parse(ctx));
+    CHECK(ctx.ended());
+    CHECK(ctx.memo_count() < 200);
+    CHECK(ctx.node_count() == 20001);
+}
+
+// What a predicate parsed is asked for again right behind it: the second look
+// is a memo hit. The predicate's scope keeps the floor at its start until it
+// closes, the repetition's at the end of its last iteration.
+struct PEG_GRAMMAR(Look, void)
+{
+    RULE(item) { return matcher(tick_plain_fn) >> +digit; };
+    ACT(item) = [](auto& /*ctx*/, peg::Span /*rule*/, peg::Span /*tick*/) {
+    };
+    RULE(stat) { return &item >> item >> ';'; };
+    RULE(file) { return *stat; };
+    PEG_START(file);
+};
+
+TEST_CASE("I9: what a predicate parsed is found in the memo right after it")
+{
+    std::string in;
+    for (int i = 0; i < 2000; ++i) {
+        in += "7;";
+    }
+    peg::Context<char, Ticks> ctx{in, Ticks{}};
+    REQUIRE(Look::parse(ctx));
+    CHECK(ctx.ended());
+    // once per statement, and once more for the statement that is not there
+    // at the end of the input
+    CHECK(ctx.user().plain == 2001);
+    CHECK(ctx.memo_count() < 200);
+}
+
+// A left-recursive rule in every iteration. Its growth loop rewinds to the
+// rule's start and reads the memo back up to where the seed grew, so nothing
+// from the lowest head's position on is dropped.
+struct PEG_GRAMMAR(LrFile, void)
+{
+    RULE(num) { return +digit; };
+    RULE(expr) { return matcher(tick_lr_fn) >> ((expr >> '+' >> num) | num); };
+    ACT(expr) = [](auto& /*ctx*/, peg::Span /*rule*/, peg::Span /*tick*/) {
+    };
+    RULE(file) { return *(expr >> ';'); };
+    PEG_START(file);
+};
+
+TEST_CASE("I9: a left-recursive rule grows whole in every iteration of a repetition")
+{
+    const std::string in{"1+2+3;1+2+3;1+2+3;"};
+    peg::Context<char, Ticks> ctx{in, Ticks{}};
+    REQUIRE(LrFile::parse(ctx));
+    CHECK(ctx.ended());
+    // four runs per statement, as for one expression alone (above): the
+    // seed, two growth steps, the run that cannot grow; and one for the
+    // expression that is not there at the end of the input
+    CHECK(ctx.user().lr == 13);
+    CHECK(ctx.memo_count() < 200);
+}
+
+// ---------------------------------------------------------------------------
+// The memo limit. A grammar of nested containers keeps an outer choice or an
+// optional open across everything inside it, so the floor never rises in it:
+// every entry stays reachable and the memo grows with the input until the
+// parse is over. memo_limit caps it all the same. What it drops is parsed
+// again if a choice does rewind there, with the same result; what a growth
+// loop reads back is never dropped.
+// ---------------------------------------------------------------------------
+struct Peak
+{
+    std::size_t most = 0;
+};
+
+// Notes the largest memo it sees.
+constexpr auto peek_fn = [](auto& c, peg::Span sp) -> std::optional<peg::Span> {
+    if (c.user().most < c.memo_count()) {
+        c.user().most = c.memo_count();
+    }
+    return peg::Span{sp.start, sp.start};
+};
+
+struct PEG_GRAMMAR(Nest, void)
+{
+    RULE(value) { return matcher(peek_fn) >> (arr | +digit); };
+    ACT(value) = [](auto& /*ctx*/, peg::Span /*rule*/, peg::Span /*peek*/) {
+    };
+    RULE(arr) { return ch('[') >> -items >> ch(']'); };
+    RULE(items) { return value >> *(ch(',') >> value); };
+    PEG_START(value);
+};
+
+TEST_CASE("the memo limit caps a grammar the floor cannot help")
+{
+    std::string in{"["};
+    for (int i = 0; i < 200; ++i) {
+        in += "[1,2,3,4,5,6],";
+    }
+    in += "7]";
+
+    peg::Context<char, Peak> whole{in, Peak{}};
+    peg::TreeNode* reference = Nest::parse_tree(whole);
+    REQUIRE(reference != nullptr);
+    CHECK(whole.ended());
+    CHECK(whole.user().most > 1000); // it grew with the input
+    CHECK(whole.memo_limit() == peg::Context<char>::no_memo_limit);
+
+    peg::Context<char, Peak> ctx{in, Peak{}};
+    ctx.memo_limit(64);
+    CHECK(ctx.memo_limit() == 64);
+    peg::TreeNode* capped = Nest::parse_tree(ctx);
+    REQUIRE(capped != nullptr);
+    CHECK(ctx.ended());
+    CHECK(ctx.user().most <= 64);
+    CHECK(ctx.memo_count() <= 64);
+    CHECK(v2test::trees_equal(reference, capped));
+
+    // A growing head keeps what it reads back, under the smallest limit there
+    // is: the same runs as without one.
+    const std::string sums{"1+2+3;4+5;"};
+    peg::Context<char, Ticks> one_by_one{sums, Ticks{}};
+    REQUIRE(LrFile::parse(one_by_one));
+    const std::size_t runs = one_by_one.user().lr;
+    peg::Context<char, Ticks> capped_sums{sums, Ticks{}};
+    capped_sums.memo_limit(1);
+    REQUIRE(LrFile::parse(capped_sums));
+    CHECK(capped_sums.ended());
+    CHECK(capped_sums.user().lr == runs);
 }
