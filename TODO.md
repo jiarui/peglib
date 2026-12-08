@@ -22,6 +22,8 @@ peglib.
   streaming `FileSource` input; error recovery with
   many diagnostics per parse; automatic whitespace (the skipper's match makes
   no node and no memo entry); `SourceMap`.
+- Error reports name neither what the operand of `!e` tried nor the skipper's
+  leaves (DESIGN.md I11).
 - "Must not compile" tests: every grammar the compiler has to reject is a test
   that builds it and wants the failure (`test/compile_fail/`).
 - yueshi's lexer and parser are peglib grammars.
@@ -35,16 +37,11 @@ peglib.
 
 ## Open
 
-1. **Expected sets mention the skipper's leaves.** With a skipper, a failure
-   reads "expected `<blank>` or `<digit>`". The engine could ignore the
-   failures recorded while the skipper itself runs (a flag of its own: the
-   Context keeps none for skipping, the mode is in the types, DESIGN.md 4.4;
-   `run_skipper()` would set it for the time the skipper matches).
-2. **Unreachable rules are not checked**, and `to_dot()` draws only what is
+1. **Unreachable rules are not checked**, and `to_dot()` draws only what is
    reachable from the start rule: without a name list the library does not
    know the other rules exist (DESIGN.md 3.2, 5.6). An optional list macro
    would serve introspection alone.
-3. **The memo is still two `std::unordered_map`s.** The position nodes come
+2. **The memo is still two `std::unordered_map`s.** The position nodes come
    from the Context's pool (DESIGN.md 4.4), but the entries at a position are
    still heap nodes, a position with one entry is some 260-300 bytes (the
    node, the buckets of its table of entries, the entry), and a sweep walks
@@ -54,7 +51,7 @@ peglib.
    `MemoHit::state` is a reference held for a whole rule application, so
    entries must keep their addresses. Nothing has been profiled since the
    rewrite: profile before touching it.
-4. **Deep nesting needs C++ stack.** The engine is recursive descent: one
+3. **Deep nesting needs C++ stack.** The engine is recursive descent: one
    frame chain per nesting level, about 1.8 KB under GCC `-O2`, 3.3 KB under
    MSVC Release, 13 KB under AddressSanitizer (`test/perf/BASELINE.md`).
    With the json deep nest grammar an 8 MB stack takes about 4750 levels
@@ -63,7 +60,7 @@ peglib.
    answers are a bigger stack (`/STACK` on MSVC, or a thread with one) and
    repetitions instead of right recursion where the grammar allows. Frames on
    the heap would be an engine rewrite; it is not planned.
-5. **CI.** All ten jobs pass (2026-12-05): GCC 15, Clang 22 and MSVC v145 in
+4. **CI.** All ten jobs pass (2026-12-05): GCC 15, Clang 22 and MSVC v145 in
    Debug and Release, GCC 15 ASan/UBSan, `clang-format` with the ASCII
    check, `clang-tidy` and `coverage`. Getting there took fixes to the
    workflow and to the headers, which CHANGELOG has. Two of them are worth

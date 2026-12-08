@@ -37,7 +37,10 @@
 //     (DESIGN.md 4.4);
 //   - a report comes of running rules, and a memo hit runs nothing: the memo
 //     goes with the report that is taken, so a later parse on the Context
-//     reports what a fresh one does (take_error, DESIGN.md I10).
+//     reports what a fresh one does (take_error, DESIGN.md I10);
+//   - nothing is expected from the operand of !e, nor from the skipper: what
+//     they try is not reported, and a rule evaluated in there runs again
+//     when it is used elsewhere (quiet_failures, DESIGN.md I11).
 #pragma once
 #include "peglib/diagnostic.h"
 #include "peglib/input.h"
@@ -259,6 +262,10 @@ public:
         // rather than a scan of the LR stack: that scan cost the nesting
         // depth per eviction.
         bool in_progress = false;
+        // Evaluated with failures quiet (the operand of !e, the skipper:
+        // quiet_failures). Found outside them, the rule runs again, and what
+        // it tries is expected there.
+        bool quiet = false;
     };
 
     // Transient left-recursion control state, one per rule currently on the
@@ -619,6 +626,10 @@ public:
         // The skipper's own entity is bound to skip nothing (grammar.h,
         // skipper_of), so none of its joints can call it again.
         if (m_skipper != nullptr) {
+            // Nothing is expected from the skipper either: that there is no
+            // blank here is not something a failure should offer.
+            quiet_failures();
+            const detail::ScopeGuard loud_again{[this] { unquiet_failures(); }};
             m_skipper->skip(*this);
         }
     }
@@ -632,15 +643,31 @@ public:
 
     using expected_set = ExpectedSet;
 
+    // Inside the operand of `!e`, and while the skipper runs, nothing is
+    // expected (expr.h, predicate_parse; run_skipper): what they try there is
+    // what the grammar forbids, or what is simply not there to skip, and a
+    // parse that fails somewhere else must not offer it. record_failure does
+    // nothing while any of them is being evaluated. An entry made in there
+    // keeps that in RuleState::quiet.
+    void quiet_failures() noexcept { ++m_quiet; }
+    void unquiet_failures() noexcept { --m_quiet; }
+    [[nodiscard]] bool failures_quiet() const noexcept { return m_quiet != 0; }
+
     // Furthest-wins / same-position-accumulates / earlier-ignored.
     void record_failure(std::size_t pos, ExpectedItem item)
     {
         if (!m_has_error || pos > m_furthest_failure_pos) {
+            if (m_quiet != 0) {
+                return;
+            }
             m_furthest_failure_pos = pos;
             m_expected.clear();
             m_expected.insert(std::move(item));
             m_has_error = true;
         } else if (pos == m_furthest_failure_pos) {
+            if (m_quiet != 0) {
+                return;
+            }
             m_expected.insert(std::move(item));
         }
     }
@@ -649,18 +676,27 @@ public:
     // is furthest-or-tied (i.e. it would actually be retained). Under
     // ordered-choice backtracking, leaf failures happen at every non-matching
     // branch but only the ones at the furthest position are kept - so the
-    // escaped display string is never built for a discarded failure.
+    // escaped display string is never built for a discarded failure. The
+    // quiet check sits after the comparisons, on the paths that would keep
+    // something: a failure behind the furthest one costs nothing extra, and
+    // it is the common one where a grammar backtracks.
     template<class Producer>
         requires std::invocable<Producer&> &&
                  std::convertible_to<std::invoke_result_t<Producer&>, ExpectedItem>
     void record_failure_lazy(std::size_t pos, Producer producer)
     {
         if (!m_has_error || pos > m_furthest_failure_pos) {
+            if (m_quiet != 0) {
+                return; // the producer is not invoked either
+            }
             m_furthest_failure_pos = pos;
             m_expected.clear();
             m_expected.insert(producer());
             m_has_error = true;
         } else if (pos == m_furthest_failure_pos) {
+            if (m_quiet != 0) {
+                return;
+            }
             m_expected.insert(producer());
         }
         // pos < furthest: producer never invoked - string never built.
@@ -983,6 +1019,7 @@ private:
     std::size_t m_furthest_failure_pos = 0;
     expected_set m_expected;
     bool m_has_error = false;
+    std::uint32_t m_quiet = 0; // !e operands and skipper runs being evaluated (quiet_failures)
 
     std::vector<Diagnostic> m_diagnostics;
 
@@ -1131,7 +1168,11 @@ detail::ParseResult RuleEntity<Ctx>::match(Ctx& ctx) const
     auto hit = ctx.rule_state(this, start_pos);
     auto& state = hit.state; // the memo entry, live for the whole application
 
-    if (!hit.fresh) {
+    // A memo hit, unless the entry was made with failures quiet (the operand
+    // of !e, the skipper) and is used where they are not: then the rule runs
+    // again, and what it tries is expected here.
+    const bool again = !hit.fresh && state.quiet && !ctx.failures_quiet();
+    if (!hit.fresh && !again) {
         // Memo hit. If the rule is being evaluated at start_pos this is left
         // recursion: its frame becomes the head of a growth loop, and what
         // comes back is the seed it has grown to so far - the live entry, so
@@ -1158,6 +1199,7 @@ detail::ParseResult RuleEntity<Ctx>::match(Ctx& ctx) const
     typename Ctx::LRFrame frame{this, start_pos, start_pos, false, ctx.lr_top()};
     ctx.lr_push(&frame);
     state.in_progress = true;
+    state.quiet = ctx.failures_quiet();
     const ScopeGuard pop_frame{[&ctx, &frame, &state] {
         state.in_progress = false;
         ctx.lr_pop(&frame);

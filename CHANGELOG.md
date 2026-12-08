@@ -6,6 +6,41 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed — nothing is expected from the operand of `!e`, nor from the skipper
+
+- **A failure offered what the grammar forbids there.** The failures
+  recorded inside the operand of `!e` stayed in the expected set, whether
+  the predicate succeeded or failed: `name = !keyword >> alpha >> *alnum`
+  on `"= 5"` said `expected keyword, name, "else", "if", "then" or
+  <letter>`. It says `expected name or <letter>` now, and `expected name` on
+  `"if x"`. `predicate_parse` has the operand evaluated with failures quiet
+  (`Context::quiet_failures`): `record_failure` keeps nothing of it, and its
+  lazy form builds no string. `&e` is as it was: when it fails, what `e`
+  expected is what was expected.
+- **And every failure of a grammar with a skipper said `<blank>`.** That
+  there is no blank to skip is not something a failure should offer. The
+  skipper runs with failures quiet too, which closes TODO's first open item.
+  README's first grammar now says `expected <digit>` on `"x = ?"` and
+  `expected an assignment or <letter>` on `"= 5"`. It is faster for it: the
+  skipper came up empty at every joint, and each time built a `"<blank>"`
+  item to throw away. 200,000 statements with a blank skipper parse in 97 ms
+  where they took 123, and 2.1 MB of JSON with a skipper in 479 where it
+  took 526.
+- **The memo's part.** A rule evaluated with failures quiet is in the memo
+  with nothing expected of it. Used outside, it runs again, and is expected
+  there (`RuleState::quiet`); without that, `(!num >> ident) | pair` on
+  `"= "` would lose `<digit>` within one parse. It happens once per entry,
+  and only where a rule is tried inside a `!e` operand and then outside at
+  the same position: 2 of 700 random grammars allocated more nodes for it
+  (251 to 441, 194 to 257), with every outcome as before. The quiet check
+  sits on the paths that would keep a record, so a failure behind the
+  furthest one costs nothing more. The five benchmark workloads, which have
+  neither `!e` nor a skipper, do not show the change: medians over code
+  layouts of 0.95 to 1.00 on GCC and 0.99 to 1.00 on MSVC, with each MSVC
+  run pinned to one processor (DESIGN.md 5.21 says why). Rule names stay in
+  the expected set as they were. DESIGN.md I11; tests in `error_test.cpp`,
+  three cases.
+
 ### Fixed — taking a report drops the memo with it
 
 - **A later parse on the same Context reported nothing, or less, after its

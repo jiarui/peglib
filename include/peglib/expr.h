@@ -460,15 +460,31 @@ ParseResult repeat_parse(
 // its tree discarded. The predicate pushes its own cut scope, so a cut inside
 // it commits to nothing outside it (I6), and the scope's reach is where the
 // predicate started: it always rewinds there.
+//
+// Inside the operand of !e nothing is expected: what it tries is what the
+// grammar forbids here. name = !keyword >> alpha on "= 5" would otherwise
+// offer the keywords among the expected. The failures of the operand are not
+// recorded, whichever way the predicate goes: when it fails, they are the
+// alternatives a match of e did without. The memo entries made in there are
+// marked for it, and a rule found in the memo outside a !e operand runs
+// again (RuleEntity::match). &e keeps them: when it fails, e's failures are
+// what was expected.
 template<class Ctx, class ChildFn>
 bool predicate_parse(Ctx& ctx, ChildFn parse_child, bool negate)
 {
     ctx.init_cut(Ctx::Scope::pred);
     const ScopeGuard close_scope{[&ctx] { ctx.remove_cut(); }};
     const std::size_t init_pos = ctx.mark();
+    if (negate) {
+        ctx.quiet_failures();
+        const ScopeGuard loud_again{[&ctx] { ctx.unquiet_failures(); }};
+        const bool ok = parse_child(ctx);
+        ctx.reset(init_pos);
+        return !ok;
+    }
     const bool ok = parse_child(ctx);
     ctx.reset(init_pos);
-    return negate ? !ok : ok;
+    return ok;
 }
 
 } // namespace detail

@@ -171,6 +171,126 @@ TEST_CASE("error-rules-parsed-before-an-enclosing-one-do-not-hide-what-they-expe
     CHECK(std::ranges::equal(err->expected(), reference->expected()));
 }
 
+namespace
+{
+
+bool mentions(const peg::Diagnostic& d, std::string_view text)
+{
+    return std::ranges::any_of(d.expected(), [&](const auto& item) { return item.text == text; });
+}
+
+// Inside the operand of !e nothing is expected: what it tries there is what
+// the grammar forbids.
+struct PEG_GRAMMAR(ErrNot, void)
+{
+    RULE(keyword) { return lit("if") | lit("then") | lit("else"); };
+    RULE(name) { return !keyword >> alpha >> *alnum; };
+    PEG_START(name);
+};
+
+// A rule tried inside a !e operand is in the memo with nothing expected.
+// Found outside one, it runs again, and is expected there.
+struct PEG_GRAMMAR(ErrNotMemo, void)
+{
+    RULE(num) { return +digit; };
+    RULE(ident) { return +alpha; };
+    RULE(pair) { return num >> num; };
+    RULE(one) { return (num >> '!') | num; };
+    RULE(s) { return (!num >> ident) | pair; };
+    RULE(t) { return (!one >> ident) | (one >> one); };
+    PEG_START(s);
+};
+
+} // namespace
+
+TEST_CASE("error-nothing-is-expected-from-the-operand-of-a-not-predicate")
+{
+    {
+        const std::string input = "= 5";
+        peg::Context ctx{input};
+        REQUIRE_FALSE(ErrNot::parse(ctx));
+        const auto err = ctx.take_error();
+        REQUIRE(err.has_value());
+        CHECK(err->position() == 0);
+        CHECK(err->expected().size() == 2); // the letter a name starts with, and the rule
+        CHECK(mentions(*err, "<letter>"));
+        CHECK(mentions(*err, "name"));
+    }
+    {
+        // A keyword is not a name, and nothing but a name was tried for one.
+        const std::string input = "if x";
+        peg::Context ctx{input};
+        REQUIRE_FALSE(ErrNot::parse(ctx));
+        const auto err = ctx.take_error();
+        REQUIRE(err.has_value());
+        CHECK(err->expected().size() == 1);
+        CHECK(mentions(*err, "name"));
+    }
+}
+
+TEST_CASE("error-a-rule-tried-inside-a-not-predicate-is-expected-outside-one")
+{
+    {
+        // num failed inside !num, where nothing is expected. pair tries it
+        // again: what num expects is part of what was expected here.
+        const std::string input = "= ";
+        peg::Context ctx{input};
+        REQUIRE_FALSE(ErrNotMemo::parse(ErrNotMemo::s, ctx));
+        const auto err = ctx.take_error();
+        REQUIRE(err.has_value());
+        CHECK(err->position() == 0);
+        CHECK(mentions(*err, "<digit>"));
+        CHECK(mentions(*err, "pair"));
+    }
+    {
+        // one matched inside !one, without the '!' its first number wanted.
+        // t tries it again, and that is expected where t fails.
+        const std::string input = "12x";
+        peg::Context ctx{input};
+        REQUIRE_FALSE(ErrNotMemo::parse(ErrNotMemo::t, ctx));
+        const auto err = ctx.take_error();
+        REQUIRE(err.has_value());
+        CHECK(err->position() == 2);
+        CHECK(mentions(*err, "'!'"));
+    }
+}
+
+// Nothing is expected from the skipper either: that there is no blank here
+// is not something a failure offers. README's first grammar.
+struct PEG_GRAMMAR(ErrSkip, void)
+{
+    RULE(ws) { return *blank; };
+    PEG_SKIPPER(ws);
+    RULE(assign) { return alpha >> '=' >> digit >> eof; };
+    PEG_LABEL(assign, "an assignment");
+    PEG_START(assign);
+};
+
+TEST_CASE("error-nothing-is-expected-from-the-skipper")
+{
+    {
+        const std::string input = "x = ?";
+        peg::Context ctx{input};
+        REQUIRE_FALSE(ErrSkip::parse(ctx));
+        const auto err = ctx.take_error();
+        REQUIRE(err.has_value());
+        CHECK(err->position() == 4);
+        CHECK(err->expected().size() == 1); // the digit, and not the blank
+        CHECK(mentions(*err, "<digit>"));
+    }
+    {
+        const std::string input = "= 5";
+        peg::Context ctx{input};
+        REQUIRE_FALSE(ErrSkip::parse(ctx));
+        const auto err = ctx.take_error();
+        REQUIRE(err.has_value());
+        CHECK_FALSE(mentions(*err, "<blank>"));
+        CHECK(err->expected().size() == 2); // an assignment, and the letter
+        CHECK(mentions(*err, "an assignment"));
+        CHECK(mentions(*err, "<letter>"));
+    }
+}
+
 TEST_CASE("error-terminal-records-expected-on-failure")
 {
     std::string input = "abc";

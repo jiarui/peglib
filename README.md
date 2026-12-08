@@ -240,15 +240,29 @@ void report(const std::string& input)
         }
     }
 }
-// report("x = ?"):  input:1:5: error: expected <blank> or <digit>
-// report("= 5"):   input:1:1: error: expected an assignment, <blank> or <letter>
+// report("x = ?"):  input:1:5: error: expected <digit>
+// report("= 5"):   input:1:1: error: expected an assignment or <letter>
 ```
 
-The message lists what was expected at the position the parse got furthest,
-the skipper's leaves included. A rule's `PEG_LABEL` is what the rule itself
-reports when it fails at its start; without one that is the rule's name. Read
-`take_error()` only after a failed parse: a successful one leaves the
-failures of its last backtracks behind, and they mean nothing.
+The message lists what was expected at the position the parse got furthest.
+Two things are left out of it: what the operand of a `!e` tried, since that is
+what the grammar forbids there, and whether the skipper found a blank.
+
+```cpp
+struct PEG_GRAMMAR(Name, void)
+{
+    RULE(keyword) { return lit("if") | lit("then") | lit("else"); };
+    RULE(name) { return !keyword >> alpha >> *alnum >> eof; };
+    PEG_START(name);
+};
+// on "= 5":  input:1:1: error: expected name or <letter>
+// on "if x": input:1:1: error: expected name
+```
+
+A rule's `PEG_LABEL` is what the rule itself reports when it fails at its
+start; without one that is the rule's name. Read `take_error()` only after a
+failed parse: a successful one leaves the failures of its last backtracks
+behind, and they mean nothing.
 
 `take_error()` drops the memo with the error, and `take_diagnostics()` does
 the same with the recovery diagnostics. A report is made by running rules, so

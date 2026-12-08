@@ -52,6 +52,7 @@ clang-tidy 22 的前端代替（4.5）。Clang 17 不支持：它拒绝 `lexeme(
 | I8 | 规则的匹配只取决于规则和位置：跳过模式在绑定后的表达式的类型里（`seq<Skip, A...>`、`rule_entity<G, Tag, Ctx, Skip>`，4.4），Context 不为它保存状态；skipper 自己的实体按不跳过绑定 | `lexeme()` 去拨 Context 上的开关，而 memo 只按 (位置, 实体) 键入：同一条规则在 `lexeme()` 内外的匹配互相带偏；skipper 要靠重入保护才不会调用自己 |
 | I9 | memo 项只在还有东西能回溯到它的位置时保留。floor 是所有打开的作用域能回溯到的最低位置和最低的左递归头部的起点（4.5），打开的作用域没有了就是当前位置；floor 以下的项在下一次清扫时丢弃，规则不会在 floor 以下被求值 | 靠已提交的 cut 定 floor：`*stat` 的 cut 作用域是整个循环，循环内部 floor 从不上移，memo 随输入线性增长，有没有 cut 都一样；外层交替还能回溯到 cut 之前时，那里的项就被清掉，于是重新解析 |
 | I10 | 报告和 memo 同属一次解析：`take_error()` 取到错误、`take_diagnostics()` 取到诊断时清空 memo，之后的解析重新运行规则，报告与新 Context 的相同；两个函数只在解析之间调用 | memo 命中什么都不运行，报告却是运行规则时记录的：取走报告后，同一 Context 上的解析不报或少报——缓存的失败不报，缓存的成功把它里面被回溯的分支期望的东西和子树里的恢复诊断遮住 |
+| I11 | expected 集合里没有 `!e` 操作数试过的东西，也没有 skipper 的叶子：两者求值期间 `record_failure` 什么都不记；在里面求值的规则带着标记（`RuleState::quiet`），在外面命中时重跑一次，把该记的记上 | `name = !keyword >> alpha` 在 `"= 5"` 上报 `expected keyword, name, "else", "if", "then" or <letter>`——列的恰是这里禁止的；带 skipper 的语法每条失败都带 `<blank>`，而"这里没有空白"不是一次失败 |
 
 ---
 
@@ -362,6 +363,10 @@ auto tokens = Lex::parse_ast(ctx);          // std::optional<std::vector<Token>>
 
 - 运行期：furthest-failure 位置 + expected 集合 + `Diagnostic::format()`，与 v1 相同。
   规则名来自 `name_tag::name`，节点上不再有字符串拷贝。
+- expected 集合里没有 `!e` 操作数试过的东西，也没有 skipper 的叶子（I11）：那里试过的是语法
+  禁止的，或者只是没有空白可跳。`&e` 不受影响，它失败时 `e` 的失败正是该报的。规则名照旧
+  在集合里：没有 `PEG_LABEL` 的规则失败在起点时报自己的名字，所以 `factor`、`number` 和
+  `<digit>` 会一起出现——这是有意的，规则名是给用户看的提示。
 - 编译期：
   - 引用拼错的规则名：名字查找错误，指向那一行（GCC 还会提示 did you mean）。
   - 同一条规则写两遍：重定义。
@@ -500,7 +505,15 @@ struct TreeNode {
   取到诊断时调 `clear_memo()`，之后的解析重新运行规则，报告与新 Context 相同。只给失败的项
   打标记不够：缓存的成功遮着它里面被回溯的分支当初记下的期望（`expr` 先解析成功，再解析
   包含它的规则，少报 `'!'`），也遮着子树里的恢复诊断；要精确，几乎所有应用都得重跑，那就是
-  整个 memo。代价见第 5 节第 20 条。
+    整个 memo。代价见第 5 节第 20 条。
+- **`!e` 的操作数里和 skipper 运行时什么都不期望（I11）。** Context 上一个计数器
+  （`quiet_failures`），`predicate_parse` 对 `!e` 和 `run_skipper` 进出各一次；`record_failure`
+  和它的惰性版本在这期间什么都不记，惰性版本连字符串也不构造。检查放在"这条记录会被保留"
+  的两条路径上，回溯时最常见的"位置落后、直接忽略"的路径不碰。memo 的配合：在里面求值的
+  规则，条目带 `RuleState::quiet`，在外面命中时规则重跑一次（`RuleEntity::match`）——不这样，
+  I10 修掉的那类少报会在一次解析之内出现，`(!num >> ident) | pair` 会丢掉 `<digit>`。附带的
+  好处：skipper 落空的每个接缝上原来都要构造一个 `"<blank>"` 再丢掉。重跑的代价见第 5 节
+  第 21 条。
 - **memo 项按引用交给规则**（第 5 阶段）：`rule_state()` 返回的 `MemoHit::state` 是 memo 项本身，
   不是快照。规则在增长循环里写进它的就是 memo 化的答案；再入的规则从它读到的就是当前这一步
   的种子。v1 的 `update_rule_state`、`memo_get` 和"正在增长的头部"索引（`m_growing_head`）随之
@@ -651,7 +664,7 @@ Clang 构建会在同样的单元上做同样的检查）。同一轮还抓到�
     8.4 KB，AddressSanitizer 下 13 KB。所以 8 MB 的栈在 GCC `-O2` 下约到 4750 层，MSVC
     Release 约 2500 层，ASan 下 600 层；MSVC 链接器默认的 1 MB 只有 350 层（未优化的 MSVC
     构建 175 层）。超过就是崩溃，不是诊断。现有的办法是加大栈、平的输入用重复而不是右递归
-    （TODO.md 第 5 条）；堆上的帧是另一个引擎，不做。一个语法能读的深度计数器在 TODO.md 的
+    （TODO.md 第 3 条）；堆上的帧是另一个引擎，不做。一个语法能读的深度计数器在 TODO.md 的
     "Ideas" 里。数字和量法（`peglib_bench --depth`）在 `test/perf/BASELINE.md`。
 16. **`lexeme()` 覆盖到的规则有两份解析代码。** 跳过模式进了类型（4.4）：一条规则在 `lexeme()`
     里被引用、又在别处被引用时，是两个实体，规则体各绑定一份。不用 `lexeme()` 的语法不受
@@ -691,6 +704,13 @@ Clang 构建会在同样的单元上做同样的检查）。同一轮还抓到�
     回溯到已解析区域时要重新解析。一次解析一个 Context（yueshi 是）看不到它；往前走的语法里，
     memo 里本来就只剩当前位置附近的项。两个函数因此只在解析之间调用，和 `clear_memo()`
     一样。附带的好处：失败的解析之后，取走报告就释放 memo，不用等 Context 析构。
+21. **在 `!e` 里或 skipper 运行时求值过的规则，在外面首次用到时重跑一次（I11）。** 只发生在
+    "同一条规则在同一位置先在 `!e` 里、后在外面被用到"的写法上，每个条目一次，重跑后条目就
+    是普通的了。700 个随机语法里 2 个因此多分配了节点（251 → 441、194 → 257），解析结果全部
+    相同。五个 benchmark 负载不含 `!e` 也不含 skipper，量不出代价：GCC 五种布局的中位数
+    0.95–1.00，MSVC 钉在同一个核上四种布局 0.99–1.00。带 skipper 的负载反而更快：20 万条
+    语句带空白 skipper，解析 123 ms → 97 ms。量 MSVC 时要把基准进程钉在一个核上：这台机器
+    是 P 核和 E 核混合，桌面有负载时落在哪种核上时间就差一倍。
 
 ---
 
@@ -819,6 +839,9 @@ v1 的 API 已经删除（第 6 节）。这张表留给还在用它写的代码
     - I10 三条：同一 Context 上取走错误之后的解析照前一次的报告（`error_test.cpp`）；先解析过
       的规则不遮住包含它的规则的报告，对照新 Context（`error_test.cpp`）；取走诊断之后，恢复
       出来的匹配再次报告（`recover_test.cpp`）。
+    - I11 三条（`error_test.cpp`）：`!keyword >> alpha` 失败时报规则和字母，不报关键字；
+      在 `!e` 里试过的规则（失败的和成功的各一例）在外面被指望；skipper 的 `<blank>` 不在
+      集合里，README 第一个语法的两个输出各断言一次。
 4. **yueshi 迁移完成**：它自己的测试全绿，CLI 能解析并求值 Lua 5.4 样例。
 5. **性能**：`test/perf` 对比 `BASELINE.md`。任何超过 5% 的回退必须解释或消除。
 6. **API 门槛**：公开 API 里没有 `std::string` 规则名；`Context` 的右值构造已删除。
@@ -840,7 +863,7 @@ v1 的 API 已经删除（第 6 节）。这张表留给还在用它写的代码
 2. 回归测试都在 `test/`：review 的六个问题和第 4.5 节的每一项随第 3、4 阶段移植；第 5 阶段
    在 4.5 里加的三项各有用例——左递归 + cut 的第二种形状、规则体只跑一次、回退越过已提交的
    cut 之后 memo 还在。
-3. `peglib_test` 186 个用例，`peglib_json_test` 11 个，`peglib_lua_test` 22 个；
+3. `peglib_test` 189 个用例，`peglib_json_test` 11 个，`peglib_lua_test` 22 个；
    `test/compile_fail/` 18 个反例，GCC 和 MSVC（两种生成器）下每个都按点名的诊断被拒绝。
    节点数在 benchmark 里量（`node_count()`），是 v1 的 1/6 到 1/3。
 4. yueshi：27 个测试在 Debug + ASan/UBSan 下通过；与 v1 的逐字节比对见 3.8；`yueshi`
