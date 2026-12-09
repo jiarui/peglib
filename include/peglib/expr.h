@@ -1311,8 +1311,25 @@ template<class G, class Tag>
     }
 }
 
+// The type a rule's recovery spec is kept in: the one its builder returned
+// (PEG_RECOVER keeps it), or RecoverSpec for a rule without one.
+template<class G, class Tag, bool Has = Tag::template has_recover<G>()>
+struct recover_spec_type
+{
+    using type = RecoverSpec;
+};
 template<class G, class Tag>
-[[nodiscard]] constexpr const RecoverSpec* recover_of() noexcept
+struct recover_spec_type<G, Tag, true>
+{
+    using type = std::remove_cvref_t<decltype(Tag::template recover<G>())>;
+};
+
+template<class G, class Tag>
+using recover_spec_t = typename recover_spec_type<G, Tag>::type;
+
+// The rule's spec, in the type it was built as; null when the rule has none.
+template<class G, class Tag>
+[[nodiscard]] constexpr const recover_spec_t<G, Tag>* recover_of() noexcept
 {
     if constexpr (Tag::template has_recover<G>()) {
         return std::addressof(Tag::template recover<G>());
@@ -1370,24 +1387,24 @@ const RuleEntity<Ctx>& rule_entity()
                       "result type (or void); add ACT(name) to convert");
     }
     if constexpr (Tag::template has_recover<G>()) {
-        // A predicate recovery spec is written for one element type; a grammar
-        // does not know the Context's, so the two meet here. (recover() hands
-        // the spec back by reference: strip that before looking inside.)
-        using Spec = std::remove_cvref_t<decltype(Tag::template recover<G>())>;
-        if constexpr (requires { typename Spec::element_type; }) {
-            static_assert(std::is_same_v<typename Spec::element_type, typename Ctx::value_type>,
-                          "peglib: PEG_RECOVER(name, recover_predicate(...)): the predicate's "
-                          "element type is not the Context's element type");
+        // A spec is written where the grammar is, which does not know the
+        // Context's element type; the two meet here. (recover() hands the spec
+        // back by reference: strip that before looking inside.)
+        using Spec = typename detail::recover_spec_type<G, Tag>::type;
+        using Element = typename Ctx::value_type;
+        if constexpr (requires { typename Spec::predicate_type; }) {
+            static_assert(std::predicate<typename Spec::predicate_type, const Element&>,
+                          "peglib: PEG_RECOVER(name, recover_predicate(...)): the predicate is not "
+                          "callable as bool(const Element&), with the Context's element type");
         }
         if constexpr (std::derived_from<Spec, SyncSetSpec>) {
-            static_assert(detail::sync_key<typename Ctx::value_type> ||
-                              detail::has_sync_id<typename Ctx::value_type>,
+            static_assert(detail::sync_key<Element> || detail::has_sync_id<Element>,
                           "peglib: PEG_RECOVER(name, sync_set(...)): the Context's element type is "
                           "not an integer or an enum and has no .id to compare with the set; use "
                           "recover_predicate");
         }
         if constexpr (std::derived_from<Spec, EolSpec>) {
-            static_assert(std::is_integral_v<typename Ctx::value_type>,
+            static_assert(std::is_integral_v<Element>,
                           "peglib: PEG_RECOVER(name, recover_eol()): the Context's element type is "
                           "not a character; use recover_predicate");
         }

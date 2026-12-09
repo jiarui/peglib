@@ -173,16 +173,18 @@ TEST_CASE("recover-a-cut-committed-enclosing-branch-is-final")
 }
 
 // ---------------------------------------------------------------------------
-// recover_predicate is written for one element type; a grammar does not know
-// the Context's. PEG_RECOVER keeps the spec's exact type, so the rule checks
-// the two at compile time. (The negative case - a predicate written for
-// another element type - is a must-not-compile test.)
+// recover_predicate has to take the Context's element type; a grammar does
+// not know it. PEG_RECOVER keeps the spec's exact type, so the rule checks
+// that the two go together at compile time, and names the element type the
+// predicate was written for. (The negative case - a predicate the element
+// cannot be passed to - is a must-not-compile test.)
 // ---------------------------------------------------------------------------
 static_assert(std::is_same_v<decltype(Rec::pred_r_recover)::element_type, char>);
 
 // ---------------------------------------------------------------------------
-// A spec converted to plain RecoverSpec has lost its element type. The rule
-// then checks a type key when it is first used for a Context.
+// A spec converted to plain RecoverSpec keeps the call made for the element
+// type the predicate was written for, and a type key: the rule checks the key
+// when it is first used for a Context.
 // ---------------------------------------------------------------------------
 namespace
 {
@@ -212,6 +214,49 @@ TEST_CASE("recover-predicate-erased-spec-is-checked-when-the-rule-is-first-used"
         const std::wstring wide{L"x;"};
         peg::Context ctx{wide};
         CHECK_THROWS_AS(Erased::parse(Erased::item, ctx), std::logic_error);
+    }
+}
+
+// The call of a generic lambda's, or of a function pointer's, cannot be made
+// without the Context's element type (or the pointer itself): a spec of
+// either converted to plain RecoverSpec has lost it, and the rule cannot be
+// built.
+namespace
+{
+bool char_is_semi(char c)
+{
+    return c == ';';
+}
+
+const peg::RecoverSpec erased_generic =
+    peg::recover_predicate([](const auto& e) { return e == ';'; });
+const peg::RecoverSpec erased_function = peg::recover_predicate(&char_is_semi);
+
+struct PEG_GRAMMAR(ErasedGeneric, void)
+{
+    RULE(item) { return rng('0', '9'); };
+    PEG_RECOVER(item, erased_generic);
+    PEG_START(item);
+};
+
+struct PEG_GRAMMAR(ErasedFunction, void)
+{
+    RULE(item) { return rng('0', '9'); };
+    PEG_RECOVER(item, erased_function);
+    PEG_START(item);
+};
+} // namespace
+
+TEST_CASE("recover-a-generic-or-function-predicate-erased-to-RecoverSpec-is-rejected")
+{
+    const std::string chars{"x;"};
+    {
+        peg::Context ctx{chars};
+        CHECK_THROWS_AS(ErasedGeneric::parse(ErasedGeneric::item, ctx), std::logic_error);
+    }
+    {
+        peg::Context ctx{chars};
+        CHECK_THROWS_AS(ErasedFunction::parse(ErasedFunction::item, ctx), std::logic_error);
     }
 }
 
@@ -367,13 +412,17 @@ TEST_CASE("recover-what-the-skipper-recovered-is-not-reported")
     REQUIRE(RecSkip::parse(ctx));
     CHECK(ctx.diagnostics().empty());
 }
+
 // ---------------------------------------------------------------------------
 // Token streams. The end of a recovery's input is the end of the Context's
 // input: a token stream used with a recovery has no EOF token in it, eof is
 // the end, and a statement list ends there without a diagnostic.
 // sync_set compares a token with the set by its .id, as tok_is matches a
-// token by it. (A token with no .id under sync_set, and recover_eol over a
-// token stream, are must-not-compile tests.)
+// token by it. recover_predicate takes what pred does: the predicate may
+// take the element by value or by const reference, be generic, a functor or
+// a function pointer. (A token with no .id under sync_set, recover_eol over
+// a token stream and a predicate the element cannot be passed to are
+// must-not-compile tests.)
 // ---------------------------------------------------------------------------
 namespace
 {
@@ -391,9 +440,19 @@ constexpr auto rt(int id)
     return peg::tok_is<RecToken, int>{id};
 }
 
+constexpr bool rt_is_semi(const RecToken& t)
+{
+    return t.id == RT_SEMI;
+}
+
+struct RtIsSemi
+{
+    constexpr bool operator()(const RecToken& t) const { return t.id == RT_SEMI; }
+};
+
 // sum = number ('+' number)*, where a number is 1. stat = sum ';': 1 when it
 // was parsed, 0 when it was recovered, so the file shows what a recovery
-// took with it.
+// took with it. One stat rule per form of the spec.
 struct PEG_GRAMMAR(RecTokens, std::vector<int>)
 {
     RULE(number, long long) { return rt(RT_NUM); };
@@ -408,11 +467,46 @@ struct PEG_GRAMMAR(RecTokens, std::vector<int>)
         return first;
     };
     RULE(stat_set, int) { return sum >> rt(RT_SEMI); };
+    RULE(stat_by_ref, int) { return sum >> rt(RT_SEMI); };
+    RULE(stat_generic, int) { return sum >> rt(RT_SEMI); };
+    RULE(stat_auto, int) { return sum >> rt(RT_SEMI); };
+    RULE(stat_functor, int) { return sum >> rt(RT_SEMI); };
+    RULE(stat_function, int) { return sum >> rt(RT_SEMI); };
     ACT(stat_set) = [](auto&, peg::Span, long long) -> int {
         return 1;
     };
+    ACT(stat_by_ref) = [](auto&, peg::Span, long long) -> int {
+        return 1;
+    };
+    ACT(stat_generic) = [](auto&, peg::Span, long long) -> int {
+        return 1;
+    };
+    ACT(stat_auto) = [](auto&, peg::Span, long long) -> int {
+        return 1;
+    };
+    ACT(stat_functor) = [](auto&, peg::Span, long long) -> int {
+        return 1;
+    };
+    ACT(stat_function) = [](auto&, peg::Span, long long) -> int {
+        return 1;
+    };
     RULE(file_set) { return *stat_set >> eof; };
+    RULE(file_by_ref) { return *stat_by_ref >> eof; };
+    RULE(file_generic) { return *stat_generic >> eof; };
+    RULE(file_auto) { return *stat_auto >> eof; };
+    RULE(file_functor) { return *stat_functor >> eof; };
+    RULE(file_function) { return *stat_function >> eof; };
     PEG_RECOVER(stat_set, peg::sync_set({RT_SEMI}, "a statement"));
+    PEG_RECOVER(stat_by_ref,
+                peg::recover_predicate([](const RecToken& t) { return t.id == RT_SEMI; },
+                                       "a statement"));
+    PEG_RECOVER(stat_generic,
+                peg::recover_predicate([](const auto& t) { return t.id == RT_SEMI; },
+                                       "a statement"));
+    PEG_RECOVER(stat_auto,
+                peg::recover_predicate([](auto t) { return t.id == RT_SEMI; }, "a statement"));
+    PEG_RECOVER(stat_functor, peg::recover_predicate(RtIsSemi{}, "a statement"));
+    PEG_RECOVER(stat_function, peg::recover_predicate(&rt_is_semi, "a statement"));
     PEG_START(file_set);
 };
 
@@ -442,7 +536,7 @@ std::vector<std::size_t> positions(const std::vector<peg::Diagnostic>& diagnosti
     return at;
 }
 
-// The three inputs recovery on tokens is held to.
+// The three inputs every form of the spec is held to.
 const std::vector<RecToken> rt_bad_then_good{RecToken{RT_NAME},
                                              RecToken{RT_SEMI},
                                              RecToken{RT_NUM},
@@ -498,6 +592,15 @@ void check_token_recovery(peg::rule_ref<Tag> rule)
 TEST_CASE("recover-sync-set-matches-a-token-by-its-id")
 {
     check_token_recovery(RecTokens::file_set);
+}
+
+TEST_CASE("recover-predicate-takes-what-pred-takes")
+{
+    check_token_recovery(RecTokens::file_by_ref);   // [](const RecToken&)
+    check_token_recovery(RecTokens::file_generic);  // [](const auto&)
+    check_token_recovery(RecTokens::file_auto);     // [](auto)
+    check_token_recovery(RecTokens::file_functor);  // a functor object
+    check_token_recovery(RecTokens::file_function); // a function pointer
 }
 
 // An enum element sync_set compares with the set as an integer.

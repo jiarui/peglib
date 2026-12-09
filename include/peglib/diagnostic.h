@@ -5,6 +5,7 @@
 #include "peglib/sourcemap.h"
 
 #include <algorithm>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -384,7 +385,7 @@ private:
 //                          set, a token by its .id (the convention of tok_is)
 //   recover_eol()        : '\n'
 //   recover_eof()        : never syncs; consumes the rest of the input
-//   recover_predicate(f) : captureless lambda taking the element
+//   recover_predicate(f) : a callable taking the element
 //
 // A spec that cannot match an element type does not compile for it. Each
 // builder returns a type of its own, PEG_RECOVER keeps it, and the rule
@@ -414,35 +415,72 @@ template<typename E>
 concept has_sync_id =
     requires(const E& e) { requires sync_key<std::remove_cvref_t<decltype(e.id)>>; };
 
-// The element type a predicate was written for: `F` is a captureless lambda
-// (or functor) with one non-template operator() parameter.
+// The element type a predicate's parameter names, its references and cv not
+// part of it (`[](const Token&)` is written for Token): of a function
+// pointer, or of a callable's one operator(). Nothing else is defined for:
+// ask through written_for_one_element and predicate_element_of, which look
+// first (a generic lambda's operator() is a template).
 template<typename F>
-struct predicate_element : predicate_element<decltype(&F::operator())>
-{};
+struct predicate_element;
 template<typename R, typename E>
 struct predicate_element<R (*)(E)>
 {
-    using type = std::remove_cv_t<E>;
+    using type = std::remove_cvref_t<E>;
 };
 template<typename R, typename C, typename E>
 struct predicate_element<R (C::*)(E) const>
 {
-    using type = std::remove_cv_t<E>;
+    using type = std::remove_cvref_t<E>;
 };
 template<typename R, typename C, typename E>
 struct predicate_element<R (C::*)(E)>
 {
-    using type = std::remove_cv_t<E>;
+    using type = std::remove_cvref_t<E>;
 };
 template<typename R, typename C, typename E>
 struct predicate_element<R (C::*)(E) const noexcept>
 {
-    using type = std::remove_cv_t<E>;
+    using type = std::remove_cvref_t<E>;
 };
 template<typename R, typename C, typename E>
 struct predicate_element<R (C::*)(E) noexcept>
 {
-    using type = std::remove_cv_t<E>;
+    using type = std::remove_cvref_t<E>;
+};
+
+// Whether the element type a callable was written for is known: a function
+// pointer's, or that of one operator() with one parameter. A generic lambda's
+// is not.
+template<typename F>
+concept written_for_one_element =
+    (std::is_pointer_v<F> && requires { typename predicate_element<F>::type; }) ||
+    (!std::is_pointer_v<F> && requires { &F::operator(); } &&
+     requires { typename predicate_element<decltype(&F::operator())>::type; });
+
+// That element type, for what written_for_one_element says it is known for.
+template<typename F>
+struct predicate_element_of
+{
+    using type = typename predicate_element<decltype(&F::operator())>::type;
+};
+template<typename F>
+    requires std::is_pointer_v<F>
+struct predicate_element_of<F>
+{
+    using type = typename predicate_element<F>::type;
+};
+
+// That element type, or void when it is not known.
+template<typename F>
+struct element_or_void
+{
+    using type = void;
+};
+template<typename F>
+    requires written_for_one_element<F>
+struct element_or_void<F>
+{
+    using type = typename predicate_element_of<F>::type;
 };
 
 } // namespace detail
@@ -461,11 +499,17 @@ public:
     [[nodiscard]] Kind kind() const noexcept { return m_kind; }
     // Optional; falls back to the rule's name in the diagnostic.
     [[nodiscard]] const std::string& label() const noexcept { return m_label; }
-    // Kind::predicate only: detail::type_key of the element type the
-    // predicate was written for. The last line of defense against a predicate
-    // used over another element type: a rule entity rejects the mismatch.
-    // RecoverPredicateSpec::element_type normally catches it at compile time.
+    // Kind::predicate only, for a spec that was converted to plain
+    // RecoverSpec: detail::type_key of the element type its call was made
+    // for. A rule entity rejects the mismatch when the rule is first used for
+    // a Context of another element type.
     [[nodiscard]] const void* element_key() const noexcept { return m_element_key; }
+    // Kind::predicate only: whether the spec holds the call, made for one
+    // element type. A predicate spec kept in its own type is not called
+    // through this (a rule entity binds its predicate to the Context's
+    // element type); converted to plain RecoverSpec, the call of a generic
+    // lambda or of a function pointer is lost.
+    [[nodiscard]] bool has_call() const noexcept { return m_pred != nullptr; }
 
     // Is `e` a synchronization point?
     template<typename E>
@@ -564,35 +608,61 @@ inline RecoverSpec recover_eof(std::string label_ = {})
     return RecoverSpec{RecoverSpec::Kind::eof, {}, nullptr, nullptr, std::move(label_)};
 }
 
-// A predicate spec that still knows its element type. recover_predicate
-// returns this, and PEG_RECOVER keeps the type, so a rule entity can compare
-// `element_type` with the Context's element type at compile time. Once
-// converted to plain RecoverSpec only the run-time key check is left.
-template<class E>
+// A predicate spec keeps its callable, as the other specs keep their kind:
+// recover_predicate returns this, and PEG_RECOVER keeps the type. Where the
+// rule meets the Context, the callable has to take the Context's element
+// type, and the rule entity binds the call to it (call). Converted to plain
+// RecoverSpec, only the call made for the element type the callable was
+// written for is left, with a type key; a generic lambda's call is lost.
+template<class F>
 class RecoverPredicateSpec : public RecoverSpec
 {
 public:
-    using element_type = E;
-    using RecoverSpec::RecoverSpec;
+    // The callable, and the element type it was written for (void when that is
+    // not known: a generic lambda).
+    using predicate_type = F;
+    using element_type = typename detail::element_or_void<F>::type;
+
+    RecoverPredicateSpec(RecoverSpec base_, F f_) : RecoverSpec{std::move(base_)}, m_f{f_} {}
+
+    // The predicate on one element. `spec_` is a RecoverPredicateSpec<F>.
+    template<class E>
+    static bool call(const RecoverSpec& spec_, const E& e)
+    {
+        return static_cast<bool>(static_cast<const RecoverPredicateSpec&>(spec_).m_f(e));
+    }
+
+private:
+    F m_f{};
 };
 
-// Arbitrary condition, e.g. "semicolon or newline". `f` must be a
-// captureless lambda written for the Context's element type
-// (`[](char c) { ... }`); used over another element type, the rule does not
-// compile.
+// Arbitrary condition, e.g. "semicolon or newline". `f` is what pred(f) is: a
+// captureless callable or a function pointer. It has to be callable as
+// bool(const E&), E the Context's element type, whichever way it names E
+// (`[](char c)`, `[](const Token&)`, `[](const auto&)`); one that the element
+// cannot be passed to is rejected where the rule meets the Context.
 template<typename F>
-RecoverPredicateSpec<typename detail::predicate_element<F>::type>
-recover_predicate(F /*f*/, std::string label = {})
+RecoverPredicateSpec<F> recover_predicate(F f, std::string label = {})
 {
-    static_assert(std::is_empty_v<F> && std::is_default_constructible_v<F>,
-                  "peglib: recover_predicate takes a captureless lambda");
-    using E = typename detail::predicate_element<F>::type;
-    return RecoverPredicateSpec<E>{
-        RecoverSpec::Kind::predicate,
-        {},
-        [](const void* p) { return static_cast<bool>(F{}(*static_cast<const E*>(p))); },
-        detail::type_key<E>(),
-        std::move(label)};
+    static_assert(std::is_empty_v<F> || std::is_pointer_v<F>,
+                  "peglib: recover_predicate takes a captureless callable or a function pointer");
+    // Without a call: what a conversion to plain RecoverSpec is left with,
+    // unless one is made here.
+    RecoverSpec base{RecoverSpec::Kind::predicate, {}, nullptr, nullptr, std::move(label)};
+    if constexpr (std::is_empty_v<F> && detail::written_for_one_element<F>) {
+        // The call for the element type the callable was written for: a
+        // stateless callable has one body, and it takes that type.
+        using E = typename detail::predicate_element_of<F>::type;
+        if constexpr (std::predicate<F, const E&>) {
+            base = RecoverSpec{
+                RecoverSpec::Kind::predicate,
+                {},
+                [](const void* p) { return static_cast<bool>(F{}(*static_cast<const E*>(p))); },
+                detail::type_key<E>(),
+                base.label()};
+        }
+    }
+    return RecoverPredicateSpec<F>{std::move(base), f};
 }
 
 } // namespace peg

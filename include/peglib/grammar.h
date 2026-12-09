@@ -197,8 +197,9 @@ inline constexpr bool is_rule_handle_v = is_rule_handle<std::remove_cv_t<M>>::va
         text                                                                                       \
     }
 // Variadic: the spec is an arbitrary expression; braces do not shield commas.
-// The member keeps the spec's exact type (not just RecoverSpec): a predicate
-// spec carries its element type, which the rule checks against the Context.
+// The member keeps the spec's exact type (not just RecoverSpec): where a rule
+// meets the Context, the spec is checked against the Context's element type,
+// and a predicate's call is bound to it.
 #define PEG_RECOVER(name, ...)                                                                     \
     static_assert(PEG_IS_RULE(name),                                                               \
                   "peglib: PEG_RECOVER(name, ...): no RULE(name) before this line");               \

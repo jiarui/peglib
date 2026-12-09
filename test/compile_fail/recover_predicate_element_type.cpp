@@ -1,9 +1,15 @@
-// expect: the predicate's element type
-// A predicate recovery spec is written for one element type, and the
-// Context's is another.
+// expect: the predicate is not callable as bool(const Element&)
+// A predicate recovery spec has to take the Context's element type, and a
+// grammar does not know it. Here it is written for a token and the Context's
+// is characters: a char cannot be passed to it.
 #include "peglib.h"
 
 #include <string>
+
+struct Token
+{
+    int id;
+};
 
 struct PEG_GRAMMAR(G, int)
 {
@@ -11,7 +17,7 @@ struct PEG_GRAMMAR(G, int)
     ACT(items) = [](peg::Span, std::vector<char> v) -> int {
         return static_cast<int>(v.size());
     };
-    PEG_RECOVER(items, peg::recover_predicate([](int c) { return c == ';'; }));
+    PEG_RECOVER(items, peg::recover_predicate([](const Token& t) { return t.id == ';'; }));
     PEG_START(items);
 };
 

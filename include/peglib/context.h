@@ -1174,25 +1174,39 @@ public:
     // whether the body's result type is non-void (I3): then the rule node's
     // single child is the body's node, otherwise the rule node has none.
     // `tag` is the rule's number (detail::rule_number), the same for every
-    // entity the rule has.
-    template<class E>
+    // entity the rule has. `recover` is the rule's spec in the type its
+    // builder returned (PEG_RECOVER keeps it), or a plain RecoverSpec.
+    template<class Spec, class E>
     RuleEntity(std::string_view name,
                std::string_view label,
-               const RecoverSpec* recover,
+               const Spec* recover,
                bool produces_node,
                std::uint32_t tag,
                E body)
         : m_name{name}, m_label{label}, m_recover{recover}, m_produces_node{produces_node},
           m_tag{tag}, m_body{std::make_unique<Body<E, Ctx>>(std::move(body))}
     {
-        // Fallback for a predicate spec that was converted to plain
-        // RecoverSpec and so lost its element type: a spec kept in its own
-        // type (PEG_RECOVER does) was already rejected at compile time.
-        if (m_recover != nullptr && m_recover->kind() == RecoverSpec::Kind::predicate &&
-            m_recover->element_key() != type_key<typename Ctx::value_type>()) {
-            throw std::logic_error(
-                "peglib: recover_predicate on rule '" + std::string{name} +
-                "': the predicate's element type is not the Context's element type");
+        if constexpr (requires { typename Spec::predicate_type; }) {
+            // A predicate spec in its own type: its call is bound to this
+            // Context's element type here (rule_entity checked that the
+            // predicate takes it).
+            m_call = &Spec::template call<typename Ctx::value_type>;
+        } else if (m_recover != nullptr && m_recover->kind() == RecoverSpec::Kind::predicate) {
+            // A predicate spec converted to plain RecoverSpec. What is left is
+            // the call made for the element type the predicate was written
+            // for, and a type key to tell it by; the call of a generic lambda
+            // or of a function pointer is lost.
+            if (!m_recover->has_call()) {
+                throw std::logic_error(
+                    "peglib: recover_predicate on rule '" + std::string{name} +
+                    "': the spec was converted to peg::RecoverSpec; keep the type "
+                    "recover_predicate returns");
+            }
+            if (m_recover->element_key() != type_key<typename Ctx::value_type>()) {
+                throw std::logic_error(
+                    "peglib: recover_predicate on rule '" + std::string{name} +
+                    "': the predicate's element type is not the Context's element type");
+            }
         }
     }
 
@@ -1230,6 +1244,13 @@ private:
         return std::string{text};
     }
 
+    // The spec's test of one element: the predicate's call as bound to this
+    // Context's element type, else the spec's own.
+    [[nodiscard]] bool is_sync(const typename Ctx::value_type& e) const
+    {
+        return m_call != nullptr ? m_call(*m_recover, e) : m_recover->is_sync(e);
+    }
+
     // Seed-grow loop (Warth section 3.2). An ordinary rule runs its body
     // once: nothing re-entered it, so a second run could only repeat the
     // first. (v1 ran every rule twice and kept the second, memo-hit-heavy
@@ -1245,6 +1266,9 @@ private:
     std::string_view m_name;
     std::string_view m_label;
     const RecoverSpec* m_recover;
+    // Set for a predicate spec kept in its own type: the predicate's call,
+    // bound to the Context's element type.
+    bool (*m_call)(const RecoverSpec&, const typename Ctx::value_type&) = nullptr;
     bool m_produces_node;
     std::uint32_t m_tag;
     std::unique_ptr<IBody<Ctx>> m_body;
@@ -1330,7 +1354,7 @@ detail::ParseResult RuleEntity<Ctx>::match(Ctx& ctx) const
         // at least the element it resynced to, or the rest of the input.
         if (m_recover != nullptr && !ctx.cut() && start_pos < ctx.input_size()) {
             std::size_t scan = start_pos;
-            while (scan < ctx.input_size() && !m_recover->is_sync(ctx.at(scan))) {
+            while (scan < ctx.input_size() && !is_sync(ctx.at(scan))) {
                 ++scan;
             }
             std::size_t resume_at = (scan < ctx.input_size()) ? scan + 1 : ctx.input_size();

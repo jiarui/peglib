@@ -11,7 +11,8 @@
 // recovery spec, lexeme, cut, the value-producing leaves, a matcher, and
 // three element types. A second grammar carries the value side: ACT,
 // parse_ast and to_dot; a third is a token stream, where sync_set matches by
-// the token's .id.
+// the token's .id, a predicate takes the element as a generic lambda or a
+// function pointer.
 
 #include "peglib.h"
 
@@ -116,12 +117,19 @@ struct TidyToken
     int id;
 };
 
+constexpr bool token_is_end(const TidyToken& t)
+{
+    return t.id == 3;
+}
+
 struct PEG_GRAMMAR(TidyTokens, void)
 {
     RULE(items) { return *(number >> end); };
     RULE(number) { return peg::tok_is<TidyToken, int>{1}; };
     RULE(end) { return peg::tok_is<TidyToken, int>{3}; };
     PEG_RECOVER(number, peg::sync_set({3}));
+    PEG_RECOVER(items, peg::recover_predicate([](const auto& t) { return t.id == 3; }));
+    PEG_RECOVER(end, peg::recover_predicate(&token_is_end));
     PEG_START(items);
 };
 
