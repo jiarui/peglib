@@ -18,6 +18,7 @@
 #pragma once
 #include "peglib/leaves.h"
 
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -1377,6 +1378,18 @@ const RuleEntity<Ctx>& rule_entity()
             static_assert(std::is_same_v<typename Spec::element_type, typename Ctx::value_type>,
                           "peglib: PEG_RECOVER(name, recover_predicate(...)): the predicate's "
                           "element type is not the Context's element type");
+        }
+        if constexpr (std::derived_from<Spec, SyncSetSpec>) {
+            static_assert(detail::sync_key<typename Ctx::value_type> ||
+                              detail::has_sync_id<typename Ctx::value_type>,
+                          "peglib: PEG_RECOVER(name, sync_set(...)): the Context's element type is "
+                          "not an integer or an enum and has no .id to compare with the set; use "
+                          "recover_predicate");
+        }
+        if constexpr (std::derived_from<Spec, EolSpec>) {
+            static_assert(std::is_integral_v<typename Ctx::value_type>,
+                          "peglib: PEG_RECOVER(name, recover_eol()): the Context's element type is "
+                          "not a character; use recover_predicate");
         }
     }
     // The action's signature is checked against the body's results here,

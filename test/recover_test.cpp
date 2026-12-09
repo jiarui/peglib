@@ -11,9 +11,12 @@
 // child; and there is one way to attach a spec (PEG_RECOVER), not two.
 #include "doctest.h"
 
+#include <cstddef>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
+#include <vector>
 
 #include "support.hpp"
 
@@ -363,4 +366,184 @@ TEST_CASE("recover-what-the-skipper-recovered-is-not-reported")
     peg::Context ctx{input};
     REQUIRE(RecSkip::parse(ctx));
     CHECK(ctx.diagnostics().empty());
+}
+// ---------------------------------------------------------------------------
+// Token streams. The end of a recovery's input is the end of the Context's
+// input: a token stream used with a recovery has no EOF token in it, eof is
+// the end, and a statement list ends there without a diagnostic.
+// sync_set compares a token with the set by its .id, as tok_is matches a
+// token by it. (A token with no .id under sync_set, and recover_eol over a
+// token stream, are must-not-compile tests.)
+// ---------------------------------------------------------------------------
+namespace
+{
+struct RecToken
+{
+    int id;
+};
+inline constexpr int RT_NUM = 1;
+inline constexpr int RT_PLUS = 2;
+inline constexpr int RT_SEMI = 3;
+inline constexpr int RT_NAME = 4;
+
+constexpr auto rt(int id)
+{
+    return peg::tok_is<RecToken, int>{id};
+}
+
+// sum = number ('+' number)*, where a number is 1. stat = sum ';': 1 when it
+// was parsed, 0 when it was recovered, so the file shows what a recovery
+// took with it.
+struct PEG_GRAMMAR(RecTokens, std::vector<int>)
+{
+    RULE(number, long long) { return rt(RT_NUM); };
+    ACT(number) = [](auto&, peg::Span) -> long long {
+        return 1;
+    };
+    RULE(sum, long long) { return number >> *(rt(RT_PLUS) >> number); };
+    ACT(sum) = [](auto&, peg::Span, long long first, std::vector<long long> rest) -> long long {
+        for (long long v : rest) {
+            first += v;
+        }
+        return first;
+    };
+    RULE(stat_set, int) { return sum >> rt(RT_SEMI); };
+    ACT(stat_set) = [](auto&, peg::Span, long long) -> int {
+        return 1;
+    };
+    RULE(file_set) { return *stat_set >> eof; };
+    PEG_RECOVER(stat_set, peg::sync_set({RT_SEMI}, "a statement"));
+    PEG_START(file_set);
+};
+
+// What a file rule makes of tokens: its statements, and its recoveries.
+struct TokenFile
+{
+    std::optional<std::vector<int>> statements;
+    std::vector<peg::Diagnostic> diagnostics;
+};
+
+template<class Tag>
+TokenFile token_file(peg::rule_ref<Tag> rule, const std::vector<RecToken>& tokens)
+{
+    peg::Context ctx{tokens};
+    TokenFile out;
+    out.statements = RecTokens::parse_ast(rule, ctx);
+    out.diagnostics = ctx.diagnostics();
+    return out;
+}
+
+std::vector<std::size_t> positions(const std::vector<peg::Diagnostic>& diagnostics)
+{
+    std::vector<std::size_t> at;
+    for (const peg::Diagnostic& d : diagnostics) {
+        at.push_back(d.position());
+    }
+    return at;
+}
+
+// The three inputs recovery on tokens is held to.
+const std::vector<RecToken> rt_bad_then_good{RecToken{RT_NAME},
+                                             RecToken{RT_SEMI},
+                                             RecToken{RT_NUM},
+                                             RecToken{RT_PLUS},
+                                             RecToken{RT_NUM},
+                                             RecToken{RT_SEMI}};
+const std::vector<RecToken> rt_all_good{RecToken{RT_NUM},
+                                        RecToken{RT_PLUS},
+                                        RecToken{RT_NUM},
+                                        RecToken{RT_SEMI},
+                                        RecToken{RT_NUM},
+                                        RecToken{RT_SEMI}};
+const std::vector<RecToken> rt_truncated{
+    RecToken{RT_NUM}, RecToken{RT_SEMI}, RecToken{RT_NUM}, RecToken{RT_PLUS}};
+
+template<class Tag>
+void check_token_recovery(peg::rule_ref<Tag> rule)
+{
+    {
+        // A bad statement is recovered up to its ';': the one after it
+        // stands, and the recovery is reported where the bad one starts.
+        const TokenFile file = token_file(rule, rt_bad_then_good);
+        REQUIRE(file.statements.has_value());
+        const std::vector<int> recovered_then_parsed{0, 1};
+        CHECK(*file.statements == recovered_then_parsed);
+        REQUIRE(file.diagnostics.size() == 1);
+        CHECK(file.diagnostics[0].position() == 0);
+        CHECK(file.diagnostics[0].expected().begin()->text == "a statement");
+    }
+    {
+        // The list ends at the end of the input. The stat that fails there is
+        // not recovered - there is nothing left to resync to - and so there
+        // is nothing to report.
+        const TokenFile file = token_file(rule, rt_all_good);
+        REQUIRE(file.statements.has_value());
+        const std::vector<int> parsed{1, 1};
+        CHECK(*file.statements == parsed);
+        CHECK(file.diagnostics.empty());
+    }
+    {
+        // A last statement that never ends: recovered up to the end of the
+        // input, and reported where it starts.
+        const TokenFile file = token_file(rule, rt_truncated);
+        REQUIRE(file.statements.has_value());
+        const std::vector<int> parsed_then_recovered{1, 0};
+        CHECK(*file.statements == parsed_then_recovered);
+        const std::vector<std::size_t> at_2{2};
+        CHECK(positions(file.diagnostics) == at_2);
+    }
+}
+} // namespace
+
+TEST_CASE("recover-sync-set-matches-a-token-by-its-id")
+{
+    check_token_recovery(RecTokens::file_set);
+}
+
+// An enum element sync_set compares with the set as an integer.
+enum class RecEnumTok : int
+{
+    num,
+    plus,
+    semi,
+    name
+};
+
+struct PEG_GRAMMAR(RecEnum, std::vector<int>)
+{
+    RULE(number, long long) { return ch(RecEnumTok::num); };
+    ACT(number) = [](auto&, peg::Span) -> long long {
+        return 1;
+    };
+    RULE(sum, long long) { return number >> *(ch(RecEnumTok::plus) >> number); };
+    ACT(sum) = [](auto&, peg::Span, long long first, std::vector<long long> rest) -> long long {
+        for (long long v : rest) {
+            first += v;
+        }
+        return first;
+    };
+    RULE(stat, int) { return sum >> ch(RecEnumTok::semi); };
+    ACT(stat) = [](auto&, peg::Span, long long) -> int {
+        return 1;
+    };
+    RULE(file) { return *stat >> eof; };
+    PEG_RECOVER(stat, peg::sync_set({RecEnumTok::semi}, "a statement"));
+    PEG_START(file);
+};
+
+TEST_CASE("recover-sync-set-matches-an-enum-element")
+{
+    const std::vector<RecEnumTok> tokens{RecEnumTok::name,
+                                         RecEnumTok::semi,
+                                         RecEnumTok::num,
+                                         RecEnumTok::plus,
+                                         RecEnumTok::num,
+                                         RecEnumTok::semi};
+    peg::Context ctx{tokens};
+    const auto file = RecEnum::parse_ast(ctx);
+    REQUIRE(file.has_value());
+    const std::vector<int> recovered_then_parsed{0, 1};
+    CHECK(*file == recovered_then_parsed);
+    REQUIRE(ctx.diagnostics().size() == 1);
+    CHECK(ctx.diagnostics()[0].position() == 0);
 }

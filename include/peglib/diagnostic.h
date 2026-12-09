@@ -380,10 +380,15 @@ private:
 //
 // The spec is independent of the element type (a grammar does not know it),
 // so it is matched against whatever the Context yields:
-//   sync_set({';', '}'}) : integral or enum elements, compared as int64
+//   sync_set({';', '}'}) : an integer or enum element is compared with the
+//                          set, a token by its .id (the convention of tok_is)
 //   recover_eol()        : '\n'
 //   recover_eof()        : never syncs; consumes the rest of the input
 //   recover_predicate(f) : captureless lambda taking the element
+//
+// A spec that cannot match an element type does not compile for it. Each
+// builder returns a type of its own, PEG_RECOVER keeps it, and the rule
+// checks it where it meets the Context (rule_entity).
 //
 // Not a constexpr object (it owns storage), hence PEG_RECOVER keeps it in a
 // `static inline const` member.
@@ -398,6 +403,16 @@ const void* type_key() noexcept
     static const char k{};
     return &k;
 }
+
+// What sync_set compares with the set as it is: an integer, or an enum.
+template<typename E>
+concept sync_key = std::is_integral_v<E> || std::is_enum_v<E>;
+
+// An element sync_set compares with the set through its id: a token, which
+// tok_is also matches by `.id`.
+template<typename E>
+concept has_sync_id =
+    requires(const E& e) { requires sync_key<std::remove_cvref_t<decltype(e.id)>>; };
 
 // The element type a predicate was written for: `F` is a captureless lambda
 // (or functor) with one non-template operator() parameter.
@@ -458,16 +473,24 @@ public:
     {
         switch (m_kind) {
         case Kind::set:
-            if constexpr (std::is_integral_v<E>) {
+            // An integer or an enum is compared with the set as it is, a token
+            // (tok_is: one whose .id equals v) by its id.
+            if constexpr (detail::sync_key<E>) {
                 return std::binary_search(
                     m_sync.begin(), m_sync.end(), static_cast<std::int64_t>(e));
+            } else if constexpr (detail::has_sync_id<E>) {
+                return std::binary_search(
+                    m_sync.begin(), m_sync.end(), static_cast<std::int64_t>(e.id));
             } else {
+                // Nothing to compare with the set: a rule with this spec does
+                // not compile for such an element type (rule_entity).
                 return false;
             }
         case Kind::eol:
             if constexpr (std::is_integral_v<E>) {
                 return static_cast<std::uint32_t>(e) == 0x0A;
             } else {
+                // Not a character stream: rejected the same way.
                 return false;
             }
         case Kind::eof:
@@ -498,10 +521,18 @@ private:
     std::string m_label;
 };
 
+// The spec of sync_set, in a type of its own: a rule checks, where it meets
+// the Context, that the element is something the set can be compared with.
+class SyncSetSpec : public RecoverSpec
+{
+public:
+    using RecoverSpec::RecoverSpec;
+};
+
 // Builders.
 template<typename T>
     requires(std::is_integral_v<T> || std::is_enum_v<T>)
-RecoverSpec sync_set(std::initializer_list<T> sync, std::string label = {})
+SyncSetSpec sync_set(std::initializer_list<T> sync, std::string label = {})
 {
     std::vector<std::int64_t> keys;
     keys.reserve(sync.size());
@@ -510,12 +541,20 @@ RecoverSpec sync_set(std::initializer_list<T> sync, std::string label = {})
     }
     std::sort(keys.begin(), keys.end());
     keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
-    return RecoverSpec{RecoverSpec::Kind::set, std::move(keys), nullptr, nullptr, std::move(label)};
+    return SyncSetSpec{RecoverSpec::Kind::set, std::move(keys), nullptr, nullptr, std::move(label)};
 }
 
-inline RecoverSpec recover_eol(std::string label_ = {})
+// The spec of recover_eol, in a type of its own: it is for a character
+// stream, and a rule says so where it meets a Context of another element type.
+class EolSpec : public RecoverSpec
 {
-    return RecoverSpec{RecoverSpec::Kind::eol, {}, nullptr, nullptr, std::move(label_)};
+public:
+    using RecoverSpec::RecoverSpec;
+};
+
+inline EolSpec recover_eol(std::string label_ = {})
+{
+    return EolSpec{RecoverSpec::Kind::eol, {}, nullptr, nullptr, std::move(label_)};
 }
 
 // Predicate that never matches: forces the scanner to EOF, then reports

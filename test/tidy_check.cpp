@@ -7,10 +7,11 @@
 //
 // The headers are all templates, and several checks only look at instantiated
 // code, so the grammar below touches most of the surface: rules in no
-// particular order, left recursion, the skipper, a label, both kinds of
-// recovery spec, lexeme, cut, the value-producing leaves, a matcher, and two
-// element types. A second grammar carries the value side: ACT, parse_ast and
-// to_dot.
+// particular order, left recursion, the skipper, a label, every kind of
+// recovery spec, lexeme, cut, the value-producing leaves, a matcher, and
+// three element types. A second grammar carries the value side: ACT,
+// parse_ast and to_dot; a third is a token stream, where sync_set matches by
+// the token's .id.
 
 #include "peglib.h"
 
@@ -108,6 +109,31 @@ void probe_values(const std::string& input)
     static_cast<void>(ctx.take_diagnostics());
 }
 
+// A token stream, numbered 1 = a number and 3 = the end of an item. The
+// stream ends where the input ends: there is no EOF token in it.
+struct TidyToken
+{
+    int id;
+};
+
+struct PEG_GRAMMAR(TidyTokens, void)
+{
+    RULE(items) { return *(number >> end); };
+    RULE(number) { return peg::tok_is<TidyToken, int>{1}; };
+    RULE(end) { return peg::tok_is<TidyToken, int>{3}; };
+    PEG_RECOVER(number, peg::sync_set({3}));
+    PEG_START(items);
+};
+
+void probe_tokens()
+{
+    const std::vector<TidyToken> tokens{TidyToken{1}, TidyToken{3}, TidyToken{9}, TidyToken{3}};
+    peg::Context ctx{tokens};
+    static_cast<void>(TidyTokens::parse(ctx));
+    static_cast<void>(ctx.take_error());
+    static_cast<void>(ctx.take_diagnostics());
+}
+
 } // namespace
 
 int main()
@@ -116,6 +142,7 @@ int main()
         probe("1 + 2; ..");
         probe_wide(L"7-3");
         probe_values("12+30;7");
+        probe_tokens();
         return 0;
     } catch (...) {
         return 1;
