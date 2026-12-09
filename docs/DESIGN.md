@@ -128,8 +128,8 @@ struct PEG_GRAMMAR(Name, NodeType)   // 展开成 Name : ::peg::grammar<Name, No
   局部类：`RULE` 声明静态成员和嵌套类，局部类里都不合法。
 - **检查从入口出发。** 调用 `parse` / `parse_tree` / `parse_ast` 时，入口规则（start，或按句柄
   指定的规则）以及沿引用可达的每条规则都被检查：规则体编译通过、动作签名与规则体匹配、
-  透明规则的类型一致、alternation 各分支类型一致、`recover_predicate` 的元素类型与 Context 的
-  一致。不可达的规则在被引用之前不检查（4.3）。
+  透明规则的类型一致、alternation 各分支类型一致、恢复规格与 Context 的元素类型相配（3.6）。
+  不可达的规则在被引用之前不检查（4.3）。
 - `ACT`、`PEG_START`、`PEG_SKIPPER`、`PEG_LABEL`、`PEG_RECOVER` 按名字引用规则，写在对应
   `RULE` 之后。写在之前、或者指向别的语法的规则，是编译错误（附录 A.4）。
 - 规则名的限制：不能是已有的宏名（`EOF`、`IN`、`OUT` 一类）；不能与库注入的叶子名重名
@@ -166,6 +166,9 @@ struct PEG_GRAMMAR(Name, NodeType)   // 展开成 Name : ::peg::grammar<Name, No
 - 携带数据的辅助函数是普通的 constexpr 函数，定义在语法所在的命名空间，规则体里直接
   非限定调用。token 流语法里匹配一个 token：`tok_id(TokenID::TK_IF)`；库提供
   `tok_is<T, V>`，各项目按自己的 Token 类型包一层。
+- `tok_is<T, V>{id}` 失败时报 `<token>`；`tok_is<T, V>{id, "名字"}` 报 `<名字>`，包装函数可以
+  按 id 给名字。按值匹配的 token（`ch<Token>`）经 `to_display` 钩子显示，没有钩子是 `<token>`
+  （3.9）。
 - token 带 `std::string` 一类的负载时不是字面类型，不能按值匹配。
 - 命名叶子是 ASCII 语义、与 locale 无关，不经 `std::isalpha`（它对负 char 是未定义行为）。
 - **字符字面量只在运算符位置才是叶子。** `'a' >> expr`、`expr >> 'a'`、`expr | 'a'` 里的
@@ -262,6 +265,20 @@ PEG_LABEL(stmt, "statement");                    // 诊断里显示的文字，�
 - 语义与 v1 相同：leading whitespace 在语法边界消费；`lexeme` 关闭内部跳过；cut 提交后的
   失败不恢复；恢复产生**标记节点**而不是空指针（I3），fold 遇到标记节点返回默认值、
   不调用动作。
+- **恢复只认一个结尾：Context 输入的结尾。** 规则在结尾失败不恢复，所以 `*stmt >> eof` 在
+  末尾不多报。token 流同理：交给 Context 的 token 不带 EOF token，结尾写 `eof`。EOF token
+  对恢复只是又一个元素，随垃圾一起被吞掉，后面指望它的规则（`*stmt >> eof_token`）在每个
+  输入上都失败。不用恢复时，流里的 EOF token 是普通 token，照常可以匹配。
+- **规格与 Context 的元素类型相配，在规则遇到 Context 的地方检查**（`rule_entity`，4.3、
+  4.4）：`sync_set` 的元素是整数或枚举时直接比较，是 token 时比较它的 `.id`（与 `tok_is`
+  同一个约定）；元素既不是整数、枚举，又没有 `.id` 的，`recover_eol` 用在非字符流上的，
+  不编译。为此 `sync_set`、`recover_eol` 各返回自己的类型，`PEG_RECOVER` 保留它。转成
+  `RecoverSpec` 再交给 `PEG_RECOVER` 仍然可以，只是没有这两项检查。
+- `recover_predicate(f)` 接受 `pred(f)` 接受的东西：无捕获的可调用对象或函数指针，按值、
+  按 `const&`、泛型（`[](const auto&)`）都可以，只要求能以 `bool(const E&)` 调用，E 是
+  Context 的元素类型；隐式转换也算，和 `pred` 一样。规则实体为自己的 Context 生成这一次
+  调用（4.4）。被转成 `RecoverSpec` 的规格只剩"为单一元素类型生成的那一次调用"和一个
+  类型键，运行期检查；泛型 lambda 和函数指针的那一次离开 Context 生成不了，规则实体拒绝。
 - skipper 的匹配不是一次规则应用：接缝处只跑它的规则体，不建节点，不建 memo 项（4.4）。
   规则体引用到的规则照常应用。代价与限制见第 5 节第 18 条（左递归的 skipper）。
 
@@ -370,6 +387,9 @@ auto tokens = Lex::parse_ast(ctx);          // std::optional<std::vector<Token>>
   禁止的，或者只是没有空白可跳。`&e` 不受影响，它失败时 `e` 的失败正是该报的。规则名照旧
   在集合里：没有 `PEG_LABEL` 的规则失败在起点时报自己的名字，所以 `factor`、`number` 和
   `<digit>` 会一起出现——这是有意的，规则名是给用户看的提示。
+- token 叶子报 `<token>`，除非给了名字（3.3）：`tok_is<Token, int>{TK_NUM, "a number"}` 报
+  `<a number>`。按值匹配的 token（`ch<Token>`）经 ADL 钩子 `std::string to_display(const
+  Token&)` 显示成 `<...>`，没有钩子是 `<token>`。
 - 编译期：
   - 引用拼错的规则名：名字查找错误，指向那一行（GCC 还会提示 did you mean）。
   - 同一条规则写两遍：重定义。
@@ -508,7 +528,7 @@ struct TreeNode {
   取到诊断时调 `clear_memo()`，之后的解析重新运行规则，报告与新 Context 相同。只给失败的项
   打标记不够：缓存的成功遮着它里面被回溯的分支当初记下的期望（`expr` 先解析成功，再解析
   包含它的规则，少报 `'!'`），也遮着子树里的恢复诊断；要精确，几乎所有应用都得重跑，那就是
-    整个 memo。代价见第 5 节第 20 条。
+  整个 memo。代价见第 5 节第 20 条。
 - **`!e` 的操作数里和 skipper 运行时什么都不期望（I11）。** Context 上一个计数器
   （`quiet_failures`），`predicate_parse` 对 `!e` 和 `run_skipper` 进出各一次；`record_failure`
   和它的惰性版本在这期间什么都不记，惰性版本连字符串也不构造。检查放在"这条记录会被保留"
@@ -517,6 +537,12 @@ struct TreeNode {
   I10 修掉的那类少报会在一次解析之内出现，`(!num >> ident) | pair` 会丢掉 `<digit>`。附带的
   好处：skipper 落空的每个接缝上原来都要构造一个 `"<blank>"` 再丢掉。重跑的代价见第 5 节
   第 21 条。
+- **恢复规格在规则遇到 Context 的地方绑定。** `rule_entity` 按 `PEG_RECOVER` 保留的精确类型
+  把规格交给 `RuleEntity`。谓词规格保存可调用对象，实体为自己的 Context 生成那一次调用
+  （`m_call`，`RecoverPredicateSpec::call<E>`），扫描只经这一个函数指针；别的规格走规格自己的
+  `is_sync`。规格与元素类型相配的检查在同一个地方（3.6）。转成 `RecoverSpec` 的谓词规格
+  只剩一次调用和一个类型键，实体构造时按键拒绝，没有调用的（泛型 lambda、函数指针）也拒绝。
+  代价只在恢复路径上：一次间接调用，与改动前相同。
 - **恢复诊断跟着匹配走（I12）。** 恢复时照旧当场记诊断；可能被撤销的东西先取一个标记
   （当时诊断列表的长度），被撤销时把列表放回标记处：`RuleEntity::match` 在规则失败时、
   `alt` 在放弃分支时、`repeat_parse` 在迭代失败和整个重复失败时、`predicate_parse` 在操作数
@@ -565,6 +591,10 @@ struct TreeNode {
 | 可恢复的规则在**输入末尾**失败时造出一个空的"已恢复"匹配并报诊断：带恢复的规则放进 `*` / `+` 里，每个输入的末尾都多报一个假错误。v1 也如此（用 v1 写了探针复现） | 输入已经走完（`start_pos == ctx.input_size()`）就不再恢复，按普通失败返回。回归测试 `action_test.cpp`（`RecList`） |
 | MSVC `C1202`（"recursive type or function dependency context too complex"）：Lua 词法器的 32 分支运算符表编译不过。根因是子表达式存在 `std::tuple` 里、每一步 `>>` / `\|` 都 `std::tuple_cat`，而 MSVC 的 tuple 构造函数按元素递归。它按翻译单元累积：单独的 192 分支能过，同一个单元里再放一个 31 条规则的语法就炸（二分确认，与链的深浅无关） | 子表达式改存 `detail::child_list`（4.1），fold 不再经 `tuple_cat`（4.3）。同一个单元里放词法器加 16 份那个语法可编译。回归测试 `action_test.cpp`（64 分支的表、40 个子项的序列） |
 | **重复内部的 memo 从不收缩。** floor 取已提交 cut 的最低位置，而 `*stat` 的 cut 作用域是整个重复：20 万条语句的输入解析完，memo 还是 20 万项；没有 cut 的语法更是一整份输入都在。README 的"长输入在有界内存里解析"只在每个 cut 上面都没有重复包着的形状下成立 | floor 改取"还能回溯到的最低位置"（I9、4.4）：作用域按种类带 reach，栈上的最小值就是 floor，左递归头部的起点也压着它。`*stat` 每成功一轮 floor 就前移一轮：同一输入 memo 的峰值从 20 万项降到 70 项以内，每条规则的求值次数与从不驱逐时相同。回归测试 `invariant_test.cpp`（`I9: …`） |
+| `sync_set` 用在 token 流上永远不匹配：集合里的整数和整个 token 比较，扫描吞到输入末尾，坏语句后面的语句一起没了，而且没有任何提示。枚举元素（builder 收，`is_sync` 不认）和 token 流上的 `recover_eol` 一样 | `is_sync` 对 token 比较 `.id`（`tok_is` 的约定），对枚举按整数比较；不可能匹配的不编译：`sync_set`、`recover_eol` 各返回自己的类型，规则在遇到 Context 时检查（3.6）。回归测试 `recover_test.cpp`（`recover-sync-set-matches-a-token-by-its-id`、`recover-sync-set-matches-an-enum-element`），反例 `sync_set_without_id.cpp`、`recover_eol_tokens.cpp` |
+| `recover_predicate` 从 lambda 的参数类型推元素类型，只去 cv 不去引用：`[](const Token&)`、`[](const auto&)`、带 `const&` 参数的仿函数、函数指针都编不过，而 `pred()` 接受指针 | 规格保存可调用对象，只要求能以 `bool(const E&)` 调用；规则实体为自己的 Context 生成调用（3.6、4.4）。回归测试 `recover_test.cpp`（`recover-predicate-takes-what-pred-takes` 五种写法、擦除后的规格两条） |
+| token 叶子一律报 `<token>`，没有入口说自己是哪种 token；按值匹配的 token 在没有 `to_display` 钩子时报 `<<token>>` | `tok_is` 带可选的名字；占位符不再套两层括号（3.3、3.9）。回归测试 `token_test.cpp` |
+| 流的最后一个元素是 EOF token 时，恢复把它当成垃圾吞掉，后面指望它的规则（`*stmt >> eof_token`）在每个输入上都失败；README 的 token 例子就是这样结尾的 | 恢复只认 Context 输入的结尾，token 流不把 EOF token 交给 Context：README 的例子改成以 `eof` 结尾，恢复一节写明（3.6）。引擎不动。回归测试 `recover_test.cpp`（token 流上的恢复在输入末尾不多报） |
 | `PEG_LABEL` / `PEG_RECOVER` 的宏定义自己以 `;` 结尾，用户那一行也写 `;`：类里多出一个空声明。MSVC 和 GCC 不报，Clang 在 `-Wextra` 下报 `-Wextra-semi`（测试目标是 `-Werror`） | 两个宏不再以 `;` 结尾，用户写的那个 `;` 终止声明（附录 A.3） |
 | 语法有内部链接时（匿名命名空间里，测试都是这样写的），没被读到的 `static constexpr` 成员被 Clang 在 `-Wall` 下报成未使用（`-Wunused-const-variable`）；MSVC 和 GCC 不报 | 库生成的数据成员一律带 `[[maybe_unused]]`（附录 A.2、A.3） |
 
@@ -839,12 +869,13 @@ v1 的 API 已经删除（第 6 节）。这张表留给还在用它写的代码
    - I1 的"必须编译失败"用例在 `test/compile_fail/`：引用拼错的规则名、重复的 `RULE`、没有
      start、`ACT` / `PEG_START` / `PEG_LABEL` 指向不存在的规则或写在 `RULE` 之前、被引用规则里的
      动作签名错误（不是 start 本身）、动作返回类型不对、无动作规则的类型不符、alternation 分支
-     类型不同、带捕获的动作、`recover_predicate` 的元素类型不符、别的语法的规则句柄和 skipper、
-     单个字符做规则体、带值的叶子没有 `fold`。每个文件是一个构建之外的 OBJECT 目标，一个
-     ctest 测试去构建它并要求失败，而且要求输出里有文件首行 `// expect:` 写的那段诊断——
-     写错了也能失败，所以要的是**那样**失败。它们和测试用同一套编译选项。没有用 configure
-     时的 `try_compile`：每次 configure 都要编译十几个单元，而 `try_compile` 在 script 模式下
-     还得把生成器、编译器、平台一个个传进去（附录 C）。附录 A.4 是反例的清单。
+     类型不同、带捕获的动作、恢复规格与 Context 的元素类型不相配（`recover_predicate` 的元素
+     传不进去、`sync_set` 遇到没有 `.id` 的 token、`recover_eol` 用在 token 流上）、别的语法的
+     规则句柄和 skipper、单个字符做规则体、带值的叶子没有 `fold`。每个文件是一个构建之外的
+     OBJECT 目标，一个 ctest 测试去构建它并要求失败，而且要求输出里有文件首行 `// expect:`
+     写的那段诊断——写错了也能失败，所以要的是**那样**失败。它们和测试用同一套编译选项。
+     没有用 configure 时的 `try_compile`：每次 configure 都要编译十几个单元，而 `try_compile`
+     在 script 模式下还得把生成器、编译器、平台一个个传进去（附录 C）。附录 A.4 是反例的清单。
    - I3 的"产生节点"契约对每种表达式类型各一条；I4 一条（别名不改写共享节点）；
      I5 两条（cut 失败后、动作抛异常后，各重用 Context 得到正确结果）。
    - I8 一条（`skipper_test.cpp`）：同一条规则在 `lexeme()` 里匹配过之后，它在 `lexeme()`
@@ -854,17 +885,23 @@ v1 的 API 已经删除（第 6 节）。这张表留给还在用它写的代码
      谓词解析过的在它后面直接命中；左递归规则在重复的每一轮里完整增长；外层交替还能回溯到
      已提交的 cut 之前时，那里的规则不重新解析。上限阀一条：floor 判不出死条目的嵌套语法在
      `memo_limit(64)` 下与不限时的树相同、条数不超过上限，左递归在上限 1 下运行的次数不变。
-    - I10 三条：同一 Context 上取走错误之后的解析照前一次的报告（`error_test.cpp`）；先解析过
-      的规则不遮住包含它的规则的报告，对照新 Context（`error_test.cpp`）；取走诊断之后，恢复
-      出来的匹配再次报告（`recover_test.cpp`）。
-    - I11 三条（`error_test.cpp`）：`!keyword >> alpha` 失败时报规则和字母，不报关键字；
-      在 `!e` 里试过的规则（失败的和成功的各一例）在外面被指望；skipper 的 `<blank>` 不在
-      集合里，README 第一个语法的两个输出各断言一次。
-    - I12 七条（`recover_test.cpp`）：被放弃的分支里的恢复不报，留下来的那条分支报一条；失败的
-      解析一条也不报；失败的迭代不报；恢复之后又失败的规则不报；谓词操作数里的不报、随后的
-      memo 命中报一条；左递归的每个恢复只报一条；skipper 里的不报。另外两组各 300 个带恢复的
-      随机语法（72,600 次解析）对改动前：解析结果相同，没有多报的诊断，少报的只有被撤销的；
-      同一位置同一规则不报两遍，诊断按位置递增（改动前分别有 817 次和 1,286 次违反）。
+   - I10 三条：同一 Context 上取走错误之后的解析照前一次的报告（`error_test.cpp`）；先解析过
+     的规则不遮住包含它的规则的报告，对照新 Context（`error_test.cpp`）；取走诊断之后，恢复
+     出来的匹配再次报告（`recover_test.cpp`）。
+   - I11 三条（`error_test.cpp`）：`!keyword >> alpha` 失败时报规则和字母，不报关键字；
+     在 `!e` 里试过的规则（失败的和成功的各一例）在外面被指望；skipper 的 `<blank>` 不在
+     集合里，README 第一个语法的两个输出各断言一次。
+   - I12 七条（`recover_test.cpp`）：被放弃的分支里的恢复不报，留下来的那条分支报一条；失败的
+     解析一条也不报；失败的迭代不报；恢复之后又失败的规则不报；谓词操作数里的不报、随后的
+     memo 命中报一条；左递归的每个恢复只报一条；skipper 里的不报。另外两组各 300 个带恢复的
+     随机语法（72,600 次解析）对改动前：解析结果相同，没有多报的诊断，少报的只有被撤销的；
+     同一位置同一规则不报两遍，诊断按位置递增（改动前分别有 817 次和 1,286 次违反）。
+   - token 流上的恢复与诊断六条（`recover_test.cpp`、`token_test.cpp`）：`sync_set` 在 token 流上
+     按 `.id` 同步——坏语句之后的语句还在、列表在输入末尾不多报、截断的末条报一条；谓词按
+     `const&`、泛型 `const auto&`、泛型按值、仿函数、函数指针五种写法过同一组输入；枚举元素
+     按整数比较；泛型 lambda 和函数指针的规格转成 `RecoverSpec` 后规则拒绝；`tok_is` 带名字时
+     报名字、不带时仍是 `<token>`；按值匹配的 token 有 `to_display` 钩子时报钩子的文字，没有时
+     报 `<token>`。
 4. **yueshi 迁移完成**：它自己的测试全绿，CLI 能解析并求值 Lua 5.4 样例。
 5. **性能**：`test/perf` 对比 `BASELINE.md`。任何超过 5% 的回退必须解释或消除。
 6. **API 门槛**：公开 API 里没有 `std::string` 规则名；`Context` 的右值构造已删除。
@@ -886,8 +923,9 @@ v1 的 API 已经删除（第 6 节）。这张表留给还在用它写的代码
 2. 回归测试都在 `test/`：review 的六个问题和第 4.5 节的每一项随第 3、4 阶段移植；第 5 阶段
    在 4.5 里加的三项各有用例——左递归 + cut 的第二种形状、规则体只跑一次、回退越过已提交的
    cut 之后 memo 还在。
-3. `peglib_test` 196 个用例，`peglib_json_test` 11 个，`peglib_lua_test` 22 个；
-   `test/compile_fail/` 18 个反例，GCC 和 MSVC（两种生成器）下每个都按点名的诊断被拒绝。
+3. `peglib_test` 202 个用例，`peglib_json_test` 11 个，`peglib_lua_test` 22 个；
+   `test/compile_fail/` 20 个反例，GCC 和 MSVC 下每个都按点名的诊断被拒绝（最初的 18 个也在
+   MSVC 的两种生成器下各验过一遍）。
    节点数在 benchmark 里量（`node_count()`），是 v1 的 1/6 到 1/3。
 4. yueshi：27 个测试在 Debug + ASan/UBSan 下通过；与 v1 的逐字节比对见 3.8；`yueshi`
    解释器能解析并求值 Lua 样例。
@@ -1126,8 +1164,9 @@ static constexpr auto sum_body() { return number >> number; };
         text                                                                                       \
     }
 // Variadic: the spec is an arbitrary expression; braces do not shield commas.
-// The member keeps the spec's exact type (not just RecoverSpec): a predicate
-// spec carries its element type, which the rule checks against the Context.
+// The member keeps the spec's exact type (not just RecoverSpec): where a rule
+// meets the Context, the spec is checked against the Context's element type,
+// and a predicate's call is bound to it.
 #define PEG_RECOVER(name, ...)                                                                     \
     static_assert(PEG_IS_RULE(name),                                                               \
                   "peglib: PEG_RECOVER(name, ...): no RULE(name) before this line");               \
@@ -1181,7 +1220,8 @@ Clang 17 不支持，已从矩阵里删掉）：
 | 匿名分支类型不同的 alternation（`(b >> b) \| c`） | "alternation branches must share a result type" |
 | 被引用规则里的动作签名错误 | 传递检查的 `static_assert` |
 | 带捕获的动作 | 编译器直接拒绝（类作用域的 lambda 没有可捕获的外层函数） |
-| `recover_predicate` 的元素类型与 Context 的不同 | 规则实体里的 `static_assert` |
+| `recover_predicate` 的元素传不进谓词（谓词写给 token，Context 是字符） | `rule_entity` 的 `static_assert`（"not callable as bool(const Element&)"） |
+| `sync_set` 用在既非整数、枚举又没有 `.id` 的元素上；`recover_eol` 用在 token 流上 | `rule_entity` 的 `static_assert` |
 | 别的语法的规则句柄（`G::parse(H::r, ctx)`、`PEG_SKIPPER(H::ws)`） | 硬错误：`H::r` 的 body 函数不是 `G` 的成员 |
 | 单个字符做规则体（`RULE(x) { return 'x'; }`） | `rule_entity` 的 `static_assert`，错误信息指向 `ch` / `lit` |
 | 带值的叶子没有静态 `fold`，却调用了 `parse_ast` | fold 的 `static_assert` |

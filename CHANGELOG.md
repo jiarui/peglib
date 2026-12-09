@@ -6,6 +6,77 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Docs — a token stream used with a recovery has no EOF token in it
+
+- **A recovery knows one end: the end of what the Context holds.** In a
+  stream whose last element is the EOF token, as the README's token example
+  ended, that token is one more element to the scan. A rule that fails there
+  is "recovered" by taking it, so `*stat >> eof_token` fails on every input,
+  valid or not, and since the parse fails it reports nothing. The README's
+  example ends with `eof` now, and Error recovery says why: leave the EOF
+  token out of what the Context holds. yueshi does. Without a recovery an
+  EOF token in the stream is an ordinary token and can be matched.
+- Tests in `recover_test.cpp` hold recovery on tokens to the end of the
+  input: a statement list ends there without a diagnostic.
+- The engine is unchanged.
+
+### Fixed — a token leaf can say which token it expected
+
+- **Every `tok_is` leaf reported `<token>`**, so the errors of a token
+  grammar could not say whether a number, a `'+'` or the end marker was
+  expected. **A `tok_is` takes an optional name**:
+  `tok_is<Token, int>{TK_NUM, "a number"}` is reported as `<a number>`;
+  without one it is still `<token>`. A project's wrapper (`tok_id`) can
+  give each id its name.
+- **A token matched by value printed `<<token>>` without a `to_display`
+  hook**: the placeholder came with its brackets and was wrapped again. It
+  is `<token>`, as the README says.
+- Tests in `token_test.cpp`.
+
+### Fixed — recover_predicate takes what pred takes
+
+- **A predicate taking the element by `const` reference did not compile**
+  (`[](const Token& t)`), nor one taking it by a non-const reference, a
+  generic one (`[](const auto&)`), a functor with a `const&` parameter, or a
+  function pointer, which `pred()` accepts. The element type was deduced
+  from the lambda's parameter type, with references left on it.
+- **What is required is that the predicate is callable as
+  `bool(const Element&)`**, with the Context's element type, whichever way
+  it names it. The spec keeps the callable (`RecoverPredicateSpec<F>`,
+  `predicate_type`), and the rule entity makes the call for its Context's
+  element type (`RuleEntity`), so the check and the call are where the rule
+  meets the Context. As with `pred`, an implicit conversion is accepted: a
+  predicate taking `int` can be used over characters.
+- **A spec converted to plain `RecoverSpec`** keeps the call made for the
+  element type the predicate was written for, checked by a type key as
+  before (`element_type` names it; `void` for a generic predicate). The call
+  of a generic lambda, or of a function pointer, cannot be made without the
+  Context, and the rule entity rejects such a spec.
+- The must-not-compile case for a mismatched element type is written with a
+  token type now: `[](int c)` over characters is a valid predicate.
+- Tests in `recover_test.cpp`.
+
+### Fixed — sync_set matches a token by its id, and a spec that cannot match does not compile
+
+- **`sync_set` never matched on a token stream.** The set was compared with
+  the whole token, so the scan ran to the end of the input and took every
+  statement after the bad one with it: over a list of two statements, one
+  bad, `sync_set({';'})` left one statement where a predicate spec left
+  two. An enum element type, which the builder accepts, behaved the same
+  way, and so did `recover_eol()` over tokens. Nothing said so: a grammar
+  does not know the Context's element type, and nothing checked where the
+  two meet.
+- **A token is compared by its `.id`**, the convention `tok_is` matches by;
+  an integer or an enum is compared as it is.
+- **What cannot match does not compile**, where the rule meets the Context:
+  `sync_set` over an element that is neither an integer, an enum nor a
+  token with an `.id`, and `recover_eol` over anything but a character
+  stream. For that `sync_set` and `recover_eol` return types of their own
+  (`SyncSetSpec`, `EolSpec`), which `PEG_RECOVER` keeps, as it keeps a
+  predicate's spec. Assigning either to a `RecoverSpec` still works, and
+  then the check is not made.
+- Tests in `recover_test.cpp`; two cases in `test/compile_fail/`.
+
 ### Fixed — a recovery's diagnostic goes with the match when it is undone
 
 - **A recovery in a branch that was backtracked left its diagnostic

@@ -394,6 +394,14 @@ struct PEG_GRAMMAR(Stats, void)
 The recovery consumes the sync element, so a statement rule ends with it:
 the next statement starts right after.
 
+The end of the input ends a recovery. A rule that fails there is not
+recovered, so `*stat >> eof` ends without a diagnostic. On a token stream the
+end of the input is the end of what the Context holds: leave a lexer's EOF
+token out of it. To a recovery it is one more element, taken with the garbage
+before the sync element, and a rule that expects it after the list
+(`*stat >> eof_token`) then fails on every input. End the stream at its last
+token and write `eof`.
+
 The diagnostics follow the matches. A recovery reports its diagnostic only if
 nothing undoes the match that recovered: not from a branch that is given up,
 an iteration that fails, the operand of a `!e` or `&e`, or a rule that fails
@@ -402,9 +410,13 @@ parse is one diagnostic per recovery that stands, in the order of the input.
 
 | spec | syncs at |
 |---|---|
-| `peg::sync_set({';', '}'}, "label")` | any of the elements (integers or enums) |
+| `peg::sync_set({';', '}'}, "label")` | any of the elements (integers or enums); on a token stream, a token whose `.id` is one of them |
 | `peg::recover_eol("label")`, `peg::recover_eof("label")` | the next line break / never (eats the rest) |
-| `peg::recover_predicate(fn, "label")` | an element for which captureless `fn(c)` is true |
+| `peg::recover_predicate(fn, "label")` | an element for which captureless `fn(c)` is true; `fn` may take the element by value or by `const` reference, be generic (`[](const auto& c)`) or a function pointer |
+
+A spec that cannot match does not compile: `sync_set` over an element that is
+neither an integer, an enum nor a token with an `.id`, `recover_eol` over a
+token stream, or a predicate the element cannot be passed to.
 
 `PEG_LABEL(rule, "text")` names a rule in diagnostics ("expected text") and is
 what a recovery without its own label reports. The diagnostics are read with
@@ -416,7 +428,8 @@ taking the error does.
 
 A grammar works over any element type: `Context<Token>` parses what a lexer
 produced. Tokens are matched by id, and an action reads the rest of the token
-through the Context.
+through the Context. The stream ends where the input ends: `eof` is its end,
+and no EOF token is needed.
 
 ```cpp
 struct Token
@@ -424,7 +437,7 @@ struct Token
     int id;
     long long value;
 };
-inline constexpr int TK_NUM = 1, TK_PLUS = 2, TK_EOF = 3;
+inline constexpr int TK_NUM = 1, TK_PLUS = 2;
 
 constexpr auto num = peg::tok_is<Token, int>{TK_NUM};
 constexpr auto plus = peg::tok_is<Token, int>{TK_PLUS};
@@ -433,7 +446,7 @@ struct PEG_GRAMMAR(TokSum, long long)
 {
     RULE(number) { return num; };
     ACT(number) = [](auto& c, peg::Span sp) -> long long { return c.at(sp.start).value; };
-    RULE(sum) { return number >> *(plus >> number) >> peg::tok_is<Token, int>{TK_EOF}; };
+    RULE(sum) { return number >> *(plus >> number) >> eof; };
     ACT(sum) = [](auto&, peg::Span, long long first, std::vector<long long> rest) -> long long {
         for (long long v : rest)
             first += v;
@@ -449,8 +462,11 @@ long long sum_of(const std::vector<Token>& tokens)
 }
 ```
 
-Diagnostics render a token through an ADL hook `std::string to_display(const
-Token&)` in the token's namespace; without one they print `<token>`.
+A `tok_is` leaf is reported as `<token>` unless it is given a name:
+`peg::tok_is<Token, int>{TK_NUM, "a number"}` is `<a number>`. A token
+matched in another way (by value, `tok(ch(token))`) is rendered through an
+ADL hook `std::string to_display(const Token&)` in the token's namespace, in
+angle brackets; without one it is `<token>`.
 
 The lexer itself can be a peglib grammar whose result type is the token, with
 `+token` parsing the whole input in one go: see `yueshi/include/lua/lex_grammar.h`
