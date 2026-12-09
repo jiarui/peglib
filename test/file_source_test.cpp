@@ -1,13 +1,19 @@
 // FileSource: the paged, double-buffered file reader behind streaming parses.
-// Ported from the v1 file_source_test.cpp (the reader itself is unchanged).
+// Ported from the v1 file_source_test.cpp. The reader is the same; its
+// constructor is not, it takes the size of the file from the file itself.
 #include "doctest.h"
 
+#include <cstddef>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <string>
 
 #include "support.hpp"
+
+#if !defined(_WIN32)
+#include <unistd.h>
+#endif
 
 namespace
 {
@@ -52,6 +58,35 @@ TEST_CASE("filesource-begin-and-end-iterate-full-file")
     }
     CHECK(count > 0);
     CHECK(count == std::filesystem::file_size(license_path()));
+}
+
+// The size is where the end of the open file is (fseek, ftell), and a read
+// error on the first pages is refused where it made a shorter file. A short
+// read at the end of a file is not one: files that end before, at and after
+// each of the first two pages, and past them, are sized and read right,
+// against std::filesystem::file_size, which read the size before.
+TEST_CASE("filesource-size-and-elements-around-the-page-boundaries")
+{
+    constexpr std::size_t page = 64;
+    constexpr std::size_t sizes[] = {
+        0, 1, page - 1, page, page + 1, 2 * page - 1, 2 * page, 2 * page + 1, 5 * page + 7};
+    for (const std::size_t bytes : sizes) {
+        CAPTURE(bytes);
+        std::string content(bytes, ' ');
+        for (std::size_t i = 0; i < bytes; ++i) {
+            content[i] = static_cast<char>('a' + i % 26);
+        }
+        const v2test::TmpFile tmp{"filesource_pages.tmp", content};
+
+        peg::FileSource<char, page> fs{tmp.path};
+        CHECK(fs.size() == bytes);
+        CHECK(fs.size() == std::filesystem::file_size(tmp.path));
+        std::size_t i = 0;
+        for (auto it = fs.begin(); it != fs.end(); ++it, ++i) {
+            CHECK(*it == content[i]);
+        }
+        CHECK(i == bytes);
+    }
 }
 
 TEST_CASE("filesource-iterator-comparisons-consistent")
@@ -143,6 +178,34 @@ TEST_CASE("filesource-missing-file-throws")
 {
     CHECK_THROWS_AS((peg::FileSource<char, 64>("no/such/file.tmp")), std::runtime_error);
 }
+
+// A directory cannot be paged, and is refused when it is opened, as a
+// missing file is. fopen refuses it on Windows. POSIX opens it, and where
+// the filesystem lets it seek (ext4 reports an end of LLONG_MAX) the first
+// read fails: that is what refuses it there.
+TEST_CASE("filesource-refuses-a-directory")
+{
+    CHECK(v2test::throws<std::runtime_error>(
+        [&] { (void)peg::FileSource<char, 64>{std::string{PEGLIB_TEST_DATA_DIR}}; }));
+}
+
+#if !defined(_WIN32)
+// A pipe has no end to seek to. FileSource says so when it is opened, and
+// reads none of it. /dev/fd/N names the read end of a pipe on Linux and
+// macOS.
+TEST_CASE("filesource-refuses-a-pipe")
+{
+    int fds[2] = {-1, -1};
+    REQUIRE(pipe(fds) == 0);
+    REQUIRE(write(fds[1], "a=1;", 4) == 4);
+    close(fds[1]);
+
+    const std::string pipe_end = "/dev/fd/" + std::to_string(fds[0]);
+    CHECK(v2test::throws<std::runtime_error>([&] { (void)peg::FileSource<char, 64>{pipe_end}; }));
+
+    close(fds[0]);
+}
+#endif
 
 TEST_CASE("filesource-moves-into-a-context")
 {

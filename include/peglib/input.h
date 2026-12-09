@@ -6,13 +6,13 @@
 //
 // Ported from v1 (FileSource.h + InputSource.h); Span moved here from Context.
 // The paged reader and its cut-driven eviction (release_before) are the same
-// code.
+// code; the constructor is not: it takes the size of the file from the file
+// itself, without <filesystem>.
 #pragma once
 #include <array>
 #include <cassert>
 #include <cstddef>
 #include <cstdio>
-#include <filesystem>
 #include <memory>
 #include <span>
 #include <stdexcept>
@@ -42,8 +42,15 @@ struct Span
 // Thread safety: NOT thread-safe - buffer cache is mutable and mutated by
 // const-looking accessors (re-fill on cache miss); concurrent reads race.
 //
-// Large files: fseek uses a `long` offset, which on platforms where `long`
-// is 32-bit cannot address files larger than ~2 GiB. Not a concern on LP64.
+// Large files: the pages are read with fseek and the size with ftell, which
+// take a `long`: where long has 32 bits (Windows), a file of 2 GiB or more
+// is refused when it is opened, since a page of it beyond that could not be
+// read. Not a concern on LP64.
+//
+// What is refused, when the file is opened (std::runtime_error): a file
+// that does not open, one whose end cannot be sought or told (a pipe; on
+// Windows one of 2 GiB or more), and one whose first pages do not read (a
+// directory, on POSIX).
 template<typename value_type_, std::size_t PageSize>
 struct FileSource
 {
@@ -72,12 +79,29 @@ struct FileSource
             throw std::runtime_error("FileSource: failed to open '" + path + "'");
         }
         try {
-            const std::size_t file_bytes = std::filesystem::file_size(path);
-            m_filesize = file_bytes / sizeof(value_type);
+            // The size of the open file is where its end is, read from the
+            // file itself and not from its path (which may name another
+            // file by now), with the functions the pages are read by. What
+            // they cannot measure cannot be paged either.
+            long bytes = -1;
+            if (std::fseek(m_fp, 0, SEEK_END) == 0) {
+                bytes = std::ftell(m_fp);
+            }
+            const bool back = std::fseek(m_fp, 0, SEEK_SET) == 0;
+            if (bytes < 0 || !back) {
+                throw std::runtime_error("FileSource: cannot read the size of '" + path +
+                                         "': not a regular file, or too large for this build");
+            }
+            m_filesize = static_cast<std::size_t>(bytes) / sizeof(value_type);
 
             const std::size_t n0 = m_bufs[0].read(m_fp, PageSize);
             if (n0 == PageSize) {
                 m_bufs[1].read(m_fp, PageSize);
+            }
+            // A failed read is not a file that ends here. A short read at
+            // the end of a file is not an error.
+            if (std::ferror(m_fp)) {
+                throw std::runtime_error("FileSource: failed to read '" + path + "'");
             }
         } catch (...) {
             std::fclose(m_fp);
