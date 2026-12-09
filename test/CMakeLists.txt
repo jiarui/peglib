@@ -38,6 +38,11 @@ target_compile_options(peglib_test_warnings INTERFACE
 # unknown -Wno-* options, and clang has long recognized -W#warnings — so it's
 # applied unconditionally rather than probed.
 #
+# No _CRT_SECURE_NO_WARNINGS with /W4 /WX: the tests compile the headers the
+# way a consumer that copies include/ does, and they are clean there by
+# themselves (std::fopen in input.h is scoped with a pragma). The peglib
+# target does not define it either.
+#
 # -Wno-c2y-extensions: clang 22+ (under -Wpedantic) flags __COUNTER__ — used by
 # doctest's DOCTEST_ANONYMOUS macro at every TEST_CASE / SUBCASE site — as a C2y
 # extension, landing in test code despite doctest.h being a SYSTEM header. The

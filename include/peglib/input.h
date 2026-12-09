@@ -53,7 +53,21 @@ struct FileSource
     // breaking buffer offset accounting).
     explicit FileSource(const std::string& path) : m_current_buf{0}
     {
+        // fopen is what a file is opened with in standard C++, and it is
+        // right here. MSVC's CRT reports it as unsafe (C4996, an error under
+        // /WX) unless _CRT_SECURE_NO_WARNINGS is defined, and a consumer that
+        // copies these headers does not get that from anywhere. So the
+        // warning is turned off around this call alone. Clang for Windows
+        // (clang-cl defines _MSC_VER) reports the same function as
+        // -Wdeprecated-declarations, and honours the pragma.
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 4996)
+#endif
         m_fp = std::fopen(path.c_str(), "rb");
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
         if (m_fp == nullptr) {
             throw std::runtime_error("FileSource: failed to open '" + path + "'");
         }

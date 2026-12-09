@@ -70,9 +70,6 @@ if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang"
    AND CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL "22")
     target_compile_options(warnings INTERFACE -Wno-c2y-extensions)
 endif()
-if(MSVC)
-    target_compile_definitions(warnings INTERFACE _CRT_SECURE_NO_WARNINGS)
-endif()
 
 function(tu name)
     add_library(${name} OBJECT ${ARGN})
