@@ -258,3 +258,125 @@ TEST_CASE("token: a token stream with left recursion folds to a value")
         CHECK(ctx.ended());
     }
 }
+
+// ---------------------------------------------------------------------------
+// What a failure says about a token. A tok_is leaf is <token> without a name
+// (the case above) and the name it was given otherwise. A token matched by
+// value (ch<Token>) is shown through the to_display hook, in angle brackets;
+// without the hook it is <token>.
+// ---------------------------------------------------------------------------
+constexpr auto named_num()
+{
+    return peg::tok_is<Token, int>{T_NUM, "a number"};
+}
+
+struct PEG_GRAMMAR(TokNamed, long long)
+{
+    RULE(number) { return named_num(); };
+    ACT(number) = [](auto& c, peg::Span sp) -> long long {
+        return number_value(c, sp);
+    };
+    RULE(sum) { return number >> *(tok_id(T_PLUS) >> number); };
+    ACT(sum) = [](auto&, peg::Span, long long first, std::vector<long long> rest) -> long long {
+        for (long long v : rest) {
+            first += v;
+        }
+        return first;
+    };
+    RULE(whole) { return sum >> eof; };
+    PEG_START(sum);
+};
+
+namespace
+{
+// Whether the diagnostic names `text` among the literals it expected.
+bool expects(const std::optional<peg::Diagnostic>& diag, const char* text)
+{
+    if (!diag.has_value()) {
+        return false;
+    }
+    for (const peg::ExpectedItem& item : diag->expected()) {
+        if (item.kind == peg::ExpectedKind::Literal && item.text == text) {
+            return true;
+        }
+    }
+    return false;
+}
+} // namespace
+
+TEST_CASE("token: a tok_is leaf names its token when it is given a name")
+{
+    {
+        // A number is expected where a NAME is: the leaf says which.
+        const std::vector<Token> tokens{Token{T_NAME, std::string{"x"}}};
+        peg::Context ctx{tokens};
+        CHECK_FALSE(TokNamed::parse(ctx));
+        const auto diag = ctx.take_error();
+        CHECK(expects(diag, "<a number>"));
+        CHECK_FALSE(expects(diag, "<token>"));
+    }
+    {
+        // The '+' has no name: it is still <token>.
+        const std::vector<Token> tokens{num(1), Token{T_NAME, std::string{"x"}}};
+        peg::Context ctx{tokens};
+        CHECK_FALSE(TokNamed::parse(TokNamed::whole, ctx));
+        const auto diag = ctx.take_error();
+        REQUIRE(diag.has_value());
+        CHECK(diag->position() == 1);
+        CHECK(expects(diag, "<token>"));
+        CHECK_FALSE(expects(diag, "<a number>"));
+    }
+}
+
+namespace
+{
+// Two token types to match by value: one with the hook, one without.
+struct PlainTok
+{
+    int id;
+    friend bool operator==(const PlainTok&, const PlainTok&) = default;
+};
+
+namespace hooked
+{
+struct Tok
+{
+    int id;
+    friend bool operator==(const Tok&, const Tok&) = default;
+};
+
+// How a token is shown in a diagnostic.
+inline std::string to_display(const Tok& t)
+{
+    return t.id == 1 ? "number" : "?";
+}
+} // namespace hooked
+
+struct PEG_GRAMMAR(TokPlain, void)
+{
+    RULE(two) { return ch(PlainTok{1}) >> ch(PlainTok{1}); };
+    PEG_START(two);
+};
+
+struct PEG_GRAMMAR(TokHooked, void)
+{
+    RULE(two) { return ch(hooked::Tok{1}) >> ch(hooked::Tok{1}); };
+    PEG_START(two);
+};
+} // namespace
+
+TEST_CASE("token: a token matched by value is shown through to_display, else it is <token>")
+{
+    {
+        const std::vector<PlainTok> tokens{PlainTok{2}, PlainTok{1}};
+        peg::Context ctx{tokens};
+        CHECK_FALSE(TokPlain::parse(ctx));
+        CHECK(expects(ctx.take_error(), "<token>"));
+    }
+    {
+        const std::vector<hooked::Tok> tokens{hooked::Tok{2}, hooked::Tok{1}};
+        peg::Context ctx{tokens};
+        CHECK_FALSE(TokHooked::parse(ctx));
+        CHECK(expects(ctx.take_error(), "<number>"));
+    }
+}

@@ -591,11 +591,14 @@ template<element_operand V>
 // Matches one token whose `.id` equals `v`. T is the token type, V the id
 // type. Projects wrap it to keep call sites short:
 //   constexpr auto tok_id(int id) { return peg::tok_is<Token, int>{id}; }
+// The second value names the token where a failure is reported
+// (`tok_is<Token, int>{TK_NUM, "a number"}`); without one it is <token>.
 template<class T, class V>
 struct tok_is
 {
     using is_peg = void;
     V v{};
+    std::string_view name{"token"};
 
     constexpr bool operator()(const T& t) const { return t.id == v; }
 
@@ -613,7 +616,7 @@ struct tok_is
             ctx.next();
             return {true, nullptr};
         }
-        detail::record_name(ctx, "token");
+        detail::record_name(ctx, name);
         return {false, nullptr};
     }
 };

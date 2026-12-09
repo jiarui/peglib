@@ -171,7 +171,8 @@ inline constexpr to_display_fn to_display_cpo{};
 //   - Common control chars: C-style escapes in single quotes.
 //   - Other single-byte: '\xNN'.
 //   - Other wider integral types: '\UNNNNNNNN' (full codepoint width).
-//   - Non-integral types: CPO output in angle brackets.
+//   - Non-integral types: CPO output in angle brackets (the placeholder
+//     `<token>` as it is).
 template<typename CharT>
 std::string escape_char_for_expected(CharT c)
 {
@@ -212,7 +213,9 @@ std::string escape_char_for_expected(CharT c)
         s += '\'';
         return s;
     } else {
-        return '<' + to_display_cpo(c) + '>';
+        const std::string shown = to_display_cpo(c);
+        // The placeholder comes in its brackets already.
+        return shown == "<token>" ? shown : '<' + shown + '>';
     }
 }
 
