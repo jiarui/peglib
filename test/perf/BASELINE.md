@@ -204,6 +204,19 @@ means nothing. The largest grammar of the repository takes about 14 s on both
 compilers. The limit to watch on MSVC is not time but C1202, the instantiation
 limit (docs/DESIGN.md 4.5), and yueshi is far from it.
 
+`<filesystem>` left the headers on 2026-12-09 (`FileSource` reads the size
+of its file with `fseek` and `ftell` now). Measured that day on MSVC, before
+and after, with this table's method, in the order of its rows: 1462, 5376,
+4286, 7270, 4865 and 11293 ms before; 832, 4877, 3496, 6133, 4046 and
+9821 ms after. Every unit compiles 0.5 to 1.5 s faster, and a unit that only
+includes `peglib.h` to 832 ms from 1462. On GCC the change made no difference
+to measure (two include directories alternated, 15 rounds each: for a unit
+with a small grammar 1364/1414/1486 ms against 1345/1437/1493, the minimum,
+the lower quartile and the median), so the table stands as it was measured.
+The numbers of that day are not to be compared with the table's: the build
+tool alone took 2.5 to 2.7 s, against about 0.9 s when the table was
+measured.
+
 ## History
 
 The optimization log of the previous API (callgrind profiles and passes A to

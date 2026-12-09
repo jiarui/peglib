@@ -524,17 +524,33 @@ extra parameter after the rule's own.
 peg::Context ctx{input};                 // any contiguous lvalue range (std::string, std::vector)
 peg::Context<char, MyData> ctx{input, MyData{}}; // + data the grammar's actions and matchers reach with c.user()
 auto fctx = peg::from_file<char, 4096>("big.json"); // streamed by pages
+auto gctx = peg::from_file<char, 4096>("big.json", MyData{}); // the same, with data
 peg::Context wide{u32text};              // a std::u32string: the grammar is the same type
 ```
 
 - The same grammar type parses a `char`, a `char32_t` or a token input; only
   leaves that name a character (`'a'`, `lit("if")`, `rng`) tie it to one
   element type.
+- `from_file(path, data)` takes the data the way `Context{input, data}`
+  does: by value, so an lvalue is copied and what you pass names the type of
+  the data.
 - A `FileSource` input is paged: the pages before the lowest position the
   parse can still backtrack to are released at each cut, and the memo entries
   behind that position are swept in amortized fashion. A grammar that moves
   forward, a repetition of statements with or without cuts, parses a long
   input in bounded memory.
+- `FileSource` takes the size of the file from the file it opened, and
+  refuses what it cannot page when it opens it, with `std::runtime_error`
+  as it refuses a missing file: a directory, a pipe, and where `long` has
+  32 bits (Windows) a file of 2 GiB or more. A read error on the first two
+  pages is reported the same way.
+- A paged input costs more than one in memory. Reading an element is a
+  virtual call: about 4 to 6 times the cost of a plain read on its own, 5 to
+  13 % more on a parse with a cut per statement. Each page is one `fseek` and
+  one `fread` when it is first touched, so where those are slow, on a network
+  share or a Windows drive under WSL, they dominate: three to four times
+  slower there with 4 KB pages, 1.4 times with 64 KB. Take larger pages
+  there (`from_file<char, 65536>`); two are held, so that is 128 KB.
 - A grammar of nested containers (JSON is one) can still backtrack to its
   start until the outermost container closes, so its memo grows with the
   input. `ctx.memo_limit(n)` caps the memo at about `n` entries, dropping the
@@ -565,6 +581,11 @@ Tested on GCC 15, Clang 22 and MSVC (VS 2026), in Debug and Release, with
 `-Wall -Wextra -Wpedantic -Werror` and `/W4 /WX`. Clang 17 does not compile
 the library: it rejects `lexeme(e)` in a rule body, where the template
 argument is deduced from a parenthesized aggregate initialization (C++20).
+
+Copying `include/` needs no compiler definition. Under `/W4 /WX` the
+headers are clean without `_CRT_SECURE_NO_WARNINGS`: the one call MSVC
+reports as unsafe, `std::fopen` in `FileSource`, is scoped with a pragma.
+
 Two things are MSVC's `/W4` only:
 
 - In a grammar, an `ACT` lambda and the rule bodies are members of the same

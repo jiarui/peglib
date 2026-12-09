@@ -6,6 +6,77 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Docs — what a paged input costs; the review's "three times slower" was mis-measured
+
+- **The review recorded `FileSource` as three times slower than a
+  contiguous input on GCC. That was wrong**: the input file stood on a
+  Windows drive under WSL, where every page read is a slow call. The same
+  binary, with the file on a Linux filesystem, parses a cut-per-statement
+  input 6 to 13 % slower than from memory (5 to 8 % on MSVC). Reading an
+  element through a `FileSource` on its own costs 4 to 6 times a plain
+  read; in a parse that is a small part of the work.
+- **Each page is one `fseek` and one `fread` when it is first touched.**
+  Where those are slow (a network share, a Windows drive under WSL) the
+  page misses dominate: three to four times slower there with 4 KB pages,
+  1.4 times with 64 KB. The README says how to choose a page size. The
+  engine is unchanged.
+
+### Fixed — FileSource reads the size of the open file; the headers no longer include `<filesystem>`
+
+- **The size of a `FileSource` came from its path**
+  (`std::filesystem::file_size`), the one use of `<filesystem>` in the
+  headers, and every unit that includes `peglib.h` paid for the header. On
+  MSVC it was 40 % of including `peglib.h` (1.50 s to 0.89 s in a unit that
+  does nothing else), and each of the units of `compile_time.cmake` compiles
+  0.5 to 1.5 s faster without it; on GCC there is no difference to measure.
+  `test/perf/BASELINE.md` has both measurements of that day.
+- **The size is where the end of the open file is**, read with `fseek` and
+  `ftell`, the functions the pages are read by. So the size and the pages
+  come from one file, where the path could name another by then, and the
+  limit the pages always had holds for the size too: **where `long` has 32
+  bits (Windows), a file of 2 GiB or more is refused when it is opened.** It
+  was not before: the file opened, and its first page beyond 2 GiB was read
+  out of bounds.
+- **What cannot be paged is refused when the file is opened**, with
+  `std::runtime_error` as a missing file is: a pipe, which has no end to
+  seek to, and a directory, which POSIX opens and some filesystems let seek
+  (ext4 reports an end of `LLONG_MAX`) but not read. **A read error on the
+  first two pages is reported** now, where it made a shorter file.
+- Two differences to know. A pipe, a directory or a device is refused with
+  `std::runtime_error` now, where it was
+  `std::filesystem::filesystem_error`. A character device (`/dev/zero`,
+  `NUL`) has an end at 0 and is an empty input, where it was refused.
+- Tests in `file_source_test.cpp`: files from empty to past the second page
+  are sized and read right, against `std::filesystem::file_size`; a
+  directory is refused; on POSIX a pipe is refused.
+
+### Fixed — the headers compile under /W4 /WX without `_CRT_SECURE_NO_WARNINGS`
+
+- **A consumer that copies `include/` could not build with MSVC `/W4 /WX`**
+  a unit that instantiated `FileSource`: C4996 on `std::fopen`, an error
+  under `/WX`. Only the CMake target defined `_CRT_SECURE_NO_WARNINGS`, and
+  nothing said so. At the default warning level MSVC reports nothing, under
+  `/W4` a warning; Clang for Windows reports the same call as
+  `-Wdeprecated-declarations`.
+- **The warning is scoped away in the header**, around that one call
+  (`#pragma warning` under `_MSC_VER`, which clang-cl defines and honours).
+  The define is gone from the `peglib` target: a project that linked it no
+  longer gets the define in its own translation units, so its code keeps the
+  warnings it writes. peglib's tests are compiled under `/W4 /WX` without
+  the define now, the way such a consumer compiles the headers.
+
+### Fixed — from_file takes the user data by value, as the Context constructors do
+
+- **`from_file(path, data)` did not compile when `data` was an lvalue**, a
+  `const` lvalue or a string literal: the Context it built was
+  `Context<char, Data&>`. A prvalue went through, which is what the one test
+  of it used.
+- **What is passed names the type of the data**, as with
+  `Context{input, data}`: `from_file(path, data)` is the Context that
+  `Context{input, data}` is. An lvalue is copied; a move-only lvalue is
+  refused, as the constructor refuses it.
+- Tests in `context_test.cpp`.
+
 ### Docs — a token stream used with a recovery has no EOF token in it
 
 - **A recovery knows one end: the end of what the Context holds.** In a
