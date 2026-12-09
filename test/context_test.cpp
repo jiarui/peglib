@@ -268,3 +268,36 @@ TEST_CASE("context-from-file-with-user-data")
     CHECK(ctx.user().n > 0);
     CHECK_FALSE(ctx.ended());
 }
+
+TEST_CASE("context-from-file-takes-the-user-data-as-the-constructor-does")
+{
+    // An lvalue, a const lvalue or a literal names the type of the data, as
+    // the second argument of the constructor does; the Context is not one
+    // whose user data is a reference or an array. An lvalue is copied.
+    struct where
+    {
+        std::size_t n = 0;
+    };
+    const std::string license_path = std::string(PEGLIB_PROJECT_ROOT) + "/LICENSE";
+    std::string input{"x"};
+    where data{};
+    data.n = 7;
+    const where const_data{};
+
+    peg::Context in_memory{input, data};
+    auto from_lvalue = peg::from_file<char, 64>(license_path, data);
+    auto from_const = peg::from_file<char, 64>(license_path, const_data);
+    auto from_literal = peg::from_file<char, 64>(license_path, "in a file");
+
+    static_assert(std::is_same_v<decltype(from_lvalue)::user_type, decltype(in_memory)::user_type>);
+    static_assert(std::is_same_v<decltype(from_const)::user_type, decltype(in_memory)::user_type>);
+    static_assert(std::is_same_v<decltype(from_literal)::user_type, const char*>);
+
+    CHECK(in_memory.user().n == 7);
+    CHECK(from_lvalue.user().n == 7);
+    from_lvalue.user().n = 1;
+    CHECK(data.n == 7);
+    CHECK(from_const.user().n == 0);
+    CHECK(std::string_view{from_literal.user()} == "in a file");
+    CHECK_FALSE(from_lvalue.ended());
+}

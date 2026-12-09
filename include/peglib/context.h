@@ -1128,16 +1128,19 @@ Context(FileSource<C, PageSize>&&) -> Context<C, void>;
 template<class C, std::size_t PageSize, class U>
 Context(FileSource<C, PageSize>&&, U) -> Context<C, U>;
 
-// Context over a file, opened by FileSource (page size in elements).
+// Context over a file, opened by FileSource (page size in elements). With
+// user data, it is taken by value, as the constructors take it: an lvalue is
+// copied, and whatever is passed names the type of the data, not of the
+// member (from_file(path, data) is the Context that Context{input, data} is).
 template<class CharT, std::size_t PageSize = 4096>
 auto from_file(const std::string& path)
 {
     return Context<CharT>(FileSource<CharT, PageSize>(path));
 }
 template<class CharT, std::size_t PageSize = 4096, class U>
-auto from_file(const std::string& path, U&& user)
+auto from_file(const std::string& path, U user)
 {
-    return Context<CharT, U>(FileSource<CharT, PageSize>(path), std::forward<U>(user));
+    return Context<CharT, U>(FileSource<CharT, PageSize>(path), std::move(user));
 }
 
 namespace detail
