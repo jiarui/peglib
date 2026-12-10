@@ -1,18 +1,41 @@
 // FileSource: the paged, double-buffered file reader behind streaming parses.
-// Ported from the v1 file_source_test.cpp. The reader is the same; its
-// constructor is not, it takes the size of the file from the file itself.
+// Ported from the v1 file_source_test.cpp. The paging is v1's; the
+// positioning is not: positions are 64-bit offsets.
 #include "doctest.h"
 
 #include <cstddef>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <string>
+#include <system_error>
 
 #include "support.hpp"
 
 #if !defined(_WIN32)
 #include <unistd.h>
+#else
+// The three calls that mark a file sparse on Windows, declared here so that
+// windows.h's macros stay out of this file.
+extern "C" {
+__declspec(dllimport) void* __stdcall CreateFileW(const wchar_t* name,
+                                                  unsigned long access,
+                                                  unsigned long share,
+                                                  void* security,
+                                                  unsigned long creation,
+                                                  unsigned long flags,
+                                                  void* template_file);
+__declspec(dllimport) int __stdcall DeviceIoControl(void* file,
+                                                    unsigned long code,
+                                                    void* in_buffer,
+                                                    unsigned long in_size,
+                                                    void* out_buffer,
+                                                    unsigned long out_size,
+                                                    unsigned long* returned,
+                                                    void* overlapped);
+__declspec(dllimport) int __stdcall CloseHandle(void* file);
+}
 #endif
 
 namespace
@@ -22,6 +45,29 @@ std::string license_path()
 {
     return std::string(PEGLIB_PROJECT_ROOT) + "/LICENSE";
 }
+
+#if defined(_WIN32)
+// NTFS gives a plain file the whole of its size when it is grown. Only a
+// sparse file has holes: a range that was never written takes no space.
+bool make_sparse(const std::string& path)
+{
+    constexpr unsigned long generic_write = 0x40000000;
+    constexpr unsigned long share_read_write_delete = 0x1 | 0x2 | 0x4;
+    constexpr unsigned long open_existing = 3;
+    constexpr unsigned long fsctl_set_sparse = 0x000900C4;
+    const std::wstring wide{std::filesystem::path(path).c_str()};
+    void* file = CreateFileW(
+        wide.c_str(), generic_write, share_read_write_delete, nullptr, open_existing, 0, nullptr);
+    if (file == reinterpret_cast<void*>(static_cast<std::intptr_t>(-1))) {
+        return false;
+    }
+    unsigned long returned = 0;
+    const bool marked =
+        DeviceIoControl(file, fsctl_set_sparse, nullptr, 0, nullptr, 0, &returned, nullptr) != 0;
+    CloseHandle(file);
+    return marked;
+}
+#endif
 
 std::string read_all(const std::string& path)
 {
@@ -60,11 +106,10 @@ TEST_CASE("filesource-begin-and-end-iterate-full-file")
     CHECK(count == std::filesystem::file_size(license_path()));
 }
 
-// The size is where the end of the open file is (fseek, ftell), and a read
-// error on the first pages is refused where it made a shorter file. A short
-// read at the end of a file is not one: files that end before, at and after
-// each of the first two pages, and past them, are sized and read right,
-// against std::filesystem::file_size, which read the size before.
+// A read error on the first pages is refused where it made a shorter file. A
+// short read at the end of a file is not one: files that end before, at and
+// after each of the first two pages, and past them, are sized and read
+// right, against std::filesystem::file_size.
 TEST_CASE("filesource-size-and-elements-around-the-page-boundaries")
 {
     constexpr std::size_t page = 64;
@@ -87,6 +132,80 @@ TEST_CASE("filesource-size-and-elements-around-the-page-boundaries")
         }
         CHECK(i == bytes);
     }
+}
+
+// Positions are 64-bit offsets: a file of more than 2 GiB is read past that
+// mark on Windows too, where long has 32 bits. The file is a small one grown
+// to that size, with a tail written beyond the mark. What was added is a
+// hole, which takes no space on the filesystems the tests run on (the file
+// is marked sparse first on Windows). Where that fails, or the filesystem
+// fills the range in anyway, or the size is not that of this build, the case
+// says so and stops.
+TEST_CASE("filesource-reads-a-file-of-more-than-2-gib")
+{
+    if (sizeof(std::size_t) < 8) {
+        MESSAGE("skipped: the positions of this build are smaller than the file");
+        return;
+    }
+    const std::uintmax_t gib = std::uintmax_t{1} << 30;
+    const std::uintmax_t size = 2 * gib + 12345;
+    const std::string tail = "written beyond the 2 GiB mark";
+    const v2test::TmpFile tmp{"filesource_big.tmp", std::string(64, 'h')};
+#if defined(_WIN32)
+    if (!make_sparse(tmp.path)) {
+        MESSAGE("skipped: the filesystem does not make the file sparse");
+        return;
+    }
+#endif
+    std::error_code ec;
+    const std::uintmax_t free_before = std::filesystem::space(tmp.path, ec).available;
+    REQUIRE_FALSE(ec);
+    std::filesystem::resize_file(tmp.path, size, ec);
+    if (ec) {
+        MESSAGE("skipped: ", ec.message());
+        return;
+    }
+    const std::uintmax_t free_after = std::filesystem::space(tmp.path).available;
+    const std::uintmax_t filled = free_before > free_after ? free_before - free_after : 0;
+    if (filled > gib) {
+        MESSAGE("skipped: the filesystem filled the file in (", filled, " bytes)");
+        return;
+    }
+    {
+        std::fstream file{tmp.path, std::ios::binary | std::ios::in | std::ios::out};
+        REQUIRE(file.good());
+        file.seekp(static_cast<std::streamoff>(size - tail.size()));
+        REQUIRE(file.good());
+        file.write(tail.data(), static_cast<std::streamsize>(tail.size()));
+        REQUIRE(file.good());
+    }
+    REQUIRE(std::filesystem::file_size(tmp.path) == size);
+
+    peg::FileSource<char, 4096> fs{tmp.path};
+    REQUIRE(fs.size() == size);
+    CHECK(fs.at(0) == 'h');
+    CHECK(fs.at(63) == 'h');
+    CHECK(fs.at(64) == '\0');
+    for (const std::uintmax_t pos : {2 * gib - 3, 2 * gib - 1, 2 * gib, 2 * gib + 1}) {
+        CAPTURE(pos);
+        CHECK(fs.at(static_cast<std::size_t>(pos)) == '\0');
+    }
+    CHECK(fs.at(static_cast<std::size_t>(size - tail.size() - 1)) == '\0');
+    for (std::size_t i = 0; i < tail.size(); ++i) {
+        CHECK(fs.at(static_cast<std::size_t>(size - tail.size() + i)) == tail[i]);
+    }
+    CHECK(fs.at(0) == 'h');
+    CHECK(fs.at(static_cast<std::size_t>(size - 1)) == tail.back());
+
+    auto ctx = peg::from_file<char, 4096>(tmp.path);
+    CHECK(ctx.input_size() == size);
+    ctx.reset(static_cast<std::size_t>(size - tail.size()));
+    CHECK_FALSE(ctx.ended());
+    for (const char c : tail) {
+        CHECK(ctx.current() == c);
+        ctx.next();
+    }
+    CHECK(ctx.ended());
 }
 
 TEST_CASE("filesource-iterator-comparisons-consistent")
@@ -179,10 +298,9 @@ TEST_CASE("filesource-missing-file-throws")
     CHECK_THROWS_AS((peg::FileSource<char, 64>("no/such/file.tmp")), std::runtime_error);
 }
 
-// A directory cannot be paged, and is refused when it is opened, as a
-// missing file is. fopen refuses it on Windows. POSIX opens it, and where
-// the filesystem lets it seek (ext4 reports an end of LLONG_MAX) the first
-// read fails: that is what refuses it there.
+// A directory is not a regular file: FileSource refuses it when it is opened
+// and reads nothing of it (fopen on Windows, std::filesystem::file_size on
+// POSIX, where a directory opens).
 TEST_CASE("filesource-refuses-a-directory")
 {
     CHECK(v2test::throws<std::runtime_error>(
@@ -190,9 +308,9 @@ TEST_CASE("filesource-refuses-a-directory")
 }
 
 #if !defined(_WIN32)
-// A pipe has no end to seek to. FileSource says so when it is opened, and
-// reads none of it. /dev/fd/N names the read end of a pipe on Linux and
-// macOS.
+// A pipe is not a regular file: FileSource refuses it when it is opened
+// (std::filesystem::file_size) and reads none of it. /dev/fd/N names the
+// read end of a pipe on Linux and macOS.
 TEST_CASE("filesource-refuses-a-pipe")
 {
     int fds[2] = {-1, -1};

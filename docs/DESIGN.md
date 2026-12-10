@@ -302,8 +302,9 @@ Calc::to_dot(Calc::factor);              // 从给定规则画
 - 规则用句柄指定（`Calc::factor` 的类型就是 `rule_ref<factor_tag>`）。句柄不存在是编译错误。
 - `from_file(path, user)` 的 `user` 按值接收，与构造函数一致：左值被拷贝，传的是什么类型
   `user_type` 就是什么（`from_file(path, s)` 与 `Context{input, s}` 是同一个 Context 类型）。
-- `FileSource` 打不开、不能分页（管道、目录；`long` 是 32 位的平台上 2 GiB 及以上的文件）、
-  头两页读不出来，都在打开时抛 `std::runtime_error`。分页输入的代价见第 5 节第 23 条。
+- `FileSource` 在打开时拒绝不是普通文件的路径（目录、管道：`std::filesystem::file_size` 的
+  异常），头两页读不出来时报错（`std::runtime_error`）。位置是 64 位偏移（Windows 上用
+  `_fseeki64` / `_ftelli64`），64 位平台上多大的文件都读得出来。分页输入的代价见第 5 节第 23 条。
 - `parse` / `parse_string` 是部分匹配（4.6）；`parse_tree` / `parse_ast` 的结果带 `[[nodiscard]]`。
 - cut 提交后的失败仍然抛 `peg::ParseError`，在入口被捕获并返回 `false` / `nullopt`；
   动作抛出的其它异常清理后重抛。之后 Context 都处于一致、可重用的状态（I5）。
@@ -416,7 +417,7 @@ auto tokens = Lex::parse_ast(ctx);          // std::optional<std::vector<Token>>
 | 语法类型 | `struct Name : peg::grammar<Name, NodeType>` | 每条规则一个 `name_tag`、一个句柄、一个 `name_body()`，以及可选的 `name_act` / `name_label` / `name_recover` |
 | 规则实体 | `detail::RuleEntity<Ctx>` | 每组 (语法, tag, Context, 跳过模式) 一个函数局部 static（4.4） |
 | Context | memo / LR / cut / arena / 诊断 | 从 v1 移植 |
-| 输入 | SpanSource / FileSource | 从 v1 移植。分页读取不变；`FileSource` 的构造函数改过（4.5） |
+| 输入 | SpanSource / FileSource | 从 v1 移植。分页读取不变；`FileSource` 的定位改成了 64 位偏移（4.5） |
 
 - 规则的信息全部由 `name_tag` 提供，按类型静态派发，没有字符串键，没有运行期的名字表：
   `name`（字符串）、`declared`（声明的结果类型）、`body<G>()`（在常量表达式中调用
@@ -602,8 +603,8 @@ struct TreeNode {
 | 流的最后一个元素是 EOF token 时，恢复把它当成垃圾吞掉，后面指望它的规则（`*stmt >> eof_token`）在每个输入上都失败；README 的 token 例子就是这样结尾的 | 恢复只认 Context 输入的结尾，token 流不把 EOF token 交给 Context：README 的例子改成以 `eof` 结尾，恢复一节写明（3.6）。引擎不动。回归测试 `recover_test.cpp`（token 流上的恢复在输入末尾不多报） |
 | `from_file(path, 左值)` 编不过：第二个参数是转发引用，左值推出 `U = Data&`，建出来的 `Context<char, Data&>` 的用户数据是一个没人绑定的引用成员。`const` 左值和字符串字面量（数组引用）一样；右值能过，而唯一的用例只传了右值。构造函数是按值接收的，另外三种带用户数据建 Context 的写法都没问题 | 按值接收，与构造函数一致：左值被拷贝，`from_file(path, s)` 与 `Context{input, s}` 是同一个 Context 类型。回归测试 `context_test.cpp`（`context-from-file-takes-the-user-data-as-the-constructor-does`，在旧头文件上编不过） |
 | 拷 `include/` 的用户在 MSVC `/W4 /WX` 下编不过：`std::fopen` 报 C4996，`/WX` 下是错误。只有 CMake 目标定义了 `_CRT_SECURE_NO_WARNINGS`，README 没提。默认告警级别下 MSVC 不报，`/W4` 下报一条警告；Windows 上的 Clang 把同一个调用报成 `-Wdeprecated-declarations`。测试从没按这种方式编过头文件：不带那个宏，5 个单元编不过 | 头文件里把这一处调用用 `#pragma warning` 包起来（`_MSC_VER` 下；clang-cl 定义 `_MSC_VER`，也认这个 pragma）。CMake 目标不再定义那个宏，peglib 自己的测试在 MSVC 下从此不带宏、在 `/W4 /WX` 下编，和拷头文件的用户一样。没有单独的用例：警告回来时，实例化 `FileSource` 的那几个单元会编不过 |
-| `FileSource` 用 `std::filesystem::file_size(path)` 取大小，这是头文件里 `<filesystem>` 的唯一用处，而每个包含 `peglib.h` 的翻译单元都为它付费：MSVC 上它占单独包含 `peglib.h` 的 40%（1.50 s → 0.89 s），实例化一个小语法的单元少 0.75–0.9 s，`compile_time.cmake` 的六个单元各少 0.5–1.5 s（`BASELINE.md`，同一天的前后对比）。GCC 上测不出差别 | 大小从打开的文件读：`fseek` 到末尾、`ftell`、回到开头，与分页读取用同一组函数，头文件不再包含 `<filesystem>`。`BASELINE.md` 记了同一天的前后对比，表本身没有重新基线 |
-| 同一处还有三个问题。大小取自路径，不是取自打开的文件（两者之间路径可以指向别的文件）。Windows 上（`long` 是 32 位）2 GiB 以上的文件打得开，读到 2 GiB 之后的第一页时 `fseek` 溢出、越界读——Release 下是崩溃，带断言时断言失败；注释里写的"约 2 GiB"只对分页成立。头两页读出错被当成更短的文件 | `fseek`/`ftell` 量不出大小的也分不了页，在打开时就拒绝（`std::runtime_error`，与打不开时相同）：管道（没有可定位的末尾）、Windows 上 2 GiB 及以上的文件；目录在 POSIX 上打得开，ext4 上还能定位（末尾是 `LLONG_MAX`）但读不了——头两页的读错误现在报出来。两处行为变化要知道：管道、目录、设备原来由 `std::filesystem::filesystem_error` 拒绝，现在是 `FileSource` 自己的 `std::runtime_error`；字符设备（`/dev/zero`、`NUL`）末尾在 0，成了空输入，原来被拒绝。回归测试 `file_source_test.cpp`（页边界两侧的九种大小，对照 `std::filesystem::file_size`；目录被拒绝；POSIX 上管道被拒绝）。它们在旧头文件上也过：普通文件的读法没变，被拒绝的原来也被拒绝；大文件那一条靠探针（3 GiB 的文件，旧头文件段错误，新头文件在打开时拒绝） |
+| `<filesystem>` 只为 `FileSource` 里的 `std::filesystem::file_size` 引入，是头文件里最贵的一个：MSVC 上它占单独包含 `peglib.h` 的 40%（钉在同一个 P 核上、两份头文件交错、带一份原样拷贝做对照：1.50 s → 0.89 s），实例化一个小语法的单元少 0.75–0.9 s。GCC 上测不出差别 | 去掉它的改法做过（大小改用 `fseek` / `ftell` 从打开的文件读），又撤回了：收益的来源说不清，可能只属于特定版本的编译器，而换法要多十几行手写代码，还改变三处边角行为（被拒绝时的异常类型、字符设备变成空输入）。按简洁和一致优先，大小仍取自 `std::filesystem::file_size`，`<filesystem>` 留在头文件里。数字记在这里，免得再做一遍 |
+| Windows 上（`long` 是 32 位）2 GiB 以上的文件打得开，`std::filesystem::file_size` 报的是真实大小，而读到 2 GiB 之后的第一页时 `fseek` 溢出、越界读——Release 下是崩溃，带断言时断言失败；注释里写的"约 2 GiB"只对分页成立。头两页读出错被当成更短的文件 | 定位改成 64 位偏移（`seek_to` / `tell_pos`：Windows 上是 `_fseeki64` / `_ftelli64`，别处是 `fseek` / `ftell`，`long` 在 LP64 上就是 64 位），Windows 上多大的文件都读得出来；头两页的读错误报出来（`std::runtime_error`）。回归测试 `file_source_test.cpp`：一个 2 GiB 多的文件在 2 GiB 之后写了一段，前后都读对——在改动前的头文件上，Windows 里它崩溃；页边界两侧九种大小的文件对照 `std::filesystem::file_size`；目录被拒绝，POSIX 上管道被拒绝（这两条是固定行为的，改动前后都过）。写那一段要先在 Windows 上把文件标成稀疏，否则 NTFS 会把整个文件分配满；文件系统做不到、或把范围填满时，用例说明原因后停下。探针：3 GiB 的文件在 2.5 GiB + 37 处和末尾各写一段，Windows 和 Linux 上 9 项检查都过 |
 | `PEG_LABEL` / `PEG_RECOVER` 的宏定义自己以 `;` 结尾，用户那一行也写 `;`：类里多出一个空声明。MSVC 和 GCC 不报，Clang 在 `-Wextra` 下报 `-Wextra-semi`（测试目标是 `-Werror`） | 两个宏不再以 `;` 结尾，用户写的那个 `;` 终止声明（附录 A.3） |
 | 语法有内部链接时（匿名命名空间里，测试都是这样写的），没被读到的 `static constexpr` 成员被 Clang 在 `-Wall` 下报成未使用（`-Wunused-const-variable`）；MSVC 和 GCC 不报 | 库生成的数据成员一律带 `[[maybe_unused]]`（附录 A.2、A.3） |
 
@@ -661,10 +662,12 @@ Clang 构建会在同样的单元上做同样的检查）。同一轮还抓到�
    字符串）可以按值携带。带 `std::string` 负载的 Token 不能按值匹配，用带 id 的谓词叶子。
 4. **编译时间**：每条规则一个嵌套类（成员都是按需实例化的模板）、一个句柄、一个函数。
    `test/perf/compile_time.cmake` 量了，数字在 `test/perf/BASELINE.md`：空的翻译单元包含
-   `peglib.h` 要 0.7 s（GCC 15.2）/ 0.8 s（MSVC 19.51；`<filesystem>` 从头文件里去掉之前是
-   1.4 s，去掉之后每个单元少编 0.5–1.5 s）；从入口实例化一个语法是几秒，仓库里
-   最贵的是 yueshi 的语法分析器单元（65 条规则的 token 语法，带动作），GCC 上约 14 s，
-   MSVC 上 10 s 上下（绝对值随当天浮动，`BASELINE.md` 的编译时间一节有同一天的前后对比）。
+   `peglib.h` 要 0.7 s（GCC 15.2）/ 1.4 s（MSVC 19.51）；从入口实例化一个语法是几秒，仓库里
+   最贵的是 yueshi 的语法分析器单元（65 条规则的 token 语法，带动作），两个编译器上都要约 14 s。
+   重新量时有两点要知道（2026-12-10 量的几遍都印证了，表没有换）：脚本减掉的"构建工具自身"是
+   MSBuild 启动和载入工程的时间，这台机器上 2.3–3.1 s，样本之间浮动三分之一，所以最小的那一行
+   （只含 `peglib.h`）最不可靠；WSL 里源码放在 Windows 盘上时，GCC 读头文件走慢速挂载，同一个
+   空单元在 `/mnt/d` 上要 1.2 s，拷进 ext4 只要 0.5 s。
    长链是线性的（4.1）；MSVC 另有一个按翻译单元累积的实例化上限（4.5 的 C1202），把词法器
    语法和 token 语法放进同一个单元也编得过（两种预处理器都是），离它还很远；目标文件的节数
    上限见第 16 条。
@@ -922,12 +925,14 @@ v1 的 API 已经删除（第 6 节）。这张表留给还在用它写的代码
      按整数比较；泛型 lambda 和函数指针的规格转成 `RecoverSpec` 后规则拒绝；`tok_is` 带名字时
      报名字、不带时仍是 `<token>`；按值匹配的 token 有 `to_display` 钩子时报钩子的文字，没有时
      报 `<token>`。
-   - 输入层四条（`context_test.cpp`、`file_source_test.cpp`）：`from_file` 的用户数据写成左值、
+   - 输入层五条（`context_test.cpp`、`file_source_test.cpp`）：`from_file` 的用户数据写成左值、
      `const` 左值、字面量，得到的是构造函数建的那个 Context 类型，左值被拷贝；页边界两侧九种
      大小的文件大小和内容都对，对照 `std::filesystem::file_size`；目录被拒绝；POSIX 上管道
-     被拒绝。后三条在改动前的头文件上也过（普通文件的读法没变，被拒绝的原来也被拒绝），它们
-     把新的构造函数固定在这个行为上。另有一件没有用例：拷 `include/` 在 MSVC `/W4 /WX` 下
-     不带 `_CRT_SECURE_NO_WARNINGS` 能编——peglib 的测试在 MSVC 下现在就是这样编的。
+     被拒绝；一个 2 GiB 多的文件（标成稀疏，新增的部分是空洞）在 2 GiB 之后写的一段读得出来，
+     Windows 上也是。第一条在改动前的头文件上编不过，最后一条在改动前的头文件上 Windows 里
+     崩溃（读到 2 GiB 之外时越界）；中间三条改动前后都过，是把行为固定下来的。另有一件没有
+     用例：拷 `include/` 在 MSVC `/W4 /WX` 下不带 `_CRT_SECURE_NO_WARNINGS` 能编——peglib 的
+     测试在 MSVC 下现在就是这样编的。
 4. **yueshi 迁移完成**：它自己的测试全绿，CLI 能解析并求值 Lua 5.4 样例。
 5. **性能**：`test/perf` 对比 `BASELINE.md`。任何超过 5% 的回退必须解释或消除。
 6. **API 门槛**：公开 API 里没有 `std::string` 规则名；`Context` 的右值构造已删除。
@@ -949,7 +954,7 @@ v1 的 API 已经删除（第 6 节）。这张表留给还在用它写的代码
 2. 回归测试都在 `test/`：review 的六个问题和第 4.5 节的每一项随第 3、4 阶段移植；第 5 阶段
    在 4.5 里加的三项各有用例——左递归 + cut 的第二种形状、规则体只跑一次、回退越过已提交的
    cut 之后 memo 还在。
-3. `peglib_test` 206 个用例，`peglib_json_test` 11 个，`peglib_lua_test` 10 个；
+3. `peglib_test` 207 个用例，`peglib_json_test` 11 个，`peglib_lua_test` 10 个；
    `test/compile_fail/` 20 个反例，GCC 和 MSVC 下每个都按点名的诊断被拒绝（最初的 18 个也在
    MSVC 的两种生成器下各验过一遍）。
    节点数在 benchmark 里量（`node_count()`），是 v1 的 1/6 到 1/3。

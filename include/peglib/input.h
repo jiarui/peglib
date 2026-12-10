@@ -6,13 +6,14 @@
 //
 // Ported from v1 (FileSource.h + InputSource.h); Span moved here from Context.
 // The paged reader and its cut-driven eviction (release_before) are the same
-// code; the constructor is not: it takes the size of the file from the file
-// itself, without <filesystem>.
+// code; the positioning is not: positions are 64-bit offsets.
 #pragma once
 #include <array>
 #include <cassert>
 #include <cstddef>
+#include <cstdint>
 #include <cstdio>
+#include <filesystem>
 #include <memory>
 #include <span>
 #include <stdexcept>
@@ -42,15 +43,17 @@ struct Span
 // Thread safety: NOT thread-safe - buffer cache is mutable and mutated by
 // const-looking accessors (re-fill on cache miss); concurrent reads race.
 //
-// Large files: the pages are read with fseek and the size with ftell, which
-// take a `long`: where long has 32 bits (Windows), a file of 2 GiB or more
-// is refused when it is opened, since a page of it beyond that could not be
-// read. Not a concern on LP64.
+// Large files: positions are 64-bit offsets, fseek and ftell where long has
+// 64 bits (LP64) and the CRT's _fseeki64 and _ftelli64 on Windows, where it
+// has 32: a file of any size is read on 64-bit platforms. Where long has 32
+// bits outside Windows (a 32-bit POSIX build), a page of a file beyond 2 GiB
+// cannot be read.
 //
-// What is refused, when the file is opened (std::runtime_error): a file
-// that does not open, one whose end cannot be sought or told (a pipe; on
-// Windows one of 2 GiB or more), and one whose first pages do not read (a
-// directory, on POSIX).
+// What is refused, when the file is opened: a file that does not open
+// (std::runtime_error); one that is not a regular file, a directory or a
+// pipe (the error of std::filesystem::file_size); and one whose first two
+// pages do not read (std::runtime_error), where a short read at the end of a
+// file is not an error.
 template<typename value_type_, std::size_t PageSize>
 struct FileSource
 {
@@ -79,20 +82,8 @@ struct FileSource
             throw std::runtime_error("FileSource: failed to open '" + path + "'");
         }
         try {
-            // The size of the open file is where its end is, read from the
-            // file itself and not from its path (which may name another
-            // file by now), with the functions the pages are read by. What
-            // they cannot measure cannot be paged either.
-            long bytes = -1;
-            if (std::fseek(m_fp, 0, SEEK_END) == 0) {
-                bytes = std::ftell(m_fp);
-            }
-            const bool back = std::fseek(m_fp, 0, SEEK_SET) == 0;
-            if (bytes < 0 || !back) {
-                throw std::runtime_error("FileSource: cannot read the size of '" + path +
-                                         "': not a regular file, or too large for this build");
-            }
-            m_filesize = static_cast<std::size_t>(bytes) / sizeof(value_type);
+            const std::size_t file_bytes = std::filesystem::file_size(path);
+            m_filesize = file_bytes / sizeof(value_type);
 
             const std::size_t n0 = m_bufs[0].read(m_fp, PageSize);
             if (n0 == PageSize) {
@@ -244,8 +235,13 @@ protected:
         std::size_t read(FILE* fp, std::size_t n_items)
         {
             assert(n_items <= PageSize && "buffer::read: n_items exceeds PageSize");
-            const std::size_t from_bytes = std::ftell(fp);
-            m_buf_from = from_bytes / sizeof(value_type);
+            const std::int64_t from_bytes = tell_pos(fp);
+            if (from_bytes < 0) {
+                // No position: nothing read here could be found again.
+                clear();
+                return 0;
+            }
+            m_buf_from = static_cast<std::size_t>(from_bytes) / sizeof(value_type);
             const std::size_t read_items =
                 std::fread(m_buf.data(), sizeof(value_type), n_items, fp);
             m_valid_count = read_items;
@@ -281,10 +277,33 @@ protected:
             return false;
         }
         const std::size_t buf_pos = item_pos - (item_pos % PageSize);
-        if (std::fseek(m_fp, static_cast<long>(buf_pos * sizeof(value_type)), SEEK_SET) != 0) {
+        if (!seek_to(m_fp, static_cast<std::int64_t>(buf_pos * sizeof(value_type)), SEEK_SET)) {
             return false;
         }
         return m_bufs[index].read(m_fp, PageSize) > 0;
+    }
+
+private:
+    // The two positioning calls, with 64-bit offsets. On Windows, where long
+    // has 32 bits, they are the CRT's _fseeki64 and _ftelli64; elsewhere
+    // fseek and ftell, whose long has 64 bits wherever files of that size
+    // exist. tell_pos is -1 where the position cannot be read.
+    static bool seek_to(FILE* fp, std::int64_t offset, int whence) noexcept
+    {
+#if defined(_WIN32)
+        return ::_fseeki64(fp, offset, whence) == 0;
+#else
+        return std::fseek(fp, static_cast<long>(offset), whence) == 0;
+#endif
+    }
+
+    static std::int64_t tell_pos(FILE* fp) noexcept
+    {
+#if defined(_WIN32)
+        return ::_ftelli64(fp);
+#else
+        return std::ftell(fp);
+#endif
     }
 };
 

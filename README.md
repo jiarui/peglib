@@ -539,11 +539,11 @@ peg::Context wide{u32text};              // a std::u32string: the grammar is the
   behind that position are swept in amortized fashion. A grammar that moves
   forward, a repetition of statements with or without cuts, parses a long
   input in bounded memory.
-- `FileSource` takes the size of the file from the file it opened, and
-  refuses what it cannot page when it opens it, with `std::runtime_error`
-  as it refuses a missing file: a directory, a pipe, and where `long` has
-  32 bits (Windows) a file of 2 GiB or more. A read error on the first two
-  pages is reported the same way.
+- `FileSource` seeks with 64-bit offsets, so a file of any size is read on
+  64-bit platforms, Windows included. A path that is not a regular file, a
+  directory or a pipe, is refused when it is opened, by
+  `std::filesystem::file_size`. A read error on the first two pages is
+  reported too (`std::runtime_error`), where it made a shorter file.
 - A paged input costs more than one in memory. Reading an element is a
   virtual call: about 4 to 6 times the cost of a plain read on its own, 5 to
   13 % more on a parse with a cut per statement. Each page is one `fseek` and

@@ -6,6 +6,32 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed — FileSource seeks with 64-bit offsets: a file of more than 2 GiB is read on Windows
+
+- **`FileSource` positioned with `fseek` and `ftell`, which take a `long`.**
+  On Windows, where long has 32 bits, a file of 2 GiB or more opened, and
+  its first page beyond that was read out of bounds: a crash in Release, an
+  assertion with them on.
+- **Positions are 64-bit offsets now**: `_fseeki64` and `_ftelli64` on
+  Windows, `fseek` and `ftell` elsewhere, where long has 64 bits on every
+  64-bit platform. A file of any size is read. Only a 32-bit POSIX build,
+  where long has 32 bits, keeps the limit. The size still comes from
+  `std::filesystem::file_size`, as before: taking it from the open file with
+  `fseek` and `ftell`, which would have taken `<filesystem>` out of the
+  headers, was tried and undone again (docs/DESIGN.md 4.5).
+- **A read error on the first two pages is reported**
+  (`std::runtime_error`), where it made a shorter file. A read whose
+  position cannot be told reads nothing; it used to mark the page as lying
+  at a position that does not exist.
+- Tests in `file_source_test.cpp`: a file of 2 GiB and a little more, with a
+  tail written beyond the mark, is read right at both ends; files around the
+  first pages are sized and read right, against
+  `std::filesystem::file_size`; a directory is refused; on POSIX a pipe is
+  refused. The large file is marked sparse first on Windows, where NTFS
+  gives a plain file the whole of its size when it is grown: the added range
+  is a hole and takes no space. On the headers before this change the case
+  of the large file crashes on Windows.
+
 ### Docs — what a paged input costs; the review's "three times slower" was mis-measured
 
 - **The review recorded `FileSource` as three times slower than a
@@ -20,35 +46,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   page misses dominate: three to four times slower there with 4 KB pages,
   1.4 times with 64 KB. The README says how to choose a page size. The
   engine is unchanged.
-
-### Fixed — FileSource reads the size of the open file; the headers no longer include `<filesystem>`
-
-- **The size of a `FileSource` came from its path**
-  (`std::filesystem::file_size`), the one use of `<filesystem>` in the
-  headers, and every unit that includes `peglib.h` paid for the header. On
-  MSVC it was 40 % of including `peglib.h` (1.50 s to 0.89 s in a unit that
-  does nothing else), and each of the units of `compile_time.cmake` compiles
-  0.5 to 1.5 s faster without it; on GCC there is no difference to measure.
-  `test/perf/BASELINE.md` has both measurements of that day.
-- **The size is where the end of the open file is**, read with `fseek` and
-  `ftell`, the functions the pages are read by. So the size and the pages
-  come from one file, where the path could name another by then, and the
-  limit the pages always had holds for the size too: **where `long` has 32
-  bits (Windows), a file of 2 GiB or more is refused when it is opened.** It
-  was not before: the file opened, and its first page beyond 2 GiB was read
-  out of bounds.
-- **What cannot be paged is refused when the file is opened**, with
-  `std::runtime_error` as a missing file is: a pipe, which has no end to
-  seek to, and a directory, which POSIX opens and some filesystems let seek
-  (ext4 reports an end of `LLONG_MAX`) but not read. **A read error on the
-  first two pages is reported** now, where it made a shorter file.
-- Two differences to know. A pipe, a directory or a device is refused with
-  `std::runtime_error` now, where it was
-  `std::filesystem::filesystem_error`. A character device (`/dev/zero`,
-  `NUL`) has an end at 0 and is an empty input, where it was refused.
-- Tests in `file_source_test.cpp`: files from empty to past the second page
-  are sized and read right, against `std::filesystem::file_size`; a
-  directory is refused; on POSIX a pipe is refused.
 
 ### Fixed — the headers compile under /W4 /WX without `_CRT_SECURE_NO_WARNINGS`
 
