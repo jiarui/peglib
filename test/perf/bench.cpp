@@ -164,8 +164,7 @@ struct PEG_GRAMMAR(Json, void)
     RULE(object) { return ch('{') >> ws >> -member_list >> ws >> ch('}'); };
     RULE(value)
     {
-        return (keyword >> cut) | (number >> cut) | (object >> cut) | (array >> cut) |
-               (string >> cut);
+        return keyword | number | object | array | string;
     };
     RULE(json) { return ws >> value >> ws; };
     PEG_START(json);

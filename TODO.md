@@ -15,8 +15,9 @@ peglib.
 - Grammars as compile-time types: `PEG_GRAMMAR`, `RULE`, `ACT`, `PEG_START`,
   `PEG_SKIPPER`, `PEG_LABEL`, `PEG_RECOVER`; `parse`, `parse_tree`,
   `parse_ast`, `parse_string`, `to_dot`.
-- The operators `>>`, `|`, `*` `+` `-` `n*e`, `!`, `&`, `cut`, `lexeme()`;
-  leaves for characters, strings, tokens and match-time predicates.
+- The operators `>>`, `|`, `*` `+` `-` `n*e`, `!`, `&`, `cut`, `commit()`,
+  `attempt()`, `lexeme()`; leaves for characters, strings, tokens and
+  match-time predicates.
 - Packrat memoization, evicted by what can still rewind (DESIGN.md I9) and
   capped by `Context::memo_limit`; direct, indirect and mutual left recursion;
   streaming `FileSource` input; error recovery with

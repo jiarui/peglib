@@ -1,4 +1,4 @@
-// Streaming parse + cut-driven eviction end-to-end, on the v2 engine.
+// Streaming parse + backtrack-floor eviction end-to-end.
 // Ported from the v1 streaming_test.cpp (the structural cases; the ones that
 // needed actions are covered by reading the tree instead).
 //
@@ -8,14 +8,10 @@
 // FileSource case is paired with a span reference parse of the same input.
 // Both Contexts stay alive while the trees are compared: each owns its nodes.
 //
-// cut semantics reminder:
-//   - cut commits to the nearest enclosing alternation / repetition scope
-//     only; with no such scope it is a no-op.
-//   - the cut's alternation is the outermost scope here: once it is committed
-//     nothing can rewind any more, so the floor jumps to the cut at once -
-//     NOT where the parse finishes. release_before(pos) drops pages that end
-//     at or before pos, so the cut must be reached after at least PageSize
-//     elements to evict the first page.
+// Scope semantics reminder:
+//   - cut arms only an explicit lexical commit region.
+//   - release_before follows the lowest reach of every open scope; an armed
+//     commit cannot advance it past an outer scope that can still rewind.
 #include "doctest.h"
 
 #include <string>
@@ -33,8 +29,8 @@ struct PEG_GRAMMAR(Stream, void)
 {
     RULE(line, char)
     {
-        return (tok('a') >> +rng('p', 'p') >> cut >> +rng('x', 'x')) |
-               (tok('b') >> +rng('q', 'q') >> cut >> +rng('y', 'y'));
+        return commit(tok('a') >> +rng('p', 'p') >> cut >> +rng('x', 'x')) |
+               commit(tok('b') >> +rng('q', 'q') >> cut >> +rng('y', 'y'));
     };
     // Same shape with NO cut: never evicts. Negative control.
     RULE(line_nocut, char)
@@ -43,7 +39,7 @@ struct PEG_GRAMMAR(Stream, void)
                (tok('b') >> +rng('q', 'q') >> +rng('y', 'y'));
     };
     RULE(word) { return +rng('a', 'a'); };
-    RULE(g) { return (word >> cut >> ';') | (word >> ','); };
+    RULE(g) { return commit(word >> cut >> ';') | (word >> ','); };
     // Same without the cut: the first branch may backtrack over `word`.
     RULE(g_nocut) { return (word >> ';') | (word >> ','); };
     PEG_START(line);
@@ -208,7 +204,7 @@ TEST_CASE("streaming: backtracking over a FileSource re-reads consistently")
 // ---------------------------------------------------------------------------
 struct PEG_GRAMMAR(StreamVals, std::vector<char>)
 {
-    RULE(line) { return tok('a') >> +tok(rng('p', 'p')) >> cut >> +tok(rng('x', 'x')); };
+    RULE(line) { return commit(tok('a') >> +tok(rng('p', 'p')) >> cut >> +tok(rng('x', 'x'))); };
     ACT(line) = [](auto&, peg::Span, char first, std::vector<char> padding, std::vector<char> tail)
         -> std::vector<char> {
         std::vector<char> out{first};

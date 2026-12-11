@@ -5,7 +5,7 @@
 //   SpanSource / FileSourceSource : adapters behind InputSourceBase
 //
 // Ported from v1 (FileSource.h + InputSource.h); Span moved here from Context.
-// The paged reader and its cut-driven eviction (release_before) are the same
+// The paged reader and its backtrack-floor eviction (release_before) are the same
 // code; the positioning is not: positions are 64-bit offsets.
 #pragma once
 #include <array>
@@ -322,7 +322,7 @@ struct InputSourceBase
     virtual std::size_t size() const = 0;
 
     // Default no-op (contiguous sources have nothing to evict); FileSourceSource
-    // overrides to drop pages strictly before `offset` on cut commitment.
+    // overrides to drop pages strictly before `offset` on a floor advance.
     virtual void release_before(std::size_t /*offset*/) {}
 
     // Slice [offset, offset+count). Constrained to integral CharT:
@@ -367,7 +367,7 @@ private:
     std::size_t m_size;
 };
 
-// Adapter for FileSource. Owns the FileSource by move; forwards cut-driven
+// Adapter for FileSource. Owns the FileSource by move; forwards floor-driven
 // eviction via release_before.
 template<typename CharT, std::size_t PageSize>
 struct FileSourceSource : InputSourceBase<CharT>

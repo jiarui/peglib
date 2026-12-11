@@ -204,8 +204,7 @@ struct PEG_GRAMMAR(JsonG, Json)
     // else can match here, so nothing is backtracked into.
     RULE(value)
     {
-        return (literal >> cut) | (number >> cut) | (object >> cut) | (array >> cut) |
-               (string >> cut);
+        return literal | number | object | array | string;
     };
     RULE(document) { return value >> eof; };
     PEG_SKIPPER(ws);
@@ -411,9 +410,9 @@ TEST_CASE("[json] a value matches as much of the input as it can")
     auto v = JsonG::parse_ast(JsonG::value, ctx);
     REQUIRE(v.has_value());
     CHECK(*v == jnum(1));
-    // The value ends at "1". The skipper also runs before the cut that ends
-    // the branch (a cut is a sequence child like any other), hence mark 2.
-    CHECK(ctx.mark() == 2);
+    // The value ends at "1". There is no trailing cut child now, so no
+    // skipper runs after the number; the trailing blank is outside the match.
+    CHECK(ctx.mark() == 1);
 }
 
 TEST_CASE("[json] the grammar draws, and every rule is in the picture")

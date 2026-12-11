@@ -1,10 +1,7 @@
 // Error recovery on the v2 engine (PEG_RECOVER).
 //
-// When a rule with a recovery spec fails (and no cut is committed), it scans
-// forward to the next sync element, records a diagnostic at the failure
-// position, consumes the sync element, and reports success with a recovered
-// marker node. Parsing continues - one malformed construct does not abort the
-// whole file.
+// When a rule with a recovery spec returns an ordinary failure (not Abort), it
+// scans forward to the next sync element and reports a recovered match.
 //
 // Ported from the v1 recover_test.cpp. What changed: a recovered match is a
 // marker node (DESIGN.md I3), not a null tree, so a parent never misses a
@@ -24,7 +21,7 @@ struct PEG_GRAMMAR(Rec, void)
 {
     RULE(digit_r) { return rng('0', '9'); };
     RULE(two) { return digit_r >> digit_r; };
-    RULE(ab) { return ('a' >> cut >> 'b') | 'c'; };
+    RULE(ab) { return commit('a' >> cut >> 'b') | 'c'; };
     RULE(all) { return rng('0', '9'); };
     RULE(pred_r) { return rng('0', '9'); };
     PEG_RECOVER(digit_r, peg::sync_set({';'}));
@@ -90,9 +87,8 @@ TEST_CASE("recover-marker-node")
 // ---------------------------------------------------------------------------
 TEST_CASE("recover-cut-committed-failure-not-recovered")
 {
-    // 'a' commit 'b' / fallback. Once 'a' matches and cut commits, 'b' MUST
-    // match - the failure escalates to a hard ParseError. Recovery must not
-    // override that commitment.
+    // 'a' commit 'b'. Once 'a' matches, 'b' MUST match - the failure is
+    // Abort. Recovery does not override that commitment.
     std::string input = "ax;"; // 'a' matches, cut commits, 'b' fails on 'x'
     peg::Context ctx{input};
     CHECK_FALSE(Rec::parse(Rec::ab, ctx));
@@ -142,25 +138,26 @@ TEST_CASE("recover-sync-set-with-several-elements")
 }
 
 // ---------------------------------------------------------------------------
-// A cut committed earlier in an enclosing branch makes a rule's failure
-// final: recovery only picks up failures nobody has committed to.
+// An outer commit does not disable a rule's own recovery: item recovers
+// before the enclosing region sees any failure.
 // ---------------------------------------------------------------------------
 struct PEG_GRAMMAR(OuterCut, void)
 {
     RULE(item) { return ch('x'); };
-    RULE(outer_cut) { return ('a' >> cut >> item) | 'z'; };
+    RULE(outer_cut) { return commit('a' >> cut >> item) | 'z'; };
     RULE(outer_nocut) { return ('a' >> item) | 'z'; };
     PEG_RECOVER(item, peg::sync_set({';'}));
     PEG_START(outer_cut);
 };
 
-TEST_CASE("recover-a-cut-committed-enclosing-branch-is-final")
+TEST_CASE("recover-an-enclosing-commit-does-not-disable-local-recovery")
 {
     {
         const std::string in{"a;"};
         peg::Context ctx{in};
-        CHECK_FALSE(OuterCut::parse(OuterCut::outer_cut, ctx));
-        CHECK(ctx.diagnostics().empty());
+        CHECK(OuterCut::parse(OuterCut::outer_cut, ctx));
+        CHECK(ctx.mark() == 2);
+        REQUIRE(ctx.diagnostics().size() == 1);
     }
     {
         // Without the cut the same failure is recovered.

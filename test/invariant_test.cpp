@@ -4,12 +4,13 @@
 //   I3  an expression produces a node iff its result type is non-void, and a
 //       container's children are exactly the child expressions that produce one
 //   I4  a rule match owns its node; a memoized node is never rewritten
-//   I5  after any exception leaves a parse - the swallowed cut-committed one
-//       included - the Context is consistent and reusable
-//   I6  0*e matches empty; +e and e e* escalate a cut alike; a cut inside a
-//       predicate stays inside it
+//   I5  Context stacks unwind after user exceptions and remain reusable
+//   I6  Abort propagates through repetition and predicates unless attempt
+//       explicitly downgrades it; invalid cut/commit nesting is rejected
 //   I9  the memo keeps an entry while something can still rewind to its
 //       position, and no longer: a rule is never applied below the floor
+//   I13 a memo entry holds a complete Match/Fail/Abort; a left-recursive
+//       Abort replaces its seed and final recovery invalidates dependents
 //   +   a cut inside a left-recursive rule's body no longer truncates growth,
 //       wherever the cut's scope sits; an ordinary rule runs its body once;
 //       a choice may backtrack past a committed cut
@@ -602,7 +603,7 @@ TEST_CASE("I4: a rule match owns its node; a memoized node is never rewritten")
 // ---------------------------------------------------------------------------
 struct PEG_GRAMMAR(Cut, void)
 {
-    RULE(committed) { return (cut >> 'x') | 'y'; };
+    RULE(committed) { return commit(cut >> 'x') | 'y'; };
     RULE(y) { return ch('y'); };
     PEG_START(committed);
 };
@@ -636,7 +637,7 @@ struct PEG_GRAMMAR(SkipAfter, void)
     PEG_START(abc);
 };
 
-TEST_CASE("I5: a swallowed cut-committed failure leaves a reusable Context")
+TEST_CASE("I5: an aborted failure leaves a reusable Context")
 {
     const std::string in{"y"};
     peg::Context ctx{in};
@@ -695,13 +696,13 @@ TEST_CASE("I5: a throwing skipper leaves a reusable Context")
 struct PEG_GRAMMAR(Rep, void)
 {
     RULE(zero) { return 0 * digit; };
-    RULE(plus_cut) { return +(cut >> 'x') | 'y'; };
-    RULE(seq_star) { return (cut >> 'x') >> *(cut >> 'x') | 'y'; };
-    RULE(plus_after) { return +('x' >> cut) | 'y'; };
-    RULE(star_cut) { return *(cut >> 'x') | 'y'; };
-    RULE(pred_and) { return &(cut >> 'b') | 'c'; };
-    RULE(pred_not) { return (!(cut >> 'b') >> 'q') | 'c'; };
-    RULE(pred_throw) { return &((cut >> 'b') | 'q') | 'c'; };
+    RULE(plus_cut) { return +(commit(cut >> 'x')) | 'y'; };
+    RULE(seq_star) { return (commit(cut >> 'x')) >> *(commit(cut >> 'x')) | 'y'; };
+    RULE(plus_after) { return +(commit('x' >> cut)) | 'y'; };
+    RULE(star_cut) { return *(commit(cut >> 'x')) | 'y'; };
+    RULE(pred_and) { return &(attempt(commit(cut >> 'b'))) | 'c'; };
+    RULE(pred_not) { return (!(attempt(commit(cut >> 'b'))) >> 'q') | 'c'; };
+    RULE(pred_throw) { return &(commit((cut >> 'b') | 'q')) | 'c'; };
     PEG_START(zero);
 };
 
@@ -807,8 +808,8 @@ TEST_CASE("I6: a cut inside a predicate stays inside it")
 struct PEG_GRAMMAR(LrCut, void)
 {
     RULE(n) { return +digit; };
-    RULE(e) { return (e >> '+' >> cut >> n) | n; };
-    RULE(tail) { return '+' >> cut >> n; };
+    RULE(e) { return (e >> '+' >> commit(cut >> n)) | n; };
+    RULE(tail) { return commit('+' >> cut >> n); };
     RULE(e3) { return (e3 >> tail) | n; };   // the same, the cut inside a sub-rule
     RULE(p) { return (p >> '+' >> n) | n; }; // baseline without cut
     PEG_START(e);
@@ -870,12 +871,12 @@ struct PEG_GRAMMAR(LrCutDeep, void)
 {
     RULE(n) { return +digit; };
     RULE(b) { return n; };
-    RULE(c) { return (b >> cut) | ch('?'); };
+    RULE(c) { return commit((b >> cut) | ch('?')); };
     RULE(e) { return (e >> '+' >> c) | n; };
     RULE(q) { return p; };
     RULE(p) { return (q >> '+' >> c) | n; }; // the same through a mutual cycle
     RULE(deep) { return (ch('[') >> deep >> ch(']')) | n; };
-    RULE(ed) { return (ed >> '+' >> cut >> deep) | deep; };
+    RULE(ed) { return (ed >> '+' >> commit(cut >> deep)) | deep; };
     PEG_START(e);
 };
 
@@ -989,7 +990,7 @@ constexpr auto tick_fail_fn = [](char) {
 
 struct PEG_GRAMMAR(PastCut, void)
 {
-    RULE(aa) { return !pred(tick_fail_fn) >> ((ch('a') >> cut >> ch('a')) | ch('b')); };
+    RULE(aa) { return !pred(tick_fail_fn) >> commit((ch('a') >> cut >> ch('a')) | ch('b')); };
     RULE(x) { return (aa >> ch('!')) | (aa >> ch('?')); };
     PEG_START(x);
 };
@@ -1169,4 +1170,110 @@ TEST_CASE("the memo limit caps a grammar the floor cannot help")
     REQUIRE(LrFile::parse(capped_sums));
     CHECK(capped_sums.ended());
     CHECK(capped_sums.user().lr == runs);
+}
+
+// ---------------------------------------------------------------------------
+// I13: a memo entry contains the rule's complete Match/Fail/Abort. attempt
+// transforms the result only at its caller; it does not change that answer.
+// Evicting and evaluating again is therefore indistinguishable from a hit.
+// ---------------------------------------------------------------------------
+struct PEG_GRAMMAR(PassedCut, void)
+{
+    RULE(a) { return commit(ch('x') >> cut >> ch('y')); };
+    RULE(r) { return (-attempt(a) >> ch('q')) | (a >> ch('z')); };
+    RULE(s) { return r | (ch('x') >> ch('!')); };
+    RULE(t) { return (&attempt(a)) | (a >> ch('z')) | (ch('x') >> ch('!')); };
+    RULE(u) { return (a >> ch('z')) | (ch('x') >> ch('!')); };
+    PEG_START(s);
+};
+
+// The optional and the predicate each use attempt(a), then plain a. Both the
+// memoized Abort and a fresh evaluation stop the later choice.
+TEST_CASE("I13: a memoized Abort is independent of attempt and the memo limit")
+{
+    constexpr std::size_t limits[]{peg::Context<char>::no_memo_limit, 0, 1, 2, 3, 8};
+    for (const std::size_t limit : limits) {
+        for (const bool by_predicate : {false, true}) {
+            const std::string in{"x!"};
+            peg::Context ctx{in};
+            ctx.memo_limit(limit);
+            const bool ok =
+                by_predicate ? PassedCut::parse(PassedCut::t, ctx) : PassedCut::parse(ctx);
+            CHECK_FALSE_MESSAGE(ok, "limit ", limit, ", by predicate: ", by_predicate);
+            const auto err = ctx.take_error();
+            REQUIRE(err.has_value());
+            CHECK(err->position() == 1); // where 'y' was expected: the failure is final
+            CHECK(err->expected().begin()->text == "'y'");
+            CHECK(ctx.cut_depth() == 0);
+        }
+    }
+
+    // Parse a directly (its own Abort), then u through a choice on the same
+    // Context: the cached answer is the same Abort.
+    const std::string in{"x!"};
+    peg::Context ctx{in};
+    CHECK_FALSE(PassedCut::parse(PassedCut::a, ctx));
+    CHECK_FALSE(PassedCut::parse(PassedCut::u, ctx));
+    const auto err = ctx.take_error();
+    REQUIRE(err.has_value());
+    CHECK(err->position() == 1);
+}
+
+// The optional uses attempt around a commit: its Abort is downgraded locally,
+// so b can fail ordinarily and t can take a fallback.
+struct PEG_GRAMMAR(OwnCut, void)
+{
+    RULE(b) { return -(attempt(commit(ch('x') >> cut >> ch('y')))) >> ch('k'); };
+    RULE(t) { return (&b) | (b >> ch('z')) | (ch('x') >> ch('!')); };
+    PEG_START(t);
+};
+
+TEST_CASE("I13: attempt isolates speculation without changing the cached Abort")
+{
+    constexpr std::size_t limits[]{peg::Context<char>::no_memo_limit, 0, 1, 4};
+    for (const std::size_t limit : limits) {
+        const std::string in{"x!"};
+        peg::Context ctx{in};
+        ctx.memo_limit(limit);
+        REQUIRE_MESSAGE(OwnCut::parse(ctx), "limit ", limit);
+        CHECK(ctx.ended());
+    }
+}
+
+// The shape, among 2,500 random grammars, whose parse moved under a limit:
+// left recursion, a cut inside an iteration, an optional around the recursion.
+struct PEG_GRAMMAR(LimitAlike, void)
+{
+    RULE(list) { return +item; };
+    RULE(item)
+    {
+        return (rng('a', 'b') | ch('a')) >> -item >> commit(cut >> list >> ch('a') >> item >> cut);
+    };
+    PEG_START(list);
+};
+
+// Where a failed parse stops is part of the result: after a committed failure
+// it is where the failure was. Under a limit a rule may run again where it was
+// a hit before; that changes nothing.
+TEST_CASE("I13: a limit on the memo changes neither a result nor where a parse ends")
+{
+    constexpr std::size_t limits[]{0, 1, 2, 3, 4, 5, 6, 7, 8, 16, 64};
+    for (int len = 0; len <= 5; ++len) {
+        for (int code = 0; code < (1 << len); ++code) {
+            std::string in(static_cast<std::size_t>(len), 'a');
+            for (int i = 0; i < len; ++i) {
+                if ((code >> i) & 1) {
+                    in[static_cast<std::size_t>(i)] = 'b';
+                }
+            }
+            peg::Context<char> whole{in};
+            const bool ok = LimitAlike::parse(whole);
+            for (const std::size_t limit : limits) {
+                peg::Context<char> ctx{in};
+                ctx.memo_limit(limit);
+                CHECK_MESSAGE(LimitAlike::parse(ctx) == ok, in, ", limit ", limit);
+                CHECK_MESSAGE(ctx.mark() == whole.mark(), in, ", limit ", limit);
+            }
+        }
+    }
 }

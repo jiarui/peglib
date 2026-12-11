@@ -136,7 +136,7 @@ TEST_CASE("error-a-later-parse-on-the-same-context-reports-again")
     REQUIRE_FALSE(ErrNested::parse(ErrNested::expr, ctx));
     const auto first = ctx.take_error();
     REQUIRE(first.has_value());
-    CHECK(ctx.memo_count() == 0); // the memo went with the report
+    CHECK(ctx.memo_count() != 0); // taking a report no longer invalidates the memo
 
     ctx.reset(0);
     REQUIRE_FALSE(ErrNested::parse(ErrNested::expr, ctx));
@@ -429,14 +429,14 @@ TEST_CASE("error-parseerror-caught-as-runtime-error")
 
 struct PEG_GRAMMAR(CutProbe, void)
 {
-    RULE(r) { return ('x' >> cut >> 'y') | 'a'; };
+    RULE(r) { return commit('x' >> cut >> 'y') | 'a'; };
     PEG_START(r);
 };
 
 TEST_CASE("error-parseerror-is-swallowed-at-the-entry")
 {
-    // Inside the engine, ParseError is the cut-commitment signal; the parse
-    // entries swallow it. User code only ever sees `false` plus take_error().
+    // Inside the engine, Abort is the cut-commitment result; parse entries
+    // turn it into false. User code sees false plus take_error(), not an exception.
     const std::string committed = "xz"; // 'x' matched, cut, then 'y' expected
     peg::Context ctx{committed};
     CHECK_NOTHROW(CutProbe::parse(CutProbe::r, ctx));

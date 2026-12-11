@@ -367,8 +367,8 @@ std::vector<ys::lua::Token> ys::lua::Tokenizer::tokenize()
 
     // The whole input in one parse: the lexer rule takes as many tokens as
     // the input holds, and afterwards the Context sits where the lexing
-    // stopped. The cuts in the token rules let peglib release the memo of
-    // what lies behind them (docs/DESIGN.md 3.8).
+    // stopped. Memo entries and input pages behind the backtrack floor are
+    // released as the repetition moves forward (docs/DESIGN.md 3.8).
     try {
         if (auto tokens = lexconv::LuaLexer::parse_ast(m_context)) {
             out = std::move(*tokens);

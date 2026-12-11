@@ -91,6 +91,8 @@ peglib_add_test(peglib_test
     to_dot_test.cpp
     token_test.cpp)
 
+peglib_add_test(peglib_commit_test commit_test.cpp)
+
 # ---------------------------------------------------------------------------
 # The examples, each in an executable of its own: a JSON DOM through typed
 # actions (with a skipper), and a Lua lexer plus a subset of Lua's grammar.

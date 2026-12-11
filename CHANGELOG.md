@@ -6,6 +6,36 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed — lexical commit makes packrat results independent of the caller
+
+- **Cut no longer crosses rules or searches the caller's choice/repetition.**
+  `commit(e)` defines a lexical region; a cut can reach it only through
+  sequences, choices and `lexeme`. Crossing a repetition, optional, predicate,
+  `attempt` or rule is a compile error. Write `*(commit(x >> cut >> y))` per
+  iteration, not `commit(*(x >> cut >> y))`.
+- **Parse results are Match, ordinary Fail, or Abort.** `Abort` is a value,
+  not `ParseError`. Only `attempt(e)` downgrades it and rewinds. A successful
+  commit leaves no effect for its caller. Memo entries therefore contain the
+  rule's complete answer; `memo_limit` changes cost, not the result.
+- **Recovery is local to the rule.** It handles only the rule's ordinary Fail;
+  an outer commit no longer disables it. Use an outer recoverable
+  `attempt(inner)` to recover an inner committed failure. During left-recursive
+  growth, Abort replaces the provisional seed, and a final recovered success
+  invalidates entries computed from the failure seed.
+- **Recovery diagnostics come from the final tree.** Recovered subtrees also
+  propagate through void rules as diagnostic-only nodes, which folds skip.
+  The recovery flag on memo entries, hit-time diagnostic replay and the whole
+  undo-log machinery are gone.
+- **Ordinary errors use a second, diagnostic-only pass with packrat intact.**
+  Its memo entries carry replayable furthest-failure summaries, avoiding both
+  missing expectations on hits and exponential re-parsing without memo.
+  `take_error()` and `take_diagnostics()` no longer clear the memo.
+- **The skipper is an implicit attempt**, including the leading run, so an
+  Abort in it cannot escape into the caller. yueshi's four trailing cuts had
+  no remaining failure point and were removed.
+- Tests: `commit_test.cpp`, migrated grammar tests, and five compile-fail
+  cases for invalid cut/commit nesting.
+
 ### Fixed — FileSource seeks with 64-bit offsets: a file of more than 2 GiB is read on Windows
 
 - **`FileSource` positioned with `fseek` and `ftell`, which take a `long`.**

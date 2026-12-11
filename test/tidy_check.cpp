@@ -37,7 +37,7 @@ constexpr auto is_semicolon = [](char c) {
 
 struct PEG_GRAMMAR(TidyProbe, void)
 {
-    RULE(line) { return (sum >> cut >> ';') | sum; };
+    RULE(line) { return commit(sum >> cut >> ';') | sum; };
     RULE(number) { return +digit; };
     RULE(sum) { return number >> *('+' >> number); };
     RULE(expr)

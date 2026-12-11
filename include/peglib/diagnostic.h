@@ -1,6 +1,6 @@
-// Diagnostics: the "expected" set recorded at the furthest
-// failure position, Diagnostic (a value object), ParseError (the exception a
-// cut-committed scope throws), and RecoverSpec (how a rule resyncs).
+// Diagnostics: the "expected" set recorded at the furthest failure position,
+// Diagnostic (a value object), the user-facing ParseError exception, and
+// RecoverSpec (how a rule resyncs).
 #pragma once
 #include "peglib/sourcemap.h"
 
@@ -339,7 +339,8 @@ private:
     ExpectedSet m_expected;
 };
 
-// Thrown when a cut-committed branch fails. Data-compatible with Diagnostic.
+// A user-facing exception with the same data as Diagnostic. Parser control
+// uses ParseResult::aborted instead; this type is not thrown by the engine.
 class ParseError : public std::runtime_error
 {
 public:
@@ -376,11 +377,10 @@ private:
 };
 
 // ===========================================================================
-// RecoverSpec: how a rule resyncs after its body fails. On body failure (with
-// no cut committed), the rule scans forward one element at a time until
-// is_sync(e) is true (or input ends), consumes that one sync element, records
-// a diagnostic at the original failure position, and reports success with a
-// recovered marker node.
+// RecoverSpec: how a rule resyncs after an ordinary body failure. It scans
+// forward one element at a time until is_sync(e) is true (or input ends),
+// consumes that one sync element, and reports success with a recovered marker
+// node. Abort bypasses recovery; final-tree traversal creates the diagnostic.
 //
 // The spec is independent of the element type (a grammar does not know it),
 // so it is matched against whatever the Context yields:

@@ -106,6 +106,7 @@ struct PEG_GRAMMAR(Name, NodeType)
 | `tok_is<Token, int>{id}` | one element whose `.id` equals `id` | void |
 | `matcher(fn)` | what `fn(ctx, span)` says it consumed, or nothing | `peg::Span` |
 | `cut`, `eps`, `lexeme(e)`, `eof` | see below | void, void, `e`'s, void |
+| `commit(e)`, `attempt(e)` | a lexical commit region / downgrade an aborted failure | `e`'s |
 
 `pred` and `matcher` take captureless lambdas or stateless functors (they are
 stored by type); state lives in the Context's user data.
@@ -264,12 +265,13 @@ start; without one that is the rule's name. Read `take_error()` only after a
 failed parse: a successful one leaves the failures of its last backtracks
 behind, and they mean nothing.
 
-`take_error()` drops the memo with the error, and `take_diagnostics()` does
-the same with the recovery diagnostics. A report is made by running rules, so
-a later parse on the same Context would find in the memo the matches that
-made it, and report nothing or less. It runs its rules again instead, and
-reports what a fresh Context does. Nothing of this shows with one parse per
-Context. Both are for after a parse, not from inside one.
+`take_error()` and `take_diagnostics()` only take the report; they do not
+invalidate the memo. A failed grammar parse runs a second, diagnostic-only
+pass whose memo entries carry replayable failure summaries, so its report is
+the same whether a rule is evaluated again or found in the memo. The second
+pass does not fold the tree and therefore never runs actions. Recovery
+diagnostics come from the recovered markers in the final tree, not from a
+side-effect log kept while rules run.
 
 `Diagnostic::position()` and `expected()` are public, so a tool can build its
 own message; `peg::SourceMap` turns an offset into a line and a column.
@@ -308,27 +310,29 @@ struct PEG_GRAMMAR(Arith, int)
 ```
 
 - `lexeme(e)` switches the skipper off inside `e`: `"12 34"` is two numbers.
-- The skipper is a rule of the grammar, and the cut inside it stays inside it.
-  Its match is not a rule application, though: at each joint only its body
-  runs, and it leaves no node and no memo entry. So it must not be
-  left-recursive.
+- The skipper's boundary is an implicit `attempt`: an aborted skipper match
+  becomes "nothing to skip" and rewinds, including at the leading skip. A
+  `commit` in the skipper or in a rule it references cannot commit the main
+  parse. At each joint only the skipper's body runs; it leaves no node and no
+  memo entry of its own, so it must not be left-recursive.
 - **The skipper runs between any two children of a sequence, `cut`
-  included.** `(number >> cut)` on `"1 "` consumes the trailing space before
-  the cut. End the start rule with `>> eof` when the whole input must go.
+  included.** `(number >> commit(cut))` on `"1 "` consumes the trailing space
+  before the cut. End the start rule with `>> eof` when the whole input must
+  go.
 
 ## Cut: committed choice
 
-`cut` commits the innermost choice or repetition it is written in: once the
-cut is reached, a failure in that scope is final. The parse fails at once
-with the error at the place where it failed, instead of trying the other
-branches and reporting what they wanted at the beginning.
+Expressions return a match, an ordinary failure, or an aborted failure.
+`cut` arms an explicit lexical `commit(e)` region: an ordinary failure after
+it becomes an aborted failure, so no enclosing choice or repetition can
+backtrack. The aborted result is a value, not an exception.
 
 ```cpp
 struct PEG_GRAMMAR(Calls, void)
 {
     RULE(number) { return +digit; };
     RULE(name) { return alpha >> *alnum; };
-    RULE(call) { return name >> '(' >> cut >> arguments >> ')'; };
+    RULE(call) { return name >> '(' >> commit(cut >> arguments >> ')'); };
     RULE(arguments) { return -(number >> *(',' >> number)); };
     RULE(primary) { return call | number | name; };
     PEG_START(primary);
@@ -343,13 +347,20 @@ struct PEG_GRAMMAR(Calls, void)
 - The diagnostic names the place where the input really went wrong, here the
   missing number after the comma. Without the cut, the alternatives run and
   each reports what it wanted, typically at the start of the construct.
-- In a repetition, a failure after a cut inside one iteration ends the whole
-  repetition: `*(x >> cut >> y)` means "as many `x y` pairs as follow", while
-  `+(cut >> x)` can never end well (its last iteration always fails after the
-  cut). Put a cut after what cannot be mistaken, not before what may
-  legitimately be absent.
-- A cut outside any choice or repetition does nothing.
-- Cut-committed failures are not recovered (below).
+- The lexical path from a cut to its `commit` may cross only sequences,
+  choices and `lexeme`. It cannot cross a repetition, optional, predicate,
+  `attempt` or rule reference: that is a compile error. Give the nested
+  construct its own region: `*(commit(x >> cut >> y))`, not
+  `commit(*(x >> cut >> y))`.
+- A successful commit region leaves no effect for its caller. To commit a
+  later failure too, make the region wide enough: `commit(a >> cut >> b)`.
+- `attempt(e)` is the only explicit downgrade: an aborted result becomes an
+  ordinary failure and the input is rewound. Use `-attempt(a)` when an
+  optional must speculate on `a`; ordinary `-a` propagates an abort.
+- A rule caches its own match, failure or abort, never an effect on its
+  caller. Recomputing under a smaller `memo_limit` therefore gives the same
+  result and final position.
+- A committed failure is not recovered (below).
 
 ## Left recursion
 
@@ -368,14 +379,21 @@ struct PEG_GRAMMAR(Expr, void)
 
 For values, a repetition builds the same tree with less machinery: the
 `*('+' >> number)` of the calculator is the preferred form, and a rule's body
-runs once per growth step of a left-recursive head.
+runs once per growth step of a left-recursive head. An aborted growth step
+is final: it replaces any provisional seed rather than falling back to it.
+A final recovered success invalidates entries computed from the temporary
+failure seed just as a successful growth step does.
 
 ## Error recovery
 
-`PEG_RECOVER(rule, spec)` makes a rule resynchronize. When its body fails with
-no cut committed, the rule scans forward to the next sync element, consumes
-it, records a diagnostic at the place where it failed and reports a recovered
-match. One bad statement no longer hides the rest of the file.
+`PEG_RECOVER(rule, spec)` makes a rule resynchronize. When its body returns
+an ordinary failure (not an abort), the rule scans forward to the next sync
+element, consumes it, marks a recovered node at the place where it failed
+and reports a recovered match. One bad statement no longer hides the rest
+of the file. Recovery depends only on the rule's own result: a commit in an
+enclosing rule does not disable it. To recover an inner committed failure,
+put an `attempt` in an outer recoverable rule, so the order is commit →
+attempt → recovery.
 
 ```cpp
 struct PEG_GRAMMAR(Stats, void)
@@ -421,8 +439,8 @@ token stream, or a predicate the element cannot be passed to.
 `PEG_LABEL(rule, "text")` names a rule in diagnostics ("expected text") and is
 what a recovery without its own label reports. The diagnostics are read with
 `ctx.diagnostics()` or `ctx.take_diagnostics()`, each a `Diagnostic` with
-`position()` and `format(map, filename)`. Taking them drops the memo, as
-taking the error does.
+`position()` and `format(map, filename)`. They are generated by walking the
+recovered markers in the final tree; taking them leaves the memo intact.
 
 ## Token streams
 
@@ -534,11 +552,12 @@ peg::Context wide{u32text};              // a std::u32string: the grammar is the
 - `from_file(path, data)` takes the data the way `Context{input, data}`
   does: by value, so an lvalue is copied and what you pass names the type of
   the data.
-- A `FileSource` input is paged: the pages before the lowest position the
-  parse can still backtrack to are released at each cut, and the memo entries
-  behind that position are swept in amortized fashion. A grammar that moves
-  forward, a repetition of statements with or without cuts, parses a long
-  input in bounded memory.
+- A `FileSource` input is paged: pages before the lowest position the parse
+  can still backtrack to are released, and memo entries behind that position
+  are swept in amortized fashion. An armed commit advances that floor only
+  when no outer scope can still rewind; a successful commit is not itself a
+  release guarantee. A grammar that moves forward, a repetition of statements
+  with or without cuts, parses a long input in bounded memory.
 - `FileSource` seeks with 64-bit offsets, so a file of any size is read on
   64-bit platforms, Windows included. A path that is not a regular file, a
   directory or a pipe, is refused when it is opened, by
@@ -555,7 +574,9 @@ peg::Context wide{u32text};              // a std::u32string: the grammar is the
   start until the outermost container closes, so its memo grows with the
   input. `ctx.memo_limit(n)` caps the memo at about `n` entries, dropping the
   lowest positions; what it drops is parsed again if the grammar does
-  backtrack there. `ctx.memo_count()` is the current number of entries.
+  backtrack there, with the same result. The diagnostic-only pass after a
+  failure replays cached failure summaries, so its report is independent of
+  the limit too. `ctx.memo_count()` is the current number of entries.
 - `ctx.mark()`, `ctx.reset(pos)`, `ctx.at(i)`, `ctx.current()`, `ctx.next()`,
   `ctx.ended()`, `ctx.slice(span)` are public; `matcher`s and actions may read
   them. `reset` is for the engine's backtracking: a matcher must not move the

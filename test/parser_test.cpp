@@ -13,11 +13,11 @@
 // ---------------------------------------------------------------------------
 struct PEG_GRAMMAR(CutG, void)
 {
-    RULE(g1) { return ('a' >> cut) | 'b'; };
-    RULE(g2) { return ('a' >> cut >> 'x') | 'a'; };
-    RULE(g3) { return *(&rng('a', 'a') >> cut); };
-    RULE(g4) { return 2 * ('a' >> cut >> 'b'); };
-    RULE(evict) { return ('a' >> cut >> -lit("b")) | 'a'; };
+    RULE(g1) { return ch('a') | 'b'; };
+    RULE(g2) { return commit('a' >> cut >> 'x') | 'a'; };
+    RULE(g3) { return *(commit(cut >> &rng('a', 'a'))); };
+    RULE(g4) { return 2 * commit('a' >> cut >> 'b'); };
+    RULE(evict) { return commit('a' >> cut >> -lit("b")) | 'a'; };
     PEG_START(g1);
 };
 
@@ -73,10 +73,9 @@ TEST_CASE("cut-committed-failure-surfaces-via-take-error")
         CHECK(CutG::parse(CutG::g1, ctx));
     }
 
-    // `('a' >> cut >> 'x') | 'a'` on input "ab": the first alternative
-    // matches 'a', sets cut, then fails on 'x'. The ParseError thrown inside
-    // is caught at the entry and reported as a plain failure; the diagnostic
-    // is queryable via take_error().
+    // `('a' >> cut >> 'x')` has its own commit region on "ab": the first
+    // alternative returns Abort after 'a'. The entry reports it as false;
+    // there is no parser-control exception.
     {
         std::string input = "ab";
         peg::Context ctx{input};
@@ -162,19 +161,15 @@ TEST_CASE("set-and-named-leaves-record-a-readable-expectation")
     }
 }
 
-TEST_CASE("bounded-repetition-cut-failure-does-not-throw")
+TEST_CASE("bounded-repetition-propagates-abort-without-an-exception")
 {
-    // A cut inside a BOUNDED repetition commits only to that repetition's
-    // scope. On child failure the loop stops and returns the iterations
-    // matched so far - it does not escalate to peg::ParseError.
-    //
-    // 2 * ('a' >> cut >> 'b') on "ax": the whole rule fails normally (it
-    // wanted two a..b pairs), but no cut-committed ParseError is involved.
+    // Each bounded iteration has its own commit. Its Abort propagates through
+    // the bounded repetition as a result, not as a parser-control exception.
     std::string input = "ax";
     peg::Context ctx{input};
     CHECK_FALSE(CutG::parse(CutG::g4, ctx));
     CHECK(ctx.cut_depth() == 0);
-    // The failure is a regular one: 'b' was expected at 1.
+    // The diagnostic still names the committed failure: 'b' was expected at 1.
     REQUIRE(ctx.has_error());
     CHECK(ctx.furthest_failure_pos() == 1);
     CHECK(ctx.expected().begin()->text == "'b'");

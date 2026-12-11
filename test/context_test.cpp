@@ -60,7 +60,7 @@ TEST_CASE("context-reset-allows-rewind-past-last-cut")
     ctx.next();
     ctx.next();
     CHECK(ctx.current() == 'd');
-    ctx.init_cut();
+    ctx.init_cut(peg::Context<char>::Scope::commit);
     ctx.cut(true); // commits; the input before this position is released
     ctx.remove_cut();
 
@@ -204,7 +204,7 @@ TEST_CASE("context-cut-stack-lifecycle")
     // Alternation / repetition / predicate scopes push the records; here we
     // only exercise the API surface to make sure init/remove are balanced.
     CHECK(ctx.cut_depth() == 0);
-    ctx.init_cut();
+    ctx.init_cut(peg::Context<char>::Scope::commit);
     CHECK(ctx.cut_depth() == 1);
     CHECK_FALSE(ctx.cut());
     ctx.cut(true);
@@ -222,7 +222,7 @@ TEST_CASE("context-release-before-skipped-for-span-source")
     std::string input = "abcdef";
     peg::Context ctx{input};
 
-    ctx.init_cut();
+    ctx.init_cut(peg::Context<char>::Scope::commit);
     ctx.cut(true);
     ctx.remove_cut();
     CHECK(ctx.at(0) == 'a');
@@ -247,7 +247,7 @@ TEST_CASE("context-release-before-invoked-for-filesource")
     }
     REQUIRE_FALSE(ctx.ended());
 
-    ctx.init_cut();
+    ctx.init_cut(peg::Context<char>::Scope::commit);
     ctx.cut(true);
     ctx.remove_cut();
 
