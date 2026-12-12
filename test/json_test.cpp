@@ -202,10 +202,7 @@ struct PEG_GRAMMAR(JsonG, Json)
     };
     // Each alternative commits once its kind is known: after '{' nothing
     // else can match here, so nothing is backtracked into.
-    RULE(value)
-    {
-        return literal | number | object | array | string;
-    };
+    RULE(value) { return literal | number | object | array | string; };
     RULE(document) { return value >> eof; };
     PEG_SKIPPER(ws);
     PEG_START(document);

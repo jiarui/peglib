@@ -188,8 +188,8 @@ std::tuple<expr_result_t<Ctx, Es>...>
 fold_seq_values(Ctx& ctx, const TreeNode* node, std::index_sequence<R...>)
 {
     std::size_t index = 0;
-    auto values = std::tuple<expr_result_t<Ctx, Es>...>{
-        fold_expr<Es>(ctx, next_value_node(node, index))...};
+    auto values =
+        std::tuple<expr_result_t<Ctx, Es>...>{fold_expr<Es>(ctx, next_value_node(node, index))...};
     finish_value_nodes(node, index);
     return values;
 }
