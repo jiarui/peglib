@@ -1,0 +1,131 @@
+#!/bin/sh
+# frontend_paired.sh <bench A> <bench B> [rounds]
+# Alternates complete runs, compares output fingerprints, and reports medians.
+# FRONTEND_BENCH_ARGS supplies the same whitespace-separated options to both.
+# Example: FRONTEND_BENCH_ARGS="--suite micro --per-file" sh test/perf/frontend_paired.sh A B
+set -f
+bench_args=${FRONTEND_BENCH_ARGS:-}
+
+if [ $# -lt 2 ] || [ $# -gt 3 ]; then
+    echo "usage: $0 <bench A> <bench B> [rounds]" >&2
+    exit 2
+fi
+rounds=${3:-7}
+case $rounds in
+    ''|*[!0-9]*|0) echo "rounds must be a positive integer" >&2; exit 2 ;;
+esac
+
+tmp=$(mktemp -d) || exit 1
+trap 'rm -rf "$tmp"' EXIT
+
+if ! "$1" $bench_args --quick >"$tmp/smoke-a" 2>&1; then
+    cat "$tmp/smoke-a" >&2
+    exit 1
+fi
+if ! "$2" $bench_args --quick >"$tmp/smoke-b" 2>&1; then
+    cat "$tmp/smoke-b" >&2
+    exit 1
+fi
+
+i=0
+while [ "$i" -lt "$rounds" ]; do
+    if ! "$1" $bench_args >>"$tmp/a" 2>"$tmp/error-a"; then
+        cat "$tmp/error-a" >&2
+        exit 1
+    fi
+    if ! "$2" $bench_args >>"$tmp/b" 2>"$tmp/error-b"; then
+        cat "$tmp/error-b" >&2
+        exit 1
+    fi
+    i=$((i + 1))
+done
+
+awk -F '\t' -v afile="$tmp/a" -v bfile="$tmp/b" -v rounds="$rounds" -v a="$1" -v b="$2" '
+function median(side, key,    n, i, j, value) {
+    n = samples[side, key]
+    for (i = 1; i <= n; ++i) {
+        value = elapsed[side, key, i]
+        j = i - 1
+        while (j > 0 && sorted[j] > value) {
+            sorted[j + 1] = sorted[j]
+            --j
+        }
+        sorted[j + 1] = value
+    }
+    return (n % 2) ? sorted[(n + 1) / 2] : (sorted[n / 2] + sorted[n / 2 + 1]) / 2
+}
+$1 == "suite" { next }
+NF != 13 {
+    print FILENAME ": expected 13 tab-separated fields, got " NF > "/dev/stderr"
+    bad = 1
+    next
+}
+{
+    side = (FILENAME == afile) ? "A" : "B"
+    key = $2 SUBSEP $3
+    if (!(key in seen)) {
+        seen[key] = 1
+        order[++keys] = key
+    }
+    sample = ++samples[side, key]
+    elapsed[side, key, sample] = $7 + 0
+    if (sample == 1) {
+        digest[side, key] = $12
+        nodes[side, key] = $10
+        memo[side, key] = $11
+        metadata[side, key] = $4 FS $5 FS $6 FS $9
+    } else {
+        if (digest[side, key] != $12) {
+            print side ": digest changed between rounds for " $2 "/" $3 > "/dev/stderr"
+            bad = 1
+        }
+        if (nodes[side, key] != $10 || memo[side, key] != $11) {
+            print side ": node/memo count changed between rounds for " $2 "/" $3 > "/dev/stderr"
+            bad = 1
+        }
+        if (metadata[side, key] != ($4 FS $5 FS $6 FS $9)) {
+            print side ": input metadata changed between rounds for " $2 "/" $3 > "/dev/stderr"
+            bad = 1
+        }
+    }
+    if ($13 != 1) {
+        print side ": output check failed for " $2 "/" $3 > "/dev/stderr"
+        bad = 1
+    }
+}
+END {
+    if (bad) exit 1
+    for (i = 1; i <= keys; ++i) {
+        key = order[i]
+        if (samples["A", key] != rounds || samples["B", key] != rounds) {
+            print "missing or duplicate workload: " key > "/dev/stderr"
+            bad = 1
+            continue
+        }
+        if (digest["A", key] != digest["B", key]) {
+            print "A/B digest mismatch: " key > "/dev/stderr"
+            bad = 1
+        }
+        if (metadata["A", key] != metadata["B", key]) {
+            print "A/B input metadata mismatch: " key > "/dev/stderr"
+            bad = 1
+        }
+    }
+    if (bad) exit 1
+    print "A: " a
+    print "B: " b
+    print "median of " rounds " alternating runs; ms per file or summed per-file means for a suite"
+    printf "%-8s %-18s %12s %12s %9s %12s %12s %12s %12s\n", \
+        "stage", "workload", "A_ms", "B_ms", "change", "nodes_A", "nodes_B", "memo_A", "memo_B"
+    for (i = 1; i <= keys; ++i) {
+        key = order[i]
+        split(key, parts, SUBSEP)
+        ma = median("A", key)
+        mb = median("B", key)
+        printf "%-8s %-18s %12.3f %12.3f %+8.1f%% %12s %12s %12s %12s\n", \
+            parts[1], parts[2], ma, mb, (mb - ma) * 100 / ma, \
+            nodes["A", key], nodes["B", key], memo["A", key], memo["B", key]
+    }
+    print "Token/AST/diagnostic fingerprints and input metadata agree in all " keys " workloads."
+}
+' "$tmp/a" "$tmp/b"

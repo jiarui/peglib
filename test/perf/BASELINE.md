@@ -3,14 +3,17 @@
 The numbers behind the performance criterion of
 [docs/DESIGN.md](../../docs/DESIGN.md) section 8 (a regression over 5% must be
 explained or removed), and the tools that take them. Nothing here is a test:
-the benchmark target is off by default (`-DPEGLIB_BUILD_BENCHMARKS=ON`) and is
-not registered with ctest.
+the benchmark targets are off by default (`-DPEGLIB_BUILD_BENCHMARKS=ON`) and
+are not registered with ctest. The real Lua frontend has a separate
+[benchmark and baseline](FRONTEND_BASELINE.md), and the proposed optimization
+work is in [docs/PERFORMANCE.md](../../docs/PERFORMANCE.md).
 
 | question | tool | numbers |
 |---|---|---|
 | How long does a parse take? | `peglib_bench` | [Parse time](#parse-time) |
 | How much C++ stack does deep nesting take? | `peglib_bench --depth` | [Deep nesting and the stack](#deep-nesting-and-the-stack) |
 | How long does a grammar take to compile? | `compile_time.cmake` | [Compile time](#compile-time) |
+| How long do Lua lexing, parsing and `compile_source` take? | `yueshi_frontend_bench` | [Frontend baseline](FRONTEND_BASELINE.md) |
 
 ## How to reproduce
 

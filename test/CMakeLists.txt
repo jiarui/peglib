@@ -213,7 +213,8 @@ add_test(NAME peglib_as_subproject
 # normal test build. Measures end-to-end parse time on representative
 # workloads (JSON, arithmetic backtracking, left-recursion, Lua). Uses only
 # std::chrono — no google-benchmark dependency. The numbers it is compared
-# against are in perf/BASELINE.md, together with compile_time.cmake.
+# against are in perf/BASELINE.md and perf/FRONTEND_BASELINE.md, together with
+# compile_time.cmake.
 # ---------------------------------------------------------------------------
 if(PEGLIB_BUILD_BENCHMARKS)
     add_executable(peglib_bench
@@ -234,4 +235,20 @@ if(PEGLIB_BUILD_BENCHMARKS)
     if(MSVC)
         target_link_options(peglib_bench PRIVATE /STACK:8388608)
     endif()
+
+    # The real Lua frontend is independent of yueshi's POSIX-only evaluator.
+    # Keep it here, outside add_subdirectory(yueshi), so this target also builds
+    # on Windows and when PEGLIB_BUILD_YUESHI is OFF.
+    add_executable(yueshi_frontend_bench
+        perf/frontend_bench.cpp
+        ../yueshi/src/lua/compile.cpp
+        ../yueshi/src/lua/lex.cpp
+        ../yueshi/src/lua/parser.cpp)
+    target_link_libraries(yueshi_frontend_bench PRIVATE peglib peglib_test_warnings)
+    target_include_directories(yueshi_frontend_bench PRIVATE
+        ${PROJECT_SOURCE_DIR}/yueshi/include)
+    target_compile_definitions(yueshi_frontend_bench PRIVATE
+        YUESHI_CORPUS_DIR="${PROJECT_SOURCE_DIR}/yueshi/test/corpus/lua-5.4.8-tests")
+    target_compile_options(yueshi_frontend_bench PRIVATE
+        $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-O2>)
 endif()

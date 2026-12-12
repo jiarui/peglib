@@ -643,7 +643,10 @@ left-recursive expressions, a Lua chunk): on GCC 15 `-O2` 32 % to 92 % less
 time, on MSVC Release 31 % to 85 %. Deep nesting takes time linear in its
 depth, where the previous API's grew with about its cube. The numbers, how
 they were taken, and what the grammars cost to compile are in
-[test/perf/BASELINE.md](test/perf/BASELINE.md).
+[test/perf/BASELINE.md](test/perf/BASELINE.md). For the real Lua frontend,
+[yueshi_frontend_bench](test/perf/FRONTEND_BASELINE.md) measures lexing, pre-lexed
+parsing and `compile_source`, with Token/AST/diagnostic fingerprints. The
+grammar-preserving optimization plan is in [docs/PERFORMANCE.md](docs/PERFORMANCE.md).
 
 ### Nesting depth and the C++ stack
 
