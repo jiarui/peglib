@@ -26,15 +26,33 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   propagate through void rules as diagnostic-only nodes, which folds skip.
   The recovery flag on memo entries, hit-time diagnostic replay and the whole
   undo-log machinery are gone.
-- **Ordinary errors use a second, diagnostic-only pass with packrat intact.**
-  Its memo entries carry replayable furthest-failure summaries, avoiding both
-  missing expectations on hits and exponential re-parsing without memo.
-  `take_error()` and `take_diagnostics()` no longer clear the memo.
+- **Ordinary errors are collected in the same single parse.** Immutable
+  furthest-failure summaries are published with every memo answer and replayed
+  on hits. There is no diagnostic second pass, matcher re-evaluation, event
+  journal or quiet/loud rerun. Built-in expectations stay unworded until the
+  report is taken; persistent extension sets and owned texts are reclaimed with
+  memo eviction. `take_error()` and `take_diagnostics()` do not clear the memo.
+- **Left recursion publishes completed rounds, not mutable working state.**
+  Each frame separates working and history summaries; Abort and final recovery
+  use the same final publication and dependency invalidation as ordinary
+  growth. A public parse that used LR invalidates that memo generation before
+  the next public parse, so Context reuse cannot freeze an earlier seed-entry
+  order. Complex mutual cycles have deterministic diagnostics for a fixed
+  entry, but do not promise identical expectation sets under other entry orders
+  or memo limits.
 - **The skipper is an implicit attempt**, including the leading run, so an
   Abort in it cannot escape into the caller. yueshi's four trailing cuts had
   no remaining failure point and were removed.
-- Tests: `commit_test.cpp`, migrated grammar tests, and five compile-fail
-  cases for invalid cut/commit nesting.
+- **A bounded repetition that cannot reach its minimum returns ordinary Fail**
+  unless its child itself aborted. An outer cut therefore does not incorrectly
+  abort choices, optionals or stars opened after that cut.
+- Tests cover memo limits, quiet replay, custom diagnostic storage reclamation,
+  allocation-free exception unwinding, repeated public LR entries, and five
+  compile-fail cases for invalid cut/commit nesting. The allocation-failure
+  probe provides sized and nothrow global allocation forms without mixing
+  malloc/free with the C++ runtime under GCC and ASan. Benchmarks also cover
+  end-of-input failure, ordinary and LR public-entry reuse, and collection of
+  position-dependent expectation text.
 
 ### Fixed — FileSource seeks with 64-bit offsets: a file of more than 2 GiB is read on Windows
 

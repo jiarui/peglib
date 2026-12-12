@@ -17,6 +17,7 @@
 #include "doctest.h"
 
 #include <optional>
+#include <ranges>
 #include <stdexcept>
 #include <string>
 #include <tuple>
@@ -1275,5 +1276,70 @@ TEST_CASE("I13: a limit on the memo changes neither a result nor where a parse e
                 CHECK_MESSAGE(ctx.mark() == whole.mark(), in, ", limit ", limit);
             }
         }
+    }
+}
+
+// A mutual-LR entry order whose cached answer used to depend on whether the
+// same Context had previously parsed from the beginning of the input.
+struct PEG_GRAMMAR(ReusedLeftRecursion, void)
+{
+    RULE(r0) { return +(commit(*(r1) >> (r2 | rng('a', 'b')) >> cut >> !r1)); };
+    RULE(r1) { return (r0 >> ch('b') >> rng('a', 'b')) | r0; };
+    RULE(r2) { return ch('a'); };
+    PEG_START(r0);
+};
+
+TEST_CASE("LR cache: a public entry never reuses the previous entry's seed history")
+{
+    const std::string in{"aa"};
+    constexpr std::size_t limits[]{peg::Context<char>::no_memo_limit, 0, 1, 8};
+    for (const std::size_t limit : limits) {
+        for (int i = 0; i < 3; ++i) {
+            peg::Context fresh{in};
+            fresh.memo_limit(limit);
+            fresh.reset(1);
+            REQUIRE(ReusedLeftRecursion::parse(fresh));
+        }
+
+        peg::Context reused{in};
+        reused.memo_limit(limit);
+        CHECK_FALSE(ReusedLeftRecursion::parse(reused));
+        REQUIRE(reused.take_error().has_value());
+        for (int i = 0; i < 3; ++i) {
+            reused.reset(1);
+            CHECK(ReusedLeftRecursion::parse(reused));
+            (void)reused.take_error();
+        }
+    }
+}
+
+struct PEG_GRAMMAR(CycleDiagnostics, void)
+{
+    RULE(r0) { return (r1 >> (ch('a') | ch('b') | r0)) | lit("a;"); };
+    RULE(r1) { return (r2 >> !attempt(r2)) | (r2 >> ch('a') >> ch(';')); };
+    RULE(r2) { return r1; };
+    PEG_RECOVER(r2, peg::recover_eol("R2"));
+    PEG_START(r0);
+};
+
+TEST_CASE("LR diagnostics: published rounds are deterministic across public entries")
+{
+    const std::string in{"a"};
+    peg::Context fresh{in};
+    CHECK_FALSE(CycleDiagnostics::parse(fresh));
+    const auto reference = fresh.take_error();
+    REQUIRE(reference.has_value());
+
+    peg::Context reused{in};
+    (void)CycleDiagnostics::parse(CycleDiagnostics::r2, reused);
+    (void)reused.take_error();
+    (void)reused.take_diagnostics();
+    for (int i = 0; i < 3; ++i) {
+        reused.reset(0);
+        CHECK_FALSE(CycleDiagnostics::parse(reused));
+        const auto actual = reused.take_error();
+        REQUIRE(actual.has_value());
+        CHECK(actual->position() == reference->position());
+        CHECK(std::ranges::equal(actual->expected(), reference->expected()));
     }
 }

@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <functional>
 #include <initializer_list>
 #include <optional>
 #include <sstream>
@@ -46,6 +47,85 @@ struct ExpectedItem
         return text < rhs_.text;
     }
 };
+
+// What was expected, before it is worded. The report is worded once, when
+// it is taken; a rule's published summary holds these values.
+namespace detail
+{
+
+enum class Form : std::uint8_t
+{
+    char1,      // n: the element, a byte zero-extended
+    char_wide,  // n: the element, zero-extended
+    range1,     // n, m: the bounds
+    range_wide, // n, m: the bounds
+    set,        // text[0..n): the elements, comma-joined
+    literal,    // text[0..n): escaped as a string
+    name,       // text[0..n): in angle brackets
+    rule_name,  // text[0..n): as it is
+    rule_label, // text[0..n): as it is
+    owned       // text: a std::string the Context owns (a custom leaf's item)
+};
+
+struct Expectation
+{
+    ExpectedKind kind;
+    Form form;
+    std::uint32_t n = 0;
+    std::uint32_t m = 0;
+    const void* text = nullptr;
+
+    [[nodiscard]] const std::string& owned_text() const noexcept
+    {
+        return *static_cast<const std::string*>(text);
+    }
+
+    // What a text names lives as long as the grammar (a leaf's own data, a
+    // string literal), or is the Context's one copy of it (Form::owned): an
+    // address compares it like any other field.
+    friend bool operator==(const Expectation& a, const Expectation& b) noexcept
+    {
+        return a.kind == b.kind && a.form == b.form && a.n == b.n && a.m == b.m && a.text == b.text;
+    }
+    friend bool operator<(const Expectation& a, const Expectation& b) noexcept
+    {
+        if (a.kind != b.kind) {
+            return a.kind < b.kind;
+        }
+        if (a.form != b.form) {
+            return a.form < b.form;
+        }
+        if (a.n != b.n) {
+            return a.n < b.n;
+        }
+        if (a.m != b.m) {
+            return a.m < b.m;
+        }
+        return std::less<const void*>{}(a.text, b.text);
+    }
+};
+
+// A set of expectations at one position: sorted and unique items. The Context
+// interns each (base, item) extension, so summaries built through the same
+// extension share it; equality is by items, not by object identity.
+struct ExpectSet
+{
+    const ExpectSet* base = nullptr;
+    std::uint32_t n = 0;
+    std::vector<Expectation> items;
+
+    [[nodiscard]] bool has(const Expectation& e) const noexcept
+    {
+        for (const Expectation& item : items) {
+            if (item == e) {
+                return true;
+            }
+        }
+        return false;
+    }
+};
+
+} // namespace detail
 
 // ===========================================================================
 // ExpectedSet: the "expected" collection at the furthest failure position.
@@ -298,6 +378,55 @@ std::string escape_string_for_expected(const std::basic_string<CharT>& s)
     out += '"';
     return out;
 }
+
+namespace detail
+{
+// The display text of one expectation, what its leaf would have built.
+inline std::string word(const Expectation& e)
+{
+    const auto one = [](std::uint32_t code) {
+        return escape_char_for_expected(static_cast<char>(static_cast<unsigned char>(code)));
+    };
+    const auto wide = [](std::uint32_t code) {
+        return escape_char_for_expected(static_cast<char32_t>(code));
+    };
+    switch (e.form) {
+    case Form::char1:
+        return one(e.n);
+    case Form::char_wide:
+        return wide(e.n);
+    case Form::range1:
+        return one(e.n) + ".." + one(e.m);
+    case Form::range_wide:
+        return wide(e.n) + ".." + wide(e.m);
+    default:
+        break;
+    }
+    if (e.form == Form::owned) {
+        return e.owned_text();
+    }
+    const std::string_view text{static_cast<const char*>(e.text), e.n};
+    if (e.form == Form::literal) {
+        return escape_string_for_expected(text);
+    }
+    if (e.form == Form::set) {
+        std::string out;
+        bool first = true;
+        for (char c : text) {
+            if (!first) {
+                out += ", ";
+            }
+            first = false;
+            out += escape_char_for_expected(c);
+        }
+        return out;
+    }
+    if (e.form == Form::name) {
+        return '<' + std::string{text} + '>';
+    }
+    return std::string{text};
+}
+} // namespace detail
 
 // Value-object representation of a parse failure: furthest position + the set
 // of "expected" items at that position.

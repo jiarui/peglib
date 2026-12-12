@@ -190,8 +190,9 @@ std::pair<std::string, std::string>)`); the others take the grammar's.
 
 - An action runs **once per match of the final tree**, never for a branch
   that was backtracked, and never while the input is being parsed: the tree is
-  parsed first and folded afterwards. So an ordinary rule's body runs once, and
-  a `matcher` in it is called once per match.
+  parsed first and folded afterwards. An ordinary rule's body runs once per
+  actual evaluation, and a `matcher` in it is called once per evaluation;
+  memo hits do not call it, and diagnostics never cause a second pass.
 - Parameters are taken as the action wants them (`const std::vector<int>&`,
   `int`, `T&&`): the check is that the action is callable with the body's
   results. Move-only result types compose (a `std::unique_ptr` inside an AST).
@@ -261,15 +262,15 @@ struct PEG_GRAMMAR(Name, void)
 ```
 
 A rule's `PEG_LABEL` is what the rule itself reports when it fails at its
-start; without one that is the rule's name. Read `take_error()` only after a
-failed parse: a successful one leaves the failures of its last backtracks
-behind, and they mean nothing.
+start; without one that is the rule's name. A successful parse can also leave
+an exploration summary: `take_error()` then describes the furthest backtracked
+failure, not an error in the successful parse.
 
 `take_error()` and `take_diagnostics()` only take the report; they do not
-invalidate the memo. A failed grammar parse runs a second, diagnostic-only
-pass whose memo entries carry replayable failure summaries, so its report is
-the same whether a rule is evaluated again or found in the memo. The second
-pass does not fold the tree and therefore never runs actions. Recovery
+invalidate the memo. Every parse is single-pass. A rule publishes its furthest-
+failure summary with its match, failure or abort, and a memo hit merges that
+immutable summary without running the rule again. There is no diagnostic second
+pass, no repeated matcher calls and no quiet/loud re-evaluation. Recovery
 diagnostics come from the recovered markers in the final tree, not from a
 side-effect log kept while rules run.
 
@@ -384,6 +385,19 @@ is final: it replaces any provisional seed rather than falling back to it.
 A final recovered success invalidates entries computed from the temporary
 failure seed just as a successful growth step does.
 
+Each growth round publishes a complete result and diagnostic snapshot. Once a
+public parse has used left recursion, the next public parse starts by dropping
+that old memo generation, so reusing a Context gives the same answer as a fresh
+Context. Grammars without left recursion keep cross-entry memo reuse. Repeating
+an overlapping LR entry therefore reparses it; the benchmark's `LR reused
+entry` and `arith reused entry` workloads measure that deliberate trade-off.
+
+Diagnostics for ordinary rules and growing left recursion replay their cached
+summaries. For complex mutually left-recursive cycles, only a fixed public
+entry is guaranteed to be deterministic: the expected set need not be identical
+to one produced by another entry order or by another `memo_limit`. Recognition
+is not affected by this diagnostic boundary.
+
 ## Error recovery
 
 `PEG_RECOVER(rule, spec)` makes a rule resynchronize. When its body returns
@@ -392,8 +406,8 @@ element, consumes it, marks a recovered node at the place where it failed
 and reports a recovered match. One bad statement no longer hides the rest
 of the file. Recovery depends only on the rule's own result: a commit in an
 enclosing rule does not disable it. To recover an inner committed failure,
-put an `attempt` in an outer recoverable rule, so the order is commit →
-attempt → recovery.
+put an `attempt` in an outer recoverable rule, so the order is commit ->
+attempt -> recovery.
 
 ```cpp
 struct PEG_GRAMMAR(Stats, void)
@@ -574,9 +588,10 @@ peg::Context wide{u32text};              // a std::u32string: the grammar is the
   start until the outermost container closes, so its memo grows with the
   input. `ctx.memo_limit(n)` caps the memo at about `n` entries, dropping the
   lowest positions; what it drops is parsed again if the grammar does
-  backtrack there, with the same result. The diagnostic-only pass after a
-  failure replays cached failure summaries, so its report is independent of
-  the limit too. `ctx.memo_count()` is the current number of entries.
+  backtrack there, with the same result. Cached diagnostic summaries replay
+  without another parse; complex mutually left-recursive cycles are the
+  exception described above. `ctx.memo_count()` is the current number of
+  entries, and `ctx.expectation_set_count()` exposes retained diagnostic sets.
 - `ctx.mark()`, `ctx.reset(pos)`, `ctx.at(i)`, `ctx.current()`, `ctx.next()`,
   `ctx.ended()`, `ctx.slice(span)` are public; `matcher`s and actions may read
   them. `reset` is for the engine's backtracking: a matcher must not move the

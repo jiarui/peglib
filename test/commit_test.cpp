@@ -1,8 +1,9 @@
 #include "doctest.h"
-#include "support.hpp"
 
 #include <ranges>
 #include <string>
+
+#include "support.hpp"
 
 namespace
 {
@@ -14,13 +15,21 @@ struct PEG_GRAMMAR(CommitCore, void)
     RULE(attempted) { return attempt(a) | (ch('x') >> ch('!')); };
     RULE(success)
     {
-        return ((commit(ch('x') >> cut >> ch('y')) >> ch('!')) |
-                (ch('x') >> ch('y'))) >>
-               eof;
+        return ((commit(ch('x') >> cut >> ch('y')) >> ch('!')) | (ch('x') >> ch('y'))) >> eof;
     };
     RULE(per_iteration) { return *(commit(ch('x') >> cut >> ch('y'))) >> eof; };
     RULE(nested) { return commit(ch('x') >> cut >> *(ch('y') | ch('z'))) >> eof; };
     RULE(branch) { return commit((ch('x') >> cut >> ch('y')) | ch('z')) | ch('q'); };
+    RULE(short_choice) { return commit(cut >> (2 * ch('a') | ch('a') >> ch('b'))) >> eof; };
+    RULE(short_optional)
+    {
+        return commit(cut >> ((-(2 * ch('a')) >> ch('b')) | (ch('a') >> ch('b')))) >> eof;
+    };
+    RULE(short_star)
+    {
+        return commit(cut >> ((*(2 * ch('a')) >> ch('b')) | (ch('a') >> ch('b')))) >> eof;
+    };
+    RULE(exact_choice) { return commit(cut >> (ch('a') >> ch('a') | ch('a') >> ch('b'))) >> eof; };
     PEG_START(fallback);
 };
 
@@ -66,7 +75,7 @@ struct PEG_GRAMMAR(CommitSkipper, void)
     PEG_SKIPPER(ws);
     PEG_START(s);
 };
-}
+} // namespace
 
 TEST_CASE("commit: Abort cannot backtrack, with or without the memo")
 {
@@ -154,7 +163,7 @@ TEST_CASE("left recursion: final recovery invalidates answers built from the fai
     }
 }
 
-TEST_CASE("diagnostics: the second pass keeps packrat and replays summaries")
+TEST_CASE("diagnostics: one-pass summaries keep packrat and replay on memo hits")
 {
     std::string in(24, 'a');
     in += '!';
@@ -182,4 +191,12 @@ TEST_CASE("commit: a nested choice backtracks only before its own cut")
     CHECK(CommitCore::parse_string(CommitCore::nested, "xzy"));
     CHECK_FALSE(CommitCore::parse_string(CommitCore::nested, "xq"));
     CHECK_FALSE(CommitCore::parse_string(CommitCore::branch, "xq"));
+}
+
+TEST_CASE("commit: an outer cut does not abort a bounded repetition opened later")
+{
+    CHECK(CommitCore::parse_string(CommitCore::short_choice, "ab"));
+    CHECK(CommitCore::parse_string(CommitCore::short_optional, "ab"));
+    CHECK(CommitCore::parse_string(CommitCore::short_star, "ab"));
+    CHECK(CommitCore::parse_string(CommitCore::exact_choice, "ab"));
 }

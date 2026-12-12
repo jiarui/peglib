@@ -118,9 +118,9 @@ TEST_CASE("error-context-take-error")
     CHECK_FALSE(ctx.take_error().has_value());
 }
 
-// A report comes of running rules, and a memo hit runs nothing. The memo goes
-// with the report that is taken: a later parse on the same Context runs its
-// rules again, and reports what the first one did.
+// A report comes of running rules, and a memo hit replays their summaries.
+// Taking the report leaves the memo intact: a later parse on the same Context
+// can answer from cache and still report what the cached rules tried.
 struct PEG_GRAMMAR(ErrNested, void)
 {
     RULE(expr) { return alpha >> '=' >> digit; };
@@ -188,8 +188,8 @@ struct PEG_GRAMMAR(ErrNot, void)
     PEG_START(name);
 };
 
-// A rule tried inside a !e operand is in the memo with nothing expected.
-// Found outside one, it runs again, and is expected there.
+// A rule tried inside a !e operand computes a complete local summary, but the
+// quiet caller does not absorb it. A later loud memo hit replays that summary.
 struct PEG_GRAMMAR(ErrNotMemo, void)
 {
     RULE(num) { return +digit; };
@@ -198,6 +198,45 @@ struct PEG_GRAMMAR(ErrNotMemo, void)
     RULE(one) { return (num >> '!') | num; };
     RULE(s) { return (!num >> ident) | pair; };
     RULE(t) { return (!one >> ident) | (one >> one); };
+    PEG_START(s);
+};
+
+struct OwnedPeak
+{
+    std::size_t most = 0;
+};
+
+struct CustomFailureLeaf
+{
+    using is_peg = void;
+    template<class Ctx>
+    using result_type = void;
+    template<class Ctx>
+    static constexpr bool produces_node = false;
+
+    template<class Ctx>
+    peg::detail::ParseResult parse(Ctx& ctx) const
+    {
+        ctx.record_failure(ctx.mark(),
+                           peg::ExpectedItem{peg::ExpectedKind::Literal,
+                                             "'custom " + std::to_string(ctx.mark()) + "'"});
+        ctx.user().most = std::max(ctx.user().most, ctx.expectation_set_count());
+        return {false, nullptr};
+    }
+};
+inline constexpr CustomFailureLeaf custom_failure{};
+
+struct PEG_GRAMMAR(ErrOwned, void)
+{
+    RULE(item) { return custom_failure | ch('x'); };
+    RULE(s) { return *item >> eof; };
+    PEG_START(s);
+};
+
+struct PEG_GRAMMAR(ErrBuiltin, void)
+{
+    RULE(item) { return (ch('y') | rng('0', '9')) | lit("x"); };
+    RULE(s) { return *item >> eof; };
     PEG_START(s);
 };
 
@@ -253,6 +292,36 @@ TEST_CASE("error-a-rule-tried-inside-a-not-predicate-is-expected-outside-one")
         CHECK(err->position() == 2);
         CHECK(mentions(*err, "'!'"));
     }
+}
+
+TEST_CASE("error-owned-expectations-survive-memo-eviction-and-collection")
+{
+    const std::string input(4096, 'x');
+    peg::Context<char, OwnedPeak> ctx{input, OwnedPeak{}};
+    ctx.memo_limit(0);
+    REQUIRE(ErrOwned::parse(ctx));
+    CHECK(ctx.user().most >= 65); // Distinct texts cross the collection threshold.
+    CHECK(ctx.user().most < 128);
+    CHECK(ctx.expectation_set_count() < 128);
+    const auto err = ctx.take_error();
+    REQUIRE(err.has_value());
+    CHECK(err->position() == input.size());
+    CHECK(mentions(*err, "'custom 4096'"));
+}
+
+// Built-in expectations reuse the same values at every input position, so
+// their storage is bounded even before collection.
+TEST_CASE("error-built-in-expectation-storage-is-independent-of-input-length")
+{
+    const std::string input(4096, 'x');
+    peg::Context ctx{input};
+    ctx.memo_limit(0);
+    REQUIRE(ErrBuiltin::parse(ctx));
+    CHECK(ctx.expectation_set_count() < 64);
+    const auto err = ctx.take_error();
+    REQUIRE(err.has_value());
+    CHECK(err->position() == input.size());
+    CHECK(mentions(*err, "'y'"));
 }
 
 // Nothing is expected from the skipper either: that there is no blank here

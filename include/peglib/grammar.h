@@ -239,14 +239,14 @@ const RuleEntity<Ctx>* skipper_of()
 }
 
 // The parse entry: install the grammar's skipper, consume leading whitespace,
-// run the rule. Recognition returns Match, Fail, or Abort. Success derives
-// recovery diagnostics from the final tree. Failure gets a diagnostic-only
-// second pass with replayable summaries in its fresh memo. Any exception
-// clears the memo and propagates; parser control never uses ParseError.
+// run the rule. Recognition returns Match, Fail, or Abort. What a rule tried
+// at its furthest failure is part of its memo entry, so the report is there
+// after this one pass, whatever was found in the memo. Success derives
+// recovery diagnostics from the final tree. Any exception clears the memo and
+// propagates; parser control never uses ParseError.
 template<class G, class Tag, class Ctx>
 ParseResult run_rule(Ctx& ctx)
 {
-    const std::size_t start = ctx.mark();
     ctx.begin_parse();
     try {
         ctx.set_skipper(skipper_of<G, Ctx>());
@@ -254,23 +254,10 @@ ParseResult run_rule(Ctx& ctx)
         ParseResult result = rule_entity<G, Tag, Ctx>().match(ctx);
         if (result.success) {
             ctx.collect_diagnostics(result.node);
-            return result;
         }
-
-        // Recognition stays lightweight. Only a failed parse pays for the
-        // diagnostic pass, whose memo entries also carry replayable summaries.
-        ctx.clear_memo();
-        ctx.reset(start);
-        ctx.begin_diagnostic_pass();
-        const ScopeGuard end_diagnostic{[&ctx] { ctx.end_diagnostic_pass(); }};
-        ctx.run_skipper();
-        const ParseResult diagnostic = rule_entity<G, Tag, Ctx>().match(ctx);
-        assert(!diagnostic.success && diagnostic.aborted == result.aborted &&
-               "diagnostic pass changed the parse result");
         return result;
     } catch (...) {
         ctx.clear_memo();
-        ctx.end_diagnostic_pass();
         throw;
     }
 }

@@ -537,7 +537,7 @@ ParseResult repeat_parse(
 
     if (loop < min_rep) {
         ctx.reset(init_pos);
-        return {false, nullptr, ctx.cut()};
+        return {false, nullptr};
     }
     if (exited_via_failure) {
         ctx.reset(last_success_pos);
@@ -556,11 +556,11 @@ ParseResult repeat_parse(
 // an Abort produced by the operand's own commit still propagates. Wrap that
 // operand in attempt when the predicate must absorb the abort.
 //
-// The diagnostic pass records no expected items inside !e or the skipper.
-// Memo entries made there are marked quiet and evaluated again if their
-// summaries are needed outside. &e keeps its operand's failures: they are
-// what the positive predicate expected. Recovered nodes from speculative
-// paths are discarded and never reach the final-tree diagnostics.
+// No expected items escape !e or the skipper: quiet is a merge barrier, not
+// a second evaluation environment. A rule evaluated there still publishes its
+// own complete summary. &e keeps its operand's failures: they are what the
+// positive predicate expected. Recovered nodes from speculative paths are
+// discarded and never reach the final-tree diagnostics.
 template<class Ctx, class ChildFn>
 ParseResult predicate_parse(Ctx& ctx, ChildFn parse_child, bool negate)
 {

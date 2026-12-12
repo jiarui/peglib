@@ -20,9 +20,13 @@
 //   - A growing head publishes Abort instead of its provisional seed. A final
 //     recovered success invalidates dependents of the failure seed too.
 //   - Skipper application is an implicit attempt, including the leading run.
-//   - Recovery diagnostics are collected from the final tree. A failed parse
-//     makes a second pass whose memo entries carry replayable furthest-failure
-//     summaries, so diagnostics do not depend on memo hits or memo_limit.
+//   - Recovery diagnostics are collected from the final tree. A rule's
+//     furthest-failure summary is part of its immutable memo snapshot, merged
+//     into whoever asked for the rule: one pass, no diagnostic re-evaluation.
+//     Quiet (!e, the skipper) is a merge barrier.
+//   - LR frames separate current work from completed-round history. A public
+//     entry after an LR parse drops the old memo generation; expectation sets
+//     and owned texts are reclaimed with memo eviction.
 #pragma once
 #include "peglib/diagnostic.h"
 #include "peglib/input.h"
@@ -32,6 +36,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <list>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -42,6 +47,7 @@
 #include <tuple>
 #include <type_traits>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -56,8 +62,15 @@ namespace detail
 struct ParseResult
 {
     bool success = false;
-    TreeNode* node = nullptr;
     bool aborted = false;
+    TreeNode* node = nullptr;
+
+    constexpr ParseResult() = default;
+    // Keep the public leaf protocol's (success, node, aborted) positional
+    // form while storing the two flags together (16 bytes on 64-bit targets).
+    constexpr ParseResult(bool success_, TreeNode* node_, bool aborted_ = false)
+        : success{success_}, aborted{aborted_}, node{node_}
+    {}
 
     [[nodiscard]] explicit operator bool() const noexcept { return success; }
 };
@@ -255,14 +268,17 @@ public:
     Context(Context&&) noexcept = default;
     Context& operator=(Context&&) noexcept = default;
 
+    // What a rule tried at its furthest failure: the position and one of the
+    // Context's interned sets of what was expected there (null: no failure
+    // was kept).
     struct FailureSummary
     {
-        bool has = false;
         std::size_t pos = 0;
-        ExpectedSet expected;
+        const detail::ExpectSet* set = nullptr;
     };
 
-    // Immutable record of a successful (or recovered) match. Pure structure.
+    // Published rule answer: recognition and diagnostics form one snapshot.
+    // in_progress is separate evaluation state, not part of that snapshot.
     //
     // Lifetime: TreeNode is owned by the Context's arena (m_node_arena); every
     // other reference - children, the packrat memo, the tree returned by
@@ -283,11 +299,9 @@ public:
         // rather than a scan of the LR stack: that scan cost the nesting
         // depth per eviction.
         bool in_progress = false;
-        // Evaluated with failures quiet (the operand of !e, the skipper:
-        // quiet_failures). Found outside them, the rule runs again, and what
-        // it tries is expected there.
-        bool quiet = false;
-        std::unique_ptr<FailureSummary> diagnostic;
+        // What the rule tried at its furthest failure, whatever it matched:
+        // replayed into the caller wherever the entry is found in the memo.
+        FailureSummary summary;
     };
 
     // Transient left-recursion control state, one per rule currently on the
@@ -305,8 +319,13 @@ public:
         // depth belongs to the caller and is invisible to the rule body.
         std::uint32_t cut_depth = 0;
         LRFrame* next;
-        // Start of this rule's events in the diagnostic pass's journal.
-        std::size_t failure_mark = 0;
+        // Failures of the current body evaluation and the completed LR rounds.
+        // Only history is published; working is never exposed through memo.
+        FailureSummary working;
+        FailureSummary history;
+        // The caller's quiet state: a rule asked for inside !e keeps its
+        // summary to itself.
+        bool quiet_call = false;
     };
 
     // What an open scope can still rewind to (DESIGN.md I9). Sequences rewind
@@ -347,7 +366,8 @@ public:
         // their own speculative rewind.
         [[nodiscard]] std::size_t reach() const noexcept
         {
-            const bool commits = scope == Scope::alt || scope == Scope::rep || scope == Scope::commit;
+            const bool commits =
+                scope == Scope::alt || scope == Scope::rep || scope == Scope::commit;
             return cut && commits ? npos : start;
         }
     };
@@ -497,16 +517,28 @@ public:
     // How many entries the memo holds now (the limit counts these).
     [[nodiscard]] std::size_t memo_count() const noexcept { return m_entries; }
 
-    // Drop every memo entry. The parse entry does this whenever an exception
-    // leaves a rule and before its diagnostic-only second pass. Only call it
-    // between parses: while a rule is being evaluated, its match holds a
-    // reference into the memo (MemoHit::state).
+    // How many interned expectation sets are currently retained, including
+    // garbage awaiting the next memo-linked collection. Introspection only.
+    [[nodiscard]] std::size_t expectation_set_count() const noexcept { return m_set_store.size(); }
+
+    // Drop every memo entry, and with them the interned expectation sets (and
+    // the custom leaves' texts): only entries and the parse's own summary
+    // refer to those. The parse entry does this whenever an exception leaves a
+    // rule. Only call it between parses: while a rule is being evaluated, its
+    // match holds a reference into the memo (MemoHit::state).
     void clear_memo()
     {
         m_mem.clear();
         m_entries = 0;
         m_limit_swept = 0;
         m_swept = 0;
+        m_extensions.clear();
+        m_extension_count = 0;
+        m_set_store.clear();
+        m_sets_at_last_gc = 0;
+        m_owned_text.clear();
+        m_owned.clear();
+        m_memo_from_left_recursion = false;
     }
 
     // -----------------------------------------------------------------------
@@ -545,6 +577,7 @@ public:
     // the seed grew, so nothing from the lowest head's `pos` on is dead.
     void lr_head(std::size_t pos) noexcept
     {
+        m_memo_from_left_recursion = true;
         if (m_heads == 0 || pos < m_head_pos) {
             m_head_pos = pos;
         }
@@ -580,6 +613,9 @@ public:
             return item.first != keep && !item.second.in_progress;
         });
         m_entries -= erased;
+        if (erased != 0) {
+            reap_expectations();
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -609,8 +645,8 @@ public:
                 }
             }
             for (std::size_t j = i; j < m_cut.size(); ++j) {
-                m_cut[j].floor = j == 0 ? m_cut[j].reach()
-                                        : std::min(m_cut[j - 1].floor, m_cut[j].reach());
+                m_cut[j].floor =
+                    j == 0 ? m_cut[j].reach() : std::min(m_cut[j - 1].floor, m_cut[j].reach());
             }
             if (c) {
                 m_input->release_before(lowest_reach());
@@ -651,11 +687,8 @@ public:
     void init_cut(Scope scope = Scope::alt)
     {
         const bool armed = cut();
-        m_cut.push_back(CutRecord{m_position,
-                                  m_cut.empty() ? m_position : m_cut.back().floor,
-                                  false,
-                                  scope,
-                                  armed});
+        m_cut.push_back(CutRecord{
+            m_position, m_cut.empty() ? m_position : m_cut.back().floor, false, scope, armed});
     }
 
     // A repetition's iteration matched and ended at `end` (repeat_parse,
@@ -666,17 +699,14 @@ public:
     {
         auto& top = m_cut.back();
         top.start = end;
-        top.floor = m_cut.size() == 1 ? top.reach()
-                                      : std::min(m_cut[m_cut.size() - 2].floor, top.reach());
+        top.floor =
+            m_cut.size() == 1 ? top.reach() : std::min(m_cut[m_cut.size() - 2].floor, top.reach());
     }
 
     // Close the innermost cut scope. A rule applied where it could have
     // rewound to matches the same, parsed again or found in the memo; the
     // entries no open scope can reach any more go at the next sweep.
-    void remove_cut()
-    {
-        m_cut.pop_back();
-    }
+    void remove_cut() { m_cut.pop_back(); }
 
     [[nodiscard]] std::size_t cut_depth() const noexcept { return m_cut.size(); }
 
@@ -709,62 +739,94 @@ public:
 
     using expected_set = ExpectedSet;
 
-    // Inside the operand of `!e`, and while the skipper runs, nothing is
-    // expected (expr.h, predicate_parse; run_skipper): what they try there is
-    // what the grammar forbids, or what is simply not there to skip, and a
-    // parse that fails somewhere else must not offer it. record_failure does
-    // nothing while any of them is being evaluated. An entry made in there
-    // keeps that in RuleState::quiet.
+    // A rule's summary is part of its answer: whatever the caller's state, the
+    // rule records what it tried at its furthest failure, and merges it into
+    // the rule that asked for it when it returns (or when it is found in the
+    // memo). Quiet is the one exception, a barrier on that merge:
+    //   - inside the operand of `!e` nothing is expected (what it tries is
+    //     what the grammar forbids), and the skipper's failures are not
+    //     offered either (run_skipper): the leaves record nothing there, and
+    //     a rule asked for there keeps its summary to itself;
+    //   - the rule itself still computes its own summary in full (quiet is
+    //     relative to the rule: reset while its body runs), so found outside
+    //     later, in this parse or a later one, it replays it;
+    //   - `&e` is not quiet: what its operand tried is what was expected.
+    // The report of a parse is the root rule's summary, worded when the root
+    // rule returns. There is no second pass and nothing is run again.
     void quiet_failures() noexcept { ++m_quiet; }
     void unquiet_failures() noexcept { --m_quiet; }
     [[nodiscard]] bool failures_quiet() const noexcept { return m_quiet != 0; }
 
     void begin_parse()
     {
-        m_diagnostic_pass = false;
+        // A completed LR cycle can leave answers that depend on the order in
+        // which its seed was entered. Keep ordinary cross-entry reuse, but do
+        // not carry that history into another public parse.
+        if (m_memo_from_left_recursion) {
+            clear_memo();
+        }
         m_quiet = 0;
         m_has_error = false;
         m_furthest_failure_pos = 0;
         m_expected.clear();
-        m_failure_events.clear();
         m_diagnostics.clear();
     }
 
-    void begin_diagnostic_pass()
+    // A failure inside the current rule (the rule on top of the LR stack):
+    // kept when it is at that rule's furthest failure so far, whatever the
+    // rest of the parse has reached. Outside any rule (a leaf parsed on its
+    // own) it goes into the report itself.
+    void record_failure(std::size_t pos, detail::Expectation item)
     {
-        m_diagnostic_pass = true;
-        m_quiet = 0;
-        m_has_error = false;
-        m_furthest_failure_pos = 0;
-        m_expected.clear();
-        m_failure_events.clear();
-        m_diagnostics.clear();
+        if (m_quiet != 0) {
+            return;
+        }
+        if (m_lr_stack == nullptr) {
+            report_item(pos, item);
+            return;
+        }
+        FailureSummary& into = m_lr_stack->working;
+        if (pos < into.pos) {
+            return;
+        }
+        if (pos > into.pos) {
+            into.pos = pos;
+            into.set = nullptr;
+        }
+        into.set = extended(into.set, item);
     }
 
-    void end_diagnostic_pass() noexcept
-    {
-        m_diagnostic_pass = false;
-        m_quiet = 0;
-        m_failure_events.clear();
-    }
-
-    [[nodiscard]] bool diagnostic_pass() const noexcept { return m_diagnostic_pass; }
-
-    // The diagnostic pass journals every failure, even one behind the current
-    // global furthest position: a cached rule may be replayed under a different
-    // parent summary. Direct expression calls still get furthest-wins errors.
+    // A leaf's own item, worded already (a custom leaf's ExpectedItem): kept
+    // for the Context. The built-in leaves record unworded ones.
     void record_failure(std::size_t pos, ExpectedItem item)
     {
         if (m_quiet != 0) {
             return;
         }
-        FailureSummary one;
-        one.has = true;
-        one.pos = pos;
-        one.expected.insert(std::move(item));
-        merge_global(one);
-        if (m_diagnostic_pass) {
-            m_failure_events.push_back(std::move(one));
+        if (m_lr_stack == nullptr) {
+            report_item(pos, std::move(item));
+            return;
+        }
+        // Intern the string object, not just its character buffer: an owned
+        // Expectation points at the stable std::string in m_owned.
+        const std::string_view text{item.text};
+        auto found = m_owned_text.find(text);
+        if (found == m_owned_text.end()) {
+            m_owned.push_back(std::move(item.text));
+            const std::string* owned = &m_owned.back();
+            found = m_owned_text.emplace(std::string_view{*owned}, owned).first;
+        }
+        record_failure(pos,
+                       detail::Expectation{item.kind, detail::Form::owned, 0, 0, found->second});
+    }
+
+    template<class Producer>
+        requires std::invocable<Producer&> &&
+                 std::convertible_to<std::invoke_result_t<Producer&>, detail::Expectation>
+    void record_failure_lazy(std::size_t pos, Producer producer)
+    {
+        if (m_quiet == 0) {
+            record_failure(pos, producer());
         }
     }
 
@@ -773,39 +835,64 @@ public:
                  std::convertible_to<std::invoke_result_t<Producer&>, ExpectedItem>
     void record_failure_lazy(std::size_t pos, Producer producer)
     {
-        if (m_quiet == 0 &&
-            (m_diagnostic_pass || !m_has_error || pos >= m_furthest_failure_pos)) {
+        if (m_quiet == 0) {
             record_failure(pos, producer());
         }
     }
 
-    [[nodiscard]] std::size_t failure_mark() const noexcept { return m_failure_events.size(); }
-
-    void replay_failure(const RuleState& state)
+    // Around a rule's body (RuleEntity::match). A rule asked for inside !e or
+    // by the skipper keeps its summary to itself (`quiet_call`), but records
+    // it in full all the same: quiet is relative to the rule. Returns the
+    // caller's quiet depth, which the rule gives back when it returns.
+    [[nodiscard]] std::uint32_t open_rule(bool& quiet_call) noexcept
     {
-        if (!m_diagnostic_pass || m_quiet != 0 || state.diagnostic == nullptr ||
-            !state.diagnostic->has) {
+        quiet_call = m_quiet != 0;
+        return std::exchange(m_quiet, 0);
+    }
+    void restore_quiet(std::uint32_t quiet) noexcept { m_quiet = quiet; }
+
+    void merge_failure(FailureSummary& into, const FailureSummary& from)
+    {
+        if (from.set == nullptr || from.pos < into.pos) {
             return;
         }
-        merge_global(*state.diagnostic);
-        m_failure_events.push_back(*state.diagnostic);
+        if (from.pos > into.pos) {
+            into = from;
+        } else {
+            into.set = united(into.set, from.set);
+        }
     }
 
-    void finish_failure(const LRFrame& frame, RuleState& state)
+    // A summary goes to whoever asked for its rule: the caller rule (its
+    // frame is on top of the LR stack again), or the parse's report when no
+    // rule did. Not when the rule was asked for inside !e or by the skipper.
+    void absorb(const FailureSummary& from)
     {
-        if (!m_diagnostic_pass) {
+        if (m_quiet != 0) {
             return;
         }
-        FailureSummary summary;
-        for (std::size_t i = frame.failure_mark; i < m_failure_events.size(); ++i) {
-            merge_summary(summary, m_failure_events[i]);
+        if (m_lr_stack == nullptr) {
+            report_summary(from);
+        } else {
+            merge_failure(m_lr_stack->working, from);
         }
-        m_failure_events.resize(frame.failure_mark);
-        if (summary.has) {
-            m_failure_events.push_back(summary);
-        }
-        state.diagnostic = std::make_unique<FailureSummary>(std::move(summary));
     }
+
+    // Publish a complete value snapshot. The summary refers only to immutable
+    // interned sets, never to a frame's working storage.
+    void publish(RuleState& state,
+                 detail::ParseResult result,
+                 std::size_t last_pos,
+                 const FailureSummary& summary) noexcept
+    {
+        state.cached = result;
+        state.last_pos = last_pos;
+        state.summary = summary;
+    }
+
+    // Both completed entries and provisional LR snapshots can be replayed.
+    // The latter contain only completed rounds, never the current working set.
+    void replay_failure(const RuleState& state) { absorb(state.summary); }
 
     [[nodiscard]] std::size_t furthest_failure_pos() const noexcept
     {
@@ -831,7 +918,9 @@ public:
     void collect_diagnostics(const TreeNode* root)
     {
         m_diagnostics.clear();
-        if (root != nullptr) {
+        // The flag is set on every node above a recovery: a tree without it
+        // has no recovered node to find.
+        if (root != nullptr && root->has_recovery()) {
             append_recovery_diagnostics(root);
             std::stable_sort(m_diagnostics.begin(),
                              m_diagnostics.end(),
@@ -852,27 +941,208 @@ public:
     }
 
 private:
-    static void merge_summary(FailureSummary& into, const FailureSummary& from)
+    // The sets of a Context: one object per distinct set of expectations,
+    // shared by every summary that holds it, gone with the memo (clear_memo).
+    // Every set is one set with one more expectation in it, and is found by
+    // just that: (base, item). A leaf's first expectation extends no set.
+    // The table is open-addressed and only grows: the pairs a grammar comes
+    // up with are few, and each is asked for at every position.
+    struct Extension
     {
-        if (!from.has) {
-            return;
+        const detail::ExpectSet* base = nullptr;
+        detail::Expectation item;
+        const detail::ExpectSet* set = nullptr; // null: a free slot
+    };
+
+    static constexpr std::size_t extension_initial = 256;
+
+    static std::uint64_t mix64(std::uint64_t x) noexcept
+    {
+        x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+        x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+        return x ^ (x >> 31);
+    }
+
+    static std::size_t extension_hash(const detail::ExpectSet* base,
+                                      const detail::Expectation& item) noexcept
+    {
+        const auto address = reinterpret_cast<std::uint64_t>(item.text);
+        const std::uint64_t fields = (static_cast<std::uint64_t>(item.kind) << 8) ^
+                                     (static_cast<std::uint64_t>(item.form) << 16) ^
+                                     (static_cast<std::uint64_t>(item.n) << 24) ^
+                                     (static_cast<std::uint64_t>(item.m) << 44) ^ address;
+        const auto mixed = reinterpret_cast<std::uint64_t>(base);
+        return static_cast<std::size_t>(mix64(fields ^ mix64(mixed)));
+    }
+
+    // `base` with `item` in it (sorted, unique): the set that already is
+    // that, or a new one.
+    [[nodiscard]] const detail::ExpectSet* extended(const detail::ExpectSet* base,
+                                                    const detail::Expectation& item)
+    {
+        if (base != nullptr && base->has(item)) {
+            return base;
         }
-        if (!into.has || from.pos > into.pos) {
-            into.has = true;
-            into.pos = from.pos;
-            into.expected.clear();
-            for (const auto& item : from.expected) {
-                into.expected.insert(item);
+        if (m_extensions.empty()) {
+            m_extensions.resize(extension_initial);
+        }
+        const std::size_t mask = m_extensions.size() - 1;
+        std::size_t slot = extension_hash(base, item) & mask;
+        while (m_extensions[slot].set != nullptr) {
+            if (m_extensions[slot].base == base && m_extensions[slot].item == item) {
+                return m_extensions[slot].set;
             }
-        } else if (from.pos == into.pos) {
-            for (const auto& item : from.expected) {
-                into.expected.insert(item);
+            slot = (slot + 1) & mask;
+        }
+        auto made = std::make_unique<detail::ExpectSet>();
+        made->base = base;
+        if (base != nullptr) {
+            made->items = base->items;
+        }
+        made->items.insert(std::lower_bound(made->items.begin(), made->items.end(), item), item);
+        made->n = static_cast<std::uint32_t>(made->items.size());
+        const detail::ExpectSet* set = made.get();
+        m_set_store.push_back(std::move(made));
+        m_extensions[slot] = Extension{base, item, set};
+        if (++m_extension_count * 2 > m_extensions.size()) {
+            std::vector<Extension> bigger{m_extensions.size() * 2};
+            for (const auto& old : m_extensions) {
+                if (old.set == nullptr) {
+                    continue;
+                }
+                std::size_t i = extension_hash(old.base, old.item) & (bigger.size() - 1);
+                while (bigger[i].set != nullptr) {
+                    i = (i + 1) & (bigger.size() - 1);
+                }
+                bigger[i] = old;
             }
+            m_extensions.swap(bigger);
+        }
+        return set;
+    }
+
+    // Everything either set expects: the smaller extends the larger, one
+    // expectation at a time.
+    [[nodiscard]] const detail::ExpectSet* united(const detail::ExpectSet* a,
+                                                  const detail::ExpectSet* b)
+    {
+        if (a == b || b == nullptr) {
+            return a;
+        }
+        if (a == nullptr) {
+            return b;
+        }
+        if (a->n < b->n) {
+            std::swap(a, b);
+        }
+        for (const auto& item : b->items) {
+            a = extended(a, item);
+        }
+        return a;
+    }
+
+    static void mark_summary(const FailureSummary& summary,
+                             std::unordered_set<const detail::ExpectSet*>& live)
+    {
+        const detail::ExpectSet* set = summary.set;
+        while (set != nullptr && live.insert(set).second) {
+            set = set->base;
         }
     }
 
-    void merge_global(const FailureSummary& from)
+    // Reclaim sets and owned strings unreachable from memo, active LR frames,
+    // or their extension chains. Rebuild the extension index because its keys
+    // contain base-set addresses; never move a live ExpectSet or string object.
+    void collect_expectations()
     {
+        std::unordered_set<const detail::ExpectSet*> live;
+        live.reserve(m_set_store.size());
+        for (const auto& [pos, records] : m_mem) {
+            for (const auto& [rule, state] : records) {
+                mark_summary(state.summary, live);
+            }
+        }
+        for (const LRFrame* frame = m_lr_stack; frame != nullptr; frame = frame->next) {
+            mark_summary(frame->working, live);
+            mark_summary(frame->history, live);
+        }
+
+        std::unordered_set<std::string_view> live_text;
+        for (const auto& set : m_set_store) {
+            if (!live.contains(set.get())) {
+                continue;
+            }
+            for (const auto& item : set->items) {
+                if (item.form == detail::Form::owned) {
+                    live_text.insert(item.owned_text());
+                }
+            }
+        }
+        for (auto it = m_owned.begin(); it != m_owned.end();) {
+            const std::string_view text{*it};
+            if (live_text.contains(text)) {
+                ++it;
+            } else {
+                m_owned_text.erase(text);
+                it = m_owned.erase(it);
+            }
+        }
+
+        std::size_t table_size = extension_initial;
+        while (live.size() * 2 > table_size) {
+            table_size *= 2;
+        }
+        std::vector<Extension> rebuilt{table_size};
+        std::size_t count = 0;
+        for (const auto& old : m_extensions) {
+            if (old.set == nullptr || !live.contains(old.set)) {
+                continue;
+            }
+            std::size_t slot = extension_hash(old.base, old.item) & (table_size - 1);
+            while (rebuilt[slot].set != nullptr) {
+                slot = (slot + 1) & (table_size - 1);
+            }
+            rebuilt[slot] = old;
+            ++count;
+        }
+        m_extensions.swap(rebuilt);
+        m_extension_count = count;
+        std::erase_if(m_set_store, [&live](const auto& set) { return !live.contains(set.get()); });
+        m_sets_at_last_gc = m_set_store.size();
+    }
+
+    void reap_expectations()
+    {
+        if (m_set_store.size() >= 2 * m_sets_at_last_gc + 64) {
+            collect_expectations();
+        }
+    }
+
+    // The report: the furthest position wins, ties accumulate.
+    void report_item(std::size_t pos, ExpectedItem item)
+    {
+        const bool replace = !m_has_error || pos > m_furthest_failure_pos;
+        if (replace) {
+            m_furthest_failure_pos = pos;
+            m_expected.clear();
+            m_has_error = true;
+        }
+        if (pos == m_furthest_failure_pos) {
+            m_expected.insert(std::move(item));
+        }
+    }
+
+    void report_item(std::size_t pos, const detail::Expectation& item)
+    {
+        report_item(pos, ExpectedItem{item.kind, detail::word(item)});
+    }
+
+    // A root rule's summary, worded into the report.
+    void report_summary(const FailureSummary& from)
+    {
+        if (from.set == nullptr) {
+            return;
+        }
         const bool replace = !m_has_error || from.pos > m_furthest_failure_pos;
         if (replace) {
             m_furthest_failure_pos = from.pos;
@@ -880,18 +1150,21 @@ private:
             m_has_error = true;
         }
         if (from.pos == m_furthest_failure_pos) {
-            for (const auto& item : from.expected) {
-                m_expected.insert(item);
+            for (const auto& item : from.set->items) {
+                m_expected.insert(ExpectedItem{item.kind, detail::word(item)});
             }
         }
     }
 
     void append_recovery_diagnostics(const TreeNode* node)
     {
+        if (!node->has_recovery()) {
+            return;
+        }
         if (node->recovered()) {
             const auto label = detail::registered_recovery_label(node->tag);
-            m_diagnostics.push_back(
-                Diagnostic{node->start, {ExpectedItem{ExpectedKind::RuleLabel, std::string{label}}}});
+            m_diagnostics.push_back(Diagnostic{
+                node->start, {ExpectedItem{ExpectedKind::RuleLabel, std::string{label}}}});
         }
         for (const TreeNode* child : node->children) {
             append_recovery_diagnostics(child);
@@ -960,6 +1233,7 @@ private:
             return records.empty();
         });
         m_swept = m_mem.size();
+        reap_expectations();
     }
 
     // The memo is over its limit (memo_limit). Keep the newest: from the
@@ -1166,8 +1440,16 @@ private:
     std::uint32_t m_quiet = 0; // !e operands and skipper runs being evaluated (quiet_failures)
 
     std::vector<Diagnostic> m_diagnostics;
-    bool m_diagnostic_pass = false;
-    std::vector<FailureSummary> m_failure_events;
+    // Immutable expectation sets, their extension index, and the owned texts
+    // of custom leaves. Garbage is reclaimed with memo eviction; list nodes
+    // keep owned std::string addresses stable across that reclamation.
+    std::vector<Extension> m_extensions;
+    std::size_t m_extension_count = 0;
+    std::deque<std::unique_ptr<const detail::ExpectSet>> m_set_store;
+    std::size_t m_sets_at_last_gc = 0;
+    std::list<std::string> m_owned;
+    std::unordered_map<std::string_view, const std::string*> m_owned_text;
+    bool m_memo_from_left_recursion = false;
 
     const Entity* m_skipper = nullptr;
 
@@ -1245,7 +1527,8 @@ public:
                std::uint32_t tag,
                E body)
         : m_name{name}, m_label{label}, m_recover{recover}, m_produces_node{produces_node},
-          m_produces_value{produces_value}, m_tag{tag}, m_body{std::make_unique<Body<E, Ctx>>(std::move(body))}
+          m_produces_value{produces_value}, m_tag{tag},
+          m_body{std::make_unique<Body<E, Ctx>>(std::move(body))}
     {
         if (m_recover != nullptr) {
             register_recovery_label(m_tag, recovery_label());
@@ -1338,6 +1621,12 @@ private:
                      typename Ctx::RuleState& rule_state,
                      typename Ctx::LRFrame& frame) const;
 
+    // The rule's body and what comes of it: RuleEntity::match around it.
+    ParseResult evaluate(Ctx& ctx,
+                         std::size_t start_pos,
+                         typename Ctx::RuleState& state,
+                         typename Ctx::LRFrame& frame) const;
+
     std::string_view m_name;
     std::string_view m_label;
     const RecoverSpec* m_recover;
@@ -1357,12 +1646,11 @@ detail::ParseResult RuleEntity<Ctx>::match(Ctx& ctx) const
     auto hit = ctx.rule_state(this, start_pos);
     auto& state = hit.state; // the memo entry, live for the whole application
 
-    // A memo hit, unless the entry was made with failures quiet (the operand
-    // of !e, the skipper) and is used where they are not: then the rule runs
-    // again, and what it tries is expected here.
-    const bool again = ctx.diagnostic_pass() && !hit.fresh && state.quiet && !ctx.failures_quiet();
-    if (!hit.fresh && !again) {
-        // Memo hit. If the rule is being evaluated at start_pos this is left
+    // A memo hit. The entry carries what the rule tried: it goes to whoever
+    // asks for the rule here (Context::replay_failure), whatever the state
+    // the rule was first evaluated in.
+    if (!hit.fresh) {
+        // If the rule is being evaluated at start_pos this is left
         // recursion: its frame becomes the head of a growth loop, and what
         // comes back is the seed it has grown to so far - the live entry, so
         // every rule of the cycle sees each growth step as it happens.
@@ -1385,35 +1673,61 @@ detail::ParseResult RuleEntity<Ctx>::match(Ctx& ctx) const
     // First-time parse: track this rule on the LR invocation stack while its
     // body evaluates, so a left-recursive self-call can be detected. The
     // guard pops the frame and lowers the entry's in_progress flag on every
-    // exit, including exceptions thrown out of the body (I5).
+    // exit, including exceptions thrown out of the body (I5). It allocates
+    // nothing: it runs while an exception may be on its way out.
     typename Ctx::LRFrame frame{.rule = this,
                                 .pos = start_pos,
                                 .last_pos = start_pos,
                                 .is_head = false,
-                                .next = ctx.lr_top()};
+                                .next = ctx.lr_top(),
+                                .working = {},
+                                .history = {}};
     frame.cut_depth = static_cast<std::uint32_t>(ctx.cut_depth());
-    frame.failure_mark = ctx.failure_mark();
+    const std::uint32_t quiet = ctx.open_rule(frame.quiet_call);
     ctx.lr_push(&frame);
     state.in_progress = true;
-    state.quiet = ctx.diagnostic_pass() && ctx.failures_quiet();
-    state.diagnostic.reset();
-    const ScopeGuard pop_frame{[&ctx, &frame, &state] {
-        ctx.finish_failure(frame, state);
-        state.in_progress = false;
-        ctx.lr_pop(&frame);
-    }};
+    detail::ParseResult result;
+    {
+        const ScopeGuard pop_frame{[&ctx, &frame, &state, quiet] {
+            ctx.restore_quiet(quiet);
+            state.in_progress = false;
+            ctx.lr_pop(&frame);
+        }};
+        result = evaluate(ctx, start_pos, state, frame);
+        ctx.merge_failure(frame.history, frame.working);
+        ctx.publish(state, result, ctx.mark(), frame.history);
+    }
+    // What the rule tried is part of its answer: the caller (its frame is on
+    // top of the stack again) gets it, unless it asked inside !e.
+    if (!frame.quiet_call) {
+        ctx.absorb(state.summary);
+    }
+    return result;
+}
 
+template<class Ctx>
+detail::ParseResult RuleEntity<Ctx>::evaluate(Ctx& ctx,
+                                              std::size_t start_pos,
+                                              typename Ctx::RuleState& state,
+                                              typename Ctx::LRFrame& frame) const
+{
     auto inner = grow(ctx, start_pos, state, frame);
 
     if (!inner.success) {
         if (!m_label.empty()) {
-            ctx.record_failure(
-                start_pos,
-                ExpectedItem{.kind = ExpectedKind::RuleLabel, .text = std::string{m_label}});
+            ctx.record_failure(start_pos,
+                               detail::Expectation{ExpectedKind::RuleLabel,
+                                                   detail::Form::rule_label,
+                                                   static_cast<std::uint32_t>(m_label.size()),
+                                                   0,
+                                                   m_label.data()});
         } else {
-            ctx.record_failure(
-                start_pos,
-                ExpectedItem{.kind = ExpectedKind::RuleName, .text = std::string{m_name}});
+            ctx.record_failure(start_pos,
+                               detail::Expectation{ExpectedKind::RuleName,
+                                                   detail::Form::rule_name,
+                                                   static_cast<std::uint32_t>(m_name.size()),
+                                                   0,
+                                                   m_name.data()});
         }
         // Recovery consumes only this rule's ordinary Fail; Abort bypasses
         // it, and an enclosing commit has no say. A failure at the end of the
@@ -1431,8 +1745,8 @@ detail::ParseResult RuleEntity<Ctx>::match(Ctx& ctx) const
             // result type is non-void, so a parent never misses a child.
             TreeNode* node = ctx.make_node();
             node->tag = m_tag;
-            node->flags |= node_recovered | node_has_recovery |
-                           (m_produces_value ? 0u : node_diagnostic_only);
+            node->flags |=
+                node_recovered | node_has_recovery | (m_produces_value ? 0u : node_diagnostic_only);
             node->start = start_pos;
             node->end = resume_at;
             ParseResult recovered{true, node};
@@ -1441,13 +1755,9 @@ detail::ParseResult RuleEntity<Ctx>::match(Ctx& ctx) const
                 // from the temporary failure seed must not survive it.
                 ctx.clear_siblings_at(start_pos, this);
             }
-            state.cached = recovered;
-            state.last_pos = resume_at;
             return recovered;
         }
-        ParseResult fail{false, nullptr, inner.aborted};
-        state.cached = fail;
-        return fail;
+        return ParseResult{false, nullptr, inner.aborted};
     }
 
     // The rule always owns its node (I4); the body's node is its single
@@ -1466,9 +1776,7 @@ detail::ParseResult RuleEntity<Ctx>::match(Ctx& ctx) const
         node->children.push_back(inner.node);
     }
 
-    ParseResult result{true, node};
-    state.cached = result;
-    return result;
+    return ParseResult{true, node};
 }
 
 template<class Ctx>
@@ -1480,8 +1788,7 @@ detail::ParseResult RuleEntity<Ctx>::grow(Ctx& ctx,
     // Plant the failure seed: a left-recursive self-call during the body
     // parse must fail (not recurse forever).
     frame.last_pos = start_pos;
-    rule_state.cached = ParseResult{};
-    rule_state.last_pos = start_pos;
+    ctx.publish(rule_state, ParseResult{}, start_pos, frame.history);
 
     ParseResult best{false, nullptr};
 
@@ -1490,14 +1797,16 @@ detail::ParseResult RuleEntity<Ctx>::grow(Ctx& ctx,
         if (frame.is_head && best.success) {
             ctx.clear_siblings_at(start_pos, this);
         }
+        frame.working = {};
         auto result = m_body->parse(ctx);
+        ctx.merge_failure(frame.history, frame.working);
+        frame.working = {};
         if (result.aborted) {
             // Abort is not a failure to grow from: it supersedes every
             // provisional seed and becomes the rule's final answer.
             ctx.clear_siblings_at(start_pos, this);
             frame.last_pos = start_pos;
-            rule_state.cached = result;
-            rule_state.last_pos = start_pos;
+            ctx.publish(rule_state, result, start_pos, frame.history);
             ctx.reset(start_pos);
             return result;
         }
@@ -1515,14 +1824,12 @@ detail::ParseResult RuleEntity<Ctx>::grow(Ctx& ctx,
             if (!best.success) {
                 best = std::move(result);
             }
-            rule_state.cached = best;
-            rule_state.last_pos = frame.last_pos;
+            ctx.publish(rule_state, best, frame.last_pos, frame.history);
             break;
         }
         frame.last_pos = end_pos;
         best = result;
-        rule_state.cached = result;
-        rule_state.last_pos = end_pos;
+        ctx.publish(rule_state, result, end_pos, frame.history);
         // Only a head can grow: the match of a rule that nothing re-entered
         // is final after its first run.
         if (!frame.is_head) {

@@ -61,7 +61,8 @@ echo "A: $1"
 echo "B: $2"
 echo "median of $rounds runs each, alternated; ns/parse"
 printf '%-22s %13s %13s %8s   %8s %8s\n' workload A B "B/A" "nodes A" "nodes B"
-for w in "json wide array" "json deep nest" "arith dense" "expr left-recursive" "lua chunk"; do
+for w in "json wide array" "json deep nest" "arith dense" "expr left-recursive" "lua chunk" \
+         "json end failure" "arith reused entry" "LR reused entry" "diag positional text"; do
     a=$(ns_of "$w" "$tmp/a.txt" | median)
     b=$(ns_of "$w" "$tmp/b.txt" | median)
     if [ -z "$a" ] || [ -z "$b" ]; then
