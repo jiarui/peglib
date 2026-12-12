@@ -6,6 +6,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed — a Debug build of the tests fails at an assert instead of waiting
+
+- **MSVC's Debug build of the tests reports a failed assert to stderr, and
+  the test fails.** The debug CRT reports an assert in a message box and
+  waits for a click: a Debug test program that hit one said nothing until
+  `ctest`'s timeout ran out. `test/doctest_main.cpp`, which yueshi's test
+  main now includes, sends every report of the debug CRT to stderr. A
+  warning does not end the run; an error or a failed assert does, and
+  doctest reports the case as crashed. Release builds and the other
+  compilers are not touched.
+
 ### Fixed — peglib as a subproject of another project
 
 - **A project that adds the repository with `add_subdirectory` or
