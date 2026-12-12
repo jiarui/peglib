@@ -7,12 +7,68 @@
 // on_match.
 #include "doctest.h"
 
+#include <new>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "support.hpp"
+
+namespace
+{
+bool fail_allocations = false;
+}
+
+// Forward every replaced form to the library's aligned functions: malloc/free
+// would mismatch libstdc++'s nothrow allocation path under ASan and GCC's
+// optimized new/delete checks. Include the sized and nothrow forms as well.
+constexpr std::align_val_t test_align{__STDCPP_DEFAULT_NEW_ALIGNMENT__};
+
+void* operator new(std::size_t size)
+{
+    if (fail_allocations) {
+        throw std::bad_alloc{};
+    }
+    return ::operator new(size, test_align);
+}
+void* operator new[](std::size_t size)
+{
+    return ::operator new(size, test_align);
+}
+void operator delete(void* p) noexcept
+{
+    ::operator delete(p, test_align);
+}
+void operator delete[](void* p) noexcept
+{
+    ::operator delete(p, test_align);
+}
+void operator delete(void* p, std::size_t) noexcept
+{
+    ::operator delete(p, test_align);
+}
+void operator delete[](void* p, std::size_t) noexcept
+{
+    ::operator delete(p, test_align);
+}
+void* operator new(std::size_t size, const std::nothrow_t&) noexcept
+{
+    try {
+        return ::operator new(size, test_align);
+    } catch (...) {
+        return nullptr;
+    }
+}
+void* operator new[](std::size_t size, const std::nothrow_t&) noexcept
+{
+    try {
+        return ::operator new(size, test_align);
+    } catch (...) {
+        return nullptr;
+    }
+}
 
 namespace
 {
@@ -89,6 +145,40 @@ struct LongBracket
                 }
             }
             ++pos;
+        }
+        return std::nullopt;
+    }
+};
+
+struct Calls
+{
+    int calls = 0;
+};
+
+struct CountReject
+{
+    template<class Ctx>
+    std::optional<peg::Span> operator()(Ctx& ctx, peg::Span) const
+    {
+        ++ctx.user().calls;
+        return std::nullopt;
+    }
+};
+
+struct ThrowWithAllocationFailure
+{
+    struct Activate
+    {
+        ~Activate() { fail_allocations = true; }
+    };
+
+    template<class Ctx>
+    std::optional<peg::Span> operator()(Ctx&, peg::Span) const
+    {
+        Activate activate;
+        static volatile const bool always = true;
+        if (always) {
+            throw std::runtime_error("matcher boom");
         }
         return std::nullopt;
     }
@@ -231,6 +321,43 @@ TEST_CASE("matcher: nullopt rejects, and consumes nothing")
         CHECK(sp->end == 1);
         CHECK(ctx.mark() == 1);
     }
+}
+
+struct PEG_GRAMMAR(MOnePass, peg::Span)
+{
+    RULE(r) { return matcher(CountReject{}); };
+    PEG_START(r);
+};
+
+struct PEG_GRAMMAR(MThrow, peg::Span)
+{
+    RULE(r) { return matcher(ThrowWithAllocationFailure{}); };
+    PEG_START(r);
+};
+
+TEST_CASE("matcher: a failed parse does not run a diagnostic second pass")
+{
+    const std::string in{"n"};
+    peg::Context<char, Calls> ctx{in, Calls{}};
+    CHECK_FALSE(MOnePass::parse(ctx));
+    CHECK(ctx.user().calls == 1);
+}
+
+TEST_CASE("matcher: exception unwinding performs no diagnostic allocation")
+{
+    const std::string in{"n"};
+    bool caught = false;
+    fail_allocations = false;
+    try {
+        peg::Context ctx{in};
+        (void)MThrow::parse(ctx);
+    } catch (const std::runtime_error& e) {
+        fail_allocations = false;
+        caught = std::string_view{e.what()} == "matcher boom";
+    } catch (...) {
+        fail_allocations = false;
+    }
+    CHECK(caught);
 }
 
 struct PEG_GRAMMAR(MBracket, std::string)

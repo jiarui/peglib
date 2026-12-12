@@ -16,10 +16,8 @@
 // the escape codes) are member functions of the grammar, not rules: a rule
 // has the grammar's result type (DESIGN.md 3.5).
 //
-// v1's `token` rule ended four of its branches in an anonymous `>> cut_`.
-// Here each of those rules ends in its own cut, which commits the same
-// alternation: once a whitespace run, a numeral, a name or a string has
-// begun, it is the token.
+// The old anonymous branch cuts are unnecessary here: these rules return
+// directly to a token branch that then succeeds, with no later failure point.
 
 #include <algorithm>
 #include <cstddef>
@@ -139,16 +137,14 @@ namespace ys
                 }
                 RULE(numeral)
                 {
-                    return (hexadecimal() |
-                            ((fractional() | decimal()) >>
-                             -((ch('e') | ch('E')) >> -signed_decimal()))) >>
-                           cut;
+                    return hexadecimal() |
+                           ((fractional() | decimal()) >> -((ch('e') | 'E') >> -signed_decimal()));
                 };
                 ACT(numeral) = [](auto& c, peg::Span sp) -> Token {
                     return numeral_token(c.slice(sp), sp);
                 };
 
-                RULE(name) { return name_start() >> *name_cont() >> cut; };
+                RULE(name) { return name_start() >> *name_cont(); };
                 ACT(name) = [](auto& c, peg::Span sp) -> Token {
                     return name_token(c.slice(sp), sp);
                 };
@@ -187,7 +183,7 @@ namespace ys
                     return ch(Q) >> *((ch('\\') >> (common_escape() | ch(Q))) | pred(body_char<Q>{})) >>
                            ch(Q);
                 }
-                RULE(string_short) { return (quoted<'\''>() | quoted<'"'>()) >> cut; };
+                RULE(string_short) { return quoted<'\''>() | quoted<'"'>(); };
                 ACT(string_short) = [](auto& c, peg::Span sp) -> Token {
                     return short_string_token(c.slice(sp.start + 1, sp.end - sp.start - 2), sp);
                 };
@@ -257,7 +253,7 @@ namespace ys
                 RULE(comment) { return ch('-') >> ch('-') >> (comment_long | comment_line); };
 
                 // Whitespace between tokens never spans a line break.
-                RULE(ws) { return +set(" \f\t\v") >> cut; };
+                RULE(ws) { return +set(" \f\t\v"); };
                 // A line break between tokens. No token: a void body.
                 RULE(linebreak) { return newline; };
 

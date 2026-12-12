@@ -105,8 +105,11 @@ constexpr bool elem_le(const A& a, const B& b) noexcept
     }
 }
 
-// Expected-set text for a failed leaf. Lazy: built only when the position is
-// furthest-or-tied and the item is actually retained.
+// What a failed leaf expected: recorded unworded (detail::Expectation) and
+// worded once, with the report. What a leaf names is its own data or a
+// string literal, which live as long as the grammar. A token matched by
+// value has no such data (its display text comes from to_display): its item
+// is worded here and the Context keeps it.
 template<class Ctx, class Make>
 void record_lazy(Ctx& ctx, Make make)
 {
@@ -116,18 +119,32 @@ void record_lazy(Ctx& ctx, Make make)
 template<class Ctx, class V>
 void record_char(Ctx& ctx, const V& v)
 {
-    record_lazy(ctx, [&] {
-        return ExpectedItem{.kind = ExpectedKind::Literal, .text = escape_char_for_expected(v)};
-    });
+    if constexpr (std::is_integral_v<V>) {
+        constexpr bool wide = sizeof(V) != 1;
+        record_lazy(ctx, [&] {
+            return detail::Expectation{ExpectedKind::Literal,
+                                       wide ? detail::Form::char_wide : detail::Form::char1,
+                                       static_cast<std::uint32_t>(v),
+                                       0,
+                                       nullptr};
+        });
+    } else {
+        record_lazy(ctx, [&] {
+            return ExpectedItem{.kind = ExpectedKind::Literal, .text = escape_char_for_expected(v)};
+        });
+    }
 }
 
 template<class Ctx, class V>
 void record_range(Ctx& ctx, const V& lo, const V& hi)
 {
+    constexpr bool wide = sizeof(V) != 1;
     record_lazy(ctx, [&] {
-        return ExpectedItem{.kind = ExpectedKind::Range,
-                            .text =
-                                escape_char_for_expected(lo) + ".." + escape_char_for_expected(hi)};
+        return detail::Expectation{ExpectedKind::Range,
+                                   wide ? detail::Form::range_wide : detail::Form::range1,
+                                   static_cast<std::uint32_t>(lo),
+                                   static_cast<std::uint32_t>(hi),
+                                   nullptr};
     });
 }
 
@@ -136,16 +153,11 @@ template<class Ctx>
 void record_set(Ctx& ctx, std::string_view chars)
 {
     record_lazy(ctx, [&] {
-        std::string text;
-        bool first = true;
-        for (char c : chars) {
-            if (!first) {
-                text += ", ";
-            }
-            first = false;
-            text += escape_char_for_expected(c);
-        }
-        return ExpectedItem{.kind = ExpectedKind::Range, .text = std::move(text)};
+        return detail::Expectation{ExpectedKind::Range,
+                                   detail::Form::set,
+                                   static_cast<std::uint32_t>(chars.size()),
+                                   0,
+                                   chars.data()};
     });
 }
 
@@ -153,8 +165,11 @@ template<class Ctx>
 void record_literal(Ctx& ctx, std::string_view text)
 {
     record_lazy(ctx, [&] {
-        return ExpectedItem{.kind = ExpectedKind::Literal,
-                            .text = escape_string_for_expected(text)};
+        return detail::Expectation{ExpectedKind::Literal,
+                                   detail::Form::literal,
+                                   static_cast<std::uint32_t>(text.size()),
+                                   0,
+                                   text.data()};
     });
 }
 
@@ -163,7 +178,11 @@ template<class Ctx>
 void record_name(Ctx& ctx, std::string_view name)
 {
     record_lazy(ctx, [&] {
-        return ExpectedItem{.kind = ExpectedKind::Literal, .text = '<' + std::string{name} + '>'};
+        return detail::Expectation{ExpectedKind::Literal,
+                                   detail::Form::name,
+                                   static_cast<std::uint32_t>(name.size()),
+                                   0,
+                                   name.data()};
     });
 }
 

@@ -12,7 +12,7 @@
 
 struct PEG_GRAMMAR(Evict, void)
 {
-    RULE(g) { return ('a' >> cut >> -lit("b")) | 'a'; };
+    RULE(g) { return commit('a' >> cut >> -lit("b")) | 'a'; };
     PEG_START(g);
 };
 

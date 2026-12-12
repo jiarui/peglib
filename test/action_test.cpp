@@ -157,7 +157,7 @@ struct PEG_GRAMMAR(Counted, Node)
         return Node{n.value + 1, 2};
     };
     // For the cut case: a value is produced, then the cut commits, then 'x' is missing.
-    RULE(committed) { return hit >> cut >> 'x'; };
+    RULE(committed) { return commit(hit >> cut >> 'x'); };
     ACT(committed) = [](auto&, peg::Span, Node n) -> Node {
         return Node{n.value, 3};
     };

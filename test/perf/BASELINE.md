@@ -29,7 +29,17 @@ build with AddressSanitizer, takes a 500-level nest by default instead of 1500
 
 `peglib_bench` reports the mean over a batch of parses, each on a fresh
 `Context`, so memo and node allocation are in every number; and `nodes`: how
-many nodes one parse allocated (`Context::node_count()`).
+many nodes one parse allocated (`Context::node_count()`). The `reused entry`
+workloads instead keep one Context and reset it to the same position: the
+ordinary arithmetic grammar reuses its memo, while the LR workload pays for
+the deliberate generation invalidation at each public entry. `json end
+failure` includes taking the diagnostic; `diag positional text` uses a zero
+memo limit to exercise collection of distinct owned expectation strings.
+
+For the five original workloads, any old `peglib_bench` can be paired with the
+new one. To compare the added workloads against an older engine, compile this
+same harness against that revision's headers; an old binary does not contain
+those rows.
 
 Every number here is from one machine, and numbers from two machines are not
 comparable. What the next change is compared against is a run on the same
@@ -57,6 +67,10 @@ Windows 11 build 26300. Measured on 2026-12-04 with nothing else running.
 | `arith dense (backtrack)` | `Arith` | `a+b-c*d/...`, 5000 operands, 9999 B | 300 | ordered choice and its failure paths | 7,501 |
 | `expr left-recursive` | `ExprLR` | `0+1+2+...`, 5000 operands, 9999 B | 300 | the seed-and-grow loop of a left-recursive rule | 5,002 |
 | `lua chunk` | `Lua` | `a=10+10+10+10;` 2000 times, 28000 B | 100 | many rules; a left-recursive expression | 42,002 |
+| `json end failure` | `Json` | the wide array without its final `]` | 100 | failure summaries and taking the report | 52,002 |
+| `arith reused entry` | `Arith` | 50 operands; 1500 entries on one Context | 1500 | ordinary cross-entry memo hits | 0 |
+| `LR reused entry` | `ExprLR` | 50 operands; 1500 entries on one Context | 1500 | LR generation invalidation and re-evaluation | 52 |
+| `diag positional text` | `Diagnostics` | 8192 positions; distinct custom text | 100 | expectation-set and owned-string collection | 8,193 |
 
 The grammars are in `bench.cpp`, the inputs in `fixtures.hpp`. A parse counts
 only when it consumed the whole input (`ok` is 1).
@@ -74,6 +88,56 @@ Medians of 7 runs: ns/parse, and MB of input per second.
 | arith dense (backtrack) | 744,545 | 12.8 | 1,730,951 | 5.5 |
 | expr left-recursive | 698,805 | 13.7 | 1,395,088 | 6.8 |
 | lua chunk | 20,422,158 | 1.3 | 41,017,698 | 0.7 |
+
+### Single-pass memo snapshots, 2026-12-12
+
+The lexical-commit change briefly used a second diagnostic parse. That design was replaced by immutable
+single-pass summaries, explicit LR publication and cache generations, and memo-linked expectation-set
+collection. The following is a new MSVC Release comparison against `main`, not a rebaseline of the GCC
+numbers above. Both binaries compile this same harness, so the added workloads are measured too. Seven
+alternating rounds per binary, pinned to one P core at high priority; medians, all workloads consumed the
+whole input or produced the intended end-of-input failure in every round.
+
+| workload | main (ms) | single-pass (ms) | change |
+|---|---:|---:|---:|
+| json wide array | 23.545 | 22.167 | -5.8% |
+| json deep nest | 2.784 | 2.555 | -8.2% |
+| arith dense (backtrack) | 1.492 | 1.580 | +5.9% |
+| expr left-recursive | 1.446 | 1.432 | -0.9% |
+| lua chunk | 35.332 | 35.578 | +0.7% |
+
+The added workloads cover the costs that the original five do not. Reused-entry times are per public
+entry, with 1500 entries on one Context. The node column is the number allocated by one entry, not the
+Context's cumulative total.
+
+| workload | main | single-pass | change | nodes: main -> single-pass |
+|---|---:|---:|---:|---:|
+| json end failure | 21.061 ms | 19.207 ms | -8.8% | 52,002 -> 52,002 |
+| arith reused entry | 15 ns | 101 ns | +57 ns | 0 -> 0 |
+| LR reused entry | 20 ns | 13,185 ns | +13.2 us | 0 -> 52 |
+| diag positional text | 2.216 ms | 4.230 ms | +90.9% | 8,193 -> 8,193 |
+
+The arithmetic regression is retained deliberately: an independent 12-round review measured +4.7% and
+found that dropping published-summary replay for in-progress entries reduced it to about +1%. That replay
+is part of the I10 contract, so it is not removed for this number; the rest is within the code-layout and
+machine variation seen in these builds. The ordinary repeated entry still allocates no nodes and stays a
+memo hit. The LR entry pays about 19.8 ms per 1500-entry batch instead of about 0.03 ms because every
+entry replaces the old generation: this is the explicit correctness trade-off of I14, not steady-state
+fresh-Context throughput. An independent overlapping-range probe measured 84 ms on `main`, 104 ms at
+71caab9 and 452 ms with generations for 1500 entries.
+
+`diag positional text` forces collection with `memo_limit(0)` and distinct text at every position. The
+roughly 2x cost on this small workload buys bounded persistent-set and string storage; built-in leaf
+expectations are reused across positions and do not grow with input length. The 4096-position unit test
+crosses the collection threshold and keeps its peak below 128 sets, while preserving the final text.
+
+A separate 2.69 MB JSON smoke run (best of three) took 0.79 s for a successful parse and 0.81 s for an
+end-of-input failure on `main`, versus 0.75 s and 0.74 s with single-pass snapshots. The failed parse
+returned the same seven expectation items. The 20,001-item matcher probe called its matcher exactly 20,001
+times on both success and failure; there is no hidden diagnostic evaluation. Peak working set for this
+memo-heavy probe was 492.1 MiB on `main` and 535.8 MiB with snapshots (+8.9%): a memo entry carries a
+16-byte summary and packed `ParseResult`, and the expectation sets are shared and collected. These smoke
+numbers establish the complexity change and its memory cost, not a new timing baseline.
 
 ### The previous API, for the record
 
@@ -115,8 +179,9 @@ this engine; TODO.md's "The memo allocates" is where to start):
   its memo entry wherever it is (CHANGELOG, "the engine, found while measuring
   phase 5").
 - **Every rule ran its body twice**; now an ordinary rule runs it once.
-- **Memo entries are handed to rules by reference**, which removed the hash
-  lookup every memo hit made to write its state back.
+- **Memo entries are located by reference and published as complete snapshots**,
+  which removed the hash lookup every memo hit made to write its state back;
+  diagnostic summaries now use the same publication protocol.
 
 ## Deep nesting and the stack
 

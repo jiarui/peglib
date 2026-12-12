@@ -12,7 +12,7 @@
 //   2. warms up a few iterations (stabilize caches / branch predictor),
 //   3. times a batch of parses, each over a FRESH Context (so memo state and
 //      node allocation are measured per-parse, which is the hot path under
-//      optimization),
+//      optimization), or over a reused Context for the public-entry workloads,
 //   4. checks that the whole input parsed (a failed parse would silently
 //      lower the number: guard against it),
 //   5. reports the mean ns/parse, MB/s and ctx.node_count() of the batch.
@@ -98,13 +98,20 @@ void print_result(const BenchResult& r)
 }
 
 // Run `body(ctx)` `iters` times, each on a fresh Context over `input`, timing
-// the total. Returns the per-parse ns (mean over the batch).
+// the total. Returns the per-parse ns (mean over the batch). A memo limit is
+// part of the workload for diagnostic-storage collection.
 template<typename ParseFn>
-BenchResult run(const char* name, std::string_view input, int warmup, int iters, ParseFn body)
+BenchResult run(const char* name,
+                std::string_view input,
+                int warmup,
+                int iters,
+                ParseFn body,
+                std::size_t memo_limit = Ctx::no_memo_limit)
 {
     // Warmup on a throwaway context.
     for (int i = 0; i < warmup; ++i) {
         Ctx ctx{input};
+        ctx.memo_limit(memo_limit);
         body(ctx);
     }
 
@@ -113,9 +120,41 @@ BenchResult run(const char* name, std::string_view input, int warmup, int iters,
     auto t0 = std::chrono::steady_clock::now();
     for (int i = 0; i < iters; ++i) {
         Ctx ctx{input};
+        ctx.memo_limit(memo_limit);
         if (!body(ctx))
             all_ok = false;
         nodes = ctx.node_count();
+    }
+    auto t1 = std::chrono::steady_clock::now();
+
+    double secs = std::chrono::duration<double>(t1 - t0).count();
+    double ns_per_parse = (secs / static_cast<double>(iters)) * 1e9;
+    double mb_per_s = (static_cast<double>(input.size()) / (1024.0 * 1024.0)) /
+                      (secs / static_cast<double>(iters));
+    return {name, input.size(), iters, ns_per_parse, mb_per_s, all_ok, nodes};
+}
+
+// A repeated public entry on the same input measures cache reuse, including
+// LR's deliberate invalidation of the preceding entry's memo generation.
+template<typename ParseFn>
+BenchResult
+run_reused(const char* name, std::string_view input, int warmup, int iters, ParseFn body)
+{
+    Ctx ctx{input};
+    for (int i = 0; i < warmup; ++i) {
+        ctx.reset(0);
+        body(ctx);
+    }
+
+    bool all_ok = true;
+    std::size_t nodes = 0;
+    auto t0 = std::chrono::steady_clock::now();
+    for (int i = 0; i < iters; ++i) {
+        const std::size_t before = ctx.node_count();
+        ctx.reset(0);
+        if (!body(ctx))
+            all_ok = false;
+        nodes = ctx.node_count() - before;
     }
     auto t1 = std::chrono::steady_clock::now();
 
@@ -162,11 +201,7 @@ struct PEG_GRAMMAR(Json, void)
     RULE(key_value) { return string >> ws >> ch(':') >> ws >> value; };
     RULE(member_list) { return key_value >> *(comma_sep() >> key_value); };
     RULE(object) { return ch('{') >> ws >> -member_list >> ws >> ch('}'); };
-    RULE(value)
-    {
-        return (keyword >> cut) | (number >> cut) | (object >> cut) | (array >> cut) |
-               (string >> cut);
-    };
+    RULE(value) { return keyword | number | object | array | string; };
     RULE(json) { return ws >> value >> ws; };
     PEG_START(json);
 };
@@ -262,11 +297,48 @@ struct PEG_GRAMMAR(Lua, void)
     PEG_START(chunk);
 };
 
+// A custom expectation owns text that varies by position. Unlike the built-in
+// leaves, its interned sets and strings need the memo-linked collector.
+struct PositionalFailure
+{
+    using is_peg = void;
+    template<class Ctx>
+    using result_type = void;
+    template<class Ctx>
+    static constexpr bool produces_node = false;
+
+    template<class Ctx>
+    peg::detail::ParseResult parse(Ctx& ctx) const
+    {
+        ctx.record_failure(ctx.mark(),
+                           peg::ExpectedItem{peg::ExpectedKind::Literal,
+                                             "'at " + std::to_string(ctx.mark()) + "'"});
+        return {false, nullptr};
+    }
+};
+inline constexpr PositionalFailure positional_failure{};
+
+struct PEG_GRAMMAR(Diagnostics, void)
+{
+    RULE(item) { return positional_failure | ch('x'); };
+    RULE(s) { return *item >> eof; };
+    PEG_START(s);
+};
+
 // Parses all of `input` with G::parse: false when the match stops early.
 template<class G>
 bool whole(Ctx& ctx)
 {
     return G::parse(ctx) && ctx.ended();
+}
+
+// A rejected final token exercises summary storage through the full input,
+// then pays for formatting the report without evaluating the grammar again.
+template<class G>
+bool end_failure(Ctx& ctx)
+{
+    return !G::parse(ctx) && ctx.furthest_failure_pos() == ctx.input_size() &&
+           ctx.take_error().has_value();
 }
 
 // A depth as given on the command line: a whole positive number, or -1.
@@ -380,6 +452,8 @@ int main(int argc, char** argv)
 
     const int iters_small = quick ? 10 : 100; // for the larger-input workloads
     const int iters_large = quick ? 30 : 300; // for the smaller-input workloads
+    const int iters_reused = quick ? 150 : 1500;
+    const int diagnostic_n = quick ? 1024 : 8192;
     const int warmup = 3;
 
     print_header();
@@ -416,6 +490,33 @@ int main(int argc, char** argv)
     {
         auto input = peglib_bench::fixtures::lua_like_chunk(lua_n);
         auto r = run("lua chunk", input, warmup, iters_small, whole<Lua>);
+        print_result(r);
+    }
+
+    // --- Failure at end of input (diagnostic summaries, not a second pass) ---
+    {
+        auto input = peglib_bench::fixtures::wide_json_array(json_wide_n);
+        input.pop_back();
+        auto r = run("json end failure", input, warmup, iters_small, end_failure<Json>);
+        print_result(r);
+    }
+
+    // --- Repeated public entries (ordinary reuse versus LR invalidation) ---
+    {
+        auto input = peglib_bench::fixtures::dense_arithmetic(50);
+        auto r = run_reused("arith reused entry", input, warmup, iters_reused, whole<Arith>);
+        print_result(r);
+    }
+    {
+        auto input = peglib_bench::fixtures::left_recursive_chain(50);
+        auto r = run_reused("LR reused entry", input, warmup, iters_reused, whole<ExprLR>);
+        print_result(r);
+    }
+
+    // --- Position-dependent owned text (memo-linked expectation collection) ---
+    {
+        const std::string input(diagnostic_n, 'x');
+        auto r = run("diag positional text", input, warmup, iters_small, whole<Diagnostics>, 0);
         print_result(r);
     }
 

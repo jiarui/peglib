@@ -1,13 +1,12 @@
 // The value side: the static fold behind parse_ast.
 //
-// The parse builds pure structure (DESIGN.md I3): a node per expression whose
-// result type is non-void, no values anywhere. The fold walks the final tree
-// once and rebuilds the typed values: each expression reads the same
-// `produces_node` constant the parse used to append children, so the two
-// sides cannot drift (and a debug assert checks the node's child count). A
-// value is a local that is moved up into its parent's action; nothing
-// is stored on a node, so a move-only result type composes. The fold only
-// ever sees the final tree, so the actions of backtracked matches never run.
+// The parse builds pure structure: value nodes for expressions with non-void
+// results, plus diagnostic-only nodes that preserve recoveries through void
+// rules. No values are stored on nodes. The fold walks the final tree once,
+// skips diagnostic-only nodes in sequences, and rebuilds typed values using
+// the same static result types as the parse. A value is moved up into its
+// parent's action; move-only results compose. The fold only sees the final
+// tree, so actions of backtracked matches never run.
 //
 //   fold_expr<E>(ctx, node)          the value E recorded in its node
 //   fold_rule<G, Tag>(ctx, node)     a rule: its ACT over its body's value
@@ -152,6 +151,23 @@ struct fold_seq
                   "peglib: internal: a sequence with a void result is never folded");
 };
 
+inline const TreeNode* next_value_node(const TreeNode* node, std::size_t& index)
+{
+    while (index < node->children.size() && node->children[index]->diagnostic_only()) {
+        ++index;
+    }
+    assert(index < node->children.size() && "parse and fold disagree on the node count");
+    return node->children[index++];
+}
+
+inline void finish_value_nodes(const TreeNode* node, std::size_t& index)
+{
+    while (index < node->children.size() && node->children[index]->diagnostic_only()) {
+        ++index;
+    }
+    assert(index == node->children.size() && "parse and fold disagree on the node count");
+}
+
 template<class Ctx, class E>
 struct fold_seq<Ctx, typelist<E>>
 {
@@ -159,8 +175,10 @@ struct fold_seq<Ctx, typelist<E>>
 
     static Result run(Ctx& ctx, const TreeNode* node)
     {
-        assert(node->children.size() == 1 && "parse and fold disagree on the node count");
-        return fold_expr<E>(ctx, node->children[0]);
+        std::size_t index = 0;
+        const TreeNode* child = next_value_node(node, index);
+        finish_value_nodes(node, index);
+        return fold_expr<E>(ctx, child);
     }
 };
 
@@ -169,7 +187,11 @@ template<class... Es, class Ctx, std::size_t... R>
 std::tuple<expr_result_t<Ctx, Es>...>
 fold_seq_values(Ctx& ctx, const TreeNode* node, std::index_sequence<R...>)
 {
-    return std::tuple<expr_result_t<Ctx, Es>...>{fold_expr<Es>(ctx, node->children[R])...};
+    std::size_t index = 0;
+    auto values =
+        std::tuple<expr_result_t<Ctx, Es>...>{fold_expr<Es>(ctx, next_value_node(node, index))...};
+    finish_value_nodes(node, index);
+    return values;
 }
 
 template<class Ctx, class E, class F, class... Rest>
@@ -180,7 +202,7 @@ struct fold_seq<Ctx, typelist<E, F, Rest...>>
 
     static Result run(Ctx& ctx, const TreeNode* node)
     {
-        assert(node->children.size() == 2 + sizeof...(Rest) &&
+        assert(node->children.size() >= 2 + sizeof...(Rest) &&
                "parse and fold disagree on the node count");
         return fold_seq_values<E, F, Rest...>(ctx, node, std::index_sequence_for<E, F, Rest...>{});
     }
@@ -300,6 +322,24 @@ struct folder<opt<Skip, A>, Ctx>
         }
         assert(node->children.size() == 1);
         return fold_expr<A>(ctx, node->children[0]);
+    }
+};
+
+template<class A, class Ctx>
+struct folder<commit<A>, Ctx>
+{
+    static expr_result_t<Ctx, A> run(Ctx& ctx, const TreeNode* node)
+    {
+        return fold_expr<A>(ctx, node);
+    }
+};
+
+template<class A, class Ctx>
+struct folder<attempt<A>, Ctx>
+{
+    static expr_result_t<Ctx, A> run(Ctx& ctx, const TreeNode* node)
+    {
+        return fold_expr<A>(ctx, node);
     }
 };
 

@@ -6,6 +6,54 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed — lexical commit makes packrat results independent of the caller
+
+- **Cut no longer crosses rules or searches the caller's choice/repetition.**
+  `commit(e)` defines a lexical region; a cut can reach it only through
+  sequences, choices and `lexeme`. Crossing a repetition, optional, predicate,
+  `attempt` or rule is a compile error. Write `*(commit(x >> cut >> y))` per
+  iteration, not `commit(*(x >> cut >> y))`.
+- **Parse results are Match, ordinary Fail, or Abort.** `Abort` is a value,
+  not `ParseError`. Only `attempt(e)` downgrades it and rewinds. A successful
+  commit leaves no effect for its caller. Memo entries therefore contain the
+  rule's complete answer; `memo_limit` changes cost, not the result.
+- **Recovery is local to the rule.** It handles only the rule's ordinary Fail;
+  an outer commit no longer disables it. Use an outer recoverable
+  `attempt(inner)` to recover an inner committed failure. During left-recursive
+  growth, Abort replaces the provisional seed, and a final recovered success
+  invalidates entries computed from the failure seed.
+- **Recovery diagnostics come from the final tree.** Recovered subtrees also
+  propagate through void rules as diagnostic-only nodes, which folds skip.
+  The recovery flag on memo entries, hit-time diagnostic replay and the whole
+  undo-log machinery are gone.
+- **Ordinary errors are collected in the same single parse.** Immutable
+  furthest-failure summaries are published with every memo answer and replayed
+  on hits. There is no diagnostic second pass, matcher re-evaluation, event
+  journal or quiet/loud rerun. Built-in expectations stay unworded until the
+  report is taken; persistent extension sets and owned texts are reclaimed with
+  memo eviction. `take_error()` and `take_diagnostics()` do not clear the memo.
+- **Left recursion publishes completed rounds, not mutable working state.**
+  Each frame separates working and history summaries; Abort and final recovery
+  use the same final publication and dependency invalidation as ordinary
+  growth. A public parse that used LR invalidates that memo generation before
+  the next public parse, so Context reuse cannot freeze an earlier seed-entry
+  order. Complex mutual cycles have deterministic diagnostics for a fixed
+  entry, but do not promise identical expectation sets under other entry orders
+  or memo limits.
+- **The skipper is an implicit attempt**, including the leading run, so an
+  Abort in it cannot escape into the caller. yueshi's four trailing cuts had
+  no remaining failure point and were removed.
+- **A bounded repetition that cannot reach its minimum returns ordinary Fail**
+  unless its child itself aborted. An outer cut therefore does not incorrectly
+  abort choices, optionals or stars opened after that cut.
+- Tests cover memo limits, quiet replay, custom diagnostic storage reclamation,
+  allocation-free exception unwinding, repeated public LR entries, and five
+  compile-fail cases for invalid cut/commit nesting. The allocation-failure
+  probe provides sized and nothrow global allocation forms without mixing
+  malloc/free with the C++ runtime under GCC and ASan. Benchmarks also cover
+  end-of-input failure, ordinary and LR public-entry reuse, and collection of
+  position-dependent expectation text.
+
 ### Fixed — FileSource seeks with 64-bit offsets: a file of more than 2 GiB is read on Windows
 
 - **`FileSource` positioned with `fseek` and `ftell`, which take a `long`.**

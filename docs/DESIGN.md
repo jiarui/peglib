@@ -1,15 +1,14 @@
-# peglib 设计：用编译期类型写 PEG 语法
+# peglib 设计：编译期 PEG 语法与单遍求值内核
 
-状态：第 1 阶段的设计冻结稿于 2026-12-01 定稿；五个阶段在 2026-12-04 全部完成，每个阶段的结束
-记录在第 9 节。本文定义**做什么和为什么**；实现过程中的发现记在第 4.5 节、第 5 节和 CHANGELOG 里。
+本文以当前实现为准。第 1–5 节定义书写面、识别语义、memo 快照、左递归有效性和诊断契约；第 4.5
+节及第 9 节保留移植和评审的历史记录，不再作为当前算法的规范。CHANGELOG 按时间记录变化。
 
 命名：文中的 **v2** 指现在的 API——`struct PEG_GRAMMAR` / `RULE` / `ACT`。它就是库本身：头文件在
-`include/peglib/`，伞头文件是 `include/peglib.h`。**v1** 指之前的运行期 `Grammar` 构建器 API，已经
-从树里删除；第 7 节是两者的对照表。
+`include/peglib/`，伞头文件是 `include/peglib.h`。**v1** 指已经删除的运行期 `Grammar` 构建器 API；
+第 7 节是两者的对照表。
 
-"已验证"指在 MSVC 14.51（`/Zc:preprocessor` 与默认的传统预处理器各一遍）和 GCC 15.2 上运行。
-本机没有 Clang 编译器：Clang 22 的真实构建由 CI 覆盖（2026-12-04 在 CI 上通过），本地拿
-clang-tidy 22 的前端代替（4.5）。Clang 17 不支持：它拒绝 `lexeme(e)`（第 8 节）。
+当前内核有三条互相约束的主线：识别只执行一遍；memo 发布完整、不可变的求值快照；左递归的临时
+种子及其依赖按代际失效。诊断是这个求值过程的摘要，不是重新执行用户代码得到的第二份答案。
 
 ---
 
@@ -44,16 +43,24 @@ clang-tidy 22 的前端代替（4.5）。Clang 17 不支持：它拒绝 `lexeme(
 |---|---|---|
 | I1 | 规则身份是编译期类型（`RULE` 生成的 `name_tag`）。引用不存在的规则、同一条规则定义两次、start 规则不存在，是编译错误 | 拼错规则名静默建新规则；Release 下未定义规则是空指针解引用 |
 | I2 | 表达式类型不含 Context；`parse` 是 Context 的模板；唯一的虚调用边界是规则实体持有的 body | `g.` 工厂；Context 泄漏进每个组合子 |
-| I3 | **一个表达式产生节点当且仅当它的结果类型非 void**；节点的 children 恰好是它产生的子节点，按顺序。parse 侧和 fold 侧读同一个常量 | 树的形状两份真相（review 的 #3、#4） |
+| I3 | 值节点仍由非 void 结果类型决定；恢复子树额外以 `node_has_recovery` 传播，void 路径上的根标成 `node_diagnostic_only`，fold 在序列里跳过这些节点 | 树的值形状两份真相；void 父规则里的恢复节点无法进入最终树 |
 | I4 | 节点发布到 memo 之后不可变。每条规则匹配都拥有自己的节点；alternation 在自己的节点上记录赢家 | 别名改写 memo 里的共享节点（#8）；`alt_winner` 盖在共享节点上 |
-| I5 | Context 的每个栈（LR 帧、cut）都用 ScopeGuard 展开；入口在异常离开前清空 memo——cut 的 `ParseError` 被吞掉并返回失败，其它异常（包括动作抛出的）清理后原样重抛。Context 可以重用 | 吞掉 ParseError 后 Context 损坏（#5）；动作抛异常后 Context 不可重用 |
-| I6 | `0*e` 匹配空；`+e` 与 `e e*` 的 cut 语义一致；谓词内部的 cut 不泄漏到外层作用域 | #6、#7，以及 review 的谓词 cut 泄漏 |
+| I5 | Context 的每个栈都用 ScopeGuard 展开；入口覆盖 leading skipper，异常离开前清空 memo 并重抛。`Abort` 是返回值，引擎不使用 `ParseError` 做控制流 | cut 异常逃出 leading skipper；动作或 matcher 异常后 Context 不可重用 |
+| I6 | `ParseResult` 是 Match/Fail/Abort；只有普通 Fail 可回溯，`attempt` 是唯一显式降级点。cut 到 commit 的词法路径只能跨序列、选择、lexeme，不能跨重复、可选、谓词、attempt 或规则；commit 成功不给调用者留效果 | 动态 cut 跨规则污染环境；memo 命中丢失 cut；`commit(*(x cut y))` 机械迁移后悄悄改变重复语义 |
 | I7 | 编译期诊断带位置和规则名：拼错的名字由名字查找报错，类型检查的 `static_assert` 带 `name_tag` | 诊断只说"有规则引用了未定义的名字" |
 | I8 | 规则的匹配只取决于规则和位置：跳过模式在绑定后的表达式的类型里（`seq<Skip, A...>`、`rule_entity<G, Tag, Ctx, Skip>`，4.4），Context 不为它保存状态；skipper 自己的实体按不跳过绑定 | `lexeme()` 去拨 Context 上的开关，而 memo 只按 (位置, 实体) 键入：同一条规则在 `lexeme()` 内外的匹配互相带偏；skipper 要靠重入保护才不会调用自己 |
 | I9 | memo 项只在还有东西能回溯到它的位置时保留。floor 是所有打开的作用域能回溯到的最低位置和最低的左递归头部的起点（4.5），打开的作用域没有了就是当前位置；floor 以下的项在下一次清扫时丢弃，规则不会在 floor 以下被求值 | 靠已提交的 cut 定 floor：`*stat` 的 cut 作用域是整个循环，循环内部 floor 从不上移，memo 随输入线性增长，有没有 cut 都一样；外层交替还能回溯到 cut 之前时，那里的项就被清掉，于是重新解析 |
-| I10 | 报告和 memo 同属一次解析：`take_error()` 取到错误、`take_diagnostics()` 取到诊断时清空 memo，之后的解析重新运行规则，报告与新 Context 的相同；两个函数只在解析之间调用 | memo 命中什么都不运行，报告却是运行规则时记录的：取走报告后，同一 Context 上的解析不报或少报——缓存的失败不报，缓存的成功把它里面被回溯的分支期望的东西和子树里的恢复诊断遮住 |
-| I11 | expected 集合里没有 `!e` 操作数试过的东西，也没有 skipper 的叶子：两者求值期间 `record_failure` 什么都不记；在里面求值的规则带着标记（`RuleState::quiet`），在外面命中时重跑一次，把该记的记上 | `name = !keyword >> alpha` 在 `"= 5"` 上报 `expected keyword, name, "else", "if", "then" or <letter>`——列的恰是这里禁止的；带 skipper 的语法每条失败都带 `<blank>`，而"这里没有空白"不是一次失败 |
-| I12 | 恢复诊断跟着匹配走：一次恢复的诊断只在没有任何东西撤销这个匹配时留下——被放弃的选择分支、失败的重复迭代、谓词的操作数、恢复之后又失败的规则、左递归头部失败或不增长的那一轮、skipper 的运行、整个解析都会撤销；一次解析之后留下的是留下的匹配的恢复，失败的解析一条也不留 | 恢复发生时就记诊断，而动作只为留下的匹配运行：`(stmt >> '!') | +alpha` 在 `"ok;"` 上解析成功、树里没有恢复节点，`diagnostics()` 却有一条；同一个恢复被报两遍，诊断位置乱序 |
+| I10 | 每个 memo 项发布不可变快照：Match/Fail/Abort、节点、结束位置和诊断摘要一起更新。规则帧另有当前轮的 `working` 与已完成轮次的 `history`；memo 不引用 `working`。稳定条目和 LR 临时快照都可回放摘要 | 旧实现只存识别结果；单遍原型把活动摘要原地暴露给 memo，只能在 `in_progress` 命中时放弃回放 |
+| I11 | 所有入口只做一遍识别。诊断是 furthest-wins 摘要的数据合并，matcher 不因报告重跑；quiet 是合并屏障，规则在 `!e` 或 skipper 中仍计算完整局部摘要，但调用方不吸收。`take_error()` / `take_diagnostics()` 不清 memo | 第二遍使 matcher、节点和异常路径上的分配翻倍；quiet loud 重跑使缓存键隐含环境 |
+| I12 | 恢复诊断从最终树的 recovered 节点生成；被回溯、谓词或 skipper 丢弃的节点不可达，失败解析没有恢复诊断。没有诊断撤销日志或 memo 命中补报 | 旧日志与最终树不一致、嵌套恢复命中后少报或重复报 |
+| I13 | 规则 memo 只保存自己的 Match/Fail/Abort，不保存对调用者的效果。恢复只看本规则的普通 Fail；左递归增长遇 Abort 直接发布 Abort，最终恢复成功也使依赖临时失败 seed 的条目失效 | N1 的 cut 效果丢失、N4 的恢复环境污染、N3 的恢复成功绕过左递归失效 |
+| I14 | LR 每轮先累计 `history` 再发布答案；所有最终出口统一发布。公开入口只要上一轮发生过 LR，下一轮开始前清掉旧 memo；普通无 LR 语法保留跨入口复用。相同入口的重复解析与全新 Context 一致 | seed 只是临时假设，不是永久答案；相互 LR 的进入顺序可能冻结在旧 memo 中，导致同次两遍互相矛盾和跨入口识别不同 |
+| I15 | 内建期望项在求值时不成词；摘要集合不可变并按 `(base, item)` intern。memo 清扫时从剩余条目、活动帧的 working/history 标记集合并重建扩展索引，自定义文本随集合回收 | 热路径反复构造字符串集合并分配；内建项跨位置复用，存储不随输入长度增长，但位置相关的自定义文本若不随 memo 回收，就会为每个位置留下集合和字符串 |
+
+诊断的保证按语法结构分级：无 LR 时，memo 命中和逐出不改变摘要；普通增长通过轮次历史保留探索记录；
+复杂相互 LR 环只承诺固定公开入口下确定、可重复，不承诺与任意其他进入顺序或任意 `memo_limit`
+产生完全相同的 expected 集合。识别结果不受这个诊断边界影响。若以后要求复杂环也具有顺序无关的
+报告，必须把摘要纳入环级联合不动点，而不能靠局部回放或第二遍求值冒充这一保证。
 
 ---
 
@@ -189,7 +196,9 @@ struct PEG_GRAMMAR(Name, NodeType)   // 展开成 Name : ::peg::grammar<Name, No
 | `*a`、`+a`、`-a` | 零或多、一或多、可选 | `std::vector<T>` / `std::optional<T>`；T 为 void 时为 void |
 | `n * a` | 恰好 n 次 | `std::vector<T>`；T 为 void 时为 void |
 | `!a`、`&a` | 否定、前瞻 | void，不消费 |
-| `cut` | 提交当前选择/重复作用域 | void |
+| `cut` | 提交当前词法 `commit` 区域 | void |
+| `commit(a)` | 建立 cut 的词法区域；cut 后的失败返回 Abort | 同 a |
+| `attempt(a)` | 把 Abort 降为普通 Fail 并回退输入 | 同 a |
 | `lexeme(a)` | 内部关闭自动跳过 | 同 a |
 
 后缀风格的 `e*` 做不到（后缀 `*` 是解引用，不能重载）。保持前缀写法。
@@ -262,9 +271,10 @@ PEG_LABEL(stmt, "statement");                    // 诊断里显示的文字，�
 - 三个宏都写在语法体内、对应 `RULE` 之后，都带 `static_assert`，引用了不存在的规则直接报错。
 - `PEG_RECOVER` 按变参定义：`spec` 是任意表达式，花括号不挡逗号（`peg::RecoverSpec{';', '}'}`
   会让非变参版本报"参数过多"）。恢复规格不是 constexpr 对象，用 `static inline const` 成员保存。
-- 语义与 v1 相同：leading whitespace 在语法边界消费；`lexeme` 关闭内部跳过；cut 提交后的
-  失败不恢复；恢复产生**标记节点**而不是空指针（I3），fold 遇到标记节点返回默认值、
-  不调用动作。
+- leading whitespace 在语法边界消费；`lexeme` 关闭内部跳过。恢复只处理本规则的普通
+  `Fail`，`Abort` 不恢复，外层 commit 不影响它。若要让内部 commit 的失败恢复，在外层可恢复
+  规则里写 `attempt(inner)`，顺序就是 commit → attempt → recovery。恢复产生标记节点，
+  fold 遇到标记节点返回默认值、不调用动作。
 - **恢复只认一个结尾：Context 输入的结尾。** 规则在结尾失败不恢复，所以 `*stmt >> eof` 在
   末尾不多报。token 流同理：交给 Context 的 token 不带 EOF token，结尾写 `eof`。EOF token
   对恢复只是又一个元素，随垃圾一起被吞掉，后面指望它的规则（`*stmt >> eof_token`）在每个
@@ -280,7 +290,9 @@ PEG_LABEL(stmt, "statement");                    // 诊断里显示的文字，�
   调用（4.4）。被转成 `RecoverSpec` 的规格只剩"为单一元素类型生成的那一次调用"和一个
   类型键，运行期检查；泛型 lambda 和函数指针的那一次离开 Context 生成不了，规则实体拒绝。
 - skipper 的匹配不是一次规则应用：接缝处只跑它的规则体，不建节点，不建 memo 项（4.4）。
-  规则体引用到的规则照常应用。代价与限制见第 5 节第 18 条（左递归的 skipper）。
+  规则体引用到的规则照常应用。每次 skipper 运行（包括 leading run）都有内建 `attempt`
+  边界：内部或引用规则返回的 Abort 都降为“没有可跳内容”，不会提交主解析。代价与限制见
+  第 5 节第 18 条（左递归的 skipper）。
 
 ### 3.7 入口与 Context
 
@@ -306,12 +318,14 @@ Calc::to_dot(Calc::factor);              // 从给定规则画
   异常），头两页读不出来时报错（`std::runtime_error`）。位置是 64 位偏移（Windows 上用
   `_fseeki64` / `_ftelli64`），64 位平台上多大的文件都读得出来。分页输入的代价见第 5 节第 23 条。
 - `parse` / `parse_string` 是部分匹配（4.6）；`parse_tree` / `parse_ast` 的结果带 `[[nodiscard]]`。
-- cut 提交后的失败仍然抛 `peg::ParseError`，在入口被捕获并返回 `false` / `nullopt`；
-  动作抛出的其它异常清理后重抛。之后 Context 都处于一致、可重用的状态（I5）。
+- `Abort` 作为 `ParseResult` 的第三种状态返回，入口返回 `false` / `nullopt`；引擎不抛
+  `ParseError`。动作或 matcher 抛出的异常清理后重抛。之后 Context 都处于一致、可重用的状态（I5）。
 - `ctx.take_error()` → `std::optional<Diagnostic>`；`ctx.diagnostics()` 是多诊断通道。
-  两者取到东西时清空 memo（I10）。与 v1 相同，只多了这一步。
+  两者都不清空 memo。expected 来自同一遍求值的摘要快照，恢复诊断来自最终树（I10–I12）。
+  成功解析也可以留下探索摘要；它不是一次错误，调用方按需要读取。
 - `ctx.memo_limit(n)` 给 memo 设条数上限（默认 `no_memo_limit`），`ctx.memo_count()` 是它
-  当前的条数。floor 判不出死条目的语法靠它兜底，代价见第 5 节第 17 条。
+  当前的条数；`ctx.expectation_set_count()` 是诊断集合的当前保留数（含待回收垃圾）。
+  floor 判不出死条目的语法靠上限兜底，代价见第 5 节第 17 条。
 - `peg::Context{临时对象}` 仍然悬垂——**删除右值重载**，让它成为编译错误。
 
 ### 3.8 词法器：yueshi 的用法怎么迁
@@ -333,7 +347,7 @@ struct PEG_GRAMMAR(Lex, Token)
         return v;
     };
     RULE(token)          { return comment | ws | numeral | name | string_literal | ops | linebreak; };
-    RULE(name)           { return lexeme(name_start >> *name_cont) >> cut; };
+    RULE(name)           { return lexeme(name_start >> *name_cont); };
     ACT(name) = [](auto& c, peg::Span sp) -> Token {
         auto s = c.slice(sp);
         return s == "if" ? Token{TK_IF} : Token{std::move(s)};
@@ -348,11 +362,11 @@ auto tokens = Lex::parse_ast(ctx);          // std::optional<std::vector<Token>>
 ```
 
 - **一次解析整个输入。** v1 逐 token 调 `parse_ast("token")`，是因为 `on_match` 只能由
-  `parse_ast` 触发。v2 里 memo 随输入增长，cut 驱逐沿用引擎现有机制，流式输入走同一条路径。
+  `parse_ast` 触发。memo 和分页输入的生命周期由回溯 floor 管理，不依赖词法分支末尾的 cut。
 - **`NodeType = Token`**：`ws`、`comment`、`linebreak` 是 void 规则体且无动作，产出默认
   构造的 `Token{}`，id 是 −1，正是 yueshi 现有的"无 token"哨兵；`lexer` 的动作把它们滤掉。
-- 规则引用的类型就是规则的类型，所以 `token` 的各分支不需要标注就一致。v1 里写在分支上的
-  `(WS >> cut_)` 这类匿名序列必须升成规则，cut 挪进各条规则自己的规则体末尾。
+- 规则引用的类型就是规则的类型，所以 `token` 的各分支不需要标注就一致。当前四个旧尾部
+  cut 后面都没有同一作用域内的后续失败点，已经删除；真正需要提交的错误应写词法 `commit`。
 - token 内部不带值的片段（数字的整数部分、小数部分、转义）是语法体里的成员函数，不是规则
   （3.5）。运算符表是一条 32 分支的 alternation，长链不受限制（3.2）。
 - v1 的 `string_literal` 处理器靠 `m_token_buf.id == -1` 判断内层的 long bracket 是否已经
@@ -386,13 +400,19 @@ auto tokens = Lex::parse_ast(ctx);          // std::optional<std::vector<Token>>
 
 ### 3.9 诊断
 
-- 运行期：furthest-failure 位置 + expected 集合 + `Diagnostic::format()`，与 v1 相同。
-  规则名来自 `name_tag::name`，节点上不再有字符串拷贝。恢复诊断跟着匹配走：被撤销的恢复
-  不报，失败的解析不报恢复（I12）。
-- expected 集合里没有 `!e` 操作数试过的东西，也没有 skipper 的叶子（I11）：那里试过的是语法
-  禁止的，或者只是没有空白可跳。`&e` 不受影响，它失败时 `e` 的失败正是该报的。规则名照旧
-  在集合里：没有 `PEG_LABEL` 的规则失败在起点时报自己的名字，所以 `factor`、`number` 和
-  `<digit>` 会一起出现——这是有意的，规则名是给用户看的提示。
+- 运行期是 furthest-failure 位置 + expected 集合 + `Diagnostic::format()`。位置较大时替换，
+  相同时取并集，较小时丢弃；合并幂等，所以同一快照重复回放不会重复添加项目。内建叶子记录
+  紧凑的 `detail::Expectation`，只在报告进入公开 `ExpectedSet` 时转义、格式化。
+- 每条规则把自身探索的摘要作为答案的一部分。实际求值结束后向调用方合并，memo 命中时合并
+  已发布摘要；两条路径都不运行 matcher。规则外的叶子调用和公开
+  `record_failure(pos, ExpectedItem)` 仍直接写报告，自定义文本由 Context 实习并随集合回收。
+- expected 集合里没有从 `!e` 操作数或 skipper 逸出的项目（I11）：quiet 只阻止调用方吸收，
+  不改变规则自己的局部求值，也不形成另一份 memo。`&e` 不受影响，它失败时 `e` 的失败正是
+  该报的。规则名照旧在集合里：没有 `PEG_LABEL` 的规则失败在起点时报自己的名字。
+- 成功入口保留最后一次探索的摘要，因此成功之后 `take_error()` 也可能有值；它表示“解析中
+  最远试过什么”，不表示解析失败。复杂相互 LR 环的报告边界见第 2 节，不能拿
+  `memo_limit(0)` 当作所有环的独立语义参考。恢复诊断跟着最终树走：被撤销的恢复不报，
+  失败的解析不报恢复（I12）。
 - token 叶子报 `<token>`，除非给了名字（3.3）：`tok_is<Token, int>{TK_NUM, "a number"}` 报
   `<a number>`。按值匹配的 token（`ch<Token>`）经 ADL 钩子 `std::string to_display(const
   Token&)` 显示成 `<...>`，没有钩子是 `<token>`。
@@ -434,24 +454,25 @@ auto tokens = Lex::parse_ast(ctx);          // std::optional<std::vector<Token>>
 
 ```cpp
 struct TreeNode {
-    std::uint32_t tag;        // 规则编号：规则首次出现时顺序分配，它的各实体共用；组合子节点为一个保留值
-    std::uint32_t flags;      // bit 0: recovered
+    std::uint32_t tag;        // 规则编号；组合子节点为保留值
+    std::uint32_t flags;      // recovered / has_recovery / diagnostic_only
     std::size_t start, end;
     std::vector<TreeNode*> children;
     std::size_t alt_winner;   // 仅 alternation 节点使用
 };
 ```
 
-- 每个表达式类型定义 `using result_type` 和
-  `static constexpr bool produces_node = !std::is_void_v<result_type>`。
-- **parse 侧**：顺序/重复只在子表达式的 `produces_node` 为真时把它的节点 push 进
-  children；规则匹配总是新建自己的节点，children 是 `[body 节点]` 或空；alternation 在
-  结果非 void 时新建节点，children 是 `[赢家]`，`alt_winner` 记在自己的节点上。
-- **fold 侧**：游标按同一个 `produces_node` 前进。
-- 规则引用的结果类型非 void，所以永远有节点——recovery 返回标记节点（`flags.recovered`），
-  不会出现 v1 里"父序列少一个子节点"的情况。
-- 两侧的一致性由单元测试守住：对每种表达式类型，解析一个样本输入，断言
-  `(tree != nullptr) == produces_node<E>` 且 children 数量等于非 void 子表达式的数量。
+- 每个表达式类型仍定义 `result_type` 和 `produces_node`；它决定的是**值节点**，不再单独
+  决定树中是否能有恢复信息。
+- **parse 侧**：非 void 子项照常进入 children；若子树带 `node_has_recovery`，即使父表达式
+  是 void，也为它保留一个 `node_diagnostic_only` 根。恢复节点同时带 `recovered` 和
+  `has_recovery`，普通父节点只传播后者，不会被 fold 当成恢复值。
+- **fold 侧**：按静态结果类型找值节点，并跳过 `diagnostic_only` 节点。值的位置和动作参数
+  不变，恢复节点仍返回默认值、不调用动作。
+- alternation 在结果非 void 时新建自己的节点并记录赢家；void alternation 直接透传获胜的
+  诊断根。规则匹配总有自己的节点，body 节点按值或恢复信息接入。
+- 恢复标签在规则实体构造时按规则编号注册，最终遍历树时生成 `Diagnostic`，节点本身不增加
+  字符串或诊断所有权。
 
 **代价**：每条规则匹配多一个节点（v1 只在有动作的规则上包一层），每个 alternation
 匹配多一个节点。节点本身从 72 字节降到 56 字节（没有 `std::string_view name`，没有
@@ -477,9 +498,8 @@ struct TreeNode {
   `children[0]` 折叠。带的是别的编号：它本身就是规则体节点——左递归规则增长时，对它的引用
   拿到的是上一轮的种子，也就是那一轮的规则体节点（4.2）。两种形状折出同一个值。
 - 遇到 `recovered` 节点：返回结果类型的默认值，不调用动作。
-- 序列只对产生节点的子项取值。parse 追加进节点的正是这些子项的节点，所以节点的第 r 个
-  子节点就是第 r 个产生值的子项，不需要游标；Debug 下断言子节点数相等。值是局部量，
-  向上移动进动作，move-only 的结果类型可用。
+- 序列只对产生值的子项调用 fold；游标跳过 `diagnostic_only` 节点，末尾也检查没有遗漏。
+  值是局部量，向上移动进动作，move-only 的结果类型可用。
 - alternation：按 `alt_winner` 取赢家分支的节点，下标对半折半地找，分支再多也不会走深。
 - `fold_expr` 在文件开头前置声明：它的实参（Context、节点）的关联命名空间是 `peg`，
   实参依赖查找找不到 `peg::detail` 里的它，Clang 按两阶段查找报错（clang-tidy 的 TU 抓到的；
@@ -508,17 +528,15 @@ struct TreeNode {
 - 规则编号按规则发（`detail::rule_number<Tag>()`），一条规则的各实体共用；节点的形状与
   跳过模式无关，fold 按跳过打开的形状折叠，所以同一个节点由哪个模式的实体解析出来都一样。
 - memo 仍按 `(位置 → RuleEntity*)` 两层 `unordered_map`，LR 栈仍按 `RuleEntity*`。
-  种子增长循环、cut 栈、恢复都来自 v1 的 `NonTerminal`，只是 `NonTerminal` 改名 `RuleEntity`、
-  去掉 `std::string` 成员、动作改为静态对象。第 5 阶段改了其中三处（4.5）。
-- **memo 的 floor 是还能回溯到的最低位置（I9）。** `m_cut` 栈上每条 `CutRecord` 带它的 reach
-  （`Scope`）：交替是它的起点，cut 之后是"哪儿都不退"；无界重复是最后一个成功迭代的末尾，
-  cut 之后同样；有界重复和谓词是起点。每条记录再记它和它下面每条记录的 reach 的最小值，
-  栈顶的就是 floor（`lowest_reach`）；最低的左递归头部的起点（`lr_head`）也压着 floor，两者都
-  没有时 floor 是当前位置。作用域的 reach 只向前移，也不会低于它下面那些作用域的 floor，
-  而它开着的时候下面的动不了，所以记录的 floor 在打开时就定下（`init_cut`），只有栈底那条
-  跟着自己的 reach 走。**作用域事件不看 memo**：memo 自上次清扫后翻倍时（`rule_state` 在
-  插入前检查）才扫一遍，丢掉 floor 以下的项，这是 4.5 的摊销办法；cut 时输入立刻释放 floor
-  之前的页。`rule_state` 断言规则不在 floor 以下被求值。
+  `ParseResult` 增加 `aborted`，在同一对齐空间里表示 Match/Fail/Abort；不增加 tagged union，
+  不保存调用方的 cut 效果。`cut_check` 在规则实体实例化时检查词法 commit 路径。
+- **memo 的 floor 是还能回溯到的最低位置（I9）。** `m_cut` 现在是通用 backtrack scope 栈，
+  不是动态 cut 目标栈。alt/rep 记录普通回溯范围；bounded/pred/attempt 总能回到起点；commit
+  在 cut 后自身不可回溯，但其下的外层作用域仍决定最低 floor，commit 成功弹出后不为调用者
+  提交任何东西。cut 只武装最近可见的 commit，attempt、谓词和规则入口深度是控制边界。
+  每条记录再记它和它下面每条记录 reach 的最小值；最低左递归头部起点也压着 floor。
+  **作用域事件不直接清 memo**：memo 翻倍时才扫，cut 时只按当前 floor 释放输入页，不能越过
+  外层仍可回溯的位置。`rule_state` 断言规则不在 floor 以下被求值。
 - **`memo_limit(n)` 是兜底**（5.17）。floor 是精确判据，嵌套容器的语法给不了它东西：外层的
   选择或可选在整个容器期间一直开着。设了上限，条数到了就从最低的位置丢到上限的一半；
   正在求值的规则的条目和最低头部起点之后的条目不丢。
@@ -529,41 +547,43 @@ struct TreeNode {
   随 Context 还给堆。位置上的条目还是普通分配器：让它们也用池，得在池的分配器里存一个
   指针，每个位置节点因此大 8–16 字节，在一个 floor 帮不上忙的语法上多占 9% 的内存，又没量到
   好处。放不进块的（桶数组）照旧走堆。
-- **取走报告时清空 memo（I10）。** 报告是运行规则时记录的：叶子失败、规则失败时报自己的
-  名字、恢复时记一条诊断；memo 命中什么都不运行。`take_error()` 取到错误、`take_diagnostics()`
-  取到诊断时调 `clear_memo()`，之后的解析重新运行规则，报告与新 Context 相同。只给失败的项
-  打标记不够：缓存的成功遮着它里面被回溯的分支当初记下的期望（`expr` 先解析成功，再解析
-  包含它的规则，少报 `'!'`），也遮着子树里的恢复诊断；要精确，几乎所有应用都得重跑，那就是
-  整个 memo。代价见第 5 节第 20 条。
-- **`!e` 的操作数里和 skipper 运行时什么都不期望（I11）。** Context 上一个计数器
-  （`quiet_failures`），`predicate_parse` 对 `!e` 和 `run_skipper` 进出各一次；`record_failure`
-  和它的惰性版本在这期间什么都不记，惰性版本连字符串也不构造。检查放在"这条记录会被保留"
-  的两条路径上，回溯时最常见的"位置落后、直接忽略"的路径不碰。memo 的配合：在里面求值的
-  规则，条目带 `RuleState::quiet`，在外面命中时规则重跑一次（`RuleEntity::match`）——不这样，
-  I10 修掉的那类少报会在一次解析之内出现，`(!num >> ident) | pair` 会丢掉 `<digit>`。附带的
-  好处：skipper 落空的每个接缝上原来都要构造一个 `"<blank>"` 再丢掉。重跑的代价见第 5 节
-  第 21 条。
+- **expected 与识别在同一遍产生（I10、I11、I15）。** `FailureSummary{pos, set}` 是规则答案的
+  一部分，成功规则也保留被回溯分支的探索。`record_failure` 直接扩展当前规则帧的
+  `working`；子规则返回或 memo 命中时把摘要有选择地并入调用方。只有根规则摘要或规则外的
+  直接记录转成公开字符串集合。没有诊断第二遍、事件日志或 quiet 重跑。
+- **quiet 是观察屏障，不是求值环境。** 进入规则时保存调用方的 quiet 深度并局部清零，规则体
+  因而总生成完整局部摘要；返回时恢复调用方状态，quiet 调用不吸收该摘要。之后 loud 命中直接
+  回放同一条 memo 摘要。`!e` 的非规则叶子和 skipper 的失败不会污染报告，`&e` 正常保留。
+- **集合用持久扩展表示。** 每个 `ExpectSet` 等于一个基集合加一项，开放寻址表按
+  `(base pointer, Expectation)` 查找，而不是按内容哈希并构造临时 vector。并集从较大集合逐项
+  扩展；相同扩展共享集合，重复合并幂等。集合带 base 链，memo 清扫后以剩余 memo、活动帧的
+  working/history 为根标记，重建扩展表并回收不可达集合和自定义字符串。回收移动的是
+  `unique_ptr` 和索引，不移动活的集合对象或 `std::string` 对象。
 - **恢复规格在规则遇到 Context 的地方绑定。** `rule_entity` 按 `PEG_RECOVER` 保留的精确类型
   把规格交给 `RuleEntity`。谓词规格保存可调用对象，实体为自己的 Context 生成那一次调用
   （`m_call`，`RecoverPredicateSpec::call<E>`），扫描只经这一个函数指针；别的规格走规格自己的
   `is_sync`。规格与元素类型相配的检查在同一个地方（3.6）。转成 `RecoverSpec` 的谓词规格
   只剩一次调用和一个类型键，实体构造时按键拒绝，没有调用的（泛型 lambda、函数指针）也拒绝。
   代价只在恢复路径上：一次间接调用，与改动前相同。
-- **恢复诊断跟着匹配走（I12）。** 恢复时照旧当场记诊断；可能被撤销的东西先取一个标记
-  （当时诊断列表的长度），被撤销时把列表放回标记处：`RuleEntity::match` 在规则失败时、
-  `alt` 在放弃分支时、`repeat_parse` 在迭代失败和整个重复失败时、`predicate_parse` 在操作数
-  结束时、`grow` 在一轮失败或不增长时、`run_skipper` 在运行结束时、`run_rule` 在解析失败时。
-  memo 命中一个恢复过的匹配时再记一次（`RuleState::recovered`）：它可能被撤销过，诊断也跟着
-  去了。标记挂在本来就跨调用存活的东西上——cut 作用域（与 `m_cut` 平行的一张表）、LR 帧、
-  Context 的一个成员（skipper 不嵌套）——热路径上不新增跨调用存活的局部变量。Context 里第一次
-  恢复之前什么都不做（`recoveries()`）：那之前列表是空的，当时打开的作用域标记按 0 算是对的。
-  取走诊断时清空 memo 的规定（I10）不变。代价见第 5 节第 22 条。
-- **memo 项按引用交给规则**（第 5 阶段）：`rule_state()` 返回的 `MemoHit::state` 是 memo 项本身，
-  不是快照。规则在增长循环里写进它的就是 memo 化的答案；再入的规则从它读到的就是当前这一步
-  的种子。v1 的 `update_rule_state`、`memo_get` 和"正在增长的头部"索引（`m_growing_head`）随之
-  删除：它们存在的理由是把快照写回去、再从表里读回活着的种子。
+- **恢复诊断来自最终树（I12）。** 恢复只在本规则返回普通 `Fail` 时运行；`Abort` 直接向上。
+  若需要恢复内部 commit 的失败，外层可恢复规则显式 `attempt(inner)`。恢复产生带标签的
+  标记节点，入口成功后遍历最终树生成诊断；被回溯、谓词或 skipper 丢弃的节点不可达。
+  `RuleState::recovered`、命中补诊断、所有 undo 标记和 `take_diagnostics()` 清 memo 均已删除。
+- **memo 项按引用定位，但按快照发布。** `rule_state()` 返回的引用只用于定位与 `publish()`；
+  `publish()` 同时写 `cached / last_pos / summary`。摘要持有不可变集合句柄，不指向活动帧。
+  再入读到的是上一轮已经发布的完整快照，不是当前轮 `working`，也不是“只写了一半的答案”。
 - **条目自己说它的规则是否正在求值**（`RuleState::in_progress`，帧入栈时置位、出栈时清零）。
-  左递归的再入看这个标志，不再扫 LR 栈；cut 驱逐和 `clear_siblings_at` 都不动这样的项。
+  左递归再入先据此维护 head，再回放该临时快照的答案与摘要；`in_progress` 不再禁止摘要回放。
+  cut 驱逐和 `clear_siblings_at` 不动活动项。退出 guard 只恢复 quiet、清标志和弹 LR 帧，不分配。
+- **左递归采用 working/history/published 协议（I10、I13、I14）。** 失败 seed 的摘要为空；每轮
+  规则体从空 `working` 开始，结束后并入 `history`，再发布本轮答案和累计摘要。普通 Fail 或
+  不增长保留最优 seed；`Abort` 停止增长、清同位置依赖并作为最终答案。最终恢复成功同样清掉
+  按失败 seed 得到的依赖。规则名记录、节点包装和恢复完成后，所有普通出口再经同一个
+  `publish()` 发布最终答案；异常不发布，入口清 memo 后重抛。
+- **跨公开入口不信任上一轮 LR 历史。** `lr_head()` 留下 sticky 标记；下一公开 `begin_parse()`
+  看到它先清 memo。这样普通语法继续跨入口复用，而任何直接、间接或相互 LR 都不把 seed
+  进入顺序带入下一次解析。`take_error()` 与此无关，不再承担隐式修复缓存的职责。保守清理
+  是当前的有意取舍；只有实测证明需要后，才引入带传播关系的细粒度 epoch/involved-set。
 - body holder 是唯一的虚调用边界：
   `template <class E, class Ctx> struct Body final : IBody<Ctx>`，按值持有一个 `E`。
 
@@ -605,6 +625,8 @@ struct TreeNode {
 | 拷 `include/` 的用户在 MSVC `/W4 /WX` 下编不过：`std::fopen` 报 C4996，`/WX` 下是错误。只有 CMake 目标定义了 `_CRT_SECURE_NO_WARNINGS`，README 没提。默认告警级别下 MSVC 不报，`/W4` 下报一条警告；Windows 上的 Clang 把同一个调用报成 `-Wdeprecated-declarations`。测试从没按这种方式编过头文件：不带那个宏，5 个单元编不过 | 头文件里把这一处调用用 `#pragma warning` 包起来（`_MSC_VER` 下；clang-cl 定义 `_MSC_VER`，也认这个 pragma）。CMake 目标不再定义那个宏，peglib 自己的测试在 MSVC 下从此不带宏、在 `/W4 /WX` 下编，和拷头文件的用户一样。没有单独的用例：警告回来时，实例化 `FileSource` 的那几个单元会编不过 |
 | `<filesystem>` 只为 `FileSource` 里的 `std::filesystem::file_size` 引入，是头文件里最贵的一个：MSVC 上它占单独包含 `peglib.h` 的 40%（钉在同一个 P 核上、两份头文件交错、带一份原样拷贝做对照：1.50 s → 0.89 s），实例化一个小语法的单元少 0.75–0.9 s。GCC 上测不出差别 | 去掉它的改法做过（大小改用 `fseek` / `ftell` 从打开的文件读），又撤回了：收益的来源说不清，可能只属于特定版本的编译器，而换法要多十几行手写代码，还改变三处边角行为（被拒绝时的异常类型、字符设备变成空输入）。按简洁和一致优先，大小仍取自 `std::filesystem::file_size`，`<filesystem>` 留在头文件里。数字记在这里，免得再做一遍 |
 | Windows 上（`long` 是 32 位）2 GiB 以上的文件打得开，`std::filesystem::file_size` 报的是真实大小，而读到 2 GiB 之后的第一页时 `fseek` 溢出、越界读——Release 下是崩溃，带断言时断言失败；注释里写的"约 2 GiB"只对分页成立。头两页读出错被当成更短的文件 | 定位改成 64 位偏移（`seek_to` / `tell_pos`：Windows 上是 `_fseeki64` / `_ftelli64`，别处是 `fseek` / `ftell`，`long` 在 LP64 上就是 64 位），Windows 上多大的文件都读得出来；头两页的读错误报出来（`std::runtime_error`）。回归测试 `file_source_test.cpp`：一个 2 GiB 多的文件在 2 GiB 之后写了一段，前后都读对——在改动前的头文件上，Windows 里它崩溃；页边界两侧九种大小的文件对照 `std::filesystem::file_size`；目录被拒绝，POSIX 上管道被拒绝（这两条是固定行为的，改动前后都过）。写那一段要先在 Windows 上把文件标成稀疏，否则 NTFS 会把整个文件分配满；文件系统做不到、或把范围填满时，用例说明原因后停下。探针：3 GiB 的文件在 2.5 GiB + 37 处和末尾各写一段，Windows 和 Linux 上 9 项检查都过 |
+| 动态 cut、恢复与左递归共享 `(rule, pos)` memo 时出现 N1–N4：命中丢失 cut、恢复读取调用环境、最终恢复绕过 seed 失效、leading skipper 漏出 ParseError | 采用不兼容的词法语义：Match/Fail/Abort、显式 commit/attempt、cut 路径编译检查；恢复只看本规则；LR 的 Abort 覆盖 seed、最终恢复也失效依赖；skipper 内建 attempt。测试 `commit_test.cpp`、`invariant_test.cpp` 和五个 cut 编译反例 |
+| 两遍诊断使失败时 matcher 和节点翻倍，展开 guard 还会分配；成功路径构造临时字符串集合，失败路径清空 memo 重算，性能与“每次实际求值一次”的接口契约同时被破坏。单遍原型又暴露活动摘要、LR 环漏回放和跨入口陈旧 seed | 删除第二遍；结果与摘要统一不可变发布，LR 使用 working/history 并在下一公开入口使旧代际失效；期望项延迟成词，扩展集合随 memo 回收。`ParseResult` 字段打包为 16 字节，同时保留 `(success, node, aborted)` 构造顺序。重复不足最低次数只返回普通 Fail，子表达式自身 Abort 仍直接传播 |
 | `PEG_LABEL` / `PEG_RECOVER` 的宏定义自己以 `;` 结尾，用户那一行也写 `;`：类里多出一个空声明。MSVC 和 GCC 不报，Clang 在 `-Wextra` 下报 `-Wextra-semi`（测试目标是 `-Werror`） | 两个宏不再以 `;` 结尾，用户写的那个 `;` 终止声明（附录 A.3） |
 | 语法有内部链接时（匿名命名空间里，测试都是这样写的），没被读到的 `static constexpr` 成员被 Clang 在 `-Wall` 下报成未使用（`-Wunused-const-variable`）；MSVC 和 GCC 不报 | 库生成的数据成员一律带 `[[maybe_unused]]`（附录 A.2、A.3） |
 
@@ -617,30 +639,29 @@ Clang 构建会在同样的单元上做同样的检查）。同一轮还抓到�
 
 下面几条是 v1 就有的行为，测试把它们固定了下来。写语法时要知道：
 
-- **无界重复里的 cut 是提交。** `*e`、`+e` 的某一轮在 cut 之后失败，就是提交失败，整个解析
-  失败，外层 alternation 不再试后面的分支；`*(cut >> x)` 也一样（第一轮同样算）。有界重复
-  （`-e`、`n * e`）则停在已经匹配的轮数上。所以 cut 要放在**这一轮里不会再失败**的部分之后，
-  例如 `+(x >> cut)`；写在可能正常失败的叶子之前（`+(cut >> x)`，或左递归的
-  `(E cut '+' n) | n`）时，最后一轮必然失败，这是语法写错了，引擎不特殊处理。
-- 谓词有自己的 cut 作用域：`&(cut >> x)`、`!(cut >> x)` 里的 cut 出不了谓词；但谓词内部
-  alternation 的提交失败照样向外抛。
+- **只有普通 Fail 可以回溯。** 无界或有界重复都传播 `Abort`；可选 `-e` 也不会吞掉它。
+  需要推测时写 `attempt(e)`。cut 必须有自己的词法 commit：逐轮提交写
+  `*(commit(x >> cut >> y))` 或 `+(commit(cut >> x))`，`commit(*(x >> cut >> y))` 是编译错误。
+  `+(commit(cut >> x))` 的最后一轮仍必然在 cut 后失败，和旧语义一样是语法写法问题。
+- 谓词和 attempt 都隐藏外层 commit；谓词内部自己的 Abort 仍向外传播，需要吸收时写
+  `&(attempt(commit(...)))`。commit 区域成功之后不给调用者留下提交效果。
 - 恢复后的匹配是带 `recovered` 标记的规则节点，节点名是**规则名**；`PEG_LABEL` 的文字只进诊断。
 - 树归 Context 所有：Context 析构后节点指针全部失效（v1 也是如此，但 v1 的测试里有把树
   从局部 Context 里带出来的辅助函数，移植时全部改成让 Context 和树活在一起）。
 - 字面量叶子（`'a'`、`rng`、`lit`、`digit`……）的结果是 void，所以序列里只有 `tok`、带值的
   叶子和规则引用产生节点。
-- **skipper 在序列的任意两个相邻子项之间运行，cut 也算子项。** `value = (number >> cut)`
-  在 `"1 2"` 上匹配之后 mark 是 2：number 之后先跳过空白，才轮到 cut。规则体的跨度因此可能
-  把尾部 cut 前的空白包含进去。末尾的空白 skipper 不管，要整个输入就在 start 规则里写
-  `>> eof`。
+- **skipper 在序列的任意两个相邻子项之间运行，cut 也算子项。**
+  `value = (number >> commit(cut))` 在 `"1 2"` 上匹配之后 mark 是 2：number 之后先跳过空白，
+  才轮到 cut。commit 成功后没有后续控制效果。末尾的空白 skipper 不管，要整个输入就在 start
+  规则里写 `>> eof`。
 - `parse` / `parse_string` 是**部分匹配**：规则在 `ctx.mark()` 处匹配上就返回 true，不管后面
   还有没有输入。
 
 第 5 阶段改掉的两条 v1 行为（4.5 的后三行），同样有回归测试：
 
-- **普通规则的规则体只跑一次。** 有副作用的匹配期谓词（`matcher`）在规则每次匹配时恰好被
-  调用一次；左递归头部每增长一步调用一次。v1 每条规则两次（第二次靠 memo，子规则里的谓词
-  感觉不到，规则体自己的谓词能数出来）。
+- **普通规则的规则体每次实际求值只跑一次。** matcher 在每次实际求值时调用一次，memo 命中
+  不调用；左递归头部每增长一步调用一次。诊断不产生额外求值。若 `memo_limit` 逐出条目，之后
+  重新求值当然会再次调用，这是缓存容量的代价，不是隐藏的第二遍。
 - **cut 之前的 memo 项留到外层交替也回溯不到那里为止。** 外层交替可以回溯到 cut 之前——
   它的分支在 cut 的作用域关闭**之后**才失败。floor 取所有打开的作用域能回溯到的最低位置
   （I9），所以只要那个交替还开着，cut 之前的项就还在，那里再匹配的规则直接命中；交替关了
@@ -737,9 +758,10 @@ Clang 构建会在同样的单元上做同样的检查）。同一轮还抓到�
 17. **`memo_limit` 拿时间换内存。** floor 是精确判据，也就判不了它证明不了的：嵌套容器的语法里
     外层的选择或可选在整个容器期间一直开着，每一项都还可达，memo 随输入增长（JSON 就是这样，
     cut 挪到 `[` 后面也一样）。`memo_limit(n)` 从最低的位置丢到上限的一半，这可能丢错：外层
-    交替真回溯到那里时，规则重新解析一遍，结果相同；回溯得比上限还远的语法不再有线性时间的
-    保证。正在求值的规则的条目和最低左递归头部起点之后的条目不丢，所以深嵌套配小上限时
-    条数本身可以超过上限，那时每多出上限的一半条才检查一次。默认不设。
+    交替真回溯到那里时，规则重新解析一遍，识别结果和结束位置不变。回溯得比上限还远的语法
+    不再有线性时间保证。无 LR 的报告由摘要回放保持；复杂相互 LR 环不承诺不同容量下报告逐项
+    相同（第 2 节）。活动规则条目和最低头部起点之后的条目不丢，因此条数可暂时超过上限。
+    期望集合和自定义文本在同一清扫路径回收，不随被逐出的历史无界积累。默认不设上限。
 18. **skipper 只跑规则体**（3.6、4.4）。此前每个接缝上它都是一次完整的规则应用：20 万条语句的
     输入，加一个只有空白的 skipper，占用从 79 MB 变成 561 MB，解析连同释放从 0.25 s 变成
     2.1 s。现在有无 skipper 占用相同（12.7 MB，由 I9 决定），带 skipper 的解析连同释放是
@@ -755,24 +777,20 @@ Clang 构建会在同样的单元上做同样的检查）。同一轮还抓到�
     分配照旧走堆。池由 Context 和每份分配器副本共同持有：Context 被移动之后
     （`from_file`），被移走的那一个还留着一张带着分配器的表，MSVC 的 Debug 构建里表里
     还有一个哨兵节点，析构时要把块还给池，池得活得比每一张从它那里拿过块的表久。
-20. **取走报告会丢掉 memo。** `take_error()`、`take_diagnostics()` 取到东西时清空 memo
-    （I10、4.4），所以取走报告之后在同一 Context 上的解析没有缓存可用，等于从新 Context 开始：
-    回溯到已解析区域时要重新解析。一次解析一个 Context（yueshi 是）看不到它；往前走的语法里，
-    memo 里本来就只剩当前位置附近的项。两个函数因此只在解析之间调用，和 `clear_memo()`
-    一样。附带的好处：失败的解析之后，取走报告就释放 memo，不用等 Context 析构。
-21. **在 `!e` 里或 skipper 运行时求值过的规则，在外面首次用到时重跑一次（I11）。** 只发生在
-    "同一条规则在同一位置先在 `!e` 里、后在外面被用到"的写法上，每个条目一次，重跑后条目就
-    是普通的了。700 个随机语法里 2 个因此多分配了节点（251 → 441、194 → 257），解析结果全部
-    相同。五个 benchmark 负载不含 `!e` 也不含 skipper，量不出代价：GCC 五种布局的中位数
-    0.95–1.00，MSVC 钉在同一个核上四种布局 0.99–1.00。带 skipper 的负载反而更快：20 万条
-    语句带空白 skipper，解析 123 ms → 97 ms。量 MSVC 时要把基准进程钉在一个核上：这台机器
-    是 P 核和 E 核混合，桌面有负载时落在哪种核上时间就差一倍。
-22. **恢复诊断的撤销有少量代价。** 每次规则应用、每个作用域的打开和关闭、每轮重复迭代多一次
-    `recoveries()` 的标志读取和一个分支（I12、4.4）；Context 里发生过恢复之后，再各多一次
-    标记的读写。五个 benchmark 负载不含恢复：GCC 五种布局各 8 轮的中位数是 1.00、1.01、
-    1.02、1.01、1.00，MSVC 钉核四种布局是 1.02、0.96、1.01、0.97、1.00。无条件取标记的
-    第一版在 GCC 上是稳定的 +3–6%：每个位置多一个跨递归调用存活的局部变量，而重复和选择
-    正是逐字符的循环。
+20. **诊断存储随 memo 付费，不再有失败后的第二次求值。** 每个 memo 项多一个 16 字节摘要；
+    内建期望项是紧凑 POD，集合只在出现新 `(base, item)` 扩展时分配。memo 命中只合并位置与
+    集合句柄；报告取出时才格式化为字符串。内建项跨位置复用，集合数与输入长度无关；回收针对的
+    是位置相关的自定义文本及其扩展集合。回收与 memo 清扫联动，活集合之外允许少量摊销垃圾，
+    `expectation_set_count()` 用于观察和测试这个上界。成功解析的 `take_error()` 返回探索摘要，
+    不是错误。
+21. **LR 的保守跨入口失效是有意的成本。** 同一公开解析内继续按轮次清理同位置依赖；发生过
+    LR 后，下一公开入口清整张旧表，避免相互环的入口历史污染识别答案。无 LR 语法不受影响。
+    复杂环的诊断只保证固定入口可重复，不拿局部摘要回放冒充任意进入顺序下的联合不动点。
+    `BASELINE.md` 的 `LR reused entry` 固定这个成本：50 个操作数、1500 次相同入口约 19.8 ms，
+    普通 memo 命中约 0.03 ms；另一组独立复核的 1500 次重叠入口为 84 ms（`main`）对 452 ms
+    （本设计），71caab9 为 104 ms。这是用重复入口的吞吐换固定点语义，不是无 LR 负载的回退。
+22. **恢复诊断没有撤销日志。** 成功入口遍历最终树，按位置生成诊断；void 路径的仅诊断节点在
+    有恢复时才增加，fold 跳过它们。旧的 `recoveries()` 分支、undo 标记和 memo 命中补报均删除。
 23. **分页输入的每个元素多一次虚调用。** `FileSource` 的元素经 `InputSourceBase::at()` 读，
     连续输入走的是缓存的裸指针（`m_fast_data`）。单看读取，贵 4–6 倍（MSVC Release 0.45 ns 对
     2.0–2.5 ns；GCC 0.25–0.45 ns 对 1.4–1.7 ns），放进解析里只占一小部分：在每条语句一个 cut 的
@@ -908,17 +926,24 @@ v1 的 API 已经删除（第 6 节）。这张表留给还在用它写的代码
      谓词解析过的在它后面直接命中；左递归规则在重复的每一轮里完整增长；外层交替还能回溯到
      已提交的 cut 之前时，那里的规则不重新解析。上限阀一条：floor 判不出死条目的嵌套语法在
      `memo_limit(64)` 下与不限时的树相同、条数不超过上限，左递归在上限 1 下运行的次数不变。
-   - I10 三条：同一 Context 上取走错误之后的解析照前一次的报告（`error_test.cpp`）；先解析过
-     的规则不遮住包含它的规则的报告，对照新 Context（`error_test.cpp`）；取走诊断之后，恢复
-     出来的匹配再次报告（`recover_test.cpp`）。
-   - I11 三条（`error_test.cpp`）：`!keyword >> alpha` 失败时报规则和字母，不报关键字；
-     在 `!e` 里试过的规则（失败的和成功的各一例）在外面被指望；skipper 的 `<blank>` 不在
-     集合里，README 第一个语法的两个输出各断言一次。
+   - I10/I11：同一 Context 取走错误后的解析照前一次报告；先解析过的规则不遮住包含它的报告；
+     quiet 后 loud 命中回放完整摘要；高回溯语法在不同 memo 上限下报告一致；失败入口 matcher
+     只执行一次；matcher 抛出且之后所有分配失败时，展开路径不分配并保留原异常。
    - I12 七条（`recover_test.cpp`）：被放弃的分支里的恢复不报，留下来的那条分支报一条；失败的
      解析一条也不报；失败的迭代不报；恢复之后又失败的规则不报；谓词操作数里的不报、随后的
      memo 命中报一条；左递归的每个恢复只报一条；skipper 里的不报。另外两组各 300 个带恢复的
      随机语法（72,600 次解析）对改动前：解析结果相同，没有多报的诊断，少报的只有被撤销的；
      同一位置同一规则不报两遍，诊断按位置递增（改动前分别有 817 次和 1,286 次违反）。
+   - I13 三组：显式 `commit` 的 Abort 在默认和各档 `memo_limit` 下结果一致；`attempt` 在可选和
+     谓词中降级而不改变缓存的原始答案；左递归增长中的 Abort 覆盖旧 seed，最终恢复成功也使
+     临时失败 seed 的依赖失效（`commit_test.cpp`、`invariant_test.cpp`）。无 commit、跨重复、
+     可选、谓词、attempt 的五个编译反例各自按点名的诊断被拒绝。最低次数不足只产生普通 Fail，
+     cut 之后才打开的选择、可选和星号仍按自己的作用域回溯。
+   - I14：Fz732 形状的相互 LR 在同一 Context 多次换位置解析与全新 Context 一致；Fr299 形状的
+     环在不同公开入口后报告与全新解析一致，不强制与 `memo_limit(0)` 相同。
+   - I15：4096 个位置记录不同的自定义期望文本、`memo_limit(0)` 下实际越过集合回收阈值，峰值
+     低于固定小上限且最后的文本仍正确；内建叶子的集合数不随输入位置增加。内建字符、范围、
+     字面量、宽字符和 token 的报告保持原措辞。
    - token 流上的恢复与诊断六条（`recover_test.cpp`、`token_test.cpp`）：`sync_set` 在 token 流上
      按 `.id` 同步——坏语句之后的语句还在、列表在输入末尾不多报、截断的末条报一条；谓词按
      `const&`、泛型 `const auto&`、泛型按值、仿函数、函数指针五种写法过同一组输入；枚举元素
@@ -954,9 +979,16 @@ v1 的 API 已经删除（第 6 节）。这张表留给还在用它写的代码
 2. 回归测试都在 `test/`：review 的六个问题和第 4.5 节的每一项随第 3、4 阶段移植；第 5 阶段
    在 4.5 里加的三项各有用例——左递归 + cut 的第二种形状、规则体只跑一次、回退越过已提交的
    cut 之后 memo 还在。
-3. `peglib_test` 207 个用例，`peglib_json_test` 11 个，`peglib_lua_test` 10 个；
-   `test/compile_fail/` 20 个反例，GCC 和 MSVC 下每个都按点名的诊断被拒绝（最初的 18 个也在
-   MSVC 的两种生成器下各验过一遍）。
+3. 当前单遍快照与 LR 契约加入后，`peglib_test` 215 个用例，`peglib_commit_test` 12 个，
+   `peglib_json_test` 11 个，`peglib_lua_test` 10 个；`test/compile_fail/` 25 个反例。
+   2026-12-12 本次修改在 Windows/MSVC 的 Debug 和 Release 各通过 29/29 个 ctest；原生
+   clang-format 22 检查 `include/`、`test/` 全部通过，clang-tidy 22 检查头文件通过，修改过的测试和
+   benchmark 也通过 Clang 22 前端的严格告警检查。2500 个随机语法的 431,000 次 Release 解析与
+   71caab9 对照，结果、结束位置和树零差异，Context 复用零不一致；只有 Fr299 的 107 行报告
+   符合第 2 节已经声明的复杂环诊断边界。后续修改没有改动引擎语义。
+   审查者用本提交采用的分配钩子验证了 GCC 15 Release 与 Debug + ASan/UBSan 全树各 30/30；
+   这是独立复核结果，不是本机测试。本次接续修改没有运行 WSL，本机也没有 GCC/Clang 的真实构建。
+   上面 2026-12-04 的工具链状态是历史基线，不代替本次修改后的验证记录。
    节点数在 benchmark 里量（`node_count()`），是 v1 的 1/6 到 1/3。
 4. yueshi：27 个测试在 Debug + ASan/UBSan 下通过；与 v1 的逐字节比对见 3.8；`yueshi`
    解释器能解析并求值 Lua 样例。

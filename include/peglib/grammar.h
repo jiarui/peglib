@@ -238,38 +238,26 @@ const RuleEntity<Ctx>* skipper_of()
     }
 }
 
-// The parse entry (DESIGN.md I5): install the grammar's skipper, consume
-// leading whitespace, run the rule.
-//
-// A cut-committed failure (peg::ParseError) is swallowed and reported as a
-// plain failure - the diagnostic is in ctx.take_error(). Any other exception
-// (from a match-time predicate) propagates. Either way the memo is cleared
-// before the entry is left: a growth loop cut short leaves partially grown
-// seeds in it, which a later parse must not see. The LR and cut stacks need
-// no cleanup here - every frame on them is owned by a ScopeGuard, which
-// unwinds them as the exception passes.
-//
-// A parse that fails recovers nothing: the diagnostics of what it matched
-// on its way to the failure go with the failure (Context::undo_diagnostics).
+// The parse entry: install the grammar's skipper, consume leading whitespace,
+// run the rule. Recognition returns Match, Fail, or Abort. What a rule tried
+// at its furthest failure is part of its memo entry, so the report is there
+// after this one pass, whatever was found in the memo. Success derives
+// recovery diagnostics from the final tree. Any exception clears the memo and
+// propagates; parser control never uses ParseError.
 template<class G, class Tag, class Ctx>
 ParseResult run_rule(Ctx& ctx)
 {
-    ctx.set_skipper(skipper_of<G, Ctx>());
-    ctx.run_skipper();
-    const std::size_t diag_mark = ctx.diagnostic_mark();
+    ctx.begin_parse();
     try {
-        ParseResult r = rule_entity<G, Tag, Ctx>().match(ctx);
-        if (!r.success) {
-            ctx.undo_diagnostics(diag_mark);
+        ctx.set_skipper(skipper_of<G, Ctx>());
+        ctx.run_skipper();
+        ParseResult result = rule_entity<G, Tag, Ctx>().match(ctx);
+        if (result.success) {
+            ctx.collect_diagnostics(result.node);
         }
-        return r;
-    } catch (const ParseError&) {
-        ctx.clear_memo();
-        ctx.undo_diagnostics(diag_mark);
-        return {false, nullptr};
+        return result;
     } catch (...) {
         ctx.clear_memo();
-        ctx.undo_diagnostics(diag_mark);
         throw;
     }
 }
@@ -482,6 +470,16 @@ struct grammar
     static constexpr auto lexeme(E e)
     {
         return ::peg::lexeme(e);
+    }
+    template<class E>
+    static constexpr auto commit(E e)
+    {
+        return ::peg::commit(e);
+    }
+    template<class E>
+    static constexpr auto attempt(E e)
+    {
+        return ::peg::attempt(e);
     }
 
     // Parse from the rule PEG_START declared (compile error if there is none).

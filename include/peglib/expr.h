@@ -1,5 +1,5 @@
 // Expression types, parse side: sequence, alternation, the
-// repetition family (* + n* ?), predicates (! &), cut, lexeme - plus the rule
+// repetition family (* + n* ?), predicates (! &), commit/attempt, cut, lexeme - plus the rule
 // reference, the grammar binding, and the rule entity factory.
 //
 // Expression types contain no Context (DESIGN.md I2): `parse` is a template
@@ -57,6 +57,11 @@ template<class A>
 struct and_;
 template<class A>
 struct lexeme;
+template<class A>
+struct commit;
+template<class A>
+struct attempt;
+struct cut_t;
 
 namespace detail
 {
@@ -309,6 +314,16 @@ struct bind_type<G, lexeme<A>, Skip>
 {
     using type = bind_t<G, A, false>;
 };
+template<class G, class A, bool Skip>
+struct bind_type<G, commit<A>, Skip>
+{
+    using type = commit<bind_t<G, A, Skip>>;
+};
+template<class G, class A, bool Skip>
+struct bind_type<G, attempt<A>, Skip>
+{
+    using type = attempt<bind_t<G, A, Skip>>;
+};
 template<class G, class Tag, bool Skip>
 struct bind_type<G, rule_ref<Tag>, Skip>
 {
@@ -326,6 +341,78 @@ template<class T>
 inline constexpr bool is_lexeme_v = false;
 template<class A>
 inline constexpr bool is_lexeme_v<lexeme<A>> = true;
+
+// A cut's lexical path to its commit may cross only transparent expression
+// nodes. Repetition, optional, predicates, attempt, and rule references are
+// control boundaries; each needs its own nested commit.
+template<class E, bool InCommit = false>
+struct cut_check
+{
+    static constexpr bool value = true;
+};
+template<bool InCommit>
+struct cut_check<cut_t, InCommit>
+{
+    static_assert(InCommit,
+                  "peglib: cut must be inside commit(...) without crossing repetition, optional, "
+                  "predicate, attempt, or a rule reference");
+    static constexpr bool value = InCommit;
+};
+template<bool S, class... A, bool InCommit>
+struct cut_check<seq<S, A...>, InCommit>
+{
+    static constexpr bool value = (cut_check<A, InCommit>::value && ...);
+};
+template<class... A, bool InCommit>
+struct cut_check<alt<A...>, InCommit>
+{
+    static constexpr bool value = (cut_check<A, InCommit>::value && ...);
+};
+template<class A, bool InCommit>
+struct cut_check<lexeme<A>, InCommit>
+{
+    static constexpr bool value = cut_check<A, InCommit>::value;
+};
+template<class A, bool InCommit>
+struct cut_check<commit<A>, InCommit>
+{
+    static constexpr bool value = cut_check<A, true>::value;
+};
+template<class A, bool InCommit>
+struct cut_check<attempt<A>, InCommit>
+{
+    static constexpr bool value = cut_check<A, false>::value;
+};
+template<bool S, class A, bool InCommit>
+struct cut_check<star<S, A>, InCommit>
+{
+    static constexpr bool value = cut_check<A, false>::value;
+};
+template<bool S, class A, bool InCommit>
+struct cut_check<plus<S, A>, InCommit>
+{
+    static constexpr bool value = cut_check<A, false>::value;
+};
+template<bool S, class A, bool InCommit>
+struct cut_check<opt<S, A>, InCommit>
+{
+    static constexpr bool value = cut_check<A, false>::value;
+};
+template<bool S, class A, bool InCommit>
+struct cut_check<times<S, A>, InCommit>
+{
+    static constexpr bool value = cut_check<A, false>::value;
+};
+template<class A, bool InCommit>
+struct cut_check<not_<A>, InCommit>
+{
+    static constexpr bool value = cut_check<A, false>::value;
+};
+template<class A, bool InCommit>
+struct cut_check<and_<A>, InCommit>
+{
+    static constexpr bool value = cut_check<A, false>::value;
+};
 
 // The containers that have joints: their rebuild() takes the skip mode of
 // the result (the others' has nothing to decide).
@@ -375,10 +462,10 @@ constexpr bind_t<G, E, Skip> bind_expr(const E& e)
 // is appended as it matches. `Skip` says whether the skipper runs between
 // the iterations (the repetition's skip mode).
 //
-// Cut escalation is asymmetric: unbounded (* +, max_rep < 0) rethrows a
-// cut-committed child failure as peg::ParseError; bounded (? n*e) stops on
-// failure and returns the iterations matched so far, since a bounded
-// repetition legitimately admits fewer matches.
+// Failure protocol: an ordinary Fail ends an unbounded repetition when its
+// minimum is met, and admits fewer matches for a bounded one. Abort always
+// propagates. An outer armed commit turns a real repetition failure into
+// Abort, but does not turn normal successful termination into one.
 //
 // The scope the loop opens says where it can still rewind to (Context::Scope,
 // the memo's floor): never behind the end of an iteration that matched when
@@ -393,11 +480,6 @@ ParseResult repeat_parse(
     ctx.init_cut(unbounded ? Scope::rep : Scope::bounded);
     const ScopeGuard close_scope{[&ctx] { ctx.remove_cut(); }};
     const std::size_t init_pos = ctx.mark();
-    // The diagnostics of the repetition are undone with it if it fails
-    // (Context::undo_diagnostics).
-    if (ctx.recoveries()) {
-        ctx.mark_scope();
-    }
     TreeNode* node = nullptr;
     if (node_out) {
         node = ctx.make_node();
@@ -421,14 +503,11 @@ ParseResult repeat_parse(
             }
         }
         const std::size_t start_state = ctx.mark();
-        ctx.cut(false); // the flag belongs to the current iteration
-        if (ctx.recoveries()) {
-            ctx.mark_iteration(); // an iteration that fails is undone with its diagnostics
-        }
         auto result = parse_child(ctx);
         if (!result.success) {
-            if (ctx.recoveries()) {
-                ctx.undo_iteration();
+            if (result.aborted) {
+                ctx.reset(init_pos);
+                return {false, nullptr, true};
             }
             exited_via_failure = true;
             break;
@@ -441,24 +520,22 @@ ParseResult repeat_parse(
             // that fails gives that back.
             ctx.iteration_matched(last_success_pos);
         }
-        if (node != nullptr && result.node != nullptr) {
+        if (result.node != nullptr && (node_out || result.node->has_recovery())) {
+            if (node == nullptr) {
+                node = ctx.make_node();
+                node->start = init_pos;
+            }
             node->children.push_back(result.node);
+            if (result.node->has_recovery()) {
+                node->flags |= node_has_recovery;
+            }
         }
         if (ctx.mark() == start_state) {
             break; // no progress
         }
     }
 
-    // An unbounded repetition escalates a cut-committed failure. Checked
-    // before the min_rep return: v1 returned the plain failure first, so +e
-    // swallowed a cut that e e* escalated (I6).
-    if (max_rep < 0 && exited_via_failure && ctx.cut()) {
-        throw ParseError{ctx.furthest_failure_pos(), ctx.expected()};
-    }
     if (loop < min_rep) {
-        if (ctx.recoveries()) {
-            ctx.undo_scope(); // the repetition fails: all of it is undone
-        }
         ctx.reset(init_pos);
         return {false, nullptr};
     }
@@ -467,51 +544,45 @@ ParseResult repeat_parse(
     }
     if (node != nullptr) {
         node->end = ctx.mark();
+        if (!node_out) {
+            node->flags |= node_diagnostic_only;
+        }
     }
     return {true, node};
 }
 
 // The body of ! and &: the operand runs speculatively, its input is rewound,
-// its tree discarded. The predicate pushes its own cut scope, so a cut inside
-// it commits to nothing outside it (I6), and the scope's reach is where the
-// predicate started: it always rewinds there.
+// its tree discarded. The predicate hides an outer commit from its operand;
+// an Abort produced by the operand's own commit still propagates. Wrap that
+// operand in attempt when the predicate must absorb the abort.
 //
-// Inside the operand of !e nothing is expected: what it tries is what the
-// grammar forbids here. name = !keyword >> alpha on "= 5" would otherwise
-// offer the keywords among the expected. The failures of the operand are not
-// recorded, whichever way the predicate goes: when it fails, they are the
-// alternatives a match of e did without. The memo entries made in there are
-// marked for it, and a rule found in the memo outside a !e operand runs
-// again (RuleEntity::match). &e keeps them: when it fails, e's failures are
-// what was expected.
-//
-// Nothing the operand recovered is a recovery of the parse, whichever way
-// the predicate goes: its match is over when the operand returns
-// (Context::undo_diagnostics).
+// No expected items escape !e or the skipper: quiet is a merge barrier, not
+// a second evaluation environment. A rule evaluated there still publishes its
+// own complete summary. &e keeps its operand's failures: they are what the
+// positive predicate expected. Recovered nodes from speculative paths are
+// discarded and never reach the final-tree diagnostics.
 template<class Ctx, class ChildFn>
-bool predicate_parse(Ctx& ctx, ChildFn parse_child, bool negate)
+ParseResult predicate_parse(Ctx& ctx, ChildFn parse_child, bool negate)
 {
     ctx.init_cut(Ctx::Scope::pred);
     const ScopeGuard close_scope{[&ctx] { ctx.remove_cut(); }};
-    const ScopeGuard undo{[&ctx] {
-        if (ctx.recoveries()) {
-            ctx.undo_scope();
-        }
-    }};
     const std::size_t init_pos = ctx.mark();
-    if (ctx.recoveries()) {
-        ctx.mark_scope();
-    }
     if (negate) {
         ctx.quiet_failures();
         const ScopeGuard loud_again{[&ctx] { ctx.unquiet_failures(); }};
-        const bool ok = parse_child(ctx);
+        const auto result = parse_child(ctx);
         ctx.reset(init_pos);
-        return !ok;
+        if (result.aborted) {
+            return result;
+        }
+        return {!result.success, nullptr};
     }
-    const bool ok = parse_child(ctx);
+    const auto result = parse_child(ctx);
     ctx.reset(init_pos);
-    return ok;
+    if (result.aborted) {
+        return result;
+    }
+    return {result.success, nullptr};
 }
 
 } // namespace detail
@@ -679,19 +750,23 @@ struct seq
             r.node = ctx.make_node();
             r.node->start = start;
         }
-        if (parse_rest<0>(ctx, r.node)) {
+        bool aborted = false;
+        if (parse_rest<0>(ctx, start, r.node, aborted)) {
             if (r.node != nullptr) {
                 r.node->end = ctx.mark();
+                if constexpr (!produces_node<Ctx>) {
+                    r.node->flags |= node_diagnostic_only;
+                }
             }
             return r;
         }
         ctx.reset(start);
-        return {false, nullptr};
+        return {false, nullptr, aborted};
     }
 
 private:
     template<std::size_t I, class Ctx>
-    bool parse_rest(Ctx& ctx, peg::TreeNode* node) const
+    bool parse_rest(Ctx& ctx, std::size_t start, peg::TreeNode*& node, bool& aborted) const
     {
         if constexpr (I < sizeof...(A)) {
             if constexpr (I > 0) {
@@ -702,12 +777,20 @@ private:
             using E = std::remove_cvref_t<decltype(detail::get<I>(kids))>;
             auto r = detail::get<I>(kids).parse(ctx);
             if (!r.success) {
+                aborted = r.aborted;
                 return false;
             }
-            if constexpr (E::template produces_node<Ctx>) {
+            if (r.node != nullptr && (E::template produces_node<Ctx> || r.node->has_recovery())) {
+                if (node == nullptr) {
+                    node = ctx.make_node();
+                    node->start = start;
+                }
                 node->children.push_back(r.node);
+                if (r.node->has_recovery()) {
+                    node->flags |= node_has_recovery;
+                }
             }
-            return parse_rest<I + 1>(ctx, node);
+            return parse_rest<I + 1>(ctx, start, node, aborted);
         } else {
             // In the else branch rather than after the if: MSVC reports C4702
             // (unreachable code, an error under /W4 /WX) for a statement after
@@ -717,8 +800,8 @@ private:
     }
 };
 
-// Tries the branches in order; the first success wins. A failure after a cut
-// in this scope throws peg::ParseError. Result: the branches' (common) type.
+// Tries the branches in order; the first success wins. Fail tries the next
+// branch; Abort propagates. Result: the branches' (common) type.
 template<class... A>
 struct alt
 {
@@ -748,14 +831,10 @@ struct alt
     detail::ParseResult parse(Ctx& ctx) const
     {
         static_assert(sizeof...(A) >= 1, "peglib: an alternation needs at least one branch");
-        // The scope can rewind to its start for the next branch, until a cut
-        // commits the branch (Context::Scope::alt). A branch that is given
-        // up is undone, and the diagnostics of what it recovered with it.
+        // The scope rewinds to its start for an ordinary failed branch. An
+        // armed enclosing commit turns that failure into Abort instead.
         ctx.init_cut(Ctx::Scope::alt);
         const detail::ScopeGuard close_scope{[&ctx] { ctx.remove_cut(); }};
-        if (ctx.recoveries()) {
-            ctx.mark_scope();
-        }
         return parse_branch<0>(ctx, ctx.mark());
     }
 
@@ -775,18 +854,21 @@ private:
                     node->alt_winner = I;
                     if (r.node != nullptr) {
                         node->children.push_back(r.node);
+                        if (r.node->has_recovery()) {
+                            node->flags |= node_has_recovery;
+                        }
                     }
                     r.node = node;
                 }
                 return r;
             }
-            if (ctx.cut()) {
-                throw ParseError{ctx.furthest_failure_pos(), ctx.expected()};
+            if (r.aborted) {
+                return r;
+            }
+            if (ctx.cut_here()) {
+                return {false, nullptr, true};
             }
             ctx.reset(start);
-            if (ctx.recoveries()) {
-                ctx.undo_scope(); // the branch is given up, and what it recovered with it
-            }
             return parse_branch<I + 1>(ctx, start);
         } else {
             return {false, nullptr}; // else, not after the if: see seq::parse_rest
@@ -961,9 +1043,7 @@ struct not_
     template<class Ctx>
     detail::ParseResult parse(Ctx& ctx) const
     {
-        const bool ok =
-            detail::predicate_parse(ctx, [&](Ctx& c) { return kid.parse(c).success; }, true);
-        return {ok, nullptr};
+        return detail::predicate_parse(ctx, [&](Ctx& c) { return kid.parse(c); }, true);
     }
 };
 
@@ -995,9 +1075,7 @@ struct and_
     template<class Ctx>
     detail::ParseResult parse(Ctx& ctx) const
     {
-        const bool ok =
-            detail::predicate_parse(ctx, [&](Ctx& c) { return kid.parse(c).success; }, false);
-        return {ok, nullptr};
+        return detail::predicate_parse(ctx, [&](Ctx& c) { return kid.parse(c); }, false);
     }
 };
 
@@ -1035,8 +1113,88 @@ struct lexeme
     }
 };
 
-// cut: commits the current alternation / repetition scope. A later failure in
-// that scope throws peg::ParseError.
+// commit(e): an explicit lexical region for cut. A failure after cut is an
+// Abort; a successful region leaves no commitment behind for its caller.
+template<class A>
+struct commit
+{
+    using is_peg = void;
+    A kid{};
+
+    static constexpr std::size_t arity = 1;
+
+    template<class Ctx>
+    using result_type = detail::expr_result_t<Ctx, A>;
+    template<class Ctx>
+    static constexpr bool produces_node = A::template produces_node<Ctx>;
+
+    template<class F>
+    constexpr decltype(auto) map_children(F&& f) const
+    {
+        return std::forward<F>(f)(kid);
+    }
+    template<class K>
+    [[nodiscard]] constexpr auto rebuild(K&& k) const
+    {
+        return commit<std::remove_cvref_t<K>>{std::forward<K>(k)};
+    }
+
+    template<class Ctx>
+    detail::ParseResult parse(Ctx& ctx) const
+    {
+        ctx.init_cut(Ctx::Scope::commit);
+        const detail::ScopeGuard close_scope{[&ctx] { ctx.remove_cut(); }};
+        auto result = kid.parse(ctx);
+        if (!result.success && !result.aborted && ctx.cut()) {
+            result.aborted = true;
+        }
+        return result;
+    }
+};
+
+// attempt(e): the only explicit downgrade from Abort to an ordinary failure.
+// It is also a control boundary: an outer armed commit is hidden inside e.
+template<class A>
+struct attempt
+{
+    using is_peg = void;
+    A kid{};
+
+    static constexpr std::size_t arity = 1;
+
+    template<class Ctx>
+    using result_type = detail::expr_result_t<Ctx, A>;
+    template<class Ctx>
+    static constexpr bool produces_node = A::template produces_node<Ctx>;
+
+    template<class F>
+    constexpr decltype(auto) map_children(F&& f) const
+    {
+        return std::forward<F>(f)(kid);
+    }
+    template<class K>
+    [[nodiscard]] constexpr auto rebuild(K&& k) const
+    {
+        return attempt<std::remove_cvref_t<K>>{std::forward<K>(k)};
+    }
+
+    template<class Ctx>
+    detail::ParseResult parse(Ctx& ctx) const
+    {
+        const std::size_t start = ctx.mark();
+        ctx.init_cut(Ctx::Scope::attempt);
+        const detail::ScopeGuard close_scope{[&ctx] { ctx.remove_cut(); }};
+        auto result = kid.parse(ctx);
+        if (!result.success) {
+            ctx.reset(start);
+            result.aborted = false;
+        }
+        return result;
+    }
+};
+
+// cut: arm the nearest visible commit region. The grammar binding rejects a
+// cut whose lexical path crosses anything other than sequence/choice/lexeme.
 struct cut_t
 {
     using is_peg = void;
@@ -1376,6 +1534,8 @@ const RuleEntity<Ctx>& rule_entity()
     static_assert(PegExpr<Expr>,
                   "peglib: RULE(name): the body must be a peg expression. A lone character "
                   "is not one: write lit(\"x\") or rng('x', 'x')");
+    static_assert(detail::cut_check<Expr>::value,
+                  "peglib: invalid cut/commit nesting in RULE(name)");
     using Body = bind_t<G, Expr, Skip>;
     using Result = rule_result<typename G::node_type, Tag>;
     using BodyResult = typename Body::template result_type<Ctx>;
@@ -1420,6 +1580,7 @@ const RuleEntity<Ctx>& rule_entity()
                                         label_of<G, Tag>(),
                                         recover_of<G, Tag>(),
                                         Body::template produces_node<Ctx>,
+                                        !std::is_void_v<Result>,
                                         rule_number<Tag>(),
                                         bind_expr<G, Skip>(Tag::template body<G>())};
     return entity;

@@ -289,14 +289,14 @@ std::string text_of(const Token& t)
 
 } // namespace
 
-// The lexer. Each token rule ends in a cut: once a token has begun, no other
-// branch of `token` can be what it is.
+// The lexer. An unterminated short string has an explicit commit after its
+// opening quote; the other token branches need no trailing cut.
 struct PEG_GRAMMAR(LuaLex, Token)
 {
     RULE(ws) { return +set(" \t\n\v\f\r"); };
     RULE(linebreak) { return eol; };
     RULE(comment) { return lit("--") >> *(!eol >> any) >> (eol | eof); };
-    RULE(names) { return lexeme(pred(is_name_start) >> *pred(is_name_char)) >> cut; };
+    RULE(names) { return lexeme(pred(is_name_start) >> *pred(is_name_char)); };
     ACT(names) = [](auto& c, peg::Span sp) -> Token {
         return keyword_or_name(c.slice(sp));
     };
@@ -316,8 +316,7 @@ struct PEG_GRAMMAR(LuaLex, Token)
     RULE(numeral)
     {
         return lexeme(hexadecimal() |
-                      ((fractional() | decimal()) >> -((ch('e') | 'E') >> decimal()))) >>
-               cut;
+                      ((fractional() | decimal()) >> -((ch('e') | 'E') >> decimal())));
     };
     ACT(numeral) = [](auto& c, peg::Span sp) -> Token {
         return numeral_token(c.slice(sp));
@@ -336,7 +335,7 @@ struct PEG_GRAMMAR(LuaLex, Token)
     static constexpr auto string_content() { return pred(is_string_char); }
     RULE(string_literal)
     {
-        return lexeme(ch('\'') >> cut >> *(string_content() | escape()) >> ch('\''));
+        return lexeme(commit(ch('\'') >> cut >> *(string_content() | escape()) >> ch('\'')));
     };
     ACT(string_literal) = [](auto& c, peg::Span sp) -> Token {
         const std::string body = c.slice(sp);

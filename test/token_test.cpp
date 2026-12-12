@@ -161,6 +161,11 @@ TEST_CASE("token: a skipper skips whitespace tokens between the others")
     CHECK(dot.find("\"sum\" -> \"ws\" [style=dashed];\n") != std::string::npos);
 }
 
+constexpr auto positional_result = peg::detail::ParseResult{true, nullptr, true};
+static_assert(sizeof(positional_result) == 2 * sizeof(void*));
+static_assert(positional_result.success && positional_result.aborted &&
+              positional_result.node == nullptr);
+
 // A leaf of our own, written against the expression protocol (leaves.h): a
 // number token that yields its value. `parse` is the structure; `fold` is
 // what the node yields.
