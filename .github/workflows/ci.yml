@@ -6,6 +6,19 @@ on:
   pull_request:
     branches: [main, master]
 
+# The token each job gets can read the repository and do nothing else, which
+# is all a checkout needs: the jobs report through annotations, not through
+# the API.
+permissions:
+  contents: read
+
+# One run at a time for a branch or a pull request. A newer push to a pull
+# request replaces its older run; a newer push to main waits for the run
+# before it, so every push to main is answered.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 # Every compiler in Debug and Release. Debug matters: MSVC reports C4702 (an
 # error under the tests' /W4 /WX) only in Debug builds, and iterator
 # assertions are live there.
@@ -57,7 +70,7 @@ jobs:
             setup: msvc
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install compiler (Linux)
         if: runner.os == 'Linux'
@@ -141,7 +154,7 @@ jobs:
       CC: gcc-15
       CXX: g++-15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install gcc-15
         run: |

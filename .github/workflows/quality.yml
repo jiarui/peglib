@@ -6,12 +6,25 @@ on:
   pull_request:
     branches: [main, master]
 
+# The token each job gets can read the repository and do nothing else, which
+# is all a checkout needs: the jobs report through annotations and an
+# artifact, not through the API.
+permissions:
+  contents: read
+
+# One run at a time for a branch or a pull request. A newer push to a pull
+# request replaces its older run; a newer push to main waits for the run
+# before it, so every push to main is answered.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   format-check:
     name: clang-format check
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install clang-format-22
         run: |
@@ -50,7 +63,7 @@ jobs:
       CC: clang-22
       CXX: clang++-22
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install clang-22 + clang-tidy
         run: |
@@ -112,7 +125,7 @@ jobs:
       CC: gcc-15
       CXX: g++-15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install gcc-15 + gcovr
         run: |
@@ -149,7 +162,7 @@ jobs:
 
       - name: Upload coverage report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: coverage-report
           path: build/coverage*.html

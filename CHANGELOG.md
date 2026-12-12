@@ -6,6 +6,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed — CI: the actions at v7, a read-only token, one run at a time
+
+- **Both workflows take `actions/checkout` and `actions/upload-artifact` at
+  v7**, their current majors; they were at v4. Every job gets a token that
+  can read the repository and nothing else, which is all a checkout needs:
+  the jobs report through annotations and one artifact, not through the
+  API. And there is one run at a time for a branch or a pull request: a
+  newer push to a pull request replaces its older run, a newer push to
+  `main` waits for the run before it, so every push to `main` is answered.
+  What a job builds and checks did not change. Whether the runs pass is
+  known on CI, with the next push.
+
 ### Changed — lexical commit makes packrat results independent of the caller
 
 - **Cut no longer crosses rules or searches the caller's choice/repetition.**
