@@ -680,15 +680,20 @@ ctest --test-dir build --output-on-failure
 
 This builds peglib's tests and yueshi with its tests. yueshi needs POSIX
 (`ucontext.h`, `unistd.h`, `sys/wait.h`), so on Windows it is skipped with a
-notice and only peglib is built. To embed peglib, add this directory with
-`add_subdirectory` or FetchContent and turn `PEGLIB_BUILD_TESTS` and
-`PEGLIB_BUILD_YUESHI` off; or copy `include/`.
+notice and only peglib is built.
+
+To embed peglib, add this directory with `add_subdirectory` or FetchContent
+and link `peglib::peglib`; or copy `include/`. A project that adds the
+directory gets the library alone: the tests and yueshi are off there unless
+that project sets `PEGLIB_BUILD_TESTS` or `PEGLIB_BUILD_YUESHI`, and it is its
+own `enable_testing()`, called before `add_subdirectory`, that puts their
+tests into its `ctest`.
 
 | Option | Default | |
 |---|---|---|
-| `PEGLIB_BUILD_TESTS` | `ON` | peglib's tests |
+| `PEGLIB_BUILD_TESTS` | `ON` for this repository, `OFF` when another project adds it | peglib's tests |
 | `PEGLIB_BUILD_LUA_EXAMPLES` | `ON` | the Lua example test |
-| `PEGLIB_BUILD_YUESHI` | `ON` | `yueshi/` and, with it, `YUESHI_BUILD_TESTS` |
+| `PEGLIB_BUILD_YUESHI` | `ON` for this repository, `OFF` when another project adds it | `yueshi/` and, with it, `YUESHI_BUILD_TESTS` |
 | `PEGLIB_BUILD_BENCHMARKS` | `OFF` | `peglib_bench`, not a test |
 | `PEGLIB_COVERAGE` | `OFF` | coverage instrumentation (GCC/Clang) |
 | `PEGLIB_ENABLE_SANITIZERS` | `OFF` | ASan/UBSan (GCC/Clang), whole tree |
@@ -711,6 +716,11 @@ test/
   *_test.cpp          the tests (peglib_test), test/compile_fail/ (grammars
                       that must not compile), test/perf/ (bench.cpp,
                       compile_time.cmake, BASELINE.md)
+  warnings_check.cpp,
+  configure_check.cmake,
+  subproject/         three checks on the build files: a warning is an error
+                      on every compiler, the configure step is silent, and
+                      peglib added to another project
 yueshi/               a Lua 5.4 frontend: lexer, parser, evaluator, its tests
 docs/DESIGN.md        what and why, the limits, the migration table from the previous API
 CHANGELOG.md

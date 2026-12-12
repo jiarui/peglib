@@ -6,6 +6,37 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed — peglib as a subproject of another project
+
+- **A project that adds the repository with `add_subdirectory` or
+  FetchContent gets the library alone.** `PEGLIB_BUILD_TESTS` and
+  `PEGLIB_BUILD_YUESHI` are off unless that project sets them. They were on,
+  so its default build compiled peglib's 30 test targets and yueshi's 28,
+  while its `ctest` knew none of them. Both are still on when the repository
+  is the top-level project, which is also the only place `enable_testing()`
+  is called now.
+- **Link `peglib::peglib`.** An alias of the `peglib` target, under a name
+  that cannot collide with a target of the consumer's own.
+- **The tests find the repository wherever it is in the build.**
+  `PEGLIB_PROJECT_ROOT` took the top-level project's source directory, so in
+  another project the cases that read the repository's `LICENSE` could not
+  find it. `PEGLIB_TEST_DATA_DIR` took the `test/` directory of the checkout,
+  and the tests write their temporary files there: it is a directory of the
+  build tree now. yueshi's tests looked for doctest in the top-level
+  project's `third_party/`.
+- **CMake 4 no longer warns the author at `test/CMakeLists.txt`.** The
+  closing quote of `"-Wno-#warnings"` stood right before the `>` that ends
+  a generator expression.
+- Three checks on the build files run with the tests, each with the compiler
+  of the build. `warnings_check.cpp` is one plain warning, which must not
+  build with the tests' warning flags. The repository, configured as the
+  top-level project, must not warn: CMake's warnings to the author are shown
+  only there, so a generator expression that is not well formed under GCC or
+  Clang would otherwise wait for a developer with that compiler. And
+  `test/subproject/` adds the repository to a small project, links
+  `peglib::peglib` and runs a parse, after a configure step that leaves the
+  tests and yueshi off.
+
 ### Changed — CI: the actions at v7, a read-only token, one run at a time
 
 - **Both workflows take `actions/checkout` and `actions/upload-artifact` at

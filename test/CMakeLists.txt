@@ -21,9 +21,13 @@ target_include_directories(peglib_test_main SYSTEM PRIVATE ${doctest_include_dir
 # issues in both the tests and the header-only library as compiled here.
 # ---------------------------------------------------------------------------
 add_library(peglib_test_warnings INTERFACE)
+# -Wno-#warnings has a #, which only a quoted argument can hold; and a
+# closing quote right before the > that ends an expression is what CMake 4
+# warns the author about. The flag comes from a variable instead.
+set(peglib_no_warning_directive "-Wno-#warnings")
 target_compile_options(peglib_test_warnings INTERFACE
-    $<$<OR:$<CXX_COMPILER_ID:GNU>,$<CXX_COMPILER_ID:Clang>,$<CXX_COMPILER_ID:AppleClang>>:
-        -Wall -Wextra -Wpedantic -Werror "-Wno-#warnings">
+    $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:
+        -Wall -Wextra -Wpedantic -Werror ${peglib_no_warning_directive}>
     $<$<CXX_COMPILER_ID:MSVC>:/W4 /WX /utf-8>)
 # /utf-8 (MSVC): the source and execution charsets are UTF-8 whatever the
 # machine's code page is, so the UTF-8 literals in the tests are the same
@@ -55,15 +59,18 @@ if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang"
 endif()
 
 # Every test executable: peglib, the shared doctest main, the strict flags,
-# the vendored doctest header as a SYSTEM include path, and the two paths the
-# tests read files from (the repository's LICENSE, mostly).
+# the vendored doctest header as a SYSTEM include path, and two paths. The
+# tests write their temporary files under PEGLIB_TEST_DATA_DIR: a directory
+# of the build tree, never the checkout. PEGLIB_PROJECT_ROOT is where they
+# read the repository's own files from (its LICENSE, mostly): the repository's
+# root, which is not necessarily the top-level project of the build.
 function(peglib_add_test name)
     add_executable(${name} ${ARGN})
     target_link_libraries(${name} PRIVATE peglib peglib_test_main peglib_test_warnings)
     target_include_directories(${name} SYSTEM PRIVATE ${doctest_include_dir})
     target_compile_definitions(${name} PRIVATE
-        PEGLIB_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
-        PEGLIB_PROJECT_ROOT="${CMAKE_SOURCE_DIR}")
+        PEGLIB_TEST_DATA_DIR="${CMAKE_CURRENT_BINARY_DIR}"
+        PEGLIB_PROJECT_ROOT="${PROJECT_SOURCE_DIR}")
     add_test(NAME ${name} COMMAND ${name})
 endfunction()
 
@@ -142,6 +149,65 @@ foreach(_src IN LISTS _peglib_compile_fail_sources)
 endforeach()
 
 # ---------------------------------------------------------------------------
+# Three checks on the build files themselves, each with the generator and the
+# compiler of this build.
+#
+# The warning flags above are errors on every compiler of the matrix: a
+# translation unit with one plain warning (warnings_check.cpp) does not build
+# with them. Without this, an edit that lost -Werror or /WX on one compiler
+# would leave the tests passing there, only more quietly. It is built the way
+# the must-not-compile cases are, and must name the variable, so a failure for
+# another reason does not pass for this one.
+#
+# The repository, configured as the top-level project (configure_check.cmake),
+# warns about nothing. CMake's warnings to the author of a build file are
+# shown only there, and a generator expression that is not well formed under
+# GCC or Clang would otherwise wait for a developer with that compiler.
+#
+# And the repository as a subproject (subproject/): a consumer adds it with
+# add_subdirectory and links peglib::peglib.
+# ---------------------------------------------------------------------------
+add_library(peglib_warnings_check OBJECT warnings_check.cpp)
+set_target_properties(peglib_warnings_check PROPERTIES
+    EXCLUDE_FROM_ALL TRUE FOLDER "compile fail")
+target_link_libraries(peglib_warnings_check PRIVATE peglib_test_warnings)
+
+add_test(NAME peglib_warnings_are_errors
+    COMMAND "${CMAKE_COMMAND}"
+        "-DTARGET=peglib_warnings_check" "-DEXPECT='unused'"
+        "-DBINARY_DIR=${CMAKE_BINARY_DIR}" "-DCONFIG=$<CONFIG>"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/compile_fail/check.cmake")
+# It builds in this tree, like the cases above.
+set_tests_properties(peglib_warnings_are_errors PROPERTIES RUN_SERIAL TRUE)
+
+# The two below configure other trees; they build nothing in this one.
+set(_peglib_build_args
+    "-DGENERATOR:INTERNAL=${CMAKE_GENERATOR}"
+    "-DGENERATOR_PLATFORM:INTERNAL=${CMAKE_GENERATOR_PLATFORM}"
+    "-DCXX_COMPILER:INTERNAL=${CMAKE_CXX_COMPILER}"
+    "-DCONFIG=$<CONFIG>")
+if(NOT CMAKE_CONFIGURATION_TYPES)
+    # A single-configuration generator builds what CMAKE_BUILD_TYPE names. A
+    # multi-configuration one warns about a CMAKE_BUILD_TYPE it is given.
+    list(APPEND _peglib_build_args "-DBUILD_TYPE=$<CONFIG>")
+endif()
+
+add_test(NAME peglib_configure_is_clean
+    COMMAND "${CMAKE_COMMAND}"
+        "-DPEGLIB_DIR=${PROJECT_SOURCE_DIR}"
+        "-DBINARY_DIR=${CMAKE_BINARY_DIR}/configure-check"
+        ${_peglib_build_args}
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/configure_check.cmake")
+
+add_test(NAME peglib_as_subproject
+    COMMAND "${CMAKE_COMMAND}"
+        "-DPEGLIB_DIR=${PROJECT_SOURCE_DIR}"
+        "-DBINARY_DIR=${CMAKE_BINARY_DIR}/subproject-check"
+        "-DEXE_SUFFIX:INTERNAL=${CMAKE_EXECUTABLE_SUFFIX}"
+        ${_peglib_build_args}
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/subproject/check.cmake")
+
+# ---------------------------------------------------------------------------
 # Performance benchmark harness (NOT a test — not registered with ctest).
 # Gated on PEGLIB_BUILD_BENCHMARKS (OFF by default) so it never perturbs the
 # normal test build. Measures end-to-end parse time on representative
@@ -159,7 +225,7 @@ if(PEGLIB_BUILD_BENCHMARKS)
     # impose an optimization level, so set it here for every configuration.
     # (MSVC has no such override: its Debug configuration stays unoptimized.)
     target_compile_options(peglib_bench PRIVATE
-        $<$<OR:$<CXX_COMPILER_ID:GNU>,$<CXX_COMPILER_ID:Clang>,$<CXX_COMPILER_ID:AppleClang>>:-O2>)
+        $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-O2>)
     # An 8 MB stack, what BASELINE.md's recursion-depth figures assume. It is
     # the default on Linux; MSVC's link default is 1 MB, which the json deep
     # nest workload (depth 1500) overflows before printing anything. A build

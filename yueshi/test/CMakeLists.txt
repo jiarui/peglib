@@ -1,5 +1,7 @@
 # doctest ships with peglib (third_party/doctest.h at the repository root).
-set(doctest_include_dir ${CMAKE_SOURCE_DIR}/third_party)
+# peglib_SOURCE_DIR, from the root's project() call: the repository is not
+# necessarily the top-level project of the build.
+set(doctest_include_dir ${peglib_SOURCE_DIR}/third_party)
 
 # Shared doctest main() — defines DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN once.
 add_library(yueshi_test_main OBJECT doctest_main.cpp)

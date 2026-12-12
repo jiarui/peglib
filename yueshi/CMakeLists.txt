@@ -71,8 +71,10 @@ target_sources(yueshic PRIVATE
 # in this directory and below (it runs before add_subdirectory(yueshi)), so
 # yueshi's programs and its test translation units are all covered.
 
+# The tests are registered with the ctest of the build: the repository root
+# enables testing when peglib is the top-level project, and a project that
+# adds this directory has done so itself, or not.
 option(YUESHI_BUILD_TESTS "Build unit tests (doctest, bundled with peglib)" ON)
-enable_testing()
 if(YUESHI_BUILD_TESTS)
     add_subdirectory(test)
 endif()

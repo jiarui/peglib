@@ -22,6 +22,11 @@ target_include_directories(peglib INTERFACE
 
 target_compile_features(peglib INTERFACE cxx_std_20)
 
+# The name a project that adds this directory links: peglib::peglib. It is
+# the same target as peglib, under a name that cannot collide with a target
+# of its own.
+add_library(peglib::peglib ALIAS peglib)
+
 # Nothing is defined for MSVC here. The headers are clean under /W4 /WX by
 # themselves, also for a consumer that copies include/ (the one call MSVC
 # reports, std::fopen, is scoped in input.h); _CRT_SECURE_NO_WARNINGS on this
@@ -30,13 +35,21 @@ target_compile_features(peglib INTERFACE cxx_std_20)
 # ---------------------------------------------------------------------------
 # Options
 # ---------------------------------------------------------------------------
-option(PEGLIB_BUILD_TESTS "Build peglib unit tests" ON)
+# The tests and yueshi are this repository's own build. A project that adds
+# the directory with add_subdirectory or FetchContent gets the library alone
+# unless it asks for them.
+set(peglib_own_default ON)
+if(NOT PROJECT_IS_TOP_LEVEL)
+    set(peglib_own_default OFF)
+endif()
+
+option(PEGLIB_BUILD_TESTS "Build peglib unit tests" ${peglib_own_default})
 option(PEGLIB_BUILD_LUA_EXAMPLES "Build Lua lexer/parser examples (requires doctest only)" ON)
 option(PEGLIB_BUILD_BENCHMARKS "Build the peglib_bench performance harness (not a test; OFF by default)" OFF)
 option(PEGLIB_COVERAGE "Enable coverage instrumentation (GCC/Clang)" OFF)
 option(PEGLIB_ENABLE_CLANG_TIDY "Run clang-tidy during build" OFF)
 option(PEGLIB_ENABLE_SANITIZERS "Enable ASan/UBSan (GCC/Clang)" OFF)
-option(PEGLIB_BUILD_YUESHI "Build yueshi, the Lua 5.4 frontend living in this repository (needs POSIX)" ON)
+option(PEGLIB_BUILD_YUESHI "Build yueshi, the Lua 5.4 frontend living in this repository (needs POSIX)" ${peglib_own_default})
 
 if(PEGLIB_ENABLE_SANITIZERS)
     if(NOT CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
@@ -89,16 +102,24 @@ endif()
 # ---------------------------------------------------------------------------
 # Testing
 # ---------------------------------------------------------------------------
+# ctest collects the tests of a build from its top level. This is the top
+# level here; in a project that adds this directory, enabling testing is
+# that project's call, made before add_subdirectory.
+if(PEGLIB_BUILD_TESTS OR PEGLIB_BUILD_YUESHI)
+    if(PROJECT_IS_TOP_LEVEL)
+        enable_testing()
+    endif()
+endif()
+
 if(PEGLIB_BUILD_TESTS)
-    enable_testing()
     add_subdirectory(test)
 endif()
 
 # ---------------------------------------------------------------------------
 # yueshi: the Lua 5.4 frontend built on peglib, living in this repository.
 # Added after the sanitizer/coverage blocks so those directory-wide options
-# reach its targets. Consumers embedding peglib turn this off along with
-# PEGLIB_BUILD_TESTS.
+# reach its targets. A project that adds this directory gets it only by
+# asking: PEGLIB_BUILD_YUESHI is off unless that project sets it.
 # ---------------------------------------------------------------------------
 if(PEGLIB_BUILD_YUESHI)
     add_subdirectory(yueshi)

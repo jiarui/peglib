@@ -62,9 +62,10 @@ set(root "@PEGlib_ROOT@")
 
 # The flags of peglib's own test targets (test/CMakeLists.txt).
 add_library(warnings INTERFACE)
+set(peglib_no_warning_directive "-Wno-#warnings")
 target_compile_options(warnings INTERFACE
-    $<$<OR:$<CXX_COMPILER_ID:GNU>,$<CXX_COMPILER_ID:Clang>,$<CXX_COMPILER_ID:AppleClang>>:
-        -Wall -Wextra -Wpedantic -Werror "-Wno-#warnings">
+    $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:
+        -Wall -Wextra -Wpedantic -Werror ${peglib_no_warning_directive}>
     $<$<CXX_COMPILER_ID:MSVC>:/W4 /WX /utf-8>)
 if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang"
    AND CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL "22")
