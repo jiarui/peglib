@@ -124,7 +124,7 @@ machine variation seen in these builds. The ordinary repeated entry still alloca
 memo hit. The LR entry pays about 19.8 ms per 1500-entry batch instead of about 0.03 ms because every
 entry replaces the old generation: this is the explicit correctness trade-off of I14, not steady-state
 fresh-Context throughput. An independent overlapping-range probe measured 84 ms on `main`, 104 ms at
-71caab9 and 452 ms with generations for 1500 entries.
+the lexical-commit commit (`90709e6`) and 452 ms with generations for 1500 entries.
 
 `diag positional text` forces collection with `memo_limit(0)` and distinct text at every position. The
 roughly 2x cost on this small workload buys bounded persistent-set and string storage; built-in leaf

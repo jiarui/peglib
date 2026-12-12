@@ -788,7 +788,7 @@ Clang 构建会在同样的单元上做同样的检查）。同一轮还抓到�
     复杂环的诊断只保证固定入口可重复，不拿局部摘要回放冒充任意进入顺序下的联合不动点。
     `BASELINE.md` 的 `LR reused entry` 固定这个成本：50 个操作数、1500 次相同入口约 19.8 ms，
     普通 memo 命中约 0.03 ms；另一组独立复核的 1500 次重叠入口为 84 ms（`main`）对 452 ms
-    （本设计），71caab9 为 104 ms。这是用重复入口的吞吐换固定点语义，不是无 LR 负载的回退。
+    （本设计），词法 commit 那一版（`90709e6`）为 104 ms。这是用重复入口的吞吐换固定点语义，不是无 LR 负载的回退。
 22. **恢复诊断没有撤销日志。** 成功入口遍历最终树，按位置生成诊断；void 路径的仅诊断节点在
     有恢复时才增加，fold 跳过它们。旧的 `recoveries()` 分支、undo 标记和 memo 命中补报均删除。
 23. **分页输入的每个元素多一次虚调用。** `FileSource` 的元素经 `InputSourceBase::at()` 读，
@@ -850,7 +850,8 @@ docs/DESIGN.md          本文
 
 - yueshi 的 `main`（`2fb8b36`）作为一个提交进入 `yueshi/`，树与原提交逐字节相同，历史不保留。
 - 顶层开关 `PEGLIB_BUILD_YUESHI`（默认 ON）：通过 `add_subdirectory`/FetchContent 使用 peglib 的
-  项目把它和 `PEGLIB_BUILD_TESTS` 关掉，就不会连带编译 yueshi 的程序和测试。
+  项目把它和 `PEGLIB_BUILD_TESTS` 关掉，就不会连带编译 yueshi 的程序和测试。（2026-12-12 起这两个
+  开关对添加本仓库的项目默认 OFF，它们链接 `peglib::peglib`，见 CHANGELOG。）
 - sanitizer 只剩 `PEGLIB_ENABLE_SANITIZERS`：它是目录级的，`yueshi/` 在它之后加入，全部目标
   都被覆盖；yueshi 自己的 `YUESHI_ENABLE_SANITIZERS` 删除。
 - yueshi 的 CI 文件删除，矩阵并入 `ci.yml`：GCC 15、Clang 22、MSVC v145 各跑 Debug 和
@@ -976,6 +977,14 @@ v1 的 API 已经删除（第 6 节）。这张表留给还在用它写的代码
    聚合初始化推导（C++20）——已从矩阵里删掉。clang-tidy job 此前跑的不是装的那个二进制（第 9 节），
    已指名 `clang-tidy-22`：2026-12-05 推送后在 CI 上通过（Linux，libstdc++），本机的 clang-tidy 22.1.3
    （MSVC 的 STL）对头文件也干净。至此 CI 的十个 job 全部通过。
+   2026-12-12 的补充（main `3e2ac8c`，单遍快照、子项目支持和 doctest_main 之后，都在本地）：
+   GCC 15.2 经 CMake 4.2.3，Release 整棵树含 yueshi 59/59——25 个编译反例、peglib 的 4 个测试程序、
+   3 个构建文件检查、yueshi 的 27 个；Debug + ASan/UBSan 下 peglib 的 4 个、yueshi 的 5 个测试程序
+   和 3 个检查共 12/12，零报告。17 个语料程序带 `-g` 和 sanitizer 时放不进 WSL 的 3.9 GB `/tmp`，
+   没有经 CMake 跑；同一天早些时候同一份头文件用 make 跑过整棵树，Release 和 Debug +
+   ASan/UBSan 各 30/30，此后 `include/` 没有再改。MSVC 14.51 经 CMake（Visual Studio 18 生成器），
+   Debug 和 Release 各 32/32；Debug 这次是直接跑 ctest 的，因为 `test/doctest_main.cpp` 让断言
+   报告走 stderr 并终止。Clang 22 仍然只跑了前端。CI 上还没有跑过 2026-12-05 之后的提交。
 2. 回归测试都在 `test/`：review 的六个问题和第 4.5 节的每一项随第 3、4 阶段移植；第 5 阶段
    在 4.5 里加的三项各有用例——左递归 + cut 的第二种形状、规则体只跑一次、回退越过已提交的
    cut 之后 memo 还在。
@@ -984,11 +993,14 @@ v1 的 API 已经删除（第 6 节）。这张表留给还在用它写的代码
    2026-12-12 本次修改在 Windows/MSVC 的 Debug 和 Release 各通过 29/29 个 ctest；原生
    clang-format 22 检查 `include/`、`test/` 全部通过，clang-tidy 22 检查头文件通过，修改过的测试和
    benchmark 也通过 Clang 22 前端的严格告警检查。2500 个随机语法的 431,000 次 Release 解析与
-   71caab9 对照，结果、结束位置和树零差异，Context 复用零不一致；只有 Fr299 的 107 行报告
+   词法 commit 那一版（`90709e6`，提交说明同日改写，改写前是 `71caab9`）对照，结果、结束位置和树
+   零差异，Context 复用零不一致；只有 Fr299 的 107 行报告
    符合第 2 节已经声明的复杂环诊断边界。后续修改没有改动引擎语义。
    审查者用本提交采用的分配钩子验证了 GCC 15 Release 与 Debug + ASan/UBSan 全树各 30/30；
    这是独立复核结果，不是本机测试。本次接续修改没有运行 WSL，本机也没有 GCC/Clang 的真实构建。
    上面 2026-12-04 的工具链状态是历史基线，不代替本次修改后的验证记录。
+   同日稍后 main（`3e2ac8c`）又加了三个构建文件检查，ctest 共 32 条；GCC 上对 main 的直接验证
+   记在第 1 条的补充里。
    节点数在 benchmark 里量（`node_count()`），是 v1 的 1/6 到 1/3。
 4. yueshi：27 个测试在 Debug + ASan/UBSan 下通过；与 v1 的逐字节比对见 3.8；`yueshi`
    解释器能解析并求值 Lua 样例。

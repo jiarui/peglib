@@ -662,7 +662,7 @@ rule turns input length into stack depth.
 | Toolchain | Verified |
 |---|---|
 | GCC | 15 |
-| Clang | 17, 22 |
+| Clang | 22 |
 | MSVC | v145 (VS 2026) |
 | CMake | 3.22 |
 

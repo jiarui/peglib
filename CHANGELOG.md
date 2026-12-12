@@ -6,6 +6,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Docs — the toolchain table and the record of what was verified
+
+- **README's table of verified toolchains lists Clang 22 only.** It said 17
+  as well, while the portability notes in the same file say the library does
+  not compile with Clang 17.
+- **docs/DESIGN.md's record has the local runs of 2026-12-12 on `main`:**
+  GCC through CMake, Release with the whole tree and Debug with ASan/UBSan,
+  and MSVC's Debug `ctest`, run directly for the first time.
+- **Three citations of the lexical-commit commit name its hash since its
+  message was reworded**, `90709e6` for `71caab9`: the change is the same.
+- The merge record in docs/DESIGN.md says since when a project that adds
+  the repository gets the tests and yueshi off by default.
+- Not in this change: the numbers that are measurements (the stack per
+  nesting level, a memo entry's size, the parse-time tables of
+  `test/perf/BASELINE.md` and the percentages against the previous API)
+  date from before the single-pass change and are to be taken again.
+
 ### Fixed — a Debug build of the tests fails at an assert instead of waiting
 
 - **MSVC's Debug build of the tests reports a failed assert to stderr, and
