@@ -37,6 +37,101 @@
 #include "lua/lex.h"
 #include "lua/parser_grammar.h"
 
+#if defined(YUESHI_FRONTEND_MEMORY_DRIVER)
+#include <limits>
+#include <new>
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <malloc.h>
+#include <windows.h>
+#include <psapi.h>
+#endif
+#endif
+
+#if defined(YUESHI_FRONTEND_ALLOCATION_TRACKING)
+namespace
+{
+struct AllocationHeader
+{
+    void* base;
+    std::size_t size;
+    bool tracked;
+};
+
+std::size_t allocated_bytes = 0;
+std::size_t allocation_count = 0;
+std::size_t live_bytes = 0;
+std::size_t live_peak_bytes = 0;
+bool track_allocations = false;
+
+void* tracked_allocate(std::size_t size, std::size_t alignment)
+{
+    alignment = std::max(alignment, static_cast<std::size_t>(__STDCPP_DEFAULT_NEW_ALIGNMENT__));
+    const std::size_t payload = std::max<std::size_t>(size, 1);
+    if (payload > std::numeric_limits<std::size_t>::max() - alignment - sizeof(AllocationHeader)) {
+        throw std::bad_array_new_length{};
+    }
+    void* base = _aligned_malloc(payload + alignment - 1 + sizeof(AllocationHeader), alignment);
+    if (base == nullptr) {
+        throw std::bad_alloc{};
+    }
+    const auto address = reinterpret_cast<std::uintptr_t>(base);
+    const auto aligned = (address + sizeof(AllocationHeader) + alignment - 1) & ~(alignment - 1);
+    auto* header = reinterpret_cast<AllocationHeader*>(aligned) - 1;
+    *header = AllocationHeader{base, payload, track_allocations};
+    if (track_allocations) {
+        allocated_bytes += payload;
+        ++allocation_count;
+        live_bytes += payload;
+        live_peak_bytes = std::max(live_peak_bytes, live_bytes);
+    }
+    return header + 1;
+}
+
+void tracked_deallocate(void* pointer) noexcept
+{
+    if (pointer == nullptr) {
+        return;
+    }
+    auto* header = static_cast<AllocationHeader*>(pointer) - 1;
+    if (header->tracked) {
+        live_bytes -= header->size;
+    }
+    _aligned_free(header->base);
+}
+} // namespace
+
+void* operator new(std::size_t size) { return tracked_allocate(size, __STDCPP_DEFAULT_NEW_ALIGNMENT__); }
+void* operator new[](std::size_t size)
+{
+    return tracked_allocate(size, __STDCPP_DEFAULT_NEW_ALIGNMENT__);
+}
+void* operator new(std::size_t size, std::align_val_t alignment)
+{
+    return tracked_allocate(size, static_cast<std::size_t>(alignment));
+}
+void* operator new[](std::size_t size, std::align_val_t alignment)
+{
+    return tracked_allocate(size, static_cast<std::size_t>(alignment));
+}
+void operator delete(void* pointer) noexcept { tracked_deallocate(pointer); }
+void operator delete[](void* pointer) noexcept { tracked_deallocate(pointer); }
+void operator delete(void* pointer, std::size_t) noexcept { tracked_deallocate(pointer); }
+void operator delete[](void* pointer, std::size_t) noexcept { tracked_deallocate(pointer); }
+void operator delete(void* pointer, std::align_val_t) noexcept { tracked_deallocate(pointer); }
+void operator delete[](void* pointer, std::align_val_t) noexcept { tracked_deallocate(pointer); }
+void operator delete(void* pointer, std::size_t, std::align_val_t) noexcept
+{
+    tracked_deallocate(pointer);
+}
+void operator delete[](void* pointer, std::size_t, std::align_val_t) noexcept
+{
+    tracked_deallocate(pointer);
+}
+#endif
+
 namespace
 {
 using Clock = std::chrono::steady_clock;
@@ -174,10 +269,11 @@ struct ParseResult
     std::string fingerprint;
 };
 
-ParseResult parse_once(const std::vector<Token>& tokens, bool canonicalize)
+ParseResult parse_once(const std::vector<Token>& tokens, bool canonicalize, bool capture = false)
 {
     peg::Context<Token> context{tokens};
-    auto ast = ys::lua::parserconv::LuaParser::parse_ast(context);
+    auto ast = capture ? ys::lua::parserconv::LuaParser::parse_ast_capture(context)
+                       : ys::lua::parserconv::LuaParser::parse_ast(context);
     const bool valid = ast && context.mark() + 1 == tokens.size();
     ParseResult result{
         {valid, {context.node_count(), context.memo_count()}, ast ? ast->index() : 0}, {}};
@@ -193,9 +289,11 @@ struct FullResult
     std::size_t errors{0};
 };
 
-FullResult full_once(const Workload& workload, bool canonicalize)
+FullResult full_once(const Workload& workload, bool canonicalize, bool capture = false)
 {
-    auto result = ys::lua::compile_source(workload.source, workload.name);
+    auto result = ys::lua::compile_source(
+        workload.source, workload.name,
+        capture ? ys::lua::ParserMode::capture : ys::lua::ParserMode::tree);
     const bool valid = workload.succeeds ? result.ast && result.errors.empty()
                                          : !result.ast && !result.errors.empty();
     FullResult out{{valid, {}, result.ast ? result.ast->index() : result.errors.size()},
@@ -314,14 +412,18 @@ void print(const Result& result)
               << '\t' << result.fingerprint << "\t1\n";
 }
 
-std::vector<Result> run_valid(const Workload& workload, std::string suite, int iterations)
+std::vector<Result> run_valid(const Workload& workload,
+                              std::string suite,
+                              int iterations,
+                              bool capture)
 {
     const auto reference = prepare(workload);
     const auto valid_lex = [&](const Observation& observed) {
         return same_stats(observed, reference.lex) && observed.auxiliary == reference.tokens;
     };
     const auto valid_parse = [&](const Observation& observed) {
-        return same_stats(observed, reference.parse) && observed.auxiliary == reference.auxiliary;
+        const auto expected = capture ? Stats{} : reference.parse;
+        return same_stats(observed, expected) && observed.auxiliary == reference.auxiliary;
     };
     const auto valid_full = [&](const Observation& observed) {
         return observed.auxiliary == reference.auxiliary;
@@ -334,13 +436,14 @@ std::vector<Result> run_valid(const Workload& workload, std::string suite, int i
     const double parse = measure(
         workload.name + "/parse",
         iterations,
-        [&] { return parse_once(reference.prepared, false).observation; },
+        [&] { return parse_once(reference.prepared, false, capture).observation; },
         valid_parse);
     const double full = measure(
         workload.name + "/full",
         iterations,
-        [&] { return full_once(workload, false).observation; },
+        [&] { return full_once(workload, false, capture).observation; },
         valid_full);
+    const auto parse_stats = capture ? Stats{} : reference.parse;
 
     return {{suite,
              "lex",
@@ -361,8 +464,8 @@ std::vector<Result> run_valid(const Workload& workload, std::string suite, int i
              iterations,
              parse * 1000.0,
              reference.tokens,
-             reference.parse.nodes,
-             reference.parse.memo,
+             parse_stats.nodes,
+             parse_stats.memo,
              reference.fingerprint},
             {suite,
              "full",
@@ -377,13 +480,13 @@ std::vector<Result> run_valid(const Workload& workload, std::string suite, int i
              reference.fingerprint}};
 }
 
-Result run_error(const Workload& workload, std::string suite, int iterations)
+Result run_error(const Workload& workload, std::string suite, int iterations, bool capture)
 {
     const auto reference = prepare(workload);
     const double seconds = measure(
         workload.name + "/full",
         iterations,
-        [&] { return full_once(workload, false).observation; },
+        [&] { return full_once(workload, false, capture).observation; },
         [&](const Observation& observed) { return observed.auxiliary == reference.auxiliary; });
     return {std::move(suite),
             "full",
@@ -401,15 +504,16 @@ Result run_error(const Workload& workload, std::string suite, int iterations)
 void run_suite(const std::vector<Workload>& workloads,
                const std::string& suite,
                int iterations,
-               bool per_file)
+               bool per_file,
+               bool capture)
 {
     require(!workloads.empty(), "an empty benchmark suite");
     std::map<std::string, Result> totals;
     Fingerprint hash;
     for (const auto& workload : workloads) {
         auto results = workload.succeeds
-                           ? run_valid(workload, suite, iterations)
-                           : std::vector<Result>{run_error(workload, suite, iterations)};
+                           ? run_valid(workload, suite, iterations, capture)
+                           : std::vector<Result>{run_error(workload, suite, iterations, capture)};
         hash.text(workload.name);
         hash.text(results.front().fingerprint);
         for (auto result : results) {
@@ -613,6 +717,326 @@ std::vector<Workload> micro()
             {"error-lex", "local before = 1\nlocal text = \"unterminated", false}};
 }
 
+#if defined(YUESHI_FRONTEND_MEMORY_DRIVER)
+struct ProcessMemory
+{
+    std::size_t peak_working_set;
+    std::size_t peak_private;
+};
+
+ProcessMemory process_memory()
+{
+#if defined(_WIN32)
+    PROCESS_MEMORY_COUNTERS_EX counters{};
+    counters.cb = sizeof(counters);
+    require(GetProcessMemoryInfo(GetCurrentProcess(),
+                                 reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&counters),
+                                 sizeof(counters)) != 0,
+            "GetProcessMemoryInfo failed");
+    return {counters.PeakWorkingSetSize, counters.PeakPagefileUsage};
+#else
+    throw std::runtime_error{"process memory measurement currently requires Windows"};
+#endif
+}
+
+struct AllocationSnapshot
+{
+    std::size_t allocated{0};
+    std::size_t allocations{0};
+    std::size_t live_peak{0};
+};
+
+void reset_allocations()
+{
+#if defined(YUESHI_FRONTEND_ALLOCATION_TRACKING)
+    allocated_bytes = 0;
+    allocation_count = 0;
+    live_bytes = 0;
+    live_peak_bytes = 0;
+    track_allocations = true;
+#endif
+}
+
+std::size_t current_live_bytes()
+{
+#if defined(YUESHI_FRONTEND_ALLOCATION_TRACKING)
+    return live_bytes;
+#else
+    return 0;
+#endif
+}
+
+AllocationSnapshot finish_allocations()
+{
+#if defined(YUESHI_FRONTEND_ALLOCATION_TRACKING)
+    track_allocations = false;
+    require(live_bytes == 0, "measured allocations escaped their ownership scope");
+    return {allocated_bytes, allocation_count, live_peak_bytes};
+#else
+    return {};
+#endif
+}
+
+using MemoryPass = std::pair<Observation, std::size_t>;
+
+MemoryPass memory_lex(const Workload& workload)
+{
+    auto result = lex_once(workload, false);
+    return {result.observation, current_live_bytes()};
+}
+
+MemoryPass memory_parse(const std::vector<Token>& tokens, bool capture)
+{
+    std::optional<AstNode> ast;
+    Observation observation;
+    {
+        peg::Context<Token> context{tokens};
+        ast = capture ? ys::lua::parserconv::LuaParser::parse_ast_capture(context)
+                      : ys::lua::parserconv::LuaParser::parse_ast(context);
+        observation = {ast && context.mark() + 1 == tokens.size(),
+                       {context.node_count(), context.memo_count()},
+                       ast ? ast->index() : 0};
+    }
+    return {observation, current_live_bytes()};
+}
+
+MemoryPass memory_full(const Workload& workload, bool capture)
+{
+    auto result = ys::lua::compile_source(
+        workload.source, workload.name,
+        capture ? ys::lua::ParserMode::capture : ys::lua::ParserMode::tree);
+    Observation observation{workload.succeeds ? result.ast && result.errors.empty()
+                                              : !result.ast && !result.errors.empty(),
+                            {},
+                            result.ast ? result.ast->index() : result.errors.size()};
+    return {observation, current_live_bytes()};
+}
+
+MemoryPass memory_recovery(std::string_view input)
+{
+    peg::Context<char> context{input};
+    const auto* tree = RecoveryBench::parse_tree(context);
+    auto diagnostics = context.take_diagnostics();
+    Observation observation{tree && context.ended() && diagnostics.size() == 512,
+                            {context.node_count(), context.memo_count()},
+                            diagnostics.size()};
+    return {observation, 0};
+}
+
+struct MemoryRow
+{
+    std::string suite;
+    std::string stage;
+    std::string workload;
+    std::size_t files{0};
+    std::size_t bytes{0};
+    std::size_t allocated{0};
+    std::size_t allocations{0};
+    std::size_t live_peak{0};
+    std::size_t retained{0};
+    ProcessMemory process{};
+};
+
+template<typename Prepare, typename Run>
+void accumulate_memory(MemoryRow& row,
+                       const Workload& workload,
+                       Prepare&& prepare_input,
+                       Run&& run)
+{
+    auto prepared = prepare_input(workload);
+    {
+        const auto warmup = run(prepared);
+        require(warmup.first.ok, row.suite + "/" + row.stage + "/" + workload.name +
+                                     ": output check failed during warmup");
+    }
+    reset_allocations();
+    {
+        const auto measured = run(prepared);
+        require(measured.first.ok,
+                row.suite + "/" + row.stage + "/" + workload.name + ": output check failed");
+        ++row.files;
+        row.bytes += workload.source.size();
+        row.retained += measured.second;
+    }
+    const auto allocation = finish_allocations();
+    row.allocated += allocation.allocated;
+    row.allocations += allocation.allocations;
+    row.live_peak = std::max(row.live_peak, allocation.live_peak);
+}
+
+MemoryRow run_memory(const std::string& suite,
+                     const std::string& stage,
+                     const std::string& selected,
+                     bool capture)
+{
+    require(suite == "corpus" || suite == "micro" || suite == "all", "unknown --suite: " + suite);
+    require(stage == "lex" || stage == "parse" || stage == "full" || stage == "recover",
+            "unknown --stage: " + stage);
+    MemoryRow row{suite, stage, selected.empty() ? suite : selected, 0, 0, 0, 0, 0, 0, {}};
+    if (stage == "recover") {
+        require(suite == "micro" && (selected.empty() || selected == "core-recovery"),
+                "recovery belongs to --suite micro");
+        row.workload = "core-recovery";
+        Workload workload{"core-recovery", recovery_input()};
+        accumulate_memory(
+            row,
+            workload,
+            [](const Workload& item) -> std::string_view { return item.source; },
+            [](std::string_view input) { return memory_recovery(input); });
+    } else {
+        auto workloads = suite == "micro" ? micro() : corpus(YUESHI_CORPUS_DIR);
+        if (suite == "all") {
+            auto directed = micro();
+            workloads.insert(workloads.end(),
+                             std::make_move_iterator(directed.begin()),
+                             std::make_move_iterator(directed.end()));
+        }
+        for (const auto& workload : workloads) {
+            if ((!selected.empty() && workload.name != selected) ||
+                (stage != "full" && !workload.succeeds)) {
+                continue;
+            }
+            if (stage == "lex") {
+                accumulate_memory(
+                    row,
+                    workload,
+                    [](const Workload& item) -> const Workload& { return item; },
+                    [](const Workload& item) { return memory_lex(item); });
+            } else if (stage == "parse") {
+                accumulate_memory(
+                    row,
+                    workload,
+                    [](const Workload& item) { return lex_once(item, false); },
+                    [capture](const LexResult& input) { return memory_parse(input.tokens, capture); });
+            } else {
+                accumulate_memory(
+                    row,
+                    workload,
+                    [](const Workload& item) -> const Workload& { return item; },
+                    [capture](const Workload& item) { return memory_full(item, capture); });
+            }
+        }
+    }
+    require(!selected.empty() ? row.files == 1 : row.files != 0,
+            "no applicable workload named " + selected);
+    row.process = process_memory();
+    return row;
+}
+
+void print(const MemoryRow& row)
+{
+#if defined(YUESHI_FRONTEND_ALLOCATION_TRACKING)
+    const std::optional<std::size_t> allocated = row.allocated;
+    const std::optional<std::size_t> allocations = row.allocations;
+    const std::optional<std::size_t> live_peak = row.live_peak;
+    const std::optional<std::size_t> retained = row.retained;
+#else
+    const std::optional<std::size_t> allocated;
+    const std::optional<std::size_t> allocations;
+    const std::optional<std::size_t> live_peak;
+    const std::optional<std::size_t> retained;
+#endif
+    std::cout << row.suite << '\t' << row.stage << '\t' << row.workload << '\t' << row.files << '\t'
+              << row.bytes << '\t' << count(allocated) << '\t' << count(allocations) << '\t'
+              << count(live_peak) << '\t' << count(retained) << '\t' << row.process.peak_working_set
+              << '\t' << row.process.peak_private << "\t1\n";
+}
+
+std::vector<Workload> memory_workloads(const std::string& suite)
+{
+    require(suite == "corpus" || suite == "micro" || suite == "all", "unknown --suite: " + suite);
+    auto workloads = suite == "micro" ? micro() : corpus(YUESHI_CORPUS_DIR);
+    if (suite == "all") {
+        auto directed = micro();
+        workloads.insert(workloads.end(),
+                         std::make_move_iterator(directed.begin()),
+                         std::make_move_iterator(directed.end()));
+    }
+    return workloads;
+}
+
+void list_memory(const std::string& suite)
+{
+    const auto workloads = memory_workloads(suite);
+    std::cout << "suite\tstage\tworkload\tfiles\tbytes\n";
+    for (const std::string_view stage : {"lex", "parse", "full"}) {
+        std::size_t files = 0;
+        std::size_t bytes = 0;
+        for (const auto& workload : workloads) {
+            if (stage != "full" && !workload.succeeds) {
+                continue;
+            }
+            ++files;
+            bytes += workload.source.size();
+            std::cout << suite << '\t' << stage << '\t' << workload.name << "\t1\t"
+                      << workload.source.size() << '\n';
+        }
+        std::cout << suite << '\t' << stage << '\t' << suite << '\t' << files << '\t' << bytes
+                  << '\n';
+    }
+    if (suite == "micro" || suite == "all") {
+        const auto input = recovery_input();
+        std::cout << "micro\trecover\tcore-recovery\t1\t" << input.size() << '\n';
+    }
+}
+
+void memory_usage()
+{
+    std::cout << "usage: yueshi_frontend_memory --list [all|corpus|micro]\n"
+                 "       yueshi_frontend_memory --stage lex|parse|full|recover\n"
+                 "                                [--suite all|corpus|micro] [--workload NAME]\n"
+                 "                                [--capture]\n";
+}
+#endif
+
+int memory_main(int argc, char** argv)
+{
+#if !defined(YUESHI_FRONTEND_MEMORY_DRIVER)
+    (void)argc;
+    (void)argv;
+    std::cerr << "memory measurement uses the yueshi_frontend_memory/_rss executables\n";
+    return 2;
+#else
+    std::string suite = "all";
+    std::string stage;
+    std::string workload;
+    bool list = false;
+    bool capture = false;
+    for (int i = 1; i < argc; ++i) {
+        const std::string_view arg{argv[i]};
+        if (arg == "--capture") {
+            capture = true;
+        } else if (arg == "--list") {
+            list = true;
+        } else if (arg == "--suite" && i + 1 < argc) {
+            suite = argv[++i];
+        } else if (arg == "--stage" && i + 1 < argc) {
+            stage = argv[++i];
+        } else if (arg == "--workload" && i + 1 < argc) {
+            workload = argv[++i];
+        } else if (arg == "--help") {
+            memory_usage();
+            return 0;
+        } else {
+            std::cerr << "unknown or incomplete option: " << arg << '\n';
+            memory_usage();
+            return 2;
+        }
+    }
+    if (list) {
+        require(stage.empty() && workload.empty(), "--list cannot be combined with a measurement");
+        list_memory(suite);
+    } else {
+        require(!stage.empty(), "--stage is required");
+        std::cout << "suite\tstage\tworkload\tfiles\tbytes\tallocated_bytes\tallocations"
+                     "\tlive_peak_bytes\tretained_bytes\tpeak_working_set_bytes"
+                     "\tpeak_private_bytes\tok\n";
+        print(run_memory(suite, stage, workload, capture));
+    }
+    return 0;
+#endif
+}
+
 int positive(std::string_view text, std::string_view option)
 {
     int value = 0;
@@ -626,20 +1050,31 @@ void usage()
 {
     std::cout
         << "usage: yueshi_frontend_bench [--quick] [--iterations N] [--suite all|corpus|micro]\n"
-           "                            [--per-file] [file.lua ...]\n";
+           "                            [--capture] [--per-file] [file.lua ...]\n";
 }
 
 } // namespace
 
 int main(int argc, char** argv)
 try {
+#if defined(YUESHI_FRONTEND_MEMORY_DRIVER)
+    constexpr bool memory_driver = true;
+#else
+    constexpr bool memory_driver = false;
+#endif
+    if (memory_driver) {
+        return memory_main(argc, argv);
+    }
     int iterations = 3;
     std::string suite = "all";
     bool per_file = false;
+    bool capture = false;
     std::vector<std::filesystem::path> files;
     for (int i = 1; i < argc; ++i) {
         const std::string_view arg{argv[i]};
-        if (arg == "--quick") {
+        if (arg == "--capture") {
+            capture = true;
+        } else if (arg == "--quick") {
             iterations = 1;
         } else if (arg == "--iterations" && i + 1 < argc) {
             iterations = positive(argv[++i], "--iterations");
@@ -666,13 +1101,13 @@ try {
         std::vector<Workload> custom;
         for (const auto& path : files)
             custom.push_back({path.filename().string(), read_file(path)});
-        run_suite(custom, "custom", iterations, per_file);
+        run_suite(custom, "custom", iterations, per_file, capture);
     } else {
         if (suite == "all" || suite == "corpus") {
-            run_suite(corpus(YUESHI_CORPUS_DIR), "corpus", iterations, per_file);
+            run_suite(corpus(YUESHI_CORPUS_DIR), "corpus", iterations, per_file, capture);
         }
         if (suite == "all" || suite == "micro") {
-            run_suite(micro(), "micro", iterations, per_file);
+            run_suite(micro(), "micro", iterations, per_file, capture);
             run_recovery(iterations);
         }
     }

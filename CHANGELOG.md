@@ -6,6 +6,26 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added — an experimental capture executor and frontend memory measurements
+
+- **`G::parse_ast_capture(...)` folds the same grammar from rewindable capture
+  records, without materializing intermediate TreeNodes or memoizing rule
+  results.** The initial explicit entry covers built-in value leaves, ordinary
+  rules, sequences, ordered choices, repetition, optional expressions,
+  predicates and commit/attempt. It rejects left recursion and recovery and
+  does not accept skippers; custom value leaves need a capture adapter.
+  `parse`, `parse_tree` and `parse_ast` retain their existing behavior.
+- **The Lua frontend has an opt-in `ParserMode::capture`.** Its grammar and AST
+  actions are unchanged; the default remains `ParserMode::tree`. The frontend
+  benchmark's `--capture` switch compares both paths with the same Token/AST /
+  diagnostic fingerprints. MSVC measurements and the capability boundaries are
+  recorded in `test/perf/FRONTEND_BASELINE.md`.
+- **Frontend memory benchmarks measure cumulative allocations, live allocation
+  peaks and retained results separately from Windows process peaks.** AST
+  formatting and fingerprinting stay in the throughput executable so validation
+  strings do not inflate the memory samples. `frontend_paired.sh` supports
+  different additional arguments for its two executables.
+
 ### Docs — the toolchain table and the record of what was verified
 
 - **README's table of verified toolchains lists Clang 22 only.** It said 17

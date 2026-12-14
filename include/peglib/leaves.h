@@ -671,9 +671,9 @@ struct tok_t
     static constexpr bool produces_node = true;
 
     template<class Ctx>
-    static auto fold(Ctx& ctx, const TreeNode* node)
+    static auto fold(Ctx& ctx, const auto& node)
     {
-        return ctx.at(node->start);
+        return ctx.at(detail::node_deref(node).start);
     }
 
     template<class Ctx>
@@ -709,9 +709,9 @@ struct tok_lit_t
     static constexpr bool produces_node = true;
 
     template<class Ctx>
-    static Span fold(Ctx& /*ctx*/, const TreeNode* node)
+    static Span fold(Ctx& /*ctx*/, const auto& node)
     {
-        return Span{node->start, node->end};
+        return Span{detail::node_deref(node).start, detail::node_deref(node).end};
     }
 
     template<class Ctx>
@@ -754,9 +754,9 @@ struct matcher_t
     static constexpr bool produces_node = true;
 
     template<class Ctx>
-    static Span fold(Ctx& /*ctx*/, const TreeNode* node)
+    static Span fold(Ctx& /*ctx*/, const auto& node)
     {
-        return Span{node->start, node->end};
+        return Span{detail::node_deref(node).start, detail::node_deref(node).end};
     }
 
     template<class Ctx>

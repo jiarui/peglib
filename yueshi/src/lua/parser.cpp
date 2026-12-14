@@ -50,12 +50,13 @@ Parser::Parser(std::vector<Token> tokens)
 {
 }
 
-std::optional<AstNode> Parser::parse()
+std::optional<AstNode> Parser::parse(ParserMode mode)
 {
-    // parse_ast is the entry point that runs the rules' actions (the
-    // post-parse fold) and returns the folded AST. The grammar is a type
-    // (parser_grammar.h); the start rule is "chunk".
-    auto ast = parserconv::LuaParser::parse_ast(parserconv::LuaParser::chunk, m_context);
+    // The explicit capture mode uses the same grammar and fold, without
+    // materializing the intermediate TreeNodes or memoizing rule results.
+    auto ast = mode == ParserMode::capture
+                   ? parserconv::LuaParser::parse_ast_capture(parserconv::LuaParser::chunk, m_context)
+                   : parserconv::LuaParser::parse_ast(parserconv::LuaParser::chunk, m_context);
     m_consumed = m_context.mark();
 #ifdef YS_PARSER_DEBUG
     std::cerr << "[parser] parse_ast: ast=" << (ast ? "has_value" : "nullopt")

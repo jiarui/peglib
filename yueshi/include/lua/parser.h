@@ -23,6 +23,7 @@
 
 #include "peglib.h"
 #include "lua/ast.h"
+#include "lua/compile.h"
 #include "lua/lex.h"  // Token, TokenID
 
 namespace ys
@@ -39,8 +40,9 @@ namespace ys
             // Parse and return the root Chunk AST node, or std::nullopt if the
             // chunk rule did not match at all (a top-level failure). Partial
             // failures are reported via diagnostics; the returned AST reflects
-            // whatever was recoverable.
-            std::optional<AstNode> parse();
+            // whatever was recoverable. capture requires the grammar subset
+            // documented by peglib's parse_ast_capture entry.
+            std::optional<AstNode> parse(ParserMode mode = ParserMode::tree);
 
             // Drain accumulated diagnostics. Each returned string is one
             // diagnostic, formatted as:

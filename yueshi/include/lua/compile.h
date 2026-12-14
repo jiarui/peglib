@@ -15,6 +15,11 @@ namespace ys
 {
     namespace lua
     {
+        enum class ParserMode {
+            tree,
+            capture
+        };
+
         struct ParseResult {
             std::optional<AstNode> ast;
             std::vector<std::string> errors;
@@ -28,6 +33,7 @@ namespace ys
         // source name used in error messages (load()'s 2nd arg; default
         // "input").
         ParseResult compile_source(std::string source,
-                                   std::string chunkname = "input");
+                                   std::string chunkname = "input",
+                                   ParserMode mode = ParserMode::tree);
     } // namespace lua
 } // namespace ys

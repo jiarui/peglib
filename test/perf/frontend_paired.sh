@@ -2,9 +2,12 @@
 # frontend_paired.sh <bench A> <bench B> [rounds]
 # Alternates complete runs, compares output fingerprints, and reports medians.
 # FRONTEND_BENCH_ARGS supplies the same whitespace-separated options to both.
+# FRONTEND_BENCH_ARGS_A/B append options to one side, such as B's --capture.
 # Example: FRONTEND_BENCH_ARGS="--suite micro --per-file" sh test/perf/frontend_paired.sh A B
 set -f
 bench_args=${FRONTEND_BENCH_ARGS:-}
+args_a="$bench_args ${FRONTEND_BENCH_ARGS_A:-}"
+args_b="$bench_args ${FRONTEND_BENCH_ARGS_B:-}"
 
 if [ $# -lt 2 ] || [ $# -gt 3 ]; then
     echo "usage: $0 <bench A> <bench B> [rounds]" >&2
@@ -18,22 +21,22 @@ esac
 tmp=$(mktemp -d) || exit 1
 trap 'rm -rf "$tmp"' EXIT
 
-if ! "$1" $bench_args --quick >"$tmp/smoke-a" 2>&1; then
+if ! "$1" $args_a --quick >"$tmp/smoke-a" 2>&1; then
     cat "$tmp/smoke-a" >&2
     exit 1
 fi
-if ! "$2" $bench_args --quick >"$tmp/smoke-b" 2>&1; then
+if ! "$2" $args_b --quick >"$tmp/smoke-b" 2>&1; then
     cat "$tmp/smoke-b" >&2
     exit 1
 fi
 
 i=0
 while [ "$i" -lt "$rounds" ]; do
-    if ! "$1" $bench_args >>"$tmp/a" 2>"$tmp/error-a"; then
+    if ! "$1" $args_a >>"$tmp/a" 2>"$tmp/error-a"; then
         cat "$tmp/error-a" >&2
         exit 1
     fi
-    if ! "$2" $bench_args >>"$tmp/b" 2>"$tmp/error-b"; then
+    if ! "$2" $args_b >>"$tmp/b" 2>"$tmp/error-b"; then
         cat "$tmp/error-b" >&2
         exit 1
     fi

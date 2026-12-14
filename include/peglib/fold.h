@@ -1,4 +1,8 @@
-// The value side: the static fold behind parse_ast.
+// The value side: the static fold behind parse_ast and parse_ast_capture.
+//
+// TreeNodes and capture views expose the same span, flags, branch winner and
+// child access; node_deref adapts their pointer/value child representations.
+// Existing custom value leaves keep their TreeNode* fold signature.
 //
 // The parse builds pure structure: value nodes for expressions with non-void
 // results, plus diagnostic-only nodes that preserve recoveries through void
@@ -31,13 +35,13 @@ namespace detail
 {
 
 template<class G, class Tag, class Ctx>
-auto fold_rule(Ctx& ctx, const TreeNode* node);
+auto fold_rule(Ctx& ctx, const auto& node);
 
 // Declared before the helpers that call it: its arguments (a Context, a node)
 // live in namespace peg, so argument-dependent lookup does not reach into
 // this namespace for it.
 template<class E, class Ctx>
-expr_result_t<Ctx, E> fold_expr(Ctx& ctx, const TreeNode* node);
+expr_result_t<Ctx, E> fold_expr(Ctx& ctx, const auto& node);
 
 // Calls the action in the first of its three forms that fits (the forms are
 // listed at action_matches, in expr.h).
@@ -71,7 +75,7 @@ R action_mismatch();
 // A rule without an action is transparent: its value is its body's, or the
 // default value for a void body.
 template<class G, class Tag, class Ctx>
-auto fold_rule(Ctx& ctx, const TreeNode* node)
+auto fold_rule(Ctx& ctx, const auto& node)
 {
     // The body as bound with skipping on. The entity that parsed the node may
     // be the rule's for the other skip mode (expr.h): a node's shape does not
@@ -80,16 +84,19 @@ auto fold_rule(Ctx& ctx, const TreeNode* node)
     using BodyResult = expr_result_t<Ctx, Body>;
     using Result = rule_result<typename G::node_type, Tag>;
 
-    const bool own_node = node->tag == rule_entity<G, Tag, Ctx>().tag();
-    if (own_node && node->recovered()) {
+    const bool own_node = node.tag == rule_entity<G, Tag, Ctx>().tag();
+    if (own_node && node.recovered()) {
         static_assert(std::is_default_constructible_v<Result>,
                       "peglib: a rule with PEG_RECOVER needs a default-constructible result "
                       "type (a recovered match yields it)");
         return Result{};
     }
-    // Where the body's node is: the rule node's child, or the node itself.
-    const TreeNode* body_node =
-        own_node ? (node->children.empty() ? nullptr : node->children[0]) : node;
+    const auto fold_body = [&]() -> BodyResult {
+        if (own_node) {
+            return fold_expr<Body>(ctx, node_deref(node.children[0]));
+        }
+        return fold_expr<Body>(ctx, node);
+    };
 
     if constexpr (Tag::template has_action<G>()) {
         if constexpr (!action_fits<G, Tag, Ctx>()) {
@@ -98,12 +105,12 @@ auto fold_rule(Ctx& ctx, const TreeNode* node)
             return action_mismatch<Result>();
         } else if constexpr (std::is_void_v<BodyResult>) {
             constexpr auto act = Tag::template action<G>();
-            return invoke_action<Result>(act, ctx, Span{node->start, node->end});
+            return invoke_action<Result>(act, ctx, Span{node.start, node.end});
         } else {
             constexpr auto act = Tag::template action<G>();
-            const Span span{node->start, node->end};
+            const Span span{node.start, node.end};
             // A tuple result is one argument per element, anything else one.
-            auto value = fold_expr<Body>(ctx, body_node);
+            auto value = fold_body();
             if constexpr (is_tuple_v<BodyResult>) {
                 return std::apply(
                     [&](auto&&... v) {
@@ -121,7 +128,7 @@ auto fold_rule(Ctx& ctx, const TreeNode* node)
                       "constructed result type");
         return Result{};
     } else {
-        return fold_expr<Body>(ctx, body_node);
+        return fold_body();
     }
 }
 
@@ -139,11 +146,11 @@ struct node_children<Ctx, typelist<Ts...>, E, Rest...>
                          node_children<Ctx, typelist<Ts...>, Rest...>>
 {};
 
-// A sequence's values: every child that produced a node, in order. The parse
-// appended exactly those children's nodes, so the r-th child of the node is
-// the r-th of them: no cursor, and a different count is a parse/fold
-// disagreement. The values collapse the way the result type says: one value,
-// or a tuple. (A void sequence is never folded: fold_expr returns first.)
+// A sequence's values: every child that produced a node, in order. One forward
+// cursor handles both TreeNode pointers and capture's linked child views, so
+// the walk is linear. A different count is a parse/fold disagreement. Values
+// collapse the way the result type says: one value, or a tuple. (A void
+// sequence is never folded: fold_expr returns first.)
 template<class Ctx, class Producers>
 struct fold_seq
 {
@@ -151,21 +158,21 @@ struct fold_seq
                   "peglib: internal: a sequence with a void result is never folded");
 };
 
-inline const TreeNode* next_value_node(const TreeNode* node, std::size_t& index)
+inline decltype(auto) next_value_node(auto& current, const auto& end)
 {
-    while (index < node->children.size() && node->children[index]->diagnostic_only()) {
-        ++index;
+    while (current != end && node_deref(*current).diagnostic_only()) {
+        ++current;
     }
-    assert(index < node->children.size() && "parse and fold disagree on the node count");
-    return node->children[index++];
+    assert(current != end && "parse and fold disagree on the node count");
+    return node_deref(*current++);
 }
 
-inline void finish_value_nodes(const TreeNode* node, std::size_t& index)
+inline void finish_value_nodes(auto& current, const auto& end)
 {
-    while (index < node->children.size() && node->children[index]->diagnostic_only()) {
-        ++index;
+    while (current != end && node_deref(*current).diagnostic_only()) {
+        ++current;
     }
-    assert(index == node->children.size() && "parse and fold disagree on the node count");
+    assert(current == end && "parse and fold disagree on the node count");
 }
 
 template<class Ctx, class E>
@@ -173,11 +180,12 @@ struct fold_seq<Ctx, typelist<E>>
 {
     using Result = expr_result_t<Ctx, E>;
 
-    static Result run(Ctx& ctx, const TreeNode* node)
+    static Result run(Ctx& ctx, const auto& node)
     {
-        std::size_t index = 0;
-        const TreeNode* child = next_value_node(node, index);
-        finish_value_nodes(node, index);
+        auto current = node.children.begin();
+        const auto end = node.children.end();
+        decltype(auto) child = next_value_node(current, end);
+        finish_value_nodes(current, end);
         return fold_expr<E>(ctx, child);
     }
 };
@@ -185,12 +193,13 @@ struct fold_seq<Ctx, typelist<E>>
 // Two or more: one tuple element per child, folded left to right (braced).
 template<class... Es, class Ctx, std::size_t... R>
 std::tuple<expr_result_t<Ctx, Es>...>
-fold_seq_values(Ctx& ctx, const TreeNode* node, std::index_sequence<R...>)
+fold_seq_values(Ctx& ctx, const auto& node, std::index_sequence<R...>)
 {
-    std::size_t index = 0;
+    auto current = node.children.begin();
+    const auto end = node.children.end();
     auto values =
-        std::tuple<expr_result_t<Ctx, Es>...>{fold_expr<Es>(ctx, next_value_node(node, index))...};
-    finish_value_nodes(node, index);
+        std::tuple<expr_result_t<Ctx, Es>...>{fold_expr<Es>(ctx, next_value_node(current, end))...};
+    finish_value_nodes(current, end);
     return values;
 }
 
@@ -200,9 +209,9 @@ struct fold_seq<Ctx, typelist<E, F, Rest...>>
     using Result =
         std::tuple<expr_result_t<Ctx, E>, expr_result_t<Ctx, F>, expr_result_t<Ctx, Rest>...>;
 
-    static Result run(Ctx& ctx, const TreeNode* node)
+    static Result run(Ctx& ctx, const auto& node)
     {
-        assert(node->children.size() >= 2 + sizeof...(Rest) &&
+        assert(node.children.size() >= 2 + sizeof...(Rest) &&
                "parse and fold disagree on the node count");
         return fold_seq_values<E, F, Rest...>(ctx, node, std::index_sequence_for<E, F, Rest...>{});
     }
@@ -212,19 +221,19 @@ struct fold_seq<Ctx, typelist<E, F, Rest...>>
 // alternation owns its node; the winner's node is its only child. The index
 // is narrowed by halves, so the walk is log(deep) whatever the branch count.
 template<std::size_t I, class... A, class Ctx>
-auto fold_alt_branch(Ctx& ctx, const TreeNode* node)
+auto fold_alt_branch(Ctx& ctx, const auto& node)
 {
-    return fold_expr<child_type_t<I, child_list<A...>>>(ctx, node->children[0]);
+    return fold_expr<child_type_t<I, child_list<A...>>>(ctx, node_deref(node.children[0]));
 }
 
 template<std::size_t Lo, std::size_t Hi, class... A, class Ctx>
-auto fold_alt_range(Ctx& ctx, const TreeNode* node)
+auto fold_alt_range(Ctx& ctx, const auto& node)
 {
     if constexpr (Hi - Lo == 1) {
         return fold_alt_branch<Lo, A...>(ctx, node);
     } else {
         constexpr std::size_t mid = (Lo + Hi) / 2;
-        if (node->alt_winner < mid) {
+        if (node.alt_winner < mid) {
             return fold_alt_range<Lo, mid, A...>(ctx, node);
         } else {
             return fold_alt_range<mid, Hi, A...>(ctx, node);
@@ -233,21 +242,21 @@ auto fold_alt_range(Ctx& ctx, const TreeNode* node)
 }
 
 template<class... A, class Ctx>
-auto fold_alt(Ctx& ctx, const TreeNode* node)
+auto fold_alt(Ctx& ctx, const auto& node)
 {
-    assert(node->alt_winner < sizeof...(A) && "an alternation node names its winner");
+    assert(node.alt_winner < sizeof...(A) && "an alternation node names its winner");
     return fold_alt_range<0, sizeof...(A), A...>(ctx, node);
 }
 
 // * + n*: one child per iteration, in order.
 template<class A, class Ctx>
-auto fold_rep(Ctx& ctx, const TreeNode* node)
+auto fold_rep(Ctx& ctx, const auto& node)
 {
     using R = expr_result_t<Ctx, A>;
     std::vector<R> out;
-    out.reserve(node->children.size());
-    for (const TreeNode* child : node->children) {
-        out.push_back(fold_expr<A>(ctx, child));
+    out.reserve(node.children.size());
+    for (const auto& child : node.children) {
+        out.push_back(fold_expr<A>(ctx, node_deref(child)));
     }
     return out;
 }
@@ -266,7 +275,7 @@ struct folder
 template<bool Skip, class... A, class Ctx>
 struct folder<seq<Skip, A...>, Ctx>
 {
-    static expr_result_t<Ctx, seq<Skip, A...>> run(Ctx& ctx, const TreeNode* node)
+    static expr_result_t<Ctx, seq<Skip, A...>> run(Ctx& ctx, const auto& node)
     {
         using Producers = typename node_children<Ctx, typelist<>, A...>::type;
         return fold_seq<Ctx, Producers>::run(ctx, node);
@@ -276,9 +285,9 @@ struct folder<seq<Skip, A...>, Ctx>
 template<class... A, class Ctx>
 struct folder<alt<A...>, Ctx>
 {
-    static expr_result_t<Ctx, alt<A...>> run(Ctx& ctx, const TreeNode* node)
+    static expr_result_t<Ctx, alt<A...>> run(Ctx& ctx, const auto& node)
     {
-        assert(node->alt_winner < sizeof...(A) && node->children.size() == 1 &&
+        assert(node.alt_winner < sizeof...(A) && node.children.size() == 1 &&
                "an alternation node holds its winner's node");
         return fold_alt<A...>(ctx, node);
     }
@@ -287,7 +296,7 @@ struct folder<alt<A...>, Ctx>
 template<bool Skip, class A, class Ctx>
 struct folder<star<Skip, A>, Ctx>
 {
-    static expr_result_t<Ctx, star<Skip, A>> run(Ctx& ctx, const TreeNode* node)
+    static expr_result_t<Ctx, star<Skip, A>> run(Ctx& ctx, const auto& node)
     {
         return fold_rep<A>(ctx, node);
     }
@@ -296,7 +305,7 @@ struct folder<star<Skip, A>, Ctx>
 template<bool Skip, class A, class Ctx>
 struct folder<plus<Skip, A>, Ctx>
 {
-    static expr_result_t<Ctx, plus<Skip, A>> run(Ctx& ctx, const TreeNode* node)
+    static expr_result_t<Ctx, plus<Skip, A>> run(Ctx& ctx, const auto& node)
     {
         return fold_rep<A>(ctx, node);
     }
@@ -305,7 +314,7 @@ struct folder<plus<Skip, A>, Ctx>
 template<bool Skip, class A, class Ctx>
 struct folder<times<Skip, A>, Ctx>
 {
-    static expr_result_t<Ctx, times<Skip, A>> run(Ctx& ctx, const TreeNode* node)
+    static expr_result_t<Ctx, times<Skip, A>> run(Ctx& ctx, const auto& node)
     {
         return fold_rep<A>(ctx, node);
     }
@@ -315,20 +324,20 @@ template<bool Skip, class A, class Ctx>
 struct folder<opt<Skip, A>, Ctx>
 {
     // -e: no child (absent) or exactly one.
-    static expr_result_t<Ctx, opt<Skip, A>> run(Ctx& ctx, const TreeNode* node)
+    static expr_result_t<Ctx, opt<Skip, A>> run(Ctx& ctx, const auto& node)
     {
-        if (node->children.empty()) {
+        if (node.children.empty()) {
             return std::nullopt;
         }
-        assert(node->children.size() == 1);
-        return fold_expr<A>(ctx, node->children[0]);
+        assert(node.children.size() == 1);
+        return fold_expr<A>(ctx, node_deref(node.children[0]));
     }
 };
 
 template<class A, class Ctx>
 struct folder<commit<A>, Ctx>
 {
-    static expr_result_t<Ctx, A> run(Ctx& ctx, const TreeNode* node)
+    static expr_result_t<Ctx, A> run(Ctx& ctx, const auto& node)
     {
         return fold_expr<A>(ctx, node);
     }
@@ -337,7 +346,7 @@ struct folder<commit<A>, Ctx>
 template<class A, class Ctx>
 struct folder<attempt<A>, Ctx>
 {
-    static expr_result_t<Ctx, A> run(Ctx& ctx, const TreeNode* node)
+    static expr_result_t<Ctx, A> run(Ctx& ctx, const auto& node)
     {
         return fold_expr<A>(ctx, node);
     }
@@ -346,7 +355,7 @@ struct folder<attempt<A>, Ctx>
 template<class G, class Tag, bool Skip, class Ctx>
 struct folder<bound_rule<G, Tag, Skip>, Ctx>
 {
-    static expr_result_t<Ctx, bound_rule<G, Tag, Skip>> run(Ctx& ctx, const TreeNode* node)
+    static expr_result_t<Ctx, bound_rule<G, Tag, Skip>> run(Ctx& ctx, const auto& node)
     {
         return fold_rule<G, Tag, Ctx>(ctx, node);
     }
@@ -355,14 +364,20 @@ struct folder<bound_rule<G, Tag, Skip>, Ctx>
 // The value of the match recorded in `node` for expression E. E is the
 // expression type; the expression object itself plays no part.
 template<class E, class Ctx>
-expr_result_t<Ctx, E> fold_expr(Ctx& ctx, const TreeNode* node)
+expr_result_t<Ctx, E> fold_expr(Ctx& ctx, const auto& node)
 {
     if constexpr (std::is_void_v<expr_result_t<Ctx, E>>) {
         // Predicates, cut, the void leaves, and containers over only such
         // children: no node, no value.
         return;
+    } else if constexpr (std::is_same_v<std::remove_cvref_t<decltype(node)>, TreeNode>) {
+        if constexpr (requires { E::template fold<Ctx>(ctx, &node); }) {
+            return E::template fold<Ctx>(ctx, &node); // existing custom leaves
+        } else {
+            return folder<E, Ctx>::run(ctx, node);
+        }
     } else if constexpr (requires { E::template fold<Ctx>(ctx, node); }) {
-        return E::template fold<Ctx>(ctx, node); // the value leaves
+        return E::template fold<Ctx>(ctx, node); // built-in leaves and capture views
     } else {
         return folder<E, Ctx>::run(ctx, node);
     }

@@ -505,6 +505,29 @@ struct TreeNode {
   实参依赖查找找不到 `peg::detail` 里的它，Clang 按两阶段查找报错（clang-tidy 的 TU 抓到的；
   MSVC 和 GCC 不报）。
 
+### 4.3.1 实验入口：capture fold
+
+`G::parse_ast_capture(G::r, ctx)` 与 `G::parse_ast_capture(ctx)` 复用同一套 `RULE` / `ACT` 和静态
+fold，但识别结果写入调用期间的 `CaptureLog`，不建立公开 `TreeNode`，也不写规则 memo。
+capture 用 `uint32_t` 索引保存首尾子节点和兄弟链接；失败的分支、谓词及尝试按日志标记回滚。
+只有最终保留的记录会执行动作，动作顺序、tuple/vector/optional 形状和 move-only 值与 `parse_ast`
+一致。fold 的 `node_deref` 兼容 TreeNode 的指针子节点与 capture 的值子视图；已有自定义带值叶子的
+`fold(Ctx&, const TreeNode*)` 签名不变。
+
+这是显式的实验能力子集，不改变三个原有入口的语义：
+
+- 支持内建带值叶子、规则引用、sequence、alternation、`*` / `+` / `n*` / `-e`、谓词和
+  `commit` / `attempt`；自定义产生值的叶子需要专用 capture 适配。
+- 不支持 skipper（编译期拒绝）和 recovery（运行期 `logic_error`）。直接、间接左递归在同规则同位置
+  重入时以 `logic_error` 拒绝，不提供 seed/grow。
+- 无 memo 的 PEG 在病态回溯下可能重复甚至指数执行；matcher 及谓词的调用次数可与 `parse_ast` 不同。
+  需要在同一规则/位置复用识别结果或这些调用次数时，应使用原入口。
+- `CaptureLog` 不跨入口保留。动作异常按 I5 清理 Context；不支持的能力不会静默退回兼容执行器。
+
+性能计划及实测见 `docs/PERFORMANCE.md` 和 `test/perf/FRONTEND_BASELINE.md`。Lua 的
+`Parser::parse(ParserMode::capture)` 与 `compile_source(..., ParserMode::capture)` 使用该实验入口，
+默认 `ParserMode::tree` 保持原路径。
+
 ### 4.4 规则实体与 memo
 
 - `template <class G, class Tag, class Ctx, bool Skip = true> const RuleEntity<Ctx>&
@@ -815,8 +838,9 @@ include/
     context.h           引擎内核：memo、LR、cut、arena、诊断状态、UserData；RuleEntity
     leaves.h            叶子与运算数协议（PegExpr）
     expr.h              表达式类型、子表达式的存储（child_list）、result_type、produces_node、运算符、规则绑定
-    fold.h              静态 fold（parse_ast 的值的来源）
-    grammar.h           RULE / ACT / PEG_* 宏、叶子的注入、parse / parse_tree / parse_ast / to_dot / parse_string 入口
+    capture.h           实验的可回滚 capture 识别（4.3.1）
+    fold.h              TreeNode / CaptureView 共用的静态 fold（parse_ast 的值的来源）
+    grammar.h           RULE / ACT / PEG_* 宏、叶子的注入、parse / parse_tree / parse_ast / parse_ast_capture / to_dot / parse_string 入口
 test/
   *_test.cpp            库测试，一个可执行文件 peglib_test；support.hpp
   json_test.cpp         例子：JSON（带 skipper 的 DOM），自己的可执行文件

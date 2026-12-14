@@ -24,6 +24,7 @@
 // The macros are verified on MSVC 14.51 (new and traditional preprocessor)
 // and GCC 15 (docs/DESIGN.md, appendix A). Keep library macros this simple.
 #pragma once
+#include "peglib/capture.h"
 #include "peglib/fold.h"
 
 #include <algorithm>
@@ -527,7 +528,7 @@ struct grammar
             return std::nullopt;
         }
         try {
-            return detail::fold_rule<Derived, Tag>(ctx, r.node);
+            return detail::fold_rule<Derived, Tag>(ctx, *r.node);
         } catch (...) {
             ctx.clear_memo();
             throw;
@@ -537,6 +538,34 @@ struct grammar
     [[nodiscard]] static auto parse_ast(Ctx& ctx)
     {
         return parse_ast(Derived::_peg_start, ctx);
+    }
+
+    // Experimental: recognize into rewindable captures, then fold the final
+    // captures without allocating TreeNodes or memoizing rule results.
+    // Requires a grammar without left recursion, recovery or a skipper.
+    // Matcher and predicate calls may differ from parse_ast() because there is
+    // no memoization. Recognition failure and action exceptions leave the
+    // Context with the same error reporting and cleanup guarantees.
+    template<class Tag, class Ctx>
+    [[nodiscard]] static std::optional<detail::rule_result<NodeType, Tag>>
+    parse_ast_capture(rule_ref<Tag> /*rule*/, Ctx& ctx)
+    {
+        detail::CaptureContext<Ctx> capture{ctx};
+        const auto r = detail::run_capture<Derived, Tag>(capture);
+        if (!r.success) {
+            return std::nullopt;
+        }
+        try {
+            return detail::fold_rule<Derived, Tag>(ctx, capture.log.view(r.capture));
+        } catch (...) {
+            ctx.clear_memo();
+            throw;
+        }
+    }
+    template<class Ctx>
+    [[nodiscard]] static auto parse_ast_capture(Ctx& ctx)
+    {
+        return parse_ast_capture(Derived::_peg_start, ctx);
     }
 
     // Graphviz DOT digraph of the rules reachable from the start rule (or

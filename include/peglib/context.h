@@ -194,6 +194,23 @@ struct TreeNode
     }
 };
 
+namespace detail
+{
+
+inline const TreeNode& node_deref(const TreeNode* node)
+{
+    return *node;
+}
+
+template<class Node>
+    requires(!std::is_pointer_v<Node>)
+Node node_deref(const Node& node)
+{
+    return node;
+}
+
+} // namespace detail
+
 // Name of the rule that builds nodes with this tag. `tag_` must be a rule
 // number (not combinator_tag).
 [[nodiscard]] inline std::string_view rule_name(std::uint32_t tag_)

@@ -81,6 +81,7 @@ endfunction()
 # ---------------------------------------------------------------------------
 peglib_add_test(peglib_test
     action_test.cpp
+    capture_test.cpp
     char32_test.cpp
     context_test.cpp
     error_test.cpp
@@ -251,4 +252,24 @@ if(PEGLIB_BUILD_BENCHMARKS)
         YUESHI_CORPUS_DIR="${PROJECT_SOURCE_DIR}/yueshi/test/corpus/lua-5.4.8-tests")
     target_compile_options(yueshi_frontend_bench PRIVATE
         $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-O2>)
+
+    # Allocation counts affect every global new in their executable, so keep
+    # them separate from both throughput and uninstrumented process sampling.
+    if(MSVC)
+        foreach(memory_target IN ITEMS yueshi_frontend_memory yueshi_frontend_rss)
+            add_executable(${memory_target}
+                perf/frontend_bench.cpp
+                ../yueshi/src/lua/compile.cpp
+                ../yueshi/src/lua/lex.cpp
+                ../yueshi/src/lua/parser.cpp)
+            target_link_libraries(${memory_target} PRIVATE peglib peglib_test_warnings psapi)
+            target_include_directories(${memory_target} PRIVATE
+                ${PROJECT_SOURCE_DIR}/yueshi/include)
+            target_compile_definitions(${memory_target} PRIVATE
+                YUESHI_FRONTEND_MEMORY_DRIVER
+                YUESHI_CORPUS_DIR="${PROJECT_SOURCE_DIR}/yueshi/test/corpus/lua-5.4.8-tests")
+        endforeach()
+        target_compile_definitions(yueshi_frontend_memory PRIVATE
+            YUESHI_FRONTEND_ALLOCATION_TRACKING)
+    endif()
 endif()

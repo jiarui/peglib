@@ -43,7 +43,8 @@ Options:
   errors, and a separate peglib recovery workload.
 - `--suite all` is the default. Positional `.lua` paths instead select custom
   successful inputs.
-- `--per-file` reports each input before the suite totals.
+- `--capture` uses `parse_ast_capture` for the Lua parser in `parse` and `full`.
+  Lexing and the separate recovery workload still use the compatibility executor.
 
 `frontend_paired.sh` runs each executable seven times alternately and takes a
 median for every stage/workload. `FRONTEND_BENCH_ARGS` passes the same options to
@@ -54,8 +55,12 @@ FRONTEND_BENCH_ARGS="--suite corpus" \
     sh test/perf/frontend_paired.sh <old>/yueshi_frontend_bench <new>/yueshi_frontend_bench
 FRONTEND_BENCH_ARGS="--suite micro --per-file" \
     sh test/perf/frontend_paired.sh <old>/yueshi_frontend_bench <new>/yueshi_frontend_bench
+FRONTEND_BENCH_ARGS_B="--capture" \
+    sh test/perf/frontend_paired.sh <new>/yueshi_frontend_bench <new>/yueshi_frontend_bench
 ```
 
+`FRONTEND_BENCH_ARGS_A` and `FRONTEND_BENCH_ARGS_B` append options to only one
+side. The last example therefore compares the two parser executors in one binary.
 The script rejects missing rows, failed checks, changed metadata, unstable counts
 and differing fingerprints. Node/memo changes **between** versions are reported,
 because reducing them can be the purpose of an optimization. Do not run other
@@ -67,7 +72,7 @@ options are separate baselines.
 | stage | work included | source bytes used for throughput |
 |---|---|---|
 | `lex` | actual `Tokenizer`: source copy, first-line `#` handling, char PEG, actions, complete Token vector and EOS | source size |
-| `parse` | a fresh `Context<Token>` over an already prepared Token vector, `LuaParser::parse_ast`, AST destruction | source size, for comparison with lex/full |
+| `parse` | a fresh `Context<Token>` over an already prepared Token vector, `LuaParser::parse_ast` or `parse_ast_capture`, AST destruction | source size, for comparison with lex/full |
 | `full` | actual `compile_source`, including lexing, parsing, diagnostics and destruction | source size |
 | `recover` | a separate small `PEG_RECOVER` char grammar, including its tree and recovery diagnostics | generated input size |
 
@@ -91,20 +96,60 @@ and a nonempty diagnostic, rather than a successful parse.
 
 ### Memory coverage
 
-This baseline records structural counts, not allocated bytes or peak RSS.
-`node_count` does not include the separate children arrays, hash buckets, Token
-string payloads, AST Boxes/vectors, expectation sets or arena bookkeeping. The
-final `memo_count` is not a high-water mark, and full's two internal Contexts
-overlap in ways that the separate lex/parse counts do not capture.
+MSVC builds two additional targets, `yueshi_frontend_memory` and
+`yueshi_frontend_rss`. The first replaces global `new`/`delete` to count requested
+bytes and live allocations; the second has no allocation instrumentation and
+uses `GetProcessMemoryInfo` for the process peak working set and peak private
+commit. This instrumentation is never present in `yueshi_frontend_bench`.
+Run the launcher from the developer environment:
 
-Consequently, these numbers cannot answer how many bytes a complete parse peaks
-at. A subsequent memory-only mode should run one stage/workload per process and
-separately report cumulative allocated bytes, live-memory high water, process
-peak RSS, and the retained Token/AST output. Windows and Unix need their own
-process-memory queries. Instrumentation should stay out of the timing path; the
-same output fingerprints must be checked in that mode as well. Reference AST
-formatting needs a separate validation run or streaming so that its temporary
-strings do not contaminate the measured peak.
+```powershell
+cmake --build build-bench --config Release `
+    --target yueshi_frontend_memory yueshi_frontend_rss
+powershell -ExecutionPolicy Bypass -File test/perf/frontend_memory.ps1 `
+    -AllocationBench build-bench/test/Release/yueshi_frontend_memory.exe `
+    -RssBench build-bench/test/Release/yueshi_frontend_rss.exe `
+    -Suite all > memory.tsv
+# The same measurements with the capture parser:
+powershell -ExecutionPolicy Bypass -File test/perf/frontend_memory.ps1 `
+    -AllocationBench build-bench/test/Release/yueshi_frontend_memory.exe `
+    -RssBench build-bench/test/Release/yueshi_frontend_rss.exe `
+    -Suite all -Capture > capture-memory.tsv
+```
+
+The launcher starts a fresh process for every stage/workload, checks that both
+executables see the same input metadata, and joins their rows. `-Suite corpus`
+or `-Suite micro` selects a suite; `-Workload NAME` selects one file or the
+suite total with the suite's name. Direct `--list` and measurement options are
+available through `yueshi_frontend_memory --help`.
+
+The memory TSV columns mean:
+
+| column | meaning |
+|---|---|
+| `allocated_bytes` | cumulative requested payload bytes in global `new`/`new[]`, including temporary allocations |
+| `allocations` | number of those calls; direct `malloc` and non-C++ allocations are outside this counter |
+| `live_peak_bytes` | high-water mark of tracked requested payload bytes that remain live, excluding allocator bookkeeping |
+| `retained_bytes` | tracked bytes still owned by the Token/AST/diagnostic result after its Context is gone, sampled before result destruction |
+| `peak_working_set_bytes` | Windows process-lifetime peak working set from the uninstrumented process |
+| `peak_private_bytes` | Windows process-lifetime peak private committed memory from that same process |
+
+A suite total sums allocation counts and retained output over its files and
+takes the maximum per-file live peak; it does not retain every file's AST
+simultaneously. Process peaks include executable startup, source loading and
+the identical warmup. The parse process also includes preparation of its input
+Token vector. They are whole-process comparisons, not a sum of parsing objects.
+Allocation headers used by the instrumented executable are excluded from its
+requested-byte counters, which is why process memory is measured in the other
+executable. Full's internal lex/parse Contexts are included naturally.
+
+Memory runs validate success, consumption and expected errors without producing
+S-expressions or fingerprints. That formatting is deliberately done by the
+separate throughput executable, whose quick/paired runs remain the Token/AST /
+diagnostic fingerprint gate. The two kinds of executable therefore measure the
+same frontend operations without letting validation strings inflate the peak.
+`node_count` still excludes children arrays, hash buckets, Token payloads, AST
+Boxes/vectors and arena bookkeeping; final `memo_count` is not a high-water mark.
 
 Token fingerprints cover ids, exact numeric/string payloads and byte ranges. AST
 fingerprints cover the existing S-expression printer's node kinds, fields,
@@ -113,6 +158,58 @@ includes tree structure, flags, spans and expected items. Direct pre-lexed and
 full ASTs must agree. A combined digest identifies each workload and its corpus
 aggregation. Changing the debug printer's format also changes this harness's
 fingerprint version and requires a new fingerprint baseline.
+
+## Capture prototype on 2026-12-14
+
+The explicit `--capture` mode uses the same grammar and static AST fold as the
+compatibility parser. It does not build TreeNodes or memoize rule results;
+left-recursive rules, recovery and skippers are outside this prototype. The
+benchmark prepares its reference Token/AST/error fingerprints with the original
+parser in both modes. All 33 corpus files, the directed inputs and the two error
+inputs agreed, including the corpus, micro and recovery aggregate fingerprints. The new core
+capture tests also cover backtracking, action order and exceptions, move-only
+values, predicates, cut and left-recursion rejection.
+
+The following compares **two modes of the same MSVC Release binary**, with seven
+alternating full runs pinned to logical processor 0 at high priority. The `ms`
+column is the median in milliseconds; it is not a cross-compiler or historical
+timing baseline.
+
+| stage | workload | tree | capture | change |
+|---|---|---:|---:|---:|
+| parse | corpus | 591.667 | 442.321 | -25.2% |
+| parse | micro | 113.184 | 69.726 | -38.4% |
+| full | corpus | 1149.422 | 1016.575 | -11.6% |
+| full | micro, including errors | 238.849 | 185.531 | -22.3% |
+
+The corpus parse allocated 2,139,336 TreeNodes and retained 164,605 memo entries
+in tree mode, and zero of either in capture mode. The micro parse went from
+419,076 nodes and 6,839 memo entries to zero. Lexing and the recovery workload
+do not use capture; their output counts and fingerprints stayed unchanged.
+
+Memory was then measured with the same tree/capture switch in separate processes.
+The table compares this binary in both modes, rather than mixing the older
+pre-lifetime-change process baseline into the percentage. Bytes are requested
+payload bytes; live peak is the maximum per-file value, and retained is the
+Token/AST/diagnostic result after its Context is gone.
+
+| suite/workload | stage | allocated bytes, tree -> capture | allocation calls, tree -> capture | live peak bytes, tree -> capture | retained bytes |
+|---|---|---:|---:|---:|---:|
+| corpus | parse | 360,432,153 -> 287,462,607 | 5,172,086 -> 208,476 | 20,201,800 -> 11,155,125 | 12,209,578 |
+| corpus | full | 1,197,767,317 -> 1,124,797,771 | 8,762,358 -> 3,798,748 | 20,881,734 -> 12,102,867 | 12,209,578 |
+| micro | parse | 72,136,431 -> 54,628,761 | 1,052,433 -> 37,063 | 19,520,827 -> 16,636,053 | 2,930,942 |
+| micro, including errors | full | 260,075,817 -> 242,408,788 | 1,901,595 -> 865,781 | 20,815,433 -> 17,930,659 | 2,931,581 |
+| stat-dispatch | full | 181,396,765 -> 173,407,342 | 1,104,803 -> 505,583 | 20,815,433 -> 17,930,659 | 1,388,919 |
+
+Retained AST bytes did not change. The uninstrumented corpus parse process peak
+working set was 30,154,752 bytes in tree mode and 21,295,104 in capture mode;
+corpus full was 30,134,272 -> 19,238,912 bytes, with peak private commit
+26,566,656 -> 17,625,088 bytes. These are process measurements including startup
+and preparation, not sums of Context fields.
+
+This prototype establishes the value of the capture representation on the real
+Lua grammar. It does not establish asymptotic bounds for arbitrary PEGs without
+memoization, or cover the advanced capabilities listed above.
 
 ## Baseline on 2026-12-12
 
@@ -147,6 +244,29 @@ Times are milliseconds for the sum of per-file means over all 33 files.
 | lex | 382.706 | 1.112 | 490.096 | 0.868 |
 | parse (pre-lexed) | 350.054 | 1.215 | 521.077 | 0.816 |
 | full `compile_source` | 731.015 | 0.582 | 1032.951 | 0.412 |
+
+### Memory baseline on 2026-12-12
+
+The following is the pre-optimization MSVC measurement, using the two executables
+and launcher above. `alloc MB` and `live max MB` are decimal MB; `retained` and
+Windows peaks are MiB. A total is one measured pass per file, not a concatenated
+source. `stat-dispatch` is the directed workload with the largest live peak.
+
+| suite/workload | stage | alloc MB | allocations | live max MB | retained MiB | peak working set MiB | peak private MiB |
+|---|---|---:|---:|---:|---:|---:|---:|
+| corpus | lex | 836.890 | 3,590,305 | 5.285 | 10.170 | 11.969 | 7.910 |
+| corpus | parse | 360.432 | 5,172,086 | 20.202 | 11.646 | 28.617 | 25.275 |
+| corpus | full | 1197.767 | 8,762,358 | 24.290 | 11.646 | 32.766 | 29.541 |
+| micro valid inputs | lex | 184.098 | 811,096 | 7.644 | 2.524 | 13.457 | 10.105 |
+| micro valid inputs | parse | 72.136 | 1,052,433 | 19.521 | 2.795 | 28.963 | 25.804 |
+| micro, including errors | full | 260.076 | 1,901,595 | 27.214 | 2.795 | 35.873 | 32.983 |
+| stat-dispatch | full | 181.397 | 1,104,803 | 27.214 | 1.324 | 36.486 | 33.463 |
+| core-recovery | recover | 0.527 | 4,690 | 0.193 | 0 | 4.527 | 1.042 |
+
+The complete per-file baseline also covers all 33 corpus files, all directed
+inputs, the error paths and the suite totals. Memory fields are process metrics
+and allocation metrics, so their scopes must not be substituted for each other.
+The original throughput and fingerprint tables below remain the timing baseline.
 
 ### Directed workloads
 
