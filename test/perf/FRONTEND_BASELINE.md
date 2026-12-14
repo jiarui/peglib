@@ -216,6 +216,43 @@ This prototype establishes the value of the capture representation on the real
 Lua grammar. It does not establish asymptotic bounds for arbitrary PEGs without
 memoization, or cover the advanced capabilities listed above.
 
+## Capture segmented storage, 2026-12-14
+
+After the vector log was replaced by 256-record segments and rollbackable seed
+links, the same frontend benchmark was run for seven alternating rounds in each
+mode, pinned to logical processor 0 at high priority. All seven workload
+fingerprints and input metadata agreed. Times are median milliseconds:
+
+| stage | workload | tree | capture | change |
+|---|---|---:|---:|---:|
+| lex | corpus | 451.463 | 451.676 | +0.0% |
+| parse | corpus | 469.449 | 366.506 | -21.9% |
+| full | corpus | 927.511 | 830.126 | -10.5% |
+| lex | micro | 93.336 | 93.452 | +0.1% |
+| parse | micro | 90.191 | 57.666 | -36.1% |
+| full | micro | 190.626 | 156.898 | -17.7% |
+| recover | core-recovery | 0.274 | 0.283 | +3.3% |
+
+Corpus parse memory was measured in fresh allocation-instrumented and
+uninstrumented processes. The retained AST is identical in both modes:
+
+| measurement | tree | capture | change |
+|---|---:|---:|---:|
+| allocated bytes | 360,432,153 | 97,583,617 | -72.9% |
+| allocation calls | 5,172,086 | 213,806 | -95.9% |
+| live peak bytes | 20,201,800 | 7,557,547 | -62.6% |
+| retained bytes | 12,209,578 | 12,209,578 | 0.0% |
+| peak working set bytes, uninstrumented | 30,498,816 | 15,794,176 | -48.2% |
+| peak private bytes, uninstrumented | 26,681,344 | 11,751,424 | -56.0% |
+
+Relative to the original capture prototype above, cumulative allocated bytes
+fell from 287,462,607 to 97,583,617 (-66.1%) and live peak bytes from 11,155,125
+to 7,557,547 (-32.2%). Allocation calls rose slightly from 208,476 to 213,806
+(+2.6%): segmented storage makes more, smaller block allocations while avoiding
+vector's large relocation buffers. The diagnostic-policy measurements below
+predate this storage change and isolate the policy within the older capture
+layout; they are not current full-memory totals.
+
 ## Diagnostic policy prototype on 2026-12-14
 
 The standalone parser benchmark's `--diag-single` switch selects the policy at

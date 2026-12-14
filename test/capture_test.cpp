@@ -317,6 +317,8 @@ struct PEG_GRAMMAR(CaptureLeftRecursive, int)
     RULE(more) { return root >> ch('+') >> number; };
     ACT(more) = [](auto&, peg::Span, int left, int right) -> int { return left + right; };
     RULE(root) { return more | number; };
+    RULE(quiet, int) { return !root >> tok(alpha); };
+    ACT(quiet) = [](auto&, peg::Span, char value) -> int { return value; };
     PEG_START(root);
 };
 
@@ -340,6 +342,138 @@ TEST_CASE("capture: indirect left recursion grows and folds the final seed")
         CHECK(capture.lr_top() == nullptr);
         CHECK(capture.cut_depth() == 0);
     }
+}
+
+template<class Diag>
+void check_capture_loop_diagnostics(const std::string& input)
+{
+    peg::Context<char, void, Diag> ordinary{input};
+    peg::Context<char, void, Diag> capture{input};
+    const auto expected = CaptureLeftRecursive::parse_ast(ordinary);
+    const auto actual = CaptureLeftRecursive::parse_ast_capture(capture);
+    REQUIRE(expected.has_value() == actual.has_value());
+    if (expected.has_value()) {
+        CHECK(*actual == *expected);
+    }
+    CHECK(capture.mark() == ordinary.mark());
+    const auto reference = ordinary.take_error();
+    const auto error = capture.take_error();
+    REQUIRE(reference.has_value() == error.has_value());
+    if (reference.has_value()) {
+        CHECK(error->position() == reference->position());
+        CHECK(std::ranges::equal(error->expected(), reference->expected()));
+    }
+}
+
+TEST_CASE("capture: loop LR preserves initial and final-round diagnostics")
+{
+    for (const std::string input :
+         {std::string{}, std::string{"+"}, std::string{"1+"}, std::string{"1+2"}}) {
+        check_capture_loop_diagnostics<peg::diag_full>(input);
+        check_capture_loop_diagnostics<peg::diag_single>(input);
+    }
+}
+
+TEST_CASE("capture: loop LR keeps failures behind a negative predicate quiet")
+{
+    const std::string input{"x"};
+    const auto check = [&input](auto& ordinary, auto& capture) {
+        const auto expected = CaptureLeftRecursive::parse_ast(CaptureLeftRecursive::quiet, ordinary);
+        const auto actual =
+            CaptureLeftRecursive::parse_ast_capture(CaptureLeftRecursive::quiet, capture);
+        REQUIRE(expected.has_value());
+        REQUIRE(actual.has_value());
+        CHECK(*actual == *expected);
+        CHECK(*actual == 'x');
+        CHECK(capture.has_error() == ordinary.has_error());
+        const auto reference = ordinary.take_error();
+        const auto error = capture.take_error();
+        REQUIRE(reference.has_value() == error.has_value());
+        if (reference.has_value()) {
+            CHECK(error->position() == reference->position());
+            CHECK(std::ranges::equal(error->expected(), reference->expected()));
+        }
+    };
+    peg::Context<char, void, peg::diag_full> full_ordinary{input};
+    peg::Context<char, void, peg::diag_full> full_capture{input};
+    check(full_ordinary, full_capture);
+    peg::Context<char, void, peg::diag_single> single_ordinary{input};
+    peg::Context<char, void, peg::diag_single> single_capture{input};
+    check(single_ordinary, single_capture);
+}
+
+struct PEG_GRAMMAR(CaptureRightRecursiveLR, int)
+{
+    RULE(number) { return tok(digit); };
+    ACT(number) = [](auto&, peg::Span, char digit) -> int { return digit - '0'; };
+    RULE(more) { return root >> ch('^') >> root; };
+    ACT(more) = [](auto&, peg::Span, int left, int right) -> int { return left * 10 + right; };
+    RULE(root) { return more | number; };
+    PEG_START(root);
+};
+
+TEST_CASE("capture: a suffix that returns to the head keeps the generic LR path")
+{
+    const std::string input{"1^2^3"};
+    peg::Context ordinary{input};
+    peg::Context capture{input};
+    const auto expected = CaptureRightRecursiveLR::parse_ast(ordinary);
+    const auto actual = CaptureRightRecursiveLR::parse_ast_capture(capture);
+    REQUIRE(expected.has_value());
+    REQUIRE(actual.has_value());
+    CHECK(*actual == *expected);
+    CHECK(capture.mark() == ordinary.mark());
+    CHECK(capture.ended());
+    CHECK(capture.node_count() == 0);
+    CHECK(capture.memo_count() == 0);
+}
+
+struct PEG_GRAMMAR(CaptureSeedRollback, int)
+{
+    RULE(number) { return tok(digit); };
+    ACT(number) = [](auto&, peg::Span, char digit) -> int { return digit - '0'; };
+    RULE(bad) { return root >> ch('+') >> number >> ch('x'); };
+    ACT(bad) = [](auto&, peg::Span, int left, int right) -> int {
+        return left + right;
+    };
+    RULE(good) { return root >> ch('+') >> number; };
+    ACT(good) = [](auto&, peg::Span, int left, int right) -> int {
+        return left + right;
+    };
+    RULE(tail) { return bad | good; };
+    RULE(root) { return tail | number; };
+    RULE(top) { return root >> eof; };
+    PEG_START(top);
+};
+
+TEST_CASE("capture: a shared seed survives nested alternation rollback and growth")
+{
+    const std::string input{"1+2+3"};
+    peg::Context ordinary{input};
+    peg::Context capture{input};
+    const auto expected = CaptureSeedRollback::parse_ast(ordinary);
+    const auto actual = CaptureSeedRollback::parse_ast_capture(capture);
+    REQUIRE(expected.has_value());
+    REQUIRE(actual.has_value());
+    CHECK(*actual == 6);
+    CHECK(*actual == *expected);
+    CHECK(capture.mark() == ordinary.mark());
+    CHECK(capture.ended());
+    CHECK(capture.node_count() == 0);
+    CHECK(capture.memo_count() == 0);
+
+    const std::string invalid{"1+2+"};
+    peg::Context failed_ordinary{invalid};
+    peg::Context failed_capture{invalid};
+    CHECK_FALSE(CaptureSeedRollback::parse_ast(failed_ordinary).has_value());
+    CHECK_FALSE(CaptureSeedRollback::parse_ast_capture(failed_capture).has_value());
+    CHECK(failed_capture.mark() == failed_ordinary.mark());
+    const auto reference = failed_ordinary.take_error();
+    const auto error = failed_capture.take_error();
+    REQUIRE(reference.has_value());
+    REQUIRE(error.has_value());
+    CHECK(error->position() == reference->position());
+    CHECK(std::ranges::equal(error->expected(), reference->expected()));
 }
 
 struct PEG_GRAMMAR(CaptureDirectLR, peg::Span)
@@ -414,15 +548,22 @@ TEST_CASE("capture: mutual LR re-evaluates the cycle against the grown seed")
 
 struct PEG_GRAMMAR(CaptureFactoredLR, int)
 {
-    RULE(Name) { return pred([](char c) { return c >= 'a' && c <= 'z'; }); };
+    RULE(Name)
+    {
+        return pred([](char c) { return c >= 'a' && c <= 'z'; });
+    };
     RULE(var_name) { return Name; };
     RULE(var_field) { return prefixexp >> '.' >> Name; };
-    ACT(var_field) = [](auto&, peg::Span, int value, int) -> int { return value; };
+    ACT(var_field) = [](auto&, peg::Span, int value, int) -> int {
+        return value;
+    };
     RULE(var) { return var_field | var_name; };
     RULE(prefixexp) { return var; };
     RULE(exp) { return prefixexp; };
     RULE(chunk) { return exp >> eof; };
-    ACT(chunk) = [](auto&, peg::Span, int value) -> int { return value; };
+    ACT(chunk) = [](auto&, peg::Span, int value) -> int {
+        return value;
+    };
     PEG_START(chunk);
 };
 
@@ -443,12 +584,18 @@ TEST_CASE("capture: a factored indirect LR cycle does not publish a regressed se
 struct PEG_GRAMMAR(CaptureCutLR, int)
 {
     RULE(n) { return tok(digit); };
-    ACT(n) = [](auto&, peg::Span, char digit) -> int { return digit - '0'; };
+    ACT(n) = [](auto&, peg::Span, char digit) -> int {
+        return digit - '0';
+    };
     RULE(tail) { return e >> '+' >> commit(cut >> n); };
-    ACT(tail) = [](auto&, peg::Span, int left, int right) -> int { return left + right; };
+    ACT(tail) = [](auto&, peg::Span, int left, int right) -> int {
+        return left + right;
+    };
     RULE(e) { return tail | n; };
     RULE(root) { return e >> eof; };
-    ACT(root) = [](auto&, peg::Span, int value) -> int { return value; };
+    ACT(root) = [](auto&, peg::Span, int value) -> int {
+        return value;
+    };
     PEG_START(root);
 };
 
@@ -583,8 +730,11 @@ TEST_CASE("capture: a long LR chain preserves every seed subtree")
 struct PEG_GRAMMAR(CaptureThrowLR, int)
 {
     RULE(n) { return tok('n'); };
-    ACT(n) = [](auto&, peg::Span, char) -> int { return 0; };
-    RULE(bomb) {
+    ACT(n) = [](auto&, peg::Span, char) -> int {
+        return 0;
+    };
+    RULE(bomb)
+    {
         return matcher([](auto& ctx, peg::Span) -> std::optional<peg::Span> {
             ++ctx.user().throws;
             static volatile const bool always = true;
@@ -594,9 +744,13 @@ struct PEG_GRAMMAR(CaptureThrowLR, int)
             return std::nullopt;
         });
     };
-    ACT(bomb) = [](auto&, peg::Span, peg::Span) -> int { return 0; };
+    ACT(bomb) = [](auto&, peg::Span, peg::Span) -> int {
+        return 0;
+    };
     RULE(tail) { return root >> bomb; };
-    ACT(tail) = [](auto&, peg::Span, int, int) -> int { return 0; };
+    ACT(tail) = [](auto&, peg::Span, int, int) -> int {
+        return 0;
+    };
     RULE(root) { return tail | n; };
     PEG_START(root);
 };

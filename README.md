@@ -220,10 +220,13 @@ input, from any position.
 
 The capture entry builds no intermediate TreeNodes and writes no rule memo. It
 supports direct, indirect and mutual left recursion with seed/grow state on
-active rule frames; seed captures are shared and only the final result is
-folded. Skippers and recovery are not supported, and custom value leaves need
-a capture adapter. Without memoization, pathological backtracking can repeat
-work and matcher/predicate call counts can differ from `parse_ast`.
+active rule frames. Records live in fixed-size segments; shared seed references
+use rollbackable sibling links, and only the final result is folded. A static
+base/suffix loop handles the provably equivalent `root = tail | base;
+tail = root suffix` shape without a second LR frame. Skippers and recovery are
+not supported, and custom value leaves need a capture adapter. Without
+memoization, pathological backtracking can repeat work and matcher/predicate
+call counts can differ from `parse_ast`.
 
 ### Errors
 

@@ -218,7 +218,7 @@ add_test(NAME peglib_as_subproject
 # compile_time.cmake.
 # ---------------------------------------------------------------------------
 if(PEGLIB_BUILD_BENCHMARKS)
-    foreach(bench_target IN ITEMS peglib_bench peglib_bench_single)
+    foreach(bench_target IN ITEMS peglib_bench peglib_bench_single peglib_capture_stats)
         add_executable(${bench_target}
             perf/bench.cpp)
         target_link_libraries(${bench_target} PRIVATE peglib peglib_test_warnings)
@@ -239,6 +239,7 @@ if(PEGLIB_BUILD_BENCHMARKS)
         endif()
     endforeach()
     target_compile_definitions(peglib_bench_single PRIVATE PEGLIB_BENCH_DIAG_SINGLE)
+    target_compile_definitions(peglib_capture_stats PRIVATE PEGLIB_CAPTURE_STATS)
 
     # The real Lua frontend is independent of yueshi's POSIX-only evaluator.
     # Keep it here, outside add_subdirectory(yueshi), so this target also builds

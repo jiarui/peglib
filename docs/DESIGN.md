@@ -516,24 +516,32 @@ struct TreeNode {
 
 `G::parse_ast_capture(G::r, ctx)` 与 `G::parse_ast_capture(ctx)` 复用同一套 `RULE` / `ACT` 和静态
 fold，但识别结果写入调用期间的 `CaptureLog`，不建立公开 `TreeNode`，也不写规则 memo。
-capture 用 `uint32_t` 索引保存首尾子节点和兄弟链接；失败的分支、谓词及尝试按日志标记回滚。
-只有最终保留的记录会执行动作，动作顺序、tuple/vector/optional 形状和 move-only 值与 `parse_ast`
-一致。fold 的 `node_deref` 兼容 TreeNode 的指针子节点与 capture 的值子视图；已有自定义带值叶子的
-`fold(Ctx&, const TreeNode*)` 签名不变。
+capture 用 `uint32_t` 索引保存首尾子节点和兄弟链接。记录按 256 项分块分配，块内连续，块不搬移；
+checkpoint 同时保存记录数和兄弟链接 undo 深度。失败的分支、谓词及尝试按 checkpoint 回滚，
+不会付出连续 vector 扩容时新旧缓冲区同时存活的高峰。只有最终保留的记录会执行动作，动作顺序、
+tuple/vector/optional 形状和 move-only 值与 `parse_ast` 一致。fold 的 `node_deref` 兼容 TreeNode
+的指针子节点与 capture 的值子视图；已有自定义带值叶子的 `fold(Ctx&, const TreeNode*)` 签名不变。
 
 这是显式的实验能力子集，不改变三个原有入口的语义：
 
 - 支持内建带值叶子、规则引用、sequence、alternation、`*` / `+` / `n*` / `-e`、谓词和
   `commit` / `attempt`；自定义产生值的叶子需要专用 capture 适配。
-- 直接、间接和互递归使用活动规则帧上的 capture seed/grow。重入返回当前 body seed，head 重复执行
-  body 并保留最长结果；每轮只回滚该轮新增记录。seed 引用浅复制根记录以隔离兄弟链接，子树共享，
-  不做整棵复制。frame 的 `history` 重放已完成轮次的诊断，Abort 覆盖临时 seed，最终 body 再包规则
-  capture 并 fold，语义对应 `RuleEntity::grow()` 的 body 发布边界。
+- 一般直接、间接和互递归使用活动规则帧上的 capture seed/grow。重入返回当前 body seed，head 重复执行
+  body 并保留最长结果；每轮只回滚该轮新增记录。seed 记录标记为共享后复用原索引，不复制根记录；
+  对共享记录 `next_sibling` 的修改保存原值，checkpoint 回滚时恢复，成功路径保留新链接。frame 的
+  `history` 重放已完成轮次的诊断，Abort 覆盖临时 seed，最终 body 再包规则 capture 并 fold。
+- 对 `root = tail | base`、`tail = root suffix` 的两分支形状，静态计划还会检查 suffix 的完整规则
+  引用图；suffix 能回到 root/tail 时继续走通用路径。专用路径以 base 建立 seed，增长轮直接执行
+  tail/suffix，root 保留唯一递归头，尾规则不再建立自己的 LR 帧。初次空 seed 的 tail 失败按原顺序
+  记录诊断；suffix 失败后仍执行 base 回退，保留最长结果、matcher 求值和 cut/Abort 语义。两种路径
+  使用同一个规则包装函数，因此规则节点、alternation 赢家和 fold 输入形状一致。
 - 不支持 skipper（编译期拒绝）和 recovery（运行期 `logic_error`）。
 - 普通规则及已完成的 LR 规则都不写 memo；活动帧的 seed 只在其所属规则调用活动期间存活，不进入完成
   规则缓存，也不跨公开入口保留。无 memo 的 PEG 在病态回溯下可能重复甚至指数执行；matcher 及谓词的
   调用次数可与 `parse_ast` 不同。需要在同一规则/位置复用识别结果或这些调用次数时，应使用原入口。
 - `CaptureLog` 不跨入口保留。动作异常按 I5 清理 Context；不支持的能力不会静默退回兼容执行器。
+- `peglib_capture_stats --capture-stats` 是独立的插桩基准，统计规则求值、seed/grow、记录可达性、undo
+  和日志分配高水位。`PEGLIB_CAPTURE_STATS` 不给普通计时构建增加计数器或分配器开销。
 
 性能计划及实测见 `docs/PERFORMANCE.md` 和 `test/perf/FRONTEND_BASELINE.md`。Lua 的
 `Parser::parse(ParserMode::capture)` 与 `compile_source(..., ParserMode::capture)` 使用该实验入口，

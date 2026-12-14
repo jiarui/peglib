@@ -14,6 +14,7 @@ work is in [docs/PERFORMANCE.md](../../docs/PERFORMANCE.md).
 | How much C++ stack does deep nesting take? | `peglib_bench --depth` | [Deep nesting and the stack](#deep-nesting-and-the-stack) |
 | How long does a grammar take to compile? | `compile_time.cmake` | [Compile time](#compile-time) |
 | How long do Lua lexing, parsing and `compile_source` take? | `yueshi_frontend_bench` | [Frontend baseline](FRONTEND_BASELINE.md) |
+| How many captures survive, and what does their log allocate? | `peglib_capture_stats --capture-stats` | [Capture storage](#capture-storage-and-the-specialized-lr-loop-2026-12-14) |
 
 ## How to reproduce
 
@@ -25,6 +26,8 @@ build-bench/test/peglib_bench --quick    # a smoke run: a tenth of the iteration
 build-bench/test/peglib_bench_single --quick       # the same, with diag_single
 build-bench/test/peglib_bench_single --sizes       # diagnostic storage sizes
 build-bench/test/peglib_bench --capture-lr         # the same LR grammar and AST through tree/capture
+cmake --build build-bench --target peglib_capture_stats
+build-bench/test/peglib_capture_stats --capture-stats  # records, reachability, undo and allocation high water
 cmake -DBUILD_DIR=build-bench/ct -P test/perf/compile_time.cmake
 ```
 
@@ -226,6 +229,70 @@ history and root-sharing records therefore have a real memory cost despite the
 larger speedup and zero TreeNode/memo count; this workload is not evidence of a
 memory improvement. Capture records remain call-local and are released before
 the next fresh-Context iteration.
+
+### Capture storage and the specialized LR loop, 2026-12-14
+
+The first follow-up measured the log itself instead of inferring memory from
+`TreeNode == 0`. `peglib_capture_stats --capture-stats` runs one 5,000-operand
+parse with an instrumented allocator. Its storage high water includes the old
+and new buffers during a reallocation, segment-pointer storage and sibling undo;
+it excludes the input, Context, final AST and the scratch vectors used to count
+reachability. Each `CaptureRecord` is 48 bytes and each sibling-undo item is 8
+bytes. These counters are not in the throughput executables.
+
+The original vector had 34,998 records and capacity for 40,965. Only 29,999
+records were reachable from the final root: 4,999 replaced seed roots were
+unreachable, while their children were shared. The storage counters were 27
+allocations, 5,899,392 cumulative bytes and a 3,277,200-byte high water. Its
+1,966,320-byte final reservation therefore did not describe the growth peak.
+
+Two storage changes were then compared independently:
+
+| experiment | time, full | time, single | storage result |
+|---|---:|---:|---|
+| `std::deque` | +44.8% | +50.4% | 35,016 allocations; 2,359,264-byte high water |
+| 256-record segments | -31.5% | -32.5% | 150 allocations; 1,684,584-byte high water |
+
+The times are medians of seven alternating runs against the then-current
+vector. `std::deque` reduced the high water but was rejected on throughput.
+The fixed segments avoid both record relocation and per-record blocks; their
+storage high water includes the block-pointer vector.
+
+Reusing the seed index instead of cloning its root reduced the final log from
+34,998 to 29,999 records, all reachable from the root. The 4,999 retained undo
+items reserve 43,160 bytes. Record capacity is 30,208 records (1,449,984 bytes),
+and the combined log high water is 1,494,272 bytes. Seven alternating runs
+against the segment-only version changed full by -5.4% and single by -4.9%.
+
+The specialized `root = tail | base; tail = root suffix` plan keeps the same
+29,999 reachable records and the same 1,494,272-byte log high water. Its suffix
+must not lead back to the root or tail; other cycles retain general seed/grow.
+The initial empty-tail diagnostic and the final shorter-base fallback are
+covered in both diagnostic policies, as are cut/Abort, action order and a suffix
+containing right recursion. In a final seven-round alternation, ns/parse:
+
+| policy | tree | previous capture | current capture | current / tree | current / previous |
+|---|---:|---:|---:|---:|---:|
+| full | 6,914,980 | 1,766,780 | 1,652,360 | -76.1% | -6.5% |
+| single | 7,075,223 | 1,753,358 | 1,640,063 | -76.8% | -6.5% |
+
+Previous capture here means segmented storage plus sibling undo, before the
+specialized loop. Every round consumed the whole input and produced the same
+checked span. Core differential tests additionally check the nested AST/action
+behavior and initial/final diagnostics.
+
+Process peaks were sampled independently of the timing runs, using three
+separate default runs per mode, polling `GetProcessMemoryInfo` every 2 ms and
+taking medians. Bytes are `PeakWorkingSetSize` / `PeakPagefileUsage`:
+
+| policy | tree | capture | working-set change | private change |
+|---|---:|---:|---:|---:|
+| full | 10,539,008 / 7,163,904 | 8,626,176 / 5,943,296 | -18.2% | -17.0% |
+| single | 10,706,944 / 7,319,552 | 8,941,568 / 5,656,576 | -16.5% | -22.7% |
+
+This supersedes the earlier observation that capture increased this workload's
+process peaks. It is still a directed LR workload, not a claim that every PEG
+uses less memory without memoization.
 
 ### The previous API, for the record
 

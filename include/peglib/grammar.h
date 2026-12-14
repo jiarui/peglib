@@ -549,10 +549,25 @@ struct grammar
     // Context with the same error reporting and cleanup guarantees.
     template<class Tag, class Ctx>
     [[nodiscard]] static std::optional<detail::rule_result<NodeType, Tag>>
-    parse_ast_capture(rule_ref<Tag> /*rule*/, Ctx& ctx)
+    parse_ast_capture(rule_ref<Tag> /*rule*/,
+                      Ctx& ctx
+#if defined(PEGLIB_CAPTURE_STATS)
+                      ,
+                      detail::CaptureStats* stats = nullptr
+#endif
+    )
     {
+#if defined(PEGLIB_CAPTURE_STATS)
+        detail::CaptureContext<Ctx> capture{ctx, stats};
+#else
         detail::CaptureContext<Ctx> capture{ctx};
+#endif
         const auto r = detail::run_capture<Derived, Tag>(capture);
+#if defined(PEGLIB_CAPTURE_STATS)
+        if (stats != nullptr) {
+            *stats = capture.log.statistics(r.capture);
+        }
+#endif
         if (!r.success) {
             return std::nullopt;
         }

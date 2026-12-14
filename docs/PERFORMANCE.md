@@ -63,8 +63,9 @@ baseline 已经显示其量级：33 个 Lua 文件的一次词法和语法识别
 ```
 
 capture 是识别过程中的轻量记录，不是公开 TreeNode。一个记录只需保存规则/表达式身份、
-源范围、选择分支、直接子记录链接等。父记录通过索引连接子记录，vector 扩容不会使链接失效。
-分支失败时恢复 capture 数量，临时记录随之失效；成功路径才进入 fold。
+源范围、选择分支、直接子记录链接等。父记录通过索引连接子记录；固定大小分块使索引稳定，
+避免 vector 扩容时新旧缓冲区同时存活。分支失败时恢复 capture 数量和共享兄弟链接，临时记录
+随之失效；成功路径才进入 fold。
 
 不同入口按需使用结果：
 
@@ -88,11 +89,18 @@ sequence、alternation、repetition、optional、谓词和直接/间接/互递�
 语义而无法定位问题。
 
 左递归保留相同的 seed/grow 控制模型，但 seed 是 body capture 句柄而不是 TreeNode。活动规则帧保存
-当前答案和结束位置，重入以 O(1) 根记录浅复制共享子树；growth 每轮有独立日志标记，失败只回滚本轮，
-不能删除仍被 seed 引用的旧记录。诊断直接读取帧中已完成轮次的 `history`，因此不需要另建一份不受
+当前答案和结束位置，重入以 O(1) 复用 seed 原索引并共享子树；共享根的兄弟链接修改另存小型 undo 项。
+checkpoint 同时记录 capture 数和 undo 深度，失败只回滚本轮，不能删除仍被 seed 引用的旧记录，也不能
+留下指向已回滚记录的兄弟链接。诊断直接读取帧中已完成轮次的 `history`，因此不需要另建一份不受
 expectation GC 跟踪的摘要。普通规则和完成的 LR 结果仍不写 memo；活动 seed 是终止与增长所需状态，
 不是恢复全量 packrat。兼容路径在 growth 前清除 sibling memo 以重算合作规则，capture 的完成规则没有
 缓存，因此在下一轮自然按新 seed 重算，不需要另写一套 involved-set 或条目清除协议。
+
+对 `root = tail | base`、`tail = root suffix` 的两分支形状，类型级计划进一步检查 suffix 的完整
+引用图。若 suffix 不回到 root/tail，base 建立初始 seed，增长轮直接执行 suffix，root 保留唯一递归头；
+初次空调用和 suffix 失败后的 base 回退仍按原语义记录诊断。这一计划省去尾规则的 LR 帧和通用分支
+协议，但保留规则/选择 capture 形状。含右递归、分支顺序不符或无法证明引用边界的文法继续使用通用
+seed/grow。
 
 ### 4.2 规则能力分析与专用执行计划
 
@@ -237,26 +245,31 @@ AOT 用于展开已经验证的规则计划，不直接实现机器码后端。S
 
 ## 7. 当前保留的实验结论
 
-- 最小 capture 执行器已在 MSVC Release 通过 Lua 全语料 Token/AST/诊断指纹对照。相同二进制的
+- 初版最小 capture 执行器已在 MSVC Release 通过 Lua 全语料 Token/AST/诊断指纹对照。相同二进制的
   7 轮固定处理器交替测量中，corpus parse 591.7 → 442.3 ms（-25.2%），micro parse 113.2 → 69.7 ms
   （-38.4%），corpus full -11.6%。parser 的 2,139,336 个 TreeNode 和 164,605 个最终 memo
   均降为 0；词法与 recovery 不经过 capture。
-- capture 的活动帧 seed/grow 已覆盖直接、间接和互递归，并通过最长结果、零宽不动点、cut/Abort、
-  full/single 诊断、动作顺序、长链和 growth 中异常的对照。7 轮 MSVC 固定处理器对照中，5000 项
-  左递归链的同 AST 解析 full 11.866 → 4.724 ms（-60.2%），single 11.756 → 4.727 ms（-59.8%），
-  TreeNode 30,005 → 0。内存不是同向收益：full 的进程工作集/私有提交峰值 +6.9%/+18.6%，single
-  +4.9%/+20.8%；保留的 seed 历史与共享记录仍是后续内存优化对象，详见通用 baseline。
-- capture 的 corpus parse 累计分配 360.4 → 287.5 MB，分配次数 5,172,086 → 208,476，实时
-  高水位 20.20 → 11.16 MB；corpus full 实时高水位在同二进制 tree/capture 对照中
-  20.88 → 12.10 MB。AST 保留量相同。详细口径见前端 baseline，不能把这些收益外推到尚不支持
-  的 recovery/skipper 或病态无 memo 回溯；LR 使用 `--capture-lr` 单独对照。
+- 初版 capture 的活动帧 seed/grow 已覆盖直接、间接和互递归，并通过最长结果、零宽不动点、cut/Abort、
+  full/single 诊断、动作顺序、长链和 growth 中异常的对照。当时 5000 项左递归链 full 提速 60.2%，
+  但进程工作集/私有提交峰值增加 6.9%/18.6%，说明 TreeNode 为 0 不能代表内存收益。
+- 后续插桩确认 vector 扩容重叠和被替换的 seed 根是主要日志成本。256 项分块、可回滚的共享兄弟链接，
+  以及可证明形状的 base/suffix 循环已将最终 29,999 条记录全部保持可达，日志高水位从初版 3.277 MB
+  降至 1.494 MB。最终七轮同机对照中，full 6.915 → 1.652 ms（-76.1%），single 7.075 → 1.640 ms
+  （-76.8%）；独立进程采样中 full 工作集/私有提交峰值下降 18.2%/17.0%，single 下降
+  16.5%/22.7%。`std::deque` 虽降低峰值却慢约 45–50%，未采用；各阶段数据和适用边界见通用
+  baseline。
+- 当前分段 capture 的七轮 Lua 对照为 corpus parse 469.4 → 366.5 ms（-21.9%）、micro parse
+  90.2 → 57.7 ms（-36.1%），corpus/micro full 分别 -10.5%/-17.7%；所有 Token/AST/诊断指纹
+  一致。corpus parse 累计分配 360.4 → 97.6 MB，分配次数 5,172,086 → 213,806，实时高水位
+  20.20 → 7.56 MB，AST 保留量相同；未插桩进程工作集/私有提交分别下降 48.2%/56.0%。详细口径
+  见前端 baseline，不能把这些收益外推到尚不支持的 recovery/skipper 或病态无 memo 回溯。
 - 诊断策略必须把“报告几项期望”与“是否保留跨规则诊断摘要”分开。single 保留一个摘要和
   quiet/memo/LR 语义；删除摘要属于另一个 diag_none 能力级别，不能混入其收益估算。
 - inline single 原型已通过双模式语义测试。通用 7 轮 MSVC 对照中，Lua-like -25.2%、位置相关诊断
   -29.2%、LR -5.7%，但 JSON wide 仅 -2.0%。整套默认负载的进程采样峰值约增加 6%，说明集合节省
   未必抵消 memo 项增大；full 保持默认，详细数据见通用 baseline。
 - 真实 Lua parser 的独立 parse 对照进一步验证了这一方向：tree 的 corpus -12.8%、micro +0.1%，
-  capture 的 corpus -11.9%、micro -26.8%。capture+single 的 corpus 实时高水位 11.16 → 11.08 MB，
+  capture 的 corpus -11.9%、micro -26.8%。旧 capture 布局的 corpus 实时高水位 11.16 → 11.08 MB，
   tree+single 则 20.20 → 21.32 MB。capture 消除了 single 的 memo 项膨胀，适合继续实验；前端的
   `Parser` / `compile_source` 仍保持 full 默认，基准通过直接实例化 Context 测量。
 - 永久链式 ExpectSet 曾改善 Lua 词法时间，但在通用 memo 重用路径出现回归，已撤回。

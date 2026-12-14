@@ -47,6 +47,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   strings do not inflate the memory samples. `frontend_paired.sh` supports
   different additional arguments for its two executables.
 
+### Changed — capture storage and left-recursive execution
+
+- **Capture records use 256-record segments instead of one reallocating
+  vector.** Index links remain stable without the allocation overlap of vector
+  growth. A separate instrumented `peglib_capture_stats --capture-stats` reports
+  rule evaluations, growth, final reachability, undo storage and the log's
+  allocation high-water mark.
+- **LR seed references no longer clone a complete root record.** Shared sibling
+  links save their previous values; checkpoints include both the record count
+  and undo depth so nested choices restore only their own changes. The long-LR
+  benchmark retains only records reachable from its final result.
+- **A static base/suffix plan handles `root = tail | base; tail = root suffix`.**
+  Its suffix graph must not return to the current root or tail. The root remains
+  the only LR head and the suffix uses the ordinary rule wrapper and diagnostics;
+  right recursion and other cycle shapes keep the general active-frame
+  seed/grow path.
+
 ### Docs — the toolchain table and the record of what was verified
 
 - **README's table of verified toolchains lists Clang 22 only.** It said 17

@@ -227,9 +227,13 @@ struct PEG_GRAMMAR(ExprLR, void)
 struct PEG_GRAMMAR(CaptureExprLR, peg::Span)
 {
     RULE(num, peg::Span) { return lexeme(+tok(digit)); };
-    ACT(num) = [](peg::Span sp, std::vector<char>) -> peg::Span { return sp; };
+    ACT(num) = [](peg::Span sp, std::vector<char>) -> peg::Span {
+        return sp;
+    };
     RULE(tail, peg::Span) { return expr >> ch('+') >> num; };
-    ACT(tail) = [](peg::Span sp, peg::Span, peg::Span) -> peg::Span { return sp; };
+    ACT(tail) = [](peg::Span sp, peg::Span, peg::Span) -> peg::Span {
+        return sp;
+    };
     RULE(expr, peg::Span) { return tail | num; };
     PEG_START(expr);
 };
@@ -406,6 +410,44 @@ int depth_run(int count, char** depths)
     return all_ok ? 0 : 1;
 }
 
+#if defined(PEGLIB_CAPTURE_STATS)
+int capture_stats(std::string_view input)
+{
+    Ctx ctx{input};
+    peg::detail::CaptureStats stats;
+    const auto ast = CaptureExprLR::parse_ast_capture(CaptureExprLR::expr, ctx, &stats);
+    const bool ok = ast.has_value() && ast->end == input.size() && ctx.node_count() == 0 &&
+                    ctx.memo_count() == 0;
+    std::printf("bytes\trecord_bytes\trules\tlr_attempts\tgrowth\tseed_hits\tshared_roots\t"
+                "undo\tundo_bytes\trewound\trecords\treserved\treserved_bytes\treachable\t"
+                "unreachable\t"
+                "storage_allocs\tstorage_allocated\tstorage_live\tstorage_peak\tok\n");
+    std::printf("%zu\t%zu\t%zu\t%zu\t%zu\t%zu\t%zu\t%zu\t%zu\t%zu\t%zu\t%zu\t%zu\t%zu\t%zu\t"
+                "%zu\t%zu\t%zu\t%zu\t%d\n",
+                input.size(),
+                sizeof(peg::detail::CaptureRecord),
+                stats.rule_evaluations,
+                stats.lr_attempts,
+                stats.accepted_growth_rounds,
+                stats.seed_hits,
+                stats.shared_roots,
+                stats.undo_count,
+                stats.undo_reserved_bytes,
+                stats.rewound_records,
+                stats.record_count,
+                stats.reserved_records,
+                stats.reserved_bytes,
+                stats.reachable_records,
+                stats.record_count - stats.reachable_records,
+                stats.storage_allocations,
+                stats.storage_allocated_bytes,
+                stats.storage_live_bytes,
+                stats.storage_peak_bytes,
+                ok ? 1 : 0);
+    return ok ? 0 : 1;
+}
+#endif
+
 // A build with AddressSanitizer. GCC says so by a macro; Clang only through
 // __has_feature, which is asked in a group of its own: MSVC's preprocessor
 // (it has no __has_feature) cannot parse the call next to `defined(...)`.
@@ -460,15 +502,31 @@ int main(int argc, char** argv)
             using Full = peg::Context<char, void, peg::diag_full>;
             using Single = peg::Context<char, void, peg::diag_single>;
             std::printf("%-12s %12s %12s %12s %12s\n",
-                        "policy", "summary", "rule_state", "lr_frame", "context");
+                        "policy",
+                        "summary",
+                        "rule_state",
+                        "lr_frame",
+                        "context");
             std::printf("%-12s %12zu %12zu %12zu %12zu\n",
-                        "full", sizeof(Full::FailureSummary), sizeof(Full::RuleState),
-                        sizeof(Full::LRFrame), sizeof(Full));
+                        "full",
+                        sizeof(Full::FailureSummary),
+                        sizeof(Full::RuleState),
+                        sizeof(Full::LRFrame),
+                        sizeof(Full));
             std::printf("%-12s %12zu %12zu %12zu %12zu\n",
-                        "single", sizeof(Single::FailureSummary), sizeof(Single::RuleState),
-                        sizeof(Single::LRFrame), sizeof(Single));
+                        "single",
+                        sizeof(Single::FailureSummary),
+                        sizeof(Single::RuleState),
+                        sizeof(Single::LRFrame),
+                        sizeof(Single));
             return 0;
         }
+#if defined(PEGLIB_CAPTURE_STATS)
+        if (std::strcmp(argv[i], "--capture-stats") == 0) {
+            const auto input = peglib_bench::fixtures::left_recursive_chain(quick ? 500 : 5000);
+            return capture_stats(input);
+        }
+#endif
         if (std::strcmp(argv[i], "--quick") == 0)
             quick = true;
         if (std::strcmp(argv[i], "--depth") == 0) {
