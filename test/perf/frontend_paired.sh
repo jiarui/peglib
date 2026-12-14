@@ -3,8 +3,12 @@
 # Alternates complete runs, compares output fingerprints, and reports medians.
 # FRONTEND_BENCH_ARGS supplies the same whitespace-separated options to both.
 # FRONTEND_BENCH_ARGS_A/B append options to one side, such as B's --capture.
+# FRONTEND_BENCH_REFERENCE=1 compares different output kinds (for example AST
+# versus official Lua bytecode): each side's digest must be stable, but the two
+# digests and the token counts are not compared.
 # Example: FRONTEND_BENCH_ARGS="--suite micro --per-file" sh test/perf/frontend_paired.sh A B
 set -f
+reference=${FRONTEND_BENCH_REFERENCE:-0}
 bench_args=${FRONTEND_BENCH_ARGS:-}
 args_a="$bench_args ${FRONTEND_BENCH_ARGS_A:-}"
 args_b="$bench_args ${FRONTEND_BENCH_ARGS_B:-}"
@@ -43,7 +47,7 @@ while [ "$i" -lt "$rounds" ]; do
     i=$((i + 1))
 done
 
-awk -F '\t' -v afile="$tmp/a" -v bfile="$tmp/b" -v rounds="$rounds" -v a="$1" -v b="$2" '
+awk -F '\t' -v afile="$tmp/a" -v bfile="$tmp/b" -v rounds="$rounds" -v a="$1" -v b="$2" -v reference="$reference" '
 function median(side, key,    n, i, j, value) {
     n = samples[side, key]
     for (i = 1; i <= n; ++i) {
@@ -76,7 +80,7 @@ NF != 13 {
         digest[side, key] = $12
         nodes[side, key] = $10
         memo[side, key] = $11
-        metadata[side, key] = $4 FS $5 FS $6 FS $9
+        metadata[side, key] = $4 FS $5 FS $6 FS (reference ? "" : $9)
     } else {
         if (digest[side, key] != $12) {
             print side ": digest changed between rounds for " $2 "/" $3 > "/dev/stderr"
@@ -86,7 +90,7 @@ NF != 13 {
             print side ": node/memo count changed between rounds for " $2 "/" $3 > "/dev/stderr"
             bad = 1
         }
-        if (metadata[side, key] != ($4 FS $5 FS $6 FS $9)) {
+        if (metadata[side, key] != ($4 FS $5 FS $6 FS (reference ? "" : $9))) {
             print side ": input metadata changed between rounds for " $2 "/" $3 > "/dev/stderr"
             bad = 1
         }
@@ -105,7 +109,7 @@ END {
             bad = 1
             continue
         }
-        if (digest["A", key] != digest["B", key]) {
+        if (!reference && digest["A", key] != digest["B", key]) {
             print "A/B digest mismatch: " key > "/dev/stderr"
             bad = 1
         }
@@ -129,6 +133,10 @@ END {
             parts[1], parts[2], ma, mb, (mb - ma) * 100 / ma, \
             nodes["A", key], nodes["B", key], memo["A", key], memo["B", key]
     }
-    print "Token/AST/diagnostic fingerprints and input metadata agree in all " keys " workloads."
+    if (reference) {
+        print "Input metadata agrees and each engine output fingerprint is stable in all " keys " workloads; output kinds differ."
+    } else {
+        print "Token/AST/diagnostic fingerprints and input metadata agree in all " keys " workloads."
+    }
 }
 ' "$tmp/a" "$tmp/b"

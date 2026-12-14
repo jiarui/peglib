@@ -37,6 +37,7 @@
 #include "lua/compile.h"
 #include "lua/lex.h"
 #include "lua/parser_grammar.h"
+#include "frontend_workloads.hpp"
 
 #if defined(YUESHI_FRONTEND_MEMORY_DRIVER)
 #include <limits>
@@ -136,15 +137,10 @@ void operator delete[](void* pointer, std::size_t, std::align_val_t) noexcept
 namespace
 {
 using Clock = std::chrono::steady_clock;
+using namespace peglib_bench::frontend;
 using ys::lua::AstNode;
 using ys::lua::Token;
 using ys::lua::TokenID;
-
-void require(bool condition, std::string_view message)
-{
-    if (!condition)
-        throw std::runtime_error{std::string{message}};
-}
 
 class Fingerprint
 {
@@ -214,13 +210,6 @@ std::string ast_fingerprint(const AstNode& ast)
     hash.text(ys::lua::ASTPrinter::to_sexp(ast));
     return hash.str();
 }
-
-struct Workload
-{
-    std::string name;
-    std::string source;
-    bool succeeds{true};
-};
 
 struct Stats
 {
@@ -427,7 +416,8 @@ std::vector<Result> run_valid(const Workload& workload,
                               std::string suite,
                               int iterations,
                               bool capture,
-                              bool diag_single)
+                              bool diag_single,
+                              bool full_only)
 {
     const auto reference = prepare(workload);
     const auto valid_lex = [&](const Observation& observed) {
@@ -440,56 +430,59 @@ std::vector<Result> run_valid(const Workload& workload,
     const auto valid_full = [&](const Observation& observed) {
         return observed.auxiliary == reference.auxiliary;
     };
-    const double lex = measure(
-        workload.name + "/lex",
-        iterations,
-        [&] { return lex_once(workload, false).observation; },
-        valid_lex);
-    const double parse = measure(
-        workload.name + "/parse",
-        iterations,
-        [&] { return parse_once(reference.prepared, false, capture, diag_single).observation; },
-        valid_parse);
+    std::vector<Result> results;
+    if (!full_only) {
+        const double lex = measure(
+            workload.name + "/lex",
+            iterations,
+            [&] { return lex_once(workload, false).observation; },
+            valid_lex);
+        const double parse = measure(
+            workload.name + "/parse",
+            iterations,
+            [&] { return parse_once(reference.prepared, false, capture, diag_single).observation; },
+            valid_parse);
+        const auto parse_stats = capture ? Stats{} : reference.parse;
+        results.push_back({suite,
+                           "lex",
+                           workload.name,
+                           1,
+                           workload.source.size(),
+                           iterations,
+                           lex * 1000.0,
+                           reference.tokens,
+                           reference.lex.nodes,
+                           reference.lex.memo,
+                           reference.fingerprint});
+        results.push_back({suite,
+                           "parse",
+                           workload.name,
+                           1,
+                           workload.source.size(),
+                           iterations,
+                           parse * 1000.0,
+                           reference.tokens,
+                           parse_stats.nodes,
+                           parse_stats.memo,
+                           reference.fingerprint});
+    }
     const double full = measure(
         workload.name + "/full",
         iterations,
         [&] { return full_once(workload, false, capture).observation; },
         valid_full);
-    const auto parse_stats = capture ? Stats{} : reference.parse;
-
-    return {{suite,
-             "lex",
-             workload.name,
-             1,
-             workload.source.size(),
-             iterations,
-             lex * 1000.0,
-             reference.tokens,
-             reference.lex.nodes,
-             reference.lex.memo,
-             reference.fingerprint},
-            {suite,
-             "parse",
-             workload.name,
-             1,
-             workload.source.size(),
-             iterations,
-             parse * 1000.0,
-             reference.tokens,
-             parse_stats.nodes,
-             parse_stats.memo,
-             reference.fingerprint},
-            {suite,
-             "full",
-             workload.name,
-             1,
-             workload.source.size(),
-             iterations,
-             full * 1000.0,
-             reference.tokens,
-             std::nullopt,
-             std::nullopt,
-             reference.fingerprint}};
+    results.push_back({suite,
+                       "full",
+                       workload.name,
+                       1,
+                       workload.source.size(),
+                       iterations,
+                       full * 1000.0,
+                       reference.tokens,
+                       std::nullopt,
+                       std::nullopt,
+                       reference.fingerprint});
+    return results;
 }
 
 Result run_error(const Workload& workload, std::string suite, int iterations, bool capture)
@@ -518,14 +511,15 @@ void run_suite(const std::vector<Workload>& workloads,
                int iterations,
                bool per_file,
                bool capture,
-               bool diag_single)
+               bool diag_single,
+               bool full_only)
 {
     require(!workloads.empty(), "an empty benchmark suite");
     std::map<std::string, Result> totals;
     Fingerprint hash;
     for (const auto& workload : workloads) {
         auto results = workload.succeeds
-                           ? run_valid(workload, suite, iterations, capture, diag_single)
+                           ? run_valid(workload, suite, iterations, capture, diag_single, full_only)
                            : std::vector<Result>{run_error(workload, suite, iterations, capture)};
         hash.text(workload.name);
         hash.text(results.front().fingerprint);
@@ -650,84 +644,6 @@ void run_recovery(int iterations)
            reference.observation.stats.nodes,
            reference.observation.stats.memo,
            reference.fingerprint});
-}
-
-std::string read_file(const std::filesystem::path& path)
-{
-    std::ifstream input{path, std::ios::binary};
-    require(input.good(), "cannot open " + path.string());
-    return {std::istreambuf_iterator<char>{input}, {}};
-}
-
-std::vector<Workload> corpus(const std::filesystem::path& directory)
-{
-    std::vector<std::filesystem::path> paths;
-    for (const auto& entry : std::filesystem::directory_iterator{directory}) {
-        if (entry.path().extension() == ".lua")
-            paths.push_back(entry.path());
-    }
-    std::sort(paths.begin(), paths.end());
-    require(!paths.empty(), "no .lua files under " + directory.string());
-    std::vector<Workload> result;
-    for (const auto& path : paths) {
-        result.push_back({path.filename().string(), read_file(path)});
-    }
-    return result;
-}
-
-std::string lexical_input()
-{
-    std::string source;
-    for (int i = 0; i < 128; ++i) {
-        const auto id = std::to_string(i);
-        source += "local identifier_" + id + " = 0x1.fp3 + 1234567890\n";
-        source += "local text_" + id + " = \"abcdefghijklmnopqrstuvwxyz0123456789\\n\\x41\"\n";
-        source += "local long_" + id + " = [==[" + std::string(384, 'x') + "]==]\n";
-        source += "-- a line comment with spaces, punctuation and 1234567890\n";
-        source += "identifier_" + id + " = identifier_" + id + "\n";
-    }
-    return source;
-}
-
-std::string expression_input()
-{
-    std::string source;
-    for (int i = 0; i < 32; ++i) {
-        source += "local value_" + std::to_string(i) + " = ";
-        for (int j = 0; j < 128; ++j) {
-            if (j)
-                source += (j % 3 == 0) ? " + " : (j % 3 == 1) ? " * " : " .. ";
-            source += "name" + std::to_string(j);
-        }
-        source += '\n';
-    }
-    source += "return value0\n";
-    return source;
-}
-
-std::string statement_input()
-{
-    std::string source;
-    for (int i = 0; i < 512; ++i) {
-        const auto id = std::to_string(i);
-        source += "object_" + id + ".field[index_" + id + "] = alpha + beta * gamma\n";
-        source += "object_" + id + ":method(alpha, {key = 'value'}, 42)\n";
-    }
-    return source;
-}
-
-std::vector<Workload> micro()
-{
-    std::string syntax_error;
-    for (int i = 0; i < 128; ++i) {
-        syntax_error += "local value_" + std::to_string(i) + " = " + std::to_string(i) + "\n";
-    }
-    syntax_error += "local = 1\n";
-    return {{"lex-scan", lexical_input()},
-            {"expr-dense", expression_input()},
-            {"stat-dispatch", statement_input()},
-            {"error-syntax", std::move(syntax_error), false},
-            {"error-lex", "local before = 1\nlocal text = \"unterminated", false}};
 }
 
 #if defined(YUESHI_FRONTEND_MEMORY_DRIVER)
@@ -1075,7 +991,8 @@ void usage()
 {
     std::cout
         << "usage: yueshi_frontend_bench [--quick] [--iterations N] [--suite all|corpus|micro]\n"
-           "                            [--capture] [--diag-single] [--per-file] [file.lua ...]\n";
+           "                            [--capture] [--diag-single] [--full-only] [--per-file]\n"
+           "                            [--workload NAME] [file.lua ...]\n";
 }
 
 } // namespace
@@ -1092,9 +1009,11 @@ try {
     }
     int iterations = 3;
     std::string suite = "all";
+    std::string selected_workload;
     bool per_file = false;
     bool capture = false;
     bool diag_single = false;
+    bool full_only = false;
     std::vector<std::filesystem::path> files;
     for (int i = 1; i < argc; ++i) {
         const std::string_view arg{argv[i]};
@@ -1102,12 +1021,16 @@ try {
             capture = true;
         } else if (arg == "--diag-single") {
             diag_single = true;
+        } else if (arg == "--full-only") {
+            full_only = true;
         } else if (arg == "--quick") {
             iterations = 1;
         } else if (arg == "--iterations" && i + 1 < argc) {
             iterations = positive(argv[++i], "--iterations");
         } else if (arg == "--suite" && i + 1 < argc) {
             suite = argv[++i];
+        } else if (arg == "--workload" && i + 1 < argc) {
+            selected_workload = argv[++i];
         } else if (arg == "--per-file") {
             per_file = true;
         } else if (arg == "--help") {
@@ -1122,6 +1045,7 @@ try {
         }
     }
     require(suite == "all" || suite == "corpus" || suite == "micro", "unknown --suite: " + suite);
+    require(selected_workload.empty() || files.empty(), "--workload cannot select among custom files");
 
     std::cout << "suite\tstage\tworkload\tfiles\tbytes\titerations\tms\tmib_s\ttokens"
                  "\tnodes\tmemo\tdigest\tok\n";
@@ -1129,15 +1053,18 @@ try {
         std::vector<Workload> custom;
         for (const auto& path : files)
             custom.push_back({path.filename().string(), read_file(path)});
-        run_suite(custom, "custom", iterations, per_file, capture, diag_single);
+        run_suite(custom, "custom", iterations, per_file, capture, diag_single, full_only);
     } else {
         if (suite == "all" || suite == "corpus") {
-            run_suite(corpus(YUESHI_CORPUS_DIR),
-                      "corpus", iterations, per_file, capture, diag_single);
+            run_suite(select_workload(corpus(YUESHI_CORPUS_DIR), selected_workload),
+                      "corpus", iterations, per_file, capture, diag_single, full_only);
         }
         if (suite == "all" || suite == "micro") {
-            run_suite(micro(), "micro", iterations, per_file, capture, diag_single);
-            run_recovery(iterations);
+            run_suite(select_workload(micro(), selected_workload),
+                      "micro", iterations, per_file, capture, diag_single, full_only);
+            if (!full_only) {
+                run_recovery(iterations);
+            }
         }
     }
     return 0;

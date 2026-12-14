@@ -22,7 +22,9 @@
 - 后续优化和性能对照先在 MSVC Release 上进行。历史 GCC 数字不与新口径混用。
 
 “与手写实现同一级别”需要分别测量纯识别、同 Token 词法、同 AST 语法解析和完整编译。
-Lua 官方 `lparser.c` 还进行作用域处理与字节码生成，不能直接当作本前端的解析基线。
+Lua 5.4.8 官方 `luaL_loadbuffer` 已作为完整前端的工程目标：它包含作用域处理与字节码生成，
+本前端则返回 AST，所以两者比较完整入口的相对量级，不把时间比当作同 AST 的严格下界。
+需要严格同输出结论时，仍应另建同 Token、同 AST 的手写参照。
 
 ## 2. 当前执行模型及问题
 
@@ -196,7 +198,9 @@ cut 或恢复进入通用路径。数字、名字、空白、运算符和字符�
 
 `yueshi_frontend_memory` 和未插桩的 `yueshi_frontend_rss` 分别统计分配请求与 Windows 进程峰值。
 每个阶段/负载使用独立进程；AST S-expression 和指纹只在吞吐/正确性程序中生成，避免调试字符串
-污染峰值。方法见 [前端 baseline](../test/perf/FRONTEND_BASELINE.md)。
+污染峰值。官方 Lua 对照另用 `lua_Alloc` 统计 C 核心分配，并在独立未插桩程序中查询同一 Windows
+进程峰值；它的 retained 包含 Lua state/Proto，不与 AST retained 直接判等。方法见
+[前端 baseline](../test/perf/FRONTEND_BASELINE.md)。
 
 通用 `peglib_bench` 需要加入同口径内存覆盖，至少包括 JSON、算术回溯、LR、memo 重用和诊断负载。
 还应增加算法计数：规则求值、有效 memo 命中、摘要合并、capture 回滚、最终节点与丢弃节点。
@@ -227,8 +231,9 @@ cut 或恢复进入通用路径。数字、名字、空白、运算符和字符�
 
 ### C. 静态分派和专用识别算法
 
-实现 FIRST、公共前缀、正规自动机、suffix/precedence 计划，减少重复识别和规则调用。此阶段才
-评估哪些文法能够接近手写解析器，并建立同 Token、同 AST 的手写参照。
+实现 FIRST、公共前缀、正规自动机、suffix/precedence 计划，减少重复识别和规则调用。官方 Lua
+完整前端参照已经建立；此阶段评估哪些文法能够接近手写解析器，需要严格同输出比值时再建立同
+Token、同 AST 的手写参照。
 
 ### D. 默认策略、AOT 与 SIMD
 
@@ -263,6 +268,14 @@ AOT 用于展开已经验证的规则计划，不直接实现机器码后端。S
   一致。corpus parse 累计分配 360.4 → 97.6 MB，分配次数 5,172,086 → 213,806，实时高水位
   20.20 → 7.56 MB，AST 保留量相同；未插桩进程工作集/私有提交分别下降 48.2%/56.0%。详细口径
   见前端 baseline，不能把这些收益外推到尚不支持的 recovery/skipper 或病态无 memo 回溯。
+- Lua 5.4.8 官方 `luaL_loadbuffer` 目标基线已覆盖同一 33 文件 corpus 和四个适用 micro 输入，
+  不执行 chunk，状态与结果销毁计入时间，字节码/错误指纹跨轮稳定。七轮 MSVC 对照中 capture full
+  corpus 为 832.374 ms，官方为 8.525 ms（97.6x）；expr-dense 为 62.2x，stat-dispatch 为
+  133.3x。capture/official 的 corpus 累计分配约 275x、实时高水位约 57x，未插桩进程工作集
+  15.92/5.66 MB。官方输出是 Proto/字节码且还做作用域处理，故这些比值是完整前端的工程目标，
+  不是同 AST 的严格下界；`lex-scan` 因官方 200 个局部变量上限单列，不进入官方 micro 总计。
+  详见前端 baseline。下一阶段先量化普通 capture 的活动帧扫描与规则包装，再决定轻量规则帧和
+  FIRST 分派，不用这一总入口差距直接推断某个局部机制的获利。
 - 诊断策略必须把“报告几项期望”与“是否保留跨规则诊断摘要”分开。single 保留一个摘要和
   quiet/memo/LR 语义；删除摘要属于另一个 diag_none 能力级别，不能混入其收益估算。
 - inline single 原型已通过双模式语义测试。通用 7 轮 MSVC 对照中，Lua-like -25.2%、位置相关诊断

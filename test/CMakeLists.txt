@@ -218,6 +218,21 @@ add_test(NAME peglib_as_subproject
 # compile_time.cmake.
 # ---------------------------------------------------------------------------
 if(PEGLIB_BUILD_BENCHMARKS)
+    enable_language(C)
+    set(lua_reference_dir ${PROJECT_SOURCE_DIR}/third_party/lua-5.4.8/src)
+    set(lua_reference_sources
+        lapi.c lcode.c lctype.c ldebug.c ldo.c ldump.c lfunc.c lgc.c
+        llex.c lmem.c lobject.c lopcodes.c lparser.c lstate.c lstring.c
+        ltable.c ltm.c lundump.c lvm.c lzio.c lauxlib.c)
+    list(TRANSFORM lua_reference_sources PREPEND ${lua_reference_dir}/)
+    add_library(peglib_lua_548 STATIC ${lua_reference_sources})
+    target_include_directories(peglib_lua_548 PUBLIC ${lua_reference_dir})
+    set_target_properties(peglib_lua_548 PROPERTIES
+        C_STANDARD 99 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
+    if(MSVC)
+        target_compile_definitions(peglib_lua_548 PRIVATE _CRT_SECURE_NO_WARNINGS)
+    endif()
+
     foreach(bench_target IN ITEMS peglib_bench peglib_bench_single peglib_capture_stats)
         add_executable(${bench_target}
             perf/bench.cpp)
@@ -257,6 +272,13 @@ if(PEGLIB_BUILD_BENCHMARKS)
     target_compile_options(yueshi_frontend_bench PRIVATE
         $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-O2>)
 
+    add_executable(yueshi_official_bench perf/official_lua_bench.cpp)
+    target_link_libraries(yueshi_official_bench PRIVATE peglib_test_warnings peglib_lua_548)
+    target_compile_definitions(yueshi_official_bench PRIVATE
+        YUESHI_CORPUS_DIR="${PROJECT_SOURCE_DIR}/yueshi/test/corpus/lua-5.4.8-tests")
+    target_compile_options(yueshi_official_bench PRIVATE
+        $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-O2>)
+
     # Allocation counts affect every global new in their executable, so keep
     # them separate from both throughput and uninstrumented process sampling.
     if(MSVC)
@@ -275,5 +297,16 @@ if(PEGLIB_BUILD_BENCHMARKS)
         endforeach()
         target_compile_definitions(yueshi_frontend_memory PRIVATE
             YUESHI_FRONTEND_ALLOCATION_TRACKING)
+
+        foreach(memory_target IN ITEMS yueshi_official_memory yueshi_official_rss)
+            add_executable(${memory_target} perf/official_lua_bench.cpp)
+            target_link_libraries(${memory_target} PRIVATE
+                peglib_test_warnings peglib_lua_548 psapi)
+            target_compile_definitions(${memory_target} PRIVATE
+                YUESHI_OFFICIAL_MEMORY_DRIVER
+                YUESHI_CORPUS_DIR="${PROJECT_SOURCE_DIR}/yueshi/test/corpus/lua-5.4.8-tests")
+        endforeach()
+        target_compile_definitions(yueshi_official_memory PRIVATE
+            YUESHI_OFFICIAL_ALLOCATION_TRACKING)
     endif()
 endif()

@@ -46,6 +46,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   formatting and fingerprinting stay in the throughput executable so validation
   strings do not inflate the memory samples. `frontend_paired.sh` supports
   different additional arguments for its two executables.
+- **The frontend benchmark has an unmodified Lua 5.4.8 source-to-Proto
+  reference.** `yueshi_official_bench` measures `luaL_loadbuffer` and state
+  destruction without executing chunks; separate MSVC targets cover its Lua
+  allocator and Windows process peaks. `--full-only`, `--workload` and the
+  paired script's explicit different-output reference mode align the input
+  workloads without comparing AST and bytecode fingerprints as equal outputs.
 
 ### Changed — capture storage and left-recursive execution
 

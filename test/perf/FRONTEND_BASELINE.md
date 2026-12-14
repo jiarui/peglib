@@ -48,6 +48,13 @@ Options:
 - `--diag-single` selects `Context<Token, void, diag_single>` for the standalone
   `parse` stage only. It composes with `--capture`; `lex`, `full` and `recover`
   still use their existing Contexts and diagnostic fingerprints.
+- `--full-only` emits only `full` rows and suppresses the separate recovery
+  workload. `--workload NAME` selects one file from `--suite corpus` or
+  `--suite micro`. These options support the official Lua reference below.
+- `yueshi_official_bench` accepts the same workload, iteration and per-file
+  selection for `corpus` or `micro`, but measures only official Lua's complete
+  frontend. It defaults to corpus; micro requires a workload because the
+  official compiler rejects `lex-scan` as explained below.
 
 `frontend_paired.sh` runs each executable seven times alternately and takes a
 median for every stage/workload. `FRONTEND_BENCH_ARGS` passes the same options to
@@ -64,8 +71,11 @@ FRONTEND_BENCH_ARGS_B="--capture" \
 
 `FRONTEND_BENCH_ARGS_A` and `FRONTEND_BENCH_ARGS_B` append options to only one
 side. The last example therefore compares the two parser executors in one binary.
-The script rejects missing rows, failed checks, changed metadata, unstable counts
-and differing fingerprints. Node/memo changes **between** versions are reported,
+For the different-output official comparison, `FRONTEND_BENCH_REFERENCE=1`
+keeps the metadata and per-engine stability checks but does not compare AST and
+bytecode digests or their token-count fields. Use it with `--full-only` on the
+yueshi side. Ordinarily, the script rejects missing rows, failed checks, changed
+metadata, unstable counts and differing fingerprints. Node/memo changes **between** versions are reported,
 because reducing them can be the purpose of an optimization. Do not run other
 CPU-heavy work while sampling. Numbers from different machines or compiler
 options are separate baselines.
@@ -162,6 +172,118 @@ includes tree structure, flags, spans and expected items. Direct pre-lexed and
 full ASTs must agree. A combined digest identifies each workload and its corpus
 aggregation. Changing the debug printer's format also changes this harness's
 fingerprint version and requires a new fingerprint baseline.
+
+## Official Lua target baseline on 2026-12-14
+
+`yueshi_official_bench` measures the unmodified Lua 5.4.8 core as an end-to-end
+frontend reference. The source is vendored under `third_party/lua-5.4.8`; it
+came from <https://www.lua.org/ftp/lua-5.4.8.tar.gz>, SHA-256
+`4f18ddae154e793e46eeab727c59ef1c0c0c2b744e7b94219710d76f530629ae`.
+Only the core and `lauxlib.c` enter the benchmark library. The host's Lua 5.5
+executable is not involved.
+
+The measured operation creates a fresh Lua state, calls `luaL_loadbuffer`,
+checks for a function or the intended syntax error, and closes the state. It
+never executes the chunk. State construction and destruction are inside the
+timed region, as are the AST's ownership and destruction in the existing
+`compile_source` measurement. A leading `#` line retains one newline, matching
+the official `luaL_loadfile` and yueshi tokenizer behavior. Binary chunks and
+syntax-error fingerprints are produced by a separate reference call, outside
+the timed region. Every timed iteration still checks status and result type.
+
+This is a **source-to-Proto/bytecode** reference; yueshi produces a source-to-
+AST result. Official Lua also performs scope analysis and code generation.
+The ratio is therefore an engineering target for the complete frontend, not a
+strict same-output bound or a timing correctness test. Each engine's output
+fingerprint must remain stable, but AST and bytecode fingerprints are not
+compared with each other. The existing Token/AST/diagnostic comparisons between
+tree and capture remain unchanged.
+
+`--full-only` limits `yueshi_frontend_bench` to the comparable `full` rows.
+`--workload NAME` selects one file from a named suite in either executable.
+`FRONTEND_BENCH_REFERENCE=1` makes `frontend_paired.sh` require identical input
+metadata and stable per-engine digests while allowing different output kinds:
+
+```sh
+FRONTEND_BENCH_REFERENCE=1 \
+FRONTEND_BENCH_ARGS="--suite corpus" \
+FRONTEND_BENCH_ARGS_A="--full-only --capture" \
+sh test/perf/frontend_paired.sh \
+    build-perf-msvc/test/Release/yueshi_frontend_bench.exe \
+    build-perf-msvc/test/Release/yueshi_official_bench.exe 7
+
+# Use --suite micro --workload expr-dense (or stat-dispatch,
+# error-syntax, error-lex) for a directed comparison.
+```
+
+Seven alternating runs used the same MSVC Release toolchain, logical processor
+0 and high priority as the other current measurements. Times are median
+milliseconds. The official column is from the capture/official alternation;
+the tree/official run had its own independent official samples.
+
+| workload | yueshi tree | yueshi capture | official Lua | capture / official |
+|---|---:|---:|---:|---:|
+| corpus, 33 files | 932.506 | 832.374 | 8.525 | 97.6x |
+| expr-dense | 53.352 | 38.480 | 0.619 | 62.2x |
+| stat-dispatch | 118.379 | 100.660 | 0.755 | 133.3x |
+| error-syntax | 3.733 | 2.514 | 0.057 | 44.1x |
+| error-lex | 0.184 | 0.192 | 0.006 | about 32x |
+
+The corpus ratio is approximately two orders of magnitude even though the
+official implementation also emits bytecode. It establishes substantial
+execution-model overhead; it does not assign that overhead to parsing alone
+within the `full` stage. The very short error-lex row is sensitive to timer and
+process noise and is not a target by itself.
+
+Official Lua rejects `lex-scan` at line 333: its 384 local variables exceed the
+official limit of 200. That workload remains in the yueshi regression suite,
+but there is no official timing for it and no official whole-micro aggregate.
+The other three valid/error workloads listed above are measured individually.
+No failing input is silently dropped from an official comparison.
+
+The official corpus bytecode digest is `0x935dffdbd1e79992`; expr-dense,
+stat-dispatch, error-syntax and error-lex respectively produced
+`0x2f3e79bde8ae4e3e`, `0x02bb7c8ce67793e8`, `0x3ac4b9fd7d4f3782` and
+`0xe068259e1d7280bf`. Binary-chunk digests are specific to this build and
+architecture, unlike the cross-compiler AST fingerprints.
+
+### Official reference memory
+
+`yueshi_official_memory` uses a custom `lua_Alloc` to count requested bytes and
+live allocations, including state construction, compilation and `lua_close`.
+`yueshi_official_rss` has no allocation instrumentation and queries the same
+Windows process-lifetime peaks as the frontend probe. The existing launcher
+can join them:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File test/perf/frontend_memory.ps1 `
+    -AllocationBench build-perf-msvc/test/Release/yueshi_official_memory.exe `
+    -RssBench build-perf-msvc/test/Release/yueshi_official_rss.exe `
+    -Suite corpus -Workload corpus
+```
+
+The following corpus `full` rows use one fresh process per engine and the same
+per-file memory protocol. Official allocation counters cover the Lua allocator,
+not C++ harness allocations; yueshi counters cover global C++ `new`. Official
+live peak is the maximum per-file Lua-state allocation, and retained is the sum
+of per-file live state plus Proto allocations immediately before `lua_close`.
+It is not an AST-retained equivalent. Process peaks include the respective
+harnesses and are the more direct whole-program memory comparison.
+
+| measurement | yueshi tree | yueshi capture | official Lua |
+|---|---:|---:|---:|
+| allocated bytes | 1,197,767,317 | 934,918,781 | 3,396,494 |
+| allocation calls | 8,762,358 | 3,804,078 | 22,949 |
+| live peak bytes | 20,881,734 | 8,505,625 | 149,296 |
+| retained bytes, different output/state kinds | 12,209,578 | 12,209,578 | 1,380,437 |
+| peak working set bytes | 30,453,760 | 15,917,056 | 5,656,576 |
+| peak private bytes | 26,718,208 | 12,234,752 | 1,966,080 |
+
+The official `realloc` counter adds each requested new size and adjusts live
+bytes by Lua's supplied old size; allocator bookkeeping and temporary old/new
+buffer overlap are observed only by the separate process measurement. These
+numbers establish a memory target as well as a timing target, without claiming
+that the different retained outputs can be substituted for one another.
 
 ## Capture prototype on 2026-12-14
 
@@ -388,9 +510,10 @@ independently selected per-file medians.
 The corpus contains 33 files and 446,121 source bytes. One lex/parse pass produces
 106,770 Tokens including EOS, 678,495 lexer nodes and 2,139,336 parser nodes.
 Final memo totals are 7,990 and 164,605 respectively. No handwritten same-AST
-reference has been measured yet, so these tables do not claim a handwritten
-speedup ratio. Adding that reference is a subsequent step in the performance
-plan; the official Lua compiler performs additional work and is not a substitute.
+reference has been measured yet, so these tables do not claim a strict
+same-output handwritten ratio. The official Lua target above is an end-to-end
+frontend reference with a different output; a same-AST reference remains a
+separate step if a strict ratio is needed.
 
 ## Verification for this baseline
 
