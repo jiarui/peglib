@@ -4,6 +4,7 @@
 #include "doctest.h"
 
 #include <algorithm>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 
@@ -520,4 +521,334 @@ TEST_CASE("error-parseerror-is-swallowed-at-the-entry")
     peg::Context ctx2{plain};
     CHECK(CutProbe::parse(CutProbe::r, ctx2));
     CHECK(ctx2.mark() == 1);
+}
+
+
+namespace
+{
+
+template<class Diag>
+using ErrorContext = peg::Context<char, void, Diag>;
+
+struct PEG_GRAMMAR(ErrSingleLR, void)
+{
+    RULE(num) { return +digit; };
+    RULE(expr) { return (expr >> '+' >> num) | num; };
+    RULE(s) { return expr >> eof; };
+    PEG_START(s);
+};
+
+struct PEG_GRAMMAR(ErrSingleMemo, void)
+{
+    RULE(num) { return digit; };
+    RULE(pair) { return (num >> '!') | num; };
+    RULE(fail) { return !num >> &alpha >> num; };
+    RULE(succeed) { return (!pair >> alpha) | pair; };
+    PEG_START(fail);
+};
+
+struct PEG_GRAMMAR(ErrSingleRecover, void)
+{
+    RULE(digit_r) { return rng('0', '9'); };
+    PEG_RECOVER(digit_r, peg::sync_set({';'}, "a digit"));
+    PEG_START(digit_r);
+};
+
+struct PEG_GRAMMAR(ErrSingleAction, int)
+{
+    RULE(num, int) { return +tok(digit); };
+    ACT(num) = [](auto&, peg::Span, std::vector<char> digits) -> int {
+        int value = 0;
+        for (char element : digits) {
+            value = value * 10 + element - '0';
+        }
+        return value;
+    };
+    RULE(sum, int) { return num >> *(ch('+') >> num) >> eof; };
+    ACT(sum) = [](auto&, peg::Span, int first, std::vector<int> rest) -> int {
+        for (int value : rest) {
+            first += value;
+        }
+        return first;
+    };
+    RULE(throwing, int) { return num; };
+    ACT(throwing) = [](auto&, peg::Span, int) -> int {
+        throw std::runtime_error{"diagnostic policy action"};
+    };
+    PEG_START(sum);
+};
+
+struct LazyFailureStats
+{
+    std::size_t produced = 0;
+};
+
+struct LazyFailureLeaf
+{
+    using is_peg = void;
+    template<class Ctx>
+    using result_type = void;
+    template<class Ctx>
+    static constexpr bool produces_node = false;
+
+    template<class Ctx>
+    peg::detail::ParseResult parse(Ctx& ctx) const
+    {
+        ctx.record_failure_lazy(ctx.mark(), [&] {
+            ++ctx.user().produced;
+            return peg::ExpectedItem{peg::ExpectedKind::Literal,
+                                     "'lazy " + std::to_string(ctx.mark()) + "'"};
+        });
+        return {false, nullptr};
+    }
+};
+inline constexpr LazyFailureLeaf lazy_failure{};
+
+struct PEG_GRAMMAR(ErrLazy, void)
+{
+    RULE(item) { return lazy_failure | (lazy_failure | (lazy_failure | ch('x'))); };
+    RULE(s) { return *item >> eof; };
+    PEG_START(s);
+};
+
+} // namespace
+
+TEST_CASE("diag: full remains the default and single keeps the first expectation")
+{
+    std::string input;
+    using Deduced = decltype(peg::Context{input});
+    static_assert(std::same_as<Deduced, ErrorContext<peg::diag_full>>);
+    static_assert(std::same_as<peg::VerboseContext<char>, ErrorContext<peg::diag_full>>);
+
+    ErrorContext<peg::diag_single> ctx{input};
+    ctx.record_failure(3, peg::ExpectedItem{peg::ExpectedKind::Literal, "'first'"});
+    ctx.record_failure(3, peg::ExpectedItem{peg::ExpectedKind::Literal, "'second'"});
+    ctx.record_failure(2, peg::ExpectedItem{peg::ExpectedKind::Literal, "'earlier'"});
+    auto error = ctx.take_error();
+    REQUIRE(error.has_value());
+    CHECK(error->position() == 3);
+    REQUIRE(error->expected().size() == 1);
+    CHECK(error->expected().begin()->text == "'first'");
+
+    ctx.record_failure(5, peg::ExpectedItem{peg::ExpectedKind::Literal, "'later'"});
+    ctx.record_failure(4, peg::ExpectedItem{peg::ExpectedKind::Literal, "'ignored'"});
+    error = ctx.take_error();
+    REQUIRE(error.has_value());
+    CHECK(error->position() == 5);
+    REQUIRE(error->expected().size() == 1);
+    CHECK(error->expected().begin()->text == "'later'");
+}
+
+TEST_CASE("diag: single replays memo summaries across public entries")
+{
+    const std::string input = "= 5";
+    ErrorContext<peg::diag_single> ctx{input};
+    REQUIRE_FALSE(ErrNested::parse(ErrNested::expr, ctx));
+    const auto first = ctx.take_error();
+    REQUIRE(first.has_value());
+    CHECK(first->position() == 0);
+    REQUIRE(first->expected().size() == 1);
+    CHECK(mentions(*first, "<letter>"));
+    CHECK(ctx.memo_count() != 0);
+
+    ctx.reset(0);
+    REQUIRE_FALSE(ErrNested::parse(ErrNested::expr, ctx));
+    const auto second = ctx.take_error();
+    REQUIRE(second.has_value());
+    CHECK(second->position() == first->position());
+    CHECK(std::ranges::equal(second->expected(), first->expected()));
+}
+
+TEST_CASE("diag: single retains quiet, skipper and memo barriers")
+{
+    {
+        const std::string input = "= ";
+        ErrorContext<peg::diag_single> ctx{input};
+        REQUIRE_FALSE(ErrNotMemo::parse(ErrNotMemo::s, ctx));
+        const auto error = ctx.take_error();
+        REQUIRE(error.has_value());
+        CHECK(error->position() == 0);
+        REQUIRE(error->expected().size() == 1);
+        ErrorContext<peg::diag_full> full{input};
+        REQUIRE_FALSE(ErrNotMemo::parse(ErrNotMemo::s, full));
+        const auto complete = full.take_error();
+        REQUIRE(complete.has_value());
+        CHECK(error->position() == complete->position());
+        CHECK(std::ranges::find(complete->expected(), *error->expected().begin()) !=
+              complete->expected().end());
+    }
+    {
+        const std::string input = "12x";
+        ErrorContext<peg::diag_single> ctx{input};
+        REQUIRE_FALSE(ErrNotMemo::parse(ErrNotMemo::t, ctx));
+        const auto error = ctx.take_error();
+        REQUIRE(error.has_value());
+        CHECK(error->position() == 2);
+        REQUIRE(error->expected().size() == 1);
+        ErrorContext<peg::diag_full> full{input};
+        REQUIRE_FALSE(ErrNotMemo::parse(ErrNotMemo::t, full));
+        const auto complete = full.take_error();
+        REQUIRE(complete.has_value());
+        CHECK(error->position() == complete->position());
+        CHECK(std::ranges::find(complete->expected(), *error->expected().begin()) !=
+              complete->expected().end());
+    }
+    {
+        const std::string input = "x = ?";
+        ErrorContext<peg::diag_single> ctx{input};
+        REQUIRE_FALSE(ErrSkip::parse(ctx));
+        const auto error = ctx.take_error();
+        REQUIRE(error.has_value());
+        CHECK(error->position() == 4);
+        REQUIRE(error->expected().size() == 1);
+        CHECK(mentions(*error, "<digit>"));
+        CHECK_FALSE(mentions(*error, "<blank>"));
+    }
+}
+
+TEST_CASE("diag: single replays a quiet rule's saved expectation")
+{
+    {
+        const std::string input = "a";
+        ErrorContext<peg::diag_single> ctx{input};
+        CHECK_FALSE(ErrSingleMemo::parse(ErrSingleMemo::fail, ctx));
+        const auto error = ctx.take_error();
+        REQUIRE(error.has_value());
+        CHECK(error->position() == 0);
+        REQUIRE(error->expected().size() == 1);
+        CHECK(mentions(*error, "<digit>"));
+    }
+    {
+        const std::string input = "1x";
+        ErrorContext<peg::diag_single> ctx{input};
+        CHECK(ErrSingleMemo::parse(ErrSingleMemo::succeed, ctx));
+        const auto error = ctx.take_error();
+        REQUIRE(error.has_value());
+        CHECK(error->position() == 1);
+        REQUIRE(error->expected().size() == 1);
+        CHECK(mentions(*error, "'!'"));
+    }
+}
+
+TEST_CASE("diag: single preserves LR summaries and recognition")
+{
+    const std::string input = "1+2+x";
+    ErrorContext<peg::diag_full> full{input};
+    ErrorContext<peg::diag_single> single{input};
+    REQUIRE_FALSE(ErrSingleLR::parse(full));
+    REQUIRE_FALSE(ErrSingleLR::parse(single));
+    CHECK(single.mark() == full.mark());
+    const auto expected = full.take_error();
+    const auto actual = single.take_error();
+    REQUIRE(expected.has_value());
+    REQUIRE(actual.has_value());
+    CHECK(actual->position() == expected->position());
+    CHECK(actual->position() == 4);
+    REQUIRE(actual->expected().size() == 1);
+    CHECK(mentions(*actual, "<digit>"));
+
+    const std::string valid = "1+2+3";
+    ErrorContext<peg::diag_single> grown{valid};
+    CHECK(ErrSingleLR::parse(grown));
+    CHECK(grown.mark() == valid.size());
+}
+
+TEST_CASE("diag: single preserves cut and recovery diagnostics")
+{
+    const std::string input = "xz";
+    ErrorContext<peg::diag_single> ctx{input};
+    CHECK_FALSE(CutProbe::parse(ctx));
+    const auto error = ctx.take_error();
+    REQUIRE(error.has_value());
+    CHECK(error->position() == 1);
+    REQUIRE(error->expected().size() == 1);
+    CHECK(mentions(*error, "'y'"));
+
+    const std::string recovered = "abc;";
+    ErrorContext<peg::diag_single> recovering{recovered};
+    CHECK(ErrSingleRecover::parse(recovering));
+    CHECK(recovering.mark() == recovered.size());
+    const auto diagnostics = recovering.take_diagnostics();
+    REQUIRE(diagnostics.size() == 1);
+    CHECK(diagnostics[0].position() == 0);
+    REQUIRE(diagnostics[0].expected().size() == 1);
+    CHECK(diagnostics[0].expected().begin()->text == "a digit");
+}
+
+TEST_CASE("diag: single leaves recognition and AST actions unchanged")
+{
+    const std::string input = "1+22+3";
+    ErrorContext<peg::diag_full> full{input};
+    ErrorContext<peg::diag_single> single{input};
+    const auto expected = ErrSingleAction::parse_ast(full);
+    const auto actual = ErrSingleAction::parse_ast(single);
+    REQUIRE(expected.has_value());
+    REQUIRE(actual.has_value());
+    CHECK(*actual == *expected);
+    CHECK(*actual == 26);
+    CHECK(single.mark() == full.mark());
+    CHECK(single.node_count() == full.node_count());
+    CHECK(single.memo_count() == full.memo_count());
+}
+
+TEST_CASE("diag: action exceptions leave both policy Contexts reusable")
+{
+    const std::string input = "1";
+    const auto check = [&](auto& ctx) {
+        CHECK_THROWS_AS(
+            static_cast<void>(ErrSingleAction::parse_ast(ErrSingleAction::throwing, ctx)),
+            const std::runtime_error&);
+        CHECK(ctx.memo_count() == 0);
+        ctx.reset(0);
+        const auto value = ErrSingleAction::parse_ast(ctx);
+        REQUIRE(value.has_value());
+        CHECK(*value == 1);
+    };
+    ErrorContext<peg::diag_full> full{input};
+    ErrorContext<peg::diag_single> single{input};
+    check(full);
+    check(single);
+}
+
+TEST_CASE("diag: single owns positional text through memo collection")
+{
+    const std::string input(4096, 'x');
+    peg::Context<char, OwnedPeak, peg::diag_single> ctx{input, OwnedPeak{}};
+    ctx.memo_limit(0);
+    REQUIRE(ErrOwned::parse(ctx));
+    CHECK(ctx.expectation_set_count() == 0);
+    const auto error = ctx.take_error();
+    REQUIRE(error.has_value());
+    CHECK(error->position() == input.size());
+    REQUIRE(error->expected().size() == 1);
+    CHECK(mentions(*error, "'custom 4096'"));
+
+    ctx.clear_memo();
+    REQUIRE(error->expected().begin()->text == "'custom 4096'");
+}
+
+TEST_CASE("diag: lazy custom text is only produced when the policy will retain it")
+{
+    const std::string input(4096, 'x');
+    {
+        peg::Context<char, LazyFailureStats> ctx{input, LazyFailureStats{}};
+        ctx.memo_limit(0);
+        REQUIRE(ErrLazy::parse(ctx));
+        CHECK(ctx.user().produced == 3 * (input.size() + 1));
+        const auto error = ctx.take_error();
+        REQUIRE(error.has_value());
+        CHECK(mentions(*error, "'lazy 4096'"));
+    }
+    {
+        peg::Context<char, LazyFailureStats, peg::diag_single> ctx{input, LazyFailureStats{}};
+        ctx.memo_limit(0);
+        REQUIRE(ErrLazy::parse(ctx));
+        CHECK(ctx.user().produced == input.size() + 1);
+        CHECK(ctx.expectation_set_count() == 0);
+        const auto error = ctx.take_error();
+        REQUIRE(error.has_value());
+        CHECK(error->position() == input.size());
+        REQUIRE(error->expected().size() == 1);
+        CHECK(mentions(*error, "'lazy 4096'"));
+    }
 }

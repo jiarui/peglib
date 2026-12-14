@@ -173,6 +173,27 @@ TEST_CASE("capture: a failed parse retains furthest-failure diagnostics")
     CHECK(capture.memo_count() == 0);
 }
 
+TEST_CASE("capture: diag_single preserves the AST and one failure expectation")
+{
+    const std::string valid{"12,3,45;6"};
+    peg::Context<char, void, peg::diag_single> ctx{valid};
+    const auto ast = CaptureShapes::parse_ast_capture(ctx);
+    REQUIRE(ast.has_value());
+    CHECK(ast->first == 12);
+    CHECK(ast->rest == std::vector<int>{3, 45});
+    CHECK(ast->last == 6);
+    CHECK(ctx.node_count() == 0);
+    CHECK(ctx.memo_count() == 0);
+
+    const std::string invalid{"12,3?"};
+    peg::Context<char, void, peg::diag_single> failed{invalid};
+    CHECK_FALSE(CaptureShapes::parse_ast_capture(failed).has_value());
+    const auto error = failed.take_error();
+    REQUIRE(error.has_value());
+    CHECK(error->position() == invalid.size() - 1);
+    CHECK(error->expected().size() == 1);
+}
+
 struct MoveNode
 {
     int value = 0;

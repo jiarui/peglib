@@ -48,8 +48,13 @@
 namespace
 {
 
-// The Context instantiation used by every workload here: char input.
-using Ctx = peg::Context<char>;
+// The Context instantiation used by every workload here: char input. The two
+// executables differ only in their compile-time diagnostic policy.
+#if defined(PEGLIB_BENCH_DIAG_SINGLE)
+using Ctx = peg::Context<char, void, peg::diag_single>;
+#else
+using Ctx = peg::Context<char, void, peg::diag_full>;
+#endif
 
 // -------------------------------------------------------------------------
 // Result reporting.
@@ -426,6 +431,19 @@ int main(int argc, char** argv)
 {
     bool quick = false;
     for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--sizes") == 0) {
+            using Full = peg::Context<char, void, peg::diag_full>;
+            using Single = peg::Context<char, void, peg::diag_single>;
+            std::printf("%-12s %12s %12s %12s %12s\n",
+                        "policy", "summary", "rule_state", "lr_frame", "context");
+            std::printf("%-12s %12zu %12zu %12zu %12zu\n",
+                        "full", sizeof(Full::FailureSummary), sizeof(Full::RuleState),
+                        sizeof(Full::LRFrame), sizeof(Full));
+            std::printf("%-12s %12zu %12zu %12zu %12zu\n",
+                        "single", sizeof(Single::FailureSummary), sizeof(Single::RuleState),
+                        sizeof(Single::LRFrame), sizeof(Single));
+            return 0;
+        }
         if (std::strcmp(argv[i], "--quick") == 0)
             quick = true;
         if (std::strcmp(argv[i], "--depth") == 0) {

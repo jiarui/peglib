@@ -139,15 +139,34 @@ LR 所需条目必须保留。纯识别、公开树和 AST 对节点身份与 ma
   `{size_t, uint32_t}` 的 16 字节布局；这是避免逐叶子哈希和 memo 膨胀的候选，不是已经成立的
   优化结果。
 
-实施顺序是先做保留现有 quiet/memo/LR 语义的 single 原型：相同位置保留第一个期望，同一份
-用例在 single/full 下分别验证单项和完整集合，并测量 inline value 与 ID 两种表示的时间、memo
-和栈代价。full 模式保留完整集合和回收语义，无需第二遍识别。`diag_none` 若实现，只作为显式
-识别入口的另一项选择。恢复诊断仍来自最终结果，不属于这套期望集合裁剪。
+首个原型已落地为 `Context<CharT, UserData, Diag>`，默认仍是 `diag_full`，CTAD 不变；
+`VerboseContext` 显式命名 full。single 在相同位置保留求值与合并顺序中的第一个期望，较远位置
+替换，较早位置忽略。`expected()` / `take_error()` 的形状不变，但至多一项；首项不保证等于 full
+排序集合的首项。`record_failure_lazy` 在 single 下会先判断是否保留，避免构造将被忽略的动态文本。
+两种模式都保留 memo/quiet/LR 回放、cut 和 recovery 诊断，识别和 AST 动作不变。
+
+single 的摘要直接保存一个原始 `Expectation`，用 `ExpectedKind` 之外的内部空标记，不以 text
+指针是否为空判断（字符和范围本来就没有文本指针）。full 的集合表、扩展索引和集合 GC 只在 full
+的 Context 中占有存储；single 的自定义文本仍有稳定所有权，memo 清扫时从摘要中的 owned 指针
+回收。公开 `expectation_set_count()` 在 single 下为 0，它不是自定义文本计数。
+
+当前 inline value 的实测大小（MSVC x64 Release）为：
+
+| 策略 | FailureSummary | RuleState | LRFrame | Context<char> |
+|---|---:|---:|---:|---:|
+| full | 16 | 48 | 80 | 520 |
+| single | 32 | 64 | 112 | 448 |
+
+因此它删除集合热路径、缩小 Context，却增大每条 memo 和每层规则帧，不能宣称同时缩小了所有内存。
+通用 `peglib_bench` / `peglib_bench_single` 以两份编译期实例化比较相同负载，没有运行期策略分支；
+`--sizes` 输出上表。静态 expectation ID 仍是可能恢复 16 字节摘要的后续实验，需要测量其注册/查找
+成本。`diag_none` 若实现，只作为显式识别入口的另一项选择。恢复诊断仍来自最终结果，不属于
+这套期望集合裁剪。
 
 found 可在读取诊断时由该位置输入生成，当前 Lua 的 `near '<token>'` 已经这样处理。对非字符
 Token 的显示仍可能调用用户的 `to_display`，分页输入还受页面生命周期约束，不能把这一层统称为
-绝对零成本。`failures_quiet()` 当前没有调用，可作为死观察接口单独清理；`m_quiet` 本身仍参与
-失败记录与 memo 回放，不能随该接口一起删除。此前只把集合改为链表或小数组的实验不再作为主线。
+绝对零成本。未使用的 `failures_quiet()` 观察接口已清理；`m_quiet` 本身仍参与失败记录与 memo
+回放，不能随该接口一起删除。此前只把集合改为链表或小数组的实验不再作为主线。
 
 ### 4.5 自动利用确定性和优先级结构
 
@@ -221,6 +240,13 @@ AOT 用于展开已经验证的规则计划，不直接实现机器码后端。S
   的 LR/recovery/skipper 或病态无 memo 回溯。
 - 诊断策略必须把“报告几项期望”与“是否保留跨规则诊断摘要”分开。single 保留一个摘要和
   quiet/memo/LR 语义；删除摘要属于另一个 diag_none 能力级别，不能混入其收益估算。
+- inline single 原型已通过双模式语义测试。通用 7 轮 MSVC 对照中，Lua-like -25.2%、位置相关诊断
+  -29.2%、LR -5.7%，但 JSON wide 仅 -2.0%。整套默认负载的进程采样峰值约增加 6%，说明集合节省
+  未必抵消 memo 项增大；full 保持默认，详细数据见通用 baseline。
+- 真实 Lua parser 的独立 parse 对照进一步验证了这一方向：tree 的 corpus -12.8%、micro +0.1%，
+  capture 的 corpus -11.9%、micro -26.8%。capture+single 的 corpus 实时高水位 11.16 → 11.08 MB，
+  tree+single 则 20.20 → 21.32 MB。capture 消除了 single 的 memo 项膨胀，适合继续实验；前端的
+  `Parser` / `compile_source` 仍保持 full 默认，基准通过直接实例化 Context 测量。
 - 永久链式 ExpectSet 曾改善 Lua 词法时间，但在通用 memo 重用路径出现回归，已撤回。
 - 缩小 `compile_source` 中 Tokenizer 的生命周期，使 lexer 与 parser 的中间 Context 不再重叠；
   该改动不改变文法或 API，按内存对照保留。

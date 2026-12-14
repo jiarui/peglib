@@ -4,7 +4,8 @@ param(
     [Parameter(Mandatory = $true)][string]$RssBench,
     [ValidateSet("all", "corpus", "micro")][string]$Suite = "all",
     [string]$Workload = "",
-    [switch]$Capture
+    [switch]$Capture,
+    [switch]$DiagSingle
 )
 
 $ErrorActionPreference = "Stop"
@@ -21,6 +22,7 @@ Write-Output ($columns -join "`t")
 foreach ($row in $rows) {
     $arguments = @("--stage", $row.stage, "--suite", $row.suite)
     if ($Capture) { $arguments += "--capture" }
+    if ($DiagSingle) { $arguments += "--diag-single" }
     if ($row.workload -ne $row.suite -or $row.stage -eq "recover") {
         $arguments += @("--workload", $row.workload)
     }

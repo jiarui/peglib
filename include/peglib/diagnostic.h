@@ -48,8 +48,13 @@ struct ExpectedItem
     }
 };
 
-// What was expected, before it is worded. The report is worded once, when
-// it is taken; a rule's published summary holds these values.
+// Context's diagnostic policy: one expectation at the furthest position, or
+// the complete set. This does not change recognition or summary replay.
+struct diag_single {};
+struct diag_full {};
+
+// What was expected, before it is worded. It is worded when a summary enters
+// the public report; a rule's published summary holds these values.
 namespace detail
 {
 
@@ -123,6 +128,27 @@ struct ExpectSet
         }
         return false;
     }
+};
+
+template<class Diag>
+struct FailureSet;
+
+template<>
+struct FailureSet<diag_full>
+{
+    const ExpectSet* value = nullptr;
+
+    [[nodiscard]] bool has() const noexcept { return value != nullptr; }
+};
+
+template<>
+struct FailureSet<diag_single>
+{
+    // A kind outside ExpectedKind is the empty marker: char and range
+    // expectations legitimately have no text pointer.
+    Expectation value{static_cast<ExpectedKind>(-1), Form::char1};
+
+    [[nodiscard]] bool has() const noexcept { return value.kind != static_cast<ExpectedKind>(-1); }
 };
 
 } // namespace detail

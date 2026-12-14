@@ -1,5 +1,6 @@
 // Real Lua frontend throughput, with output checks outside the timed region.
 // Not a CTest: use frontend_paired.sh for alternating before/after runs.
+// --diag-single changes only the standalone parser, not lex/full/recovery.
 // The existing debug printer is not clean under these two GCC warnings.
 #if defined(__GNUC__)
 #pragma GCC diagnostic push
@@ -269,17 +270,27 @@ struct ParseResult
     std::string fingerprint;
 };
 
-ParseResult parse_once(const std::vector<Token>& tokens, bool canonicalize, bool capture = false)
+ParseResult parse_once(const std::vector<Token>& tokens,
+                       bool canonicalize,
+                       bool capture = false,
+                       bool diag_single = false)
 {
+    const auto run = [&](auto& context) {
+        auto ast = capture ? ys::lua::parserconv::LuaParser::parse_ast_capture(context)
+                           : ys::lua::parserconv::LuaParser::parse_ast(context);
+        const bool valid = ast && context.mark() + 1 == tokens.size();
+        ParseResult result{
+            {valid, {context.node_count(), context.memo_count()}, ast ? ast->index() : 0}, {}};
+        if (canonicalize && ast)
+            result.fingerprint = ast_fingerprint(*ast);
+        return result;
+    };
+    if (diag_single) {
+        peg::Context<Token, void, peg::diag_single> context{tokens};
+        return run(context);
+    }
     peg::Context<Token> context{tokens};
-    auto ast = capture ? ys::lua::parserconv::LuaParser::parse_ast_capture(context)
-                       : ys::lua::parserconv::LuaParser::parse_ast(context);
-    const bool valid = ast && context.mark() + 1 == tokens.size();
-    ParseResult result{
-        {valid, {context.node_count(), context.memo_count()}, ast ? ast->index() : 0}, {}};
-    if (canonicalize && ast)
-        result.fingerprint = ast_fingerprint(*ast);
-    return result;
+    return run(context);
 }
 
 struct FullResult
@@ -415,7 +426,8 @@ void print(const Result& result)
 std::vector<Result> run_valid(const Workload& workload,
                               std::string suite,
                               int iterations,
-                              bool capture)
+                              bool capture,
+                              bool diag_single)
 {
     const auto reference = prepare(workload);
     const auto valid_lex = [&](const Observation& observed) {
@@ -436,7 +448,7 @@ std::vector<Result> run_valid(const Workload& workload,
     const double parse = measure(
         workload.name + "/parse",
         iterations,
-        [&] { return parse_once(reference.prepared, false, capture).observation; },
+        [&] { return parse_once(reference.prepared, false, capture, diag_single).observation; },
         valid_parse);
     const double full = measure(
         workload.name + "/full",
@@ -505,14 +517,15 @@ void run_suite(const std::vector<Workload>& workloads,
                const std::string& suite,
                int iterations,
                bool per_file,
-               bool capture)
+               bool capture,
+               bool diag_single)
 {
     require(!workloads.empty(), "an empty benchmark suite");
     std::map<std::string, Result> totals;
     Fingerprint hash;
     for (const auto& workload : workloads) {
         auto results = workload.succeeds
-                           ? run_valid(workload, suite, iterations, capture)
+                           ? run_valid(workload, suite, iterations, capture, diag_single)
                            : std::vector<Result>{run_error(workload, suite, iterations, capture)};
         hash.text(workload.name);
         hash.text(results.front().fingerprint);
@@ -785,17 +798,23 @@ MemoryPass memory_lex(const Workload& workload)
     return {result.observation, current_live_bytes()};
 }
 
-MemoryPass memory_parse(const std::vector<Token>& tokens, bool capture)
+MemoryPass memory_parse(const std::vector<Token>& tokens, bool capture, bool diag_single)
 {
     std::optional<AstNode> ast;
     Observation observation;
-    {
-        peg::Context<Token> context{tokens};
+    const auto parse = [&](auto& context) {
         ast = capture ? ys::lua::parserconv::LuaParser::parse_ast_capture(context)
                       : ys::lua::parserconv::LuaParser::parse_ast(context);
         observation = {ast && context.mark() + 1 == tokens.size(),
                        {context.node_count(), context.memo_count()},
                        ast ? ast->index() : 0};
+    };
+    if (diag_single) {
+        peg::Context<Token, void, peg::diag_single> context{tokens};
+        parse(context);
+    } else {
+        peg::Context<Token> context{tokens};
+        parse(context);
     }
     return {observation, current_live_bytes()};
 }
@@ -867,7 +886,8 @@ void accumulate_memory(MemoryRow& row,
 MemoryRow run_memory(const std::string& suite,
                      const std::string& stage,
                      const std::string& selected,
-                     bool capture)
+                     bool capture,
+                     bool diag_single)
 {
     require(suite == "corpus" || suite == "micro" || suite == "all", "unknown --suite: " + suite);
     require(stage == "lex" || stage == "parse" || stage == "full" || stage == "recover",
@@ -907,7 +927,9 @@ MemoryRow run_memory(const std::string& suite,
                     row,
                     workload,
                     [](const Workload& item) { return lex_once(item, false); },
-                    [capture](const LexResult& input) { return memory_parse(input.tokens, capture); });
+                    [capture, diag_single](const LexResult& input) {
+                        return memory_parse(input.tokens, capture, diag_single);
+                    });
             } else {
                 accumulate_memory(
                     row,
@@ -985,7 +1007,7 @@ void memory_usage()
     std::cout << "usage: yueshi_frontend_memory --list [all|corpus|micro]\n"
                  "       yueshi_frontend_memory --stage lex|parse|full|recover\n"
                  "                                [--suite all|corpus|micro] [--workload NAME]\n"
-                 "                                [--capture]\n";
+                 "                                [--capture] [--diag-single]\n";
 }
 #endif
 
@@ -1002,10 +1024,13 @@ int memory_main(int argc, char** argv)
     std::string workload;
     bool list = false;
     bool capture = false;
+    bool diag_single = false;
     for (int i = 1; i < argc; ++i) {
         const std::string_view arg{argv[i]};
         if (arg == "--capture") {
             capture = true;
+        } else if (arg == "--diag-single") {
+            diag_single = true;
         } else if (arg == "--list") {
             list = true;
         } else if (arg == "--suite" && i + 1 < argc) {
@@ -1031,7 +1056,7 @@ int memory_main(int argc, char** argv)
         std::cout << "suite\tstage\tworkload\tfiles\tbytes\tallocated_bytes\tallocations"
                      "\tlive_peak_bytes\tretained_bytes\tpeak_working_set_bytes"
                      "\tpeak_private_bytes\tok\n";
-        print(run_memory(suite, stage, workload, capture));
+        print(run_memory(suite, stage, workload, capture, diag_single));
     }
     return 0;
 #endif
@@ -1050,7 +1075,7 @@ void usage()
 {
     std::cout
         << "usage: yueshi_frontend_bench [--quick] [--iterations N] [--suite all|corpus|micro]\n"
-           "                            [--capture] [--per-file] [file.lua ...]\n";
+           "                            [--capture] [--diag-single] [--per-file] [file.lua ...]\n";
 }
 
 } // namespace
@@ -1069,11 +1094,14 @@ try {
     std::string suite = "all";
     bool per_file = false;
     bool capture = false;
+    bool diag_single = false;
     std::vector<std::filesystem::path> files;
     for (int i = 1; i < argc; ++i) {
         const std::string_view arg{argv[i]};
         if (arg == "--capture") {
             capture = true;
+        } else if (arg == "--diag-single") {
+            diag_single = true;
         } else if (arg == "--quick") {
             iterations = 1;
         } else if (arg == "--iterations" && i + 1 < argc) {
@@ -1101,13 +1129,14 @@ try {
         std::vector<Workload> custom;
         for (const auto& path : files)
             custom.push_back({path.filename().string(), read_file(path)});
-        run_suite(custom, "custom", iterations, per_file, capture);
+        run_suite(custom, "custom", iterations, per_file, capture, diag_single);
     } else {
         if (suite == "all" || suite == "corpus") {
-            run_suite(corpus(YUESHI_CORPUS_DIR), "corpus", iterations, per_file, capture);
+            run_suite(corpus(YUESHI_CORPUS_DIR),
+                      "corpus", iterations, per_file, capture, diag_single);
         }
         if (suite == "all" || suite == "micro") {
-            run_suite(micro(), "micro", iterations, per_file, capture);
+            run_suite(micro(), "micro", iterations, per_file, capture, diag_single);
             run_recovery(iterations);
         }
     }

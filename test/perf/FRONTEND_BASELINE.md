@@ -45,6 +45,9 @@ Options:
   successful inputs.
 - `--capture` uses `parse_ast_capture` for the Lua parser in `parse` and `full`.
   Lexing and the separate recovery workload still use the compatibility executor.
+- `--diag-single` selects `Context<Token, void, diag_single>` for the standalone
+  `parse` stage only. It composes with `--capture`; `lex`, `full` and `recover`
+  still use their existing Contexts and diagnostic fingerprints.
 
 `frontend_paired.sh` runs each executable seven times alternately and takes a
 median for every stage/workload. `FRONTEND_BENCH_ARGS` passes the same options to
@@ -115,6 +118,7 @@ powershell -ExecutionPolicy Bypass -File test/perf/frontend_memory.ps1 `
     -AllocationBench build-bench/test/Release/yueshi_frontend_memory.exe `
     -RssBench build-bench/test/Release/yueshi_frontend_rss.exe `
     -Suite all -Capture > capture-memory.tsv
+# Add -DiagSingle to either command for the standalone parser's single policy.
 ```
 
 The launcher starts a fresh process for every stage/workload, checks that both
@@ -210,6 +214,48 @@ and preparation, not sums of Context fields.
 This prototype establishes the value of the capture representation on the real
 Lua grammar. It does not establish asymptotic bounds for arbitrary PEGs without
 memoization, or cover the advanced capabilities listed above.
+
+## Diagnostic policy prototype on 2026-12-14
+
+The standalone parser benchmark's `--diag-single` switch selects the policy at
+the Context type; it does not change the grammar or AST actions. It composes
+with `--capture`. The `lex`, `full` and `recover` stages keep their existing
+Contexts, so the reference error fingerprints are unchanged too. Lua's public
+`Parser` and `compile_source` continue to use the default `diag_full`; this is
+a measurement entry, not a new frontend default.
+
+Two independent seven-round comparisons isolate the policy within each
+executor. Both used the same MSVC Release binary, pinned to logical processor 0
+at high priority. Every Token/AST/diagnostic fingerprint and input metadata
+check passed. Times are median milliseconds:
+
+| workload | tree full | tree single | change | capture full | capture single | change |
+|---|---:|---:|---:|---:|---:|---:|
+| corpus parse | 657.408 | 573.407 | -12.8% | 440.066 | 387.648 | -11.9% |
+| micro parse | 118.260 | 118.328 | +0.1% | 78.462 | 57.416 | -26.8% |
+
+The two `full` columns in the paired raw output measure the same policy and
+only indicate run-to-run variation; they are not evidence of a single-policy
+improvement. The micro tree comparison likewise shows no established gain.
+
+Corpus memory was measured in fresh processes for all four parse combinations.
+The AST was kept alive until the retained-bytes sample and the Context was
+already destroyed. All four retained 12,209,578 bytes:
+
+| executor | allocated bytes, full -> single | allocation calls, full -> single | live peak bytes, full -> single |
+|---|---:|---:|---:|
+| tree | 360,432,153 -> 372,197,153 (+3.3%) | 5,172,086 -> 5,135,534 (-0.7%) | 20,201,800 -> 21,322,937 (+5.5%) |
+| capture | 287,462,607 -> 283,794,816 (-1.3%) | 208,476 -> 189,989 (-8.9%) | 11,155,125 -> 11,084,462 (-0.6%) |
+
+The corresponding uninstrumented parse process peak working sets were
+30,343,168 -> 31,404,032 bytes for tree and 19,357,696 -> 20,185,088 for
+capture. They include executable startup and Token preparation. Together with
+the generic benchmark's larger default-suite peaks, these measurements show
+that the inline 24-byte `Expectation` trades memory for time on memo-heavy
+inputs. Capture avoids the larger memo entries and slightly lowers its live
+peak, but its whole-process peak did not decrease in this observation. The
+full/single size table and the generic results are in
+[BASELINE.md](BASELINE.md#compile-time-diagnostic-policies-2026-12-14).
 
 ## Baseline on 2026-12-12
 

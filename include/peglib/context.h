@@ -1,8 +1,8 @@
 // Context: parse state, node arena, and rule entities
 // (packrat memo + left-recursion seed/grow + commit/attempt + recovery).
 //
-//   Context<CharT, UserData> : position, input, memo, LR stack, scope stack,
-//                              diagnostics, user data
+//   Context<CharT, UserData, Diag> : position, input, memo, LR stack, scope
+//                                    stack, diagnostics, user data
 //   TreeNode                 : parse tree node, immutable once published to
 //                              the memo (DESIGN.md I3 / I4)
 //   detail::RuleEntity<Ctx>  : one per (grammar, rule, Context type, skip
@@ -221,13 +221,18 @@ Node node_deref(const Node& node)
     return tag_ < names_.size() ? names_[tag_] : std::string_view{};
 }
 
-template<class CharT, class UserData = void>
+template<class CharT, class UserData = void, class Diag = diag_full>
 class Context
 {
+    static_assert(std::same_as<Diag, diag_full> || std::same_as<Diag, diag_single>,
+                  "peglib: the diagnostic policy must be diag_full or diag_single");
+
 public:
     using value_type = CharT;
     using char_type = CharT;
     using user_type = UserData;
+    using diagnostic_type = Diag;
+    static constexpr bool full_diagnostics = std::same_as<Diag, diag_full>;
     using TreeNode = peg::TreeNode;
     using Entity = detail::RuleEntity<Context>;
 
@@ -285,13 +290,14 @@ public:
     Context(Context&&) noexcept = default;
     Context& operator=(Context&&) noexcept = default;
 
-    // What a rule tried at its furthest failure: the position and one of the
-    // Context's interned sets of what was expected there (null: no failure
-    // was kept).
+    // What a rule tried at its furthest failure: the position and the policy's
+    // expectation storage (full's interned set, or single's first value).
     struct FailureSummary
     {
         std::size_t pos = 0;
-        const detail::ExpectSet* set = nullptr;
+        detail::FailureSet<Diag> set;
+
+        [[nodiscard]] bool has() const noexcept { return set.has(); }
     };
 
     // Published rule answer: recognition and diagnostics form one snapshot.
@@ -536,7 +542,14 @@ public:
 
     // How many interned expectation sets are currently retained, including
     // garbage awaiting the next memo-linked collection. Introspection only.
-    [[nodiscard]] std::size_t expectation_set_count() const noexcept { return m_set_store.size(); }
+    [[nodiscard]] std::size_t expectation_set_count() const noexcept
+    {
+        if constexpr (full_diagnostics) {
+            return m_full.set_store.size();
+        } else {
+            return 0;
+        }
+    }
 
     // Drop every memo entry, and with them the interned expectation sets (and
     // the custom leaves' texts): only entries and the parse's own summary
@@ -549,12 +562,15 @@ public:
         m_entries = 0;
         m_limit_swept = 0;
         m_swept = 0;
-        m_extensions.clear();
-        m_extension_count = 0;
-        m_set_store.clear();
-        m_sets_at_last_gc = 0;
+        if constexpr (full_diagnostics) {
+            m_full.extensions.clear();
+            m_full.extension_count = 0;
+            m_full.set_store.clear();
+            m_full.sets_at_last_gc = 0;
+        }
         m_owned_text.clear();
         m_owned.clear();
+        m_owned_at_last_gc = 0;
         m_memo_from_left_recursion = false;
     }
 
@@ -764,15 +780,14 @@ public:
     //     what the grammar forbids), and the skipper's failures are not
     //     offered either (run_skipper): the leaves record nothing there, and
     //     a rule asked for there keeps its summary to itself;
-    //   - the rule itself still computes its own summary in full (quiet is
-    //     relative to the rule: reset while its body runs), so found outside
+    //   - the rule itself still computes its own summary under the policy
+    //     (quiet is relative to the rule: reset while its body runs), so found outside
     //     later, in this parse or a later one, it replays it;
     //   - `&e` is not quiet: what its operand tried is what was expected.
     // The report of a parse is the root rule's summary, worded when the root
     // rule returns. There is no second pass and nothing is run again.
     void quiet_failures() noexcept { ++m_quiet; }
     void unquiet_failures() noexcept { --m_quiet; }
-    [[nodiscard]] bool failures_quiet() const noexcept { return m_quiet != 0; }
 
     void begin_parse()
     {
@@ -795,7 +810,7 @@ public:
     // own) it goes into the report itself.
     void record_failure(std::size_t pos, detail::Expectation item)
     {
-        if (m_quiet != 0) {
+        if (!records_failure_at(pos)) {
             return;
         }
         if (m_lr_stack == nullptr) {
@@ -803,21 +818,27 @@ public:
             return;
         }
         FailureSummary& into = m_lr_stack->working;
-        if (pos < into.pos) {
-            return;
+        if constexpr (full_diagnostics) {
+            if (pos < into.pos) {
+                return;
+            }
         }
         if (pos > into.pos) {
-            into.pos = pos;
-            into.set = nullptr;
+            into = {};
         }
-        into.set = extended(into.set, item);
+        into.pos = pos;
+        if constexpr (full_diagnostics) {
+            into.set.value = extended(into.set.value, item);
+        } else if (!into.has()) {
+            into.set.value = item;
+        }
     }
 
     // A leaf's own item, worded already (a custom leaf's ExpectedItem): kept
     // for the Context. The built-in leaves record unworded ones.
     void record_failure(std::size_t pos, ExpectedItem item)
     {
-        if (m_quiet != 0) {
+        if (!records_failure_at(pos)) {
             return;
         }
         if (m_lr_stack == nullptr) {
@@ -842,7 +863,7 @@ public:
                  std::convertible_to<std::invoke_result_t<Producer&>, detail::Expectation>
     void record_failure_lazy(std::size_t pos, Producer producer)
     {
-        if (m_quiet == 0) {
+        if (records_failure_at(pos)) {
             record_failure(pos, producer());
         }
     }
@@ -852,15 +873,15 @@ public:
                  std::convertible_to<std::invoke_result_t<Producer&>, ExpectedItem>
     void record_failure_lazy(std::size_t pos, Producer producer)
     {
-        if (m_quiet == 0) {
+        if (records_failure_at(pos)) {
             record_failure(pos, producer());
         }
     }
 
     // Around a rule's body (RuleEntity::match). A rule asked for inside !e or
     // by the skipper keeps its summary to itself (`quiet_call`), but records
-    // it in full all the same: quiet is relative to the rule. Returns the
-    // caller's quiet depth, which the rule gives back when it returns.
+    // its policy's summary all the same: quiet is relative to the rule. Returns
+    // the caller's quiet depth, which the rule gives back when it returns.
     [[nodiscard]] std::uint32_t open_rule(bool& quiet_call) noexcept
     {
         quiet_call = m_quiet != 0;
@@ -870,13 +891,15 @@ public:
 
     void merge_failure(FailureSummary& into, const FailureSummary& from)
     {
-        if (from.set == nullptr || from.pos < into.pos) {
+        if (!from.has() || from.pos < into.pos) {
             return;
         }
         if (from.pos > into.pos) {
             into = from;
-        } else {
-            into.set = united(into.set, from.set);
+        } else if constexpr (full_diagnostics) {
+            into.set.value = united(into.set.value, from.set.value);
+        } else if (!into.has()) {
+            into = from;
         }
     }
 
@@ -895,8 +918,8 @@ public:
         }
     }
 
-    // Publish a complete value snapshot. The summary refers only to immutable
-    // interned sets, never to a frame's working storage.
+    // Publish a complete value snapshot. The summary holds an immutable set
+    // handle or its own value, never a frame's working storage.
     void publish(RuleState& state,
                  detail::ParseResult result,
                  std::size_t last_pos,
@@ -958,7 +981,7 @@ public:
     }
 
 private:
-    // The sets of a Context: one object per distinct set of expectations,
+    // The sets of a full Context: one object per distinct set of expectations,
     // shared by every summary that holds it, gone with the memo (clear_memo).
     // Every set is one set with one more expectation in it, and is found by
     // just that: (base, item). A leaf's first expectation extends no set.
@@ -969,6 +992,14 @@ private:
         const detail::ExpectSet* base = nullptr;
         detail::Expectation item;
         const detail::ExpectSet* set = nullptr; // null: a free slot
+    };
+
+    struct FullDiagnostics
+    {
+        std::vector<Extension> extensions;
+        std::size_t extension_count = 0;
+        std::deque<std::unique_ptr<const detail::ExpectSet>> set_store;
+        std::size_t sets_at_last_gc = 0;
     };
 
     static constexpr std::size_t extension_initial = 256;
@@ -1000,14 +1031,14 @@ private:
         if (base != nullptr && base->has(item)) {
             return base;
         }
-        if (m_extensions.empty()) {
-            m_extensions.resize(extension_initial);
+        if (m_full.extensions.empty()) {
+            m_full.extensions.resize(extension_initial);
         }
-        const std::size_t mask = m_extensions.size() - 1;
+        const std::size_t mask = m_full.extensions.size() - 1;
         std::size_t slot = extension_hash(base, item) & mask;
-        while (m_extensions[slot].set != nullptr) {
-            if (m_extensions[slot].base == base && m_extensions[slot].item == item) {
-                return m_extensions[slot].set;
+        while (m_full.extensions[slot].set != nullptr) {
+            if (m_full.extensions[slot].base == base && m_full.extensions[slot].item == item) {
+                return m_full.extensions[slot].set;
             }
             slot = (slot + 1) & mask;
         }
@@ -1019,11 +1050,11 @@ private:
         made->items.insert(std::lower_bound(made->items.begin(), made->items.end(), item), item);
         made->n = static_cast<std::uint32_t>(made->items.size());
         const detail::ExpectSet* set = made.get();
-        m_set_store.push_back(std::move(made));
-        m_extensions[slot] = Extension{base, item, set};
-        if (++m_extension_count * 2 > m_extensions.size()) {
-            std::vector<Extension> bigger{m_extensions.size() * 2};
-            for (const auto& old : m_extensions) {
+        m_full.set_store.push_back(std::move(made));
+        m_full.extensions[slot] = Extension{base, item, set};
+        if (++m_full.extension_count * 2 > m_full.extensions.size()) {
+            std::vector<Extension> bigger{m_full.extensions.size() * 2};
+            for (const auto& old : m_full.extensions) {
                 if (old.set == nullptr) {
                     continue;
                 }
@@ -1033,7 +1064,7 @@ private:
                 }
                 bigger[i] = old;
             }
-            m_extensions.swap(bigger);
+            m_full.extensions.swap(bigger);
         }
         return set;
     }
@@ -1061,83 +1092,137 @@ private:
     static void mark_summary(const FailureSummary& summary,
                              std::unordered_set<const detail::ExpectSet*>& live)
     {
-        const detail::ExpectSet* set = summary.set;
+        const detail::ExpectSet* set = summary.set.value;
         while (set != nullptr && live.insert(set).second) {
             set = set->base;
         }
     }
 
-    // Reclaim sets and owned strings unreachable from memo, active LR frames,
-    // or their extension chains. Rebuild the extension index because its keys
-    // contain base-set addresses; never move a live ExpectSet or string object.
+    // Reclaim expectations unreachable from memo or active LR frames. Full
+    // rebuilds the extension index because its keys contain base-set addresses;
+    // single scans the one owned-text pointer in each summary. Neither moves a
+    // live ExpectSet or string object.
     void collect_expectations()
     {
-        std::unordered_set<const detail::ExpectSet*> live;
-        live.reserve(m_set_store.size());
-        for (const auto& [pos, records] : m_mem) {
-            for (const auto& [rule, state] : records) {
-                mark_summary(state.summary, live);
-            }
-        }
-        for (const LRFrame* frame = m_lr_stack; frame != nullptr; frame = frame->next) {
-            mark_summary(frame->working, live);
-            mark_summary(frame->history, live);
-        }
-
-        std::unordered_set<std::string_view> live_text;
-        for (const auto& set : m_set_store) {
-            if (!live.contains(set.get())) {
-                continue;
-            }
-            for (const auto& item : set->items) {
-                if (item.form == detail::Form::owned) {
-                    live_text.insert(item.owned_text());
+        if constexpr (full_diagnostics) {
+            std::unordered_set<const detail::ExpectSet*> live;
+            live.reserve(m_full.set_store.size());
+            for (const auto& [pos, records] : m_mem) {
+                for (const auto& [rule, state] : records) {
+                    mark_summary(state.summary, live);
                 }
             }
-        }
-        for (auto it = m_owned.begin(); it != m_owned.end();) {
-            const std::string_view text{*it};
-            if (live_text.contains(text)) {
-                ++it;
-            } else {
-                m_owned_text.erase(text);
-                it = m_owned.erase(it);
+            for (const LRFrame* frame = m_lr_stack; frame != nullptr; frame = frame->next) {
+                mark_summary(frame->working, live);
+                mark_summary(frame->history, live);
             }
-        }
 
-        std::size_t table_size = extension_initial;
-        while (live.size() * 2 > table_size) {
-            table_size *= 2;
-        }
-        std::vector<Extension> rebuilt{table_size};
-        std::size_t count = 0;
-        for (const auto& old : m_extensions) {
-            if (old.set == nullptr || !live.contains(old.set)) {
-                continue;
+            std::unordered_set<std::string_view> live_text;
+            for (const auto& set : m_full.set_store) {
+                if (!live.contains(set.get())) {
+                    continue;
+                }
+                for (const auto& item : set->items) {
+                    if (item.form == detail::Form::owned) {
+                        live_text.insert(item.owned_text());
+                    }
+                }
             }
-            std::size_t slot = extension_hash(old.base, old.item) & (table_size - 1);
-            while (rebuilt[slot].set != nullptr) {
-                slot = (slot + 1) & (table_size - 1);
+            for (auto it = m_owned.begin(); it != m_owned.end();) {
+                const std::string_view text{*it};
+                if (live_text.contains(text)) {
+                    ++it;
+                } else {
+                    m_owned_text.erase(text);
+                    it = m_owned.erase(it);
+                }
             }
-            rebuilt[slot] = old;
-            ++count;
+
+            std::size_t table_size = extension_initial;
+            while (live.size() * 2 > table_size) {
+                table_size *= 2;
+            }
+            std::vector<Extension> rebuilt{table_size};
+            std::size_t count = 0;
+            for (const auto& old : m_full.extensions) {
+                if (old.set == nullptr || !live.contains(old.set)) {
+                    continue;
+                }
+                std::size_t slot = extension_hash(old.base, old.item) & (table_size - 1);
+                while (rebuilt[slot].set != nullptr) {
+                    slot = (slot + 1) & (table_size - 1);
+                }
+                rebuilt[slot] = old;
+                ++count;
+            }
+            m_full.extensions.swap(rebuilt);
+            m_full.extension_count = count;
+            std::erase_if(m_full.set_store,
+                          [&live](const auto& set) { return !live.contains(set.get()); });
+            m_full.sets_at_last_gc = m_full.set_store.size();
+        } else {
+            std::unordered_set<const std::string*> live_text;
+            const auto mark = [&live_text](const FailureSummary& summary) {
+                if (summary.has() && summary.set.value.form == detail::Form::owned) {
+                    live_text.insert(static_cast<const std::string*>(summary.set.value.text));
+                }
+            };
+            for (const auto& [pos, records] : m_mem) {
+                for (const auto& [rule, state] : records) {
+                    mark(state.summary);
+                }
+            }
+            for (const LRFrame* frame = m_lr_stack; frame != nullptr; frame = frame->next) {
+                mark(frame->working);
+                mark(frame->history);
+            }
+            for (auto it = m_owned.begin(); it != m_owned.end();) {
+                if (live_text.contains(&*it)) {
+                    ++it;
+                } else {
+                    m_owned_text.erase(std::string_view{*it});
+                    it = m_owned.erase(it);
+                }
+            }
+            m_owned_at_last_gc = m_owned.size();
         }
-        m_extensions.swap(rebuilt);
-        m_extension_count = count;
-        std::erase_if(m_set_store, [&live](const auto& set) { return !live.contains(set.get()); });
-        m_sets_at_last_gc = m_set_store.size();
     }
 
     void reap_expectations()
     {
-        if (m_set_store.size() >= 2 * m_sets_at_last_gc + 64) {
+        if constexpr (full_diagnostics) {
+            if (m_full.set_store.size() >= 2 * m_full.sets_at_last_gc + 64) {
+                collect_expectations();
+            }
+        } else if (m_owned.size() >= 2 * m_owned_at_last_gc + 64) {
             collect_expectations();
         }
     }
 
-    // The report: the furthest position wins, ties accumulate.
+    [[nodiscard]] bool records_failure_at(std::size_t pos) const noexcept
+    {
+        if (m_quiet != 0) {
+            return false;
+        }
+        if constexpr (full_diagnostics) {
+            return true;
+        } else if (m_lr_stack == nullptr) {
+            return !m_has_error || pos > m_furthest_failure_pos;
+        } else {
+            const FailureSummary& into = m_lr_stack->working;
+            return pos > into.pos || (pos == into.pos && !into.has());
+        }
+    }
+
+    // The report: the furthest position wins. Full accumulates ties; single
+    // keeps its first item.
     void report_item(std::size_t pos, ExpectedItem item)
     {
+        if constexpr (!full_diagnostics) {
+            if (m_has_error && pos <= m_furthest_failure_pos) {
+                return;
+            }
+        }
         const bool replace = !m_has_error || pos > m_furthest_failure_pos;
         if (replace) {
             m_furthest_failure_pos = pos;
@@ -1157,19 +1242,23 @@ private:
     // A root rule's summary, worded into the report.
     void report_summary(const FailureSummary& from)
     {
-        if (from.set == nullptr) {
+        if (!from.has()) {
             return;
         }
-        const bool replace = !m_has_error || from.pos > m_furthest_failure_pos;
-        if (replace) {
-            m_furthest_failure_pos = from.pos;
-            m_expected.clear();
-            m_has_error = true;
-        }
-        if (from.pos == m_furthest_failure_pos) {
-            for (const auto& item : from.set->items) {
-                m_expected.insert(ExpectedItem{item.kind, detail::word(item)});
+        if constexpr (full_diagnostics) {
+            const bool replace = !m_has_error || from.pos > m_furthest_failure_pos;
+            if (replace) {
+                m_furthest_failure_pos = from.pos;
+                m_expected.clear();
+                m_has_error = true;
             }
+            if (from.pos == m_furthest_failure_pos) {
+                for (const auto& item : from.set.value->items) {
+                    m_expected.insert(ExpectedItem{item.kind, detail::word(item)});
+                }
+            }
+        } else {
+            report_item(from.pos, from.set.value);
         }
     }
 
@@ -1457,21 +1546,22 @@ private:
     std::uint32_t m_quiet = 0; // !e operands and skipper runs being evaluated (quiet_failures)
 
     std::vector<Diagnostic> m_diagnostics;
-    // Immutable expectation sets, their extension index, and the owned texts
-    // of custom leaves. Garbage is reclaimed with memo eviction; list nodes
-    // keep owned std::string addresses stable across that reclamation.
-    std::vector<Extension> m_extensions;
-    std::size_t m_extension_count = 0;
-    std::deque<std::unique_ptr<const detail::ExpectSet>> m_set_store;
-    std::size_t m_sets_at_last_gc = 0;
+    // Full sets exist only in the full policy. Owned texts are shared by both;
+    // list nodes keep their addresses stable across memo-linked collection.
+    [[no_unique_address]]
+    std::conditional_t<full_diagnostics, FullDiagnostics, detail::Empty> m_full;
     std::list<std::string> m_owned;
     std::unordered_map<std::string_view, const std::string*> m_owned_text;
+    std::size_t m_owned_at_last_gc = 0;
     bool m_memo_from_left_recursion = false;
 
     const Entity* m_skipper = nullptr;
 
     std::conditional_t<std::is_void_v<UserData>, detail::Empty, UserData> m_user;
 };
+
+template<class CharT, class UserData = void>
+using VerboseContext = Context<CharT, UserData, diag_full>;
 
 // Deduction: the element type comes from the input. With a second argument
 // it is the user data type; without one there is none (Context<CharT, void>).

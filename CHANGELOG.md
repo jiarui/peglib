@@ -6,6 +6,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added — compile-time diagnostic policies
+
+- **`Context<CharT, UserData, diag_single>` retains the furthest failure and
+  one expectation without building or interning expectation sets.** The first
+  expectation accepted at that position wins; `expected()` and `take_error()`
+  keep their existing shapes, with at most one item. Recognition, AST actions,
+  recovery diagnostics, quiet barriers and memo/LR summary replay are preserved.
+- **`diag_full` remains the default and preserves the complete expectation
+  set.** `VerboseContext<CharT, UserData>` names that policy explicitly. CTAD
+  and the grammar parse entries are unchanged. Custom expectation text keeps
+  stable ownership and is reclaimed with memo eviction in both policies.
+- **The generic benchmark has a separate `peglib_bench_single` target.** It
+  compares the two policies without a runtime flag; `--sizes` reports their
+  summary, memo-state, LR-frame and Context sizes. The frontend benchmark's
+  `--diag-single` covers the standalone parser with either executor, and its
+  memory launcher accepts `-DiagSingle`.
+
 ### Added — an experimental capture executor and frontend memory measurements
 
 - **`G::parse_ast_capture(...)` folds the same grammar from rewindable capture

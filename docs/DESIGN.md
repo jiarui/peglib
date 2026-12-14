@@ -51,11 +51,12 @@
 | I8 | 规则的匹配只取决于规则和位置：跳过模式在绑定后的表达式的类型里（`seq<Skip, A...>`、`rule_entity<G, Tag, Ctx, Skip>`，4.4），Context 不为它保存状态；skipper 自己的实体按不跳过绑定 | `lexeme()` 去拨 Context 上的开关，而 memo 只按 (位置, 实体) 键入：同一条规则在 `lexeme()` 内外的匹配互相带偏；skipper 要靠重入保护才不会调用自己 |
 | I9 | memo 项只在还有东西能回溯到它的位置时保留。floor 是所有打开的作用域能回溯到的最低位置和最低的左递归头部的起点（4.5），打开的作用域没有了就是当前位置；floor 以下的项在下一次清扫时丢弃，规则不会在 floor 以下被求值 | 靠已提交的 cut 定 floor：`*stat` 的 cut 作用域是整个循环，循环内部 floor 从不上移，memo 随输入线性增长，有没有 cut 都一样；外层交替还能回溯到 cut 之前时，那里的项就被清掉，于是重新解析 |
 | I10 | 每个 memo 项发布不可变快照：Match/Fail/Abort、节点、结束位置和诊断摘要一起更新。规则帧另有当前轮的 `working` 与已完成轮次的 `history`；memo 不引用 `working`。稳定条目和 LR 临时快照都可回放摘要 | 旧实现只存识别结果；单遍原型把活动摘要原地暴露给 memo，只能在 `in_progress` 命中时放弃回放 |
-| I11 | 所有入口只做一遍识别。诊断是 furthest-wins 摘要的数据合并，matcher 不因报告重跑；quiet 是合并屏障，规则在 `!e` 或 skipper 中仍计算完整局部摘要，但调用方不吸收。`take_error()` / `take_diagnostics()` 不清 memo | 第二遍使 matcher、节点和异常路径上的分配翻倍；quiet loud 重跑使缓存键隐含环境 |
+| I11 | 所有入口只做一遍识别。诊断是 furthest-wins 摘要的数据合并，matcher 不因报告重跑；quiet 是合并屏障，规则在 `!e` 或 skipper 中仍按策略计算局部摘要，但调用方不吸收。`take_error()` / `take_diagnostics()` 不清 memo | 第二遍使 matcher、节点和异常路径上的分配翻倍；quiet loud 重跑使缓存键隐含环境 |
 | I12 | 恢复诊断从最终树的 recovered 节点生成；被回溯、谓词或 skipper 丢弃的节点不可达，失败解析没有恢复诊断。没有诊断撤销日志或 memo 命中补报 | 旧日志与最终树不一致、嵌套恢复命中后少报或重复报 |
 | I13 | 规则 memo 只保存自己的 Match/Fail/Abort，不保存对调用者的效果。恢复只看本规则的普通 Fail；左递归增长遇 Abort 直接发布 Abort，最终恢复成功也使依赖临时失败 seed 的条目失效 | N1 的 cut 效果丢失、N4 的恢复环境污染、N3 的恢复成功绕过左递归失效 |
 | I14 | LR 每轮先累计 `history` 再发布答案；所有最终出口统一发布。公开入口只要上一轮发生过 LR，下一轮开始前清掉旧 memo；普通无 LR 语法保留跨入口复用。相同入口的重复解析与全新 Context 一致 | seed 只是临时假设，不是永久答案；相互 LR 的进入顺序可能冻结在旧 memo 中，导致同次两遍互相矛盾和跨入口识别不同 |
-| I15 | 内建期望项在求值时不成词；摘要集合不可变并按 `(base, item)` intern。memo 清扫时从剩余条目、活动帧的 working/history 标记集合并重建扩展索引，自定义文本随集合回收 | 热路径反复构造字符串集合并分配；内建项跨位置复用，存储不随输入长度增长，但位置相关的自定义文本若不随 memo 回收，就会为每个位置留下集合和字符串 |
+| I15 | full 模式下，内建期望项在求值时不成词；摘要集合不可变并按 `(base, item)` intern。memo 清扫时从剩余条目、活动帧的 working/history 标记集合并重建扩展索引，自定义文本随集合回收 | 热路径反复构造字符串集合并分配；内建项跨位置复用，存储不随输入长度增长，但位置相关的自定义文本若不随 memo 回收，就会为每个位置留下集合和字符串 |
+| I16 | 诊断详细度是 `Context<CharT, UserData, Diag>` 的编译期策略，不改变文法、识别或 AST。默认 `diag_full` 保留完整集合；`diag_single` 在同一最远位置只保留第一个被接受的期望。两者都遵守 memo/quiet/LR 摘要回放，自定义文本都有稳定所有权并随 memo 清扫回收 | 用运行期标志保留全部分支和状态；为了只报一项而删除 memo 摘要，破坏 quiet 后的 loud 命中与跨入口报告 |
 
 诊断的保证按语法结构分级：无 LR 时，memo 命中和逐出不改变摘要；普通增长通过轮次历史保留探索记录；
 复杂相互 LR 环只承诺固定公开入口下确定、可重复，不承诺与任意其他进入顺序或任意 `memo_limit`
@@ -298,9 +299,11 @@ PEG_LABEL(stmt, "statement");                    // 诊断里显示的文字，�
 
 ```cpp
 peg::Context ctx{input};                 // CTAD；CharT 来自 input
-peg::Context ctx{input, LexerState{}};   // 第三参数 UserData：动作通过 ctx.user() 访问
+peg::Context ctx{input, LexerState{}};   // user data：动作通过 ctx.user() 访问
 auto fctx = peg::from_file<char, 4096>(path);
 auto gctx = peg::from_file<char, 4096>(path, LexerState{});   // 同样可以带 UserData
+peg::Context<char, void, peg::diag_single> single{input}; // 至多一个期望
+peg::VerboseContext<char> verbose{input};                // 显式选择 diag_full
 
 Calc::parse(ctx);                        // bool，使用 PEG_START 声明的 start 规则
 Calc::parse(Calc::factor, ctx);          // 从指定规则开始
@@ -323,8 +326,11 @@ Calc::to_dot(Calc::factor);              // 从给定规则画
 - `ctx.take_error()` → `std::optional<Diagnostic>`；`ctx.diagnostics()` 是多诊断通道。
   两者都不清空 memo。expected 来自同一遍求值的摘要快照，恢复诊断来自最终树（I10–I12）。
   成功解析也可以留下探索摘要；它不是一次错误，调用方按需要读取。
+- 第三个模板参数选择诊断策略，默认 `diag_full`，CTAD 仍推导为 full（I16）。`diag_single`
+  只改变 expected 的项数，不改变文法、公开入口、识别、AST、quiet 或恢复诊断。
 - `ctx.memo_limit(n)` 给 memo 设条数上限（默认 `no_memo_limit`），`ctx.memo_count()` 是它
-  当前的条数；`ctx.expectation_set_count()` 是诊断集合的当前保留数（含待回收垃圾）。
+  当前的条数；full 的 `ctx.expectation_set_count()` 是诊断集合的当前保留数（含待回收垃圾），
+  single 不建立集合，因此该计数为 0。
   floor 判不出死条目的语法靠上限兜底，代价见第 5 节第 17 条。
 - `peg::Context{临时对象}` 仍然悬垂——**删除右值重载**，让它成为编译错误。
 
@@ -400,15 +406,16 @@ auto tokens = Lex::parse_ast(ctx);          // std::optional<std::vector<Token>>
 
 ### 3.9 诊断
 
-- 运行期是 furthest-failure 位置 + expected 集合 + `Diagnostic::format()`。位置较大时替换，
-  相同时取并集，较小时丢弃；合并幂等，所以同一快照重复回放不会重复添加项目。内建叶子记录
-  紧凑的 `detail::Expectation`，只在报告进入公开 `ExpectedSet` 时转义、格式化。
+- 运行期是 furthest-failure 位置 + expected 集合 + `Diagnostic::format()`。full 在位置较大时替换，
+  相同时取并集，较小时丢弃；合并幂等，所以同一快照重复回放不会重复添加项目。single 在较大时
+  替换，相同时保留求值与合并顺序中的第一项，较小时丢弃；它不要求与 full 排序后的首项相同。
+  两种模式都保留紧凑的 `detail::Expectation`，只在报告进入公开 `ExpectedSet` 时转义、格式化。
 - 每条规则把自身探索的摘要作为答案的一部分。实际求值结束后向调用方合并，memo 命中时合并
   已发布摘要；两条路径都不运行 matcher。规则外的叶子调用和公开
-  `record_failure(pos, ExpectedItem)` 仍直接写报告，自定义文本由 Context 实习并随集合回收。
+  `record_failure(pos, ExpectedItem)` 仍直接写报告，自定义文本由 Context 实习并随 memo 回收。
 - expected 集合里没有从 `!e` 操作数或 skipper 逸出的项目（I11）：quiet 只阻止调用方吸收，
   不改变规则自己的局部求值，也不形成另一份 memo。`&e` 不受影响，它失败时 `e` 的失败正是
-  该报的。规则名照旧在集合里：没有 `PEG_LABEL` 的规则失败在起点时报自己的名字。
+  该报的。规则名参与同一策略：full 按原样加入集合，single 在同位置尚无期望时接受它。
 - 成功入口保留最后一次探索的摘要，因此成功之后 `take_error()` 也可能有值；它表示“解析中
   最远试过什么”，不表示解析失败。复杂相互 LR 环的报告边界见第 2 节，不能拿
   `memo_limit(0)` 当作所有环的独立语义参考。恢复诊断跟着最终树走：被撤销的恢复不报，
@@ -570,18 +577,24 @@ capture 用 `uint32_t` 索引保存首尾子节点和兄弟链接；失败的分
   随 Context 还给堆。位置上的条目还是普通分配器：让它们也用池，得在池的分配器里存一个
   指针，每个位置节点因此大 8–16 字节，在一个 floor 帮不上忙的语法上多占 9% 的内存，又没量到
   好处。放不进块的（桶数组）照旧走堆。
-- **expected 与识别在同一遍产生（I10、I11、I15）。** `FailureSummary{pos, set}` 是规则答案的
-  一部分，成功规则也保留被回溯分支的探索。`record_failure` 直接扩展当前规则帧的
-  `working`；子规则返回或 memo 命中时把摘要有选择地并入调用方。只有根规则摘要或规则外的
-  直接记录转成公开字符串集合。没有诊断第二遍、事件日志或 quiet 重跑。
+- **expected 与识别在同一遍产生（I10、I11、I15、I16）。** `FailureSummary{pos, set}` 是规则答案的
+  一部分，成功规则也保留被回溯分支的探索。full 的 set 是集合句柄，single 是一个原始
+  `Expectation`；`record_failure` 扩展 full 集合，或接受 single 尚为空的第一项。子规则返回或
+  memo 命中时把摘要有选择地并入调用方。只有根规则摘要或规则外的直接记录转成公开字符串集合。
+  没有诊断第二遍、事件日志或 quiet 重跑。
 - **quiet 是观察屏障，不是求值环境。** 进入规则时保存调用方的 quiet 深度并局部清零，规则体
-  因而总生成完整局部摘要；返回时恢复调用方状态，quiet 调用不吸收该摘要。之后 loud 命中直接
+  因而总按策略生成局部摘要；返回时恢复调用方状态，quiet 调用不吸收该摘要。之后 loud 命中直接
   回放同一条 memo 摘要。`!e` 的非规则叶子和 skipper 的失败不会污染报告，`&e` 正常保留。
-- **集合用持久扩展表示。** 每个 `ExpectSet` 等于一个基集合加一项，开放寻址表按
+  single 也保留 working/history 与回放协议，不能把单项报告误解为不需要摘要。
+- **full 的集合用持久扩展表示。** 每个 `ExpectSet` 等于一个基集合加一项，开放寻址表按
   `(base pointer, Expectation)` 查找，而不是按内容哈希并构造临时 vector。并集从较大集合逐项
   扩展；相同扩展共享集合，重复合并幂等。集合带 base 链，memo 清扫后以剩余 memo、活动帧的
   working/history 为根标记，重建扩展表并回收不可达集合和自定义字符串。回收移动的是
   `unique_ptr` 和索引，不移动活的集合对象或 `std::string` 对象。
+- **single 不含集合表。** 摘要以内部空 kind 区分“无期望”，不能检查 text 指针（字符和范围的
+  text 可以为空）。`record_failure_lazy` 在 single 下还先检查该项是否会被保留，避免无用的动态
+  字符串构造。自定义文本仍由 Context 的稳定 `std::string` 对象持有；memo 清扫从 memo 和活动帧
+  的单项摘要标记 owned 指针，回收其余文本。公开的 `ExpectedSet` 形状不变，只至多含一项。
 - **恢复规格在规则遇到 Context 的地方绑定。** `rule_entity` 按 `PEG_RECOVER` 保留的精确类型
   把规格交给 `RuleEntity`。谓词规格保存可调用对象，实体为自己的 Context 生成那一次调用
   （`m_call`，`RecoverPredicateSpec::call<E>`），扫描只经这一个函数指针；别的规格走规格自己的
@@ -800,12 +813,15 @@ Clang 构建会在同样的单元上做同样的检查）。同一轮还抓到�
     分配照旧走堆。池由 Context 和每份分配器副本共同持有：Context 被移动之后
     （`from_file`），被移走的那一个还留着一张带着分配器的表，MSVC 的 Debug 构建里表里
     还有一个哨兵节点，析构时要把块还给池，池得活得比每一张从它那里拿过块的表久。
-20. **诊断存储随 memo 付费，不再有失败后的第二次求值。** 每个 memo 项多一个 16 字节摘要；
+20. **诊断存储随 memo 付费，不再有失败后的第二次求值。** full 每个 memo 项多一个 16 字节摘要；
     内建期望项是紧凑 POD，集合只在出现新 `(base, item)` 扩展时分配。memo 命中只合并位置与
-    集合句柄；报告取出时才格式化为字符串。内建项跨位置复用，集合数与输入长度无关；回收针对的
-    是位置相关的自定义文本及其扩展集合。回收与 memo 清扫联动，活集合之外允许少量摊销垃圾，
-    `expectation_set_count()` 用于观察和测试这个上界。成功解析的 `take_error()` 返回探索摘要，
-    不是错误。
+    集合句柄；根摘要进入公开报告时才格式化为字符串。内建项跨位置复用，集合数与输入长度无关；
+    回收针对位置相关的自定义文本及其扩展集合。回收与 memo 清扫联动，活集合之外允许少量摊销垃圾，
+    `expectation_set_count()` 用于观察和测试这个上界。
+    single 删除集合扩展与并集，但摘要直接保存 24 字节的 `Expectation`。MSVC x64 下 full → single 的
+    `FailureSummary` 为 16 → 32 字节、`RuleState` 为 48 → 64、`LRFrame` 为 80 → 112，而
+    `Context<char>` 为 520 → 448。通用整套默认负载的进程峰值因此仍需实测，不能拿 Context 变小
+    推断总内存变小。两种策略都保留 memo/quiet/LR 摘要，成功解析的 `take_error()` 仍返回探索摘要。
 21. **LR 的保守跨入口失效是有意的成本。** 同一公开解析内继续按轮次清理同位置依赖；发生过
     LR 后，下一公开入口清整张旧表，避免相互环的入口历史污染识别答案。无 LR 语法不受影响。
     复杂环的诊断只保证固定入口可重复，不拿局部摘要回放冒充任意进入顺序下的联合不动点。
@@ -969,6 +985,9 @@ v1 的 API 已经删除（第 6 节）。这张表留给还在用它写的代码
    - I15：4096 个位置记录不同的自定义期望文本、`memo_limit(0)` 下实际越过集合回收阈值，峰值
      低于固定小上限且最后的文本仍正确；内建叶子的集合数不随输入位置增加。内建字符、范围、
      字面量、宽字符和 token 的报告保持原措辞。
+   - I16：full 默认值和 CTAD 不变；single 的同位置首项、跨入口 memo、quiet 后 loud 命中、
+     skipper、LR、cut、恢复、AST、动作异常、动态文本回收和 lazy 文本跳过各一条
+     （`error_test.cpp` 的 `diag:` 用例）；capture 与 single 的组合也有 AST/失败报告对照。
    - token 流上的恢复与诊断六条（`recover_test.cpp`、`token_test.cpp`）：`sync_set` 在 token 流上
      按 `.id` 同步——坏语句之后的语句还在、列表在输入末尾不多报、截断的末条报一条；谓词按
      `const&`、泛型 `const auto&`、泛型按值、仿函数、函数指针五种写法过同一组输入；枚举元素

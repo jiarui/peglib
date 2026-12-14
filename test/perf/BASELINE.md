@@ -19,9 +19,11 @@ work is in [docs/PERFORMANCE.md](../../docs/PERFORMANCE.md).
 
 ```sh
 cmake -S . -B build-bench -DPEGLIB_BUILD_BENCHMARKS=ON
-cmake --build build-bench --target peglib_bench
-build-bench/test/peglib_bench            # a measurement run
+cmake --build build-bench --target peglib_bench peglib_bench_single
+build-bench/test/peglib_bench            # a measurement run with diag_full
 build-bench/test/peglib_bench --quick    # a smoke run: a tenth of the iterations
+build-bench/test/peglib_bench_single --quick       # the same, with diag_single
+build-bench/test/peglib_bench_single --sizes       # diagnostic storage sizes
 cmake -DBUILD_DIR=build-bench/ct -P test/perf/compile_time.cmake
 ```
 
@@ -141,6 +143,48 @@ times on both success and failure; there is no hidden diagnostic evaluation. Pea
 memo-heavy probe was 492.1 MiB on `main` and 535.8 MiB with snapshots (+8.9%): a memo entry carries a
 16-byte summary and packed `ParseResult`, and the expectation sets are shared and collected. These smoke
 numbers establish the complexity change and its memory cost, not a new timing baseline.
+
+### Compile-time diagnostic policies, 2026-12-14
+
+`peglib_bench_single` instantiates the same grammars and inputs with
+`Context<char, void, diag_single>`; the ordinary target explicitly uses
+`diag_full`, which remains the library default. There is no runtime policy
+branch. The first expectation accepted at the furthest position wins in single
+mode, rather than the full set's first item in display order. Both policies
+retain memo/quiet/LR summary replay and owned-text collection. Recognition,
+node counts and intended failures passed every round.
+
+Seven alternating default runs on the same MSVC Release toolchain, pinned to
+logical processor 0 at high priority; medians in ns/parse:
+
+| workload | full | single | change |
+|---|---:|---:|---:|
+| json wide array | 23,011,841 | 22,546,883 | -2.0% |
+| json deep nest | 2,855,558 | 2,586,494 | -9.4% |
+| arith dense (backtrack) | 1,625,907 | 1,586,350 | -2.4% |
+| expr left-recursive | 1,497,651 | 1,412,299 | -5.7% |
+| lua chunk | 38,736,689 | 28,986,526 | -25.2% |
+| json end failure | 20,004,053 | 19,888,569 | -0.6% |
+| arith reused entry | 83 | 36 | -56.6% |
+| LR reused entry | 15,702 | 14,051 | -10.5% |
+| diag positional text | 4,684,226 | 3,316,211 | -29.2% |
+
+`--sizes` reports the other side of this trade-off on MSVC x64:
+
+| policy | FailureSummary | RuleState | LRFrame | Context<char> |
+|---|---:|---:|---:|---:|
+| full | 16 | 48 | 80 | 520 |
+| single | 32 | 64 | 112 | 448 |
+
+Single removes expectation-set tables from the Context but stores a complete
+24-byte `Expectation` in every nonempty summary. The larger memo entries and LR
+frames matter more than the smaller Context on memo-heavy inputs. In one
+paired observation of complete default runs, sampling each live process every
+2 ms, the maximum working set was 27,734,016 bytes for full and 29,392,896 for
+single (+6.0%); maximum private bytes were 24,436,736 and 26,107,904 (+6.8%).
+These are whole-process observations, not allocation counts or a general
+memory ratio. They are the reason single is opt-in and why a compact static
+expectation ID is a separate follow-up experiment, not an assumed improvement.
 
 ### The previous API, for the record
 

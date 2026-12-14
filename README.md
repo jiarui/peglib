@@ -558,7 +558,15 @@ peg::Context<char, MyData> ctx{input, MyData{}}; // + data the grammar's actions
 auto fctx = peg::from_file<char, 4096>("big.json"); // streamed by pages
 auto gctx = peg::from_file<char, 4096>("big.json", MyData{}); // the same, with data
 peg::Context wide{u32text};              // a std::u32string: the grammar is the same type
+peg::Context<char, void, peg::diag_single> single{input}; // one expected item
+peg::VerboseContext<char> verbose{input}; // the complete expected set
 ```
+
+The default diagnostic policy is `diag_full`, which preserves the complete
+expected set. `diag_single` retains only the first expectation accepted at the
+furthest position; its memo, quiet and left-recursion summaries still replay
+normally, and recognition, AST actions and recovery diagnostics are unchanged.
+Choose it through the Context type; the grammar and parse entries are the same.
 
 - The same grammar type parses a `char`, a `char32_t` or a token input; only
   leaves that name a character (`'a'`, `lit("if")`, `rng`) tie it to one
@@ -591,7 +599,8 @@ peg::Context wide{u32text};              // a std::u32string: the grammar is the
   backtrack there, with the same result. Cached diagnostic summaries replay
   without another parse; complex mutually left-recursive cycles are the
   exception described above. `ctx.memo_count()` is the current number of
-  entries, and `ctx.expectation_set_count()` exposes retained diagnostic sets.
+  entries. With `diag_full`, `ctx.expectation_set_count()` exposes retained
+  diagnostic sets; `diag_single` does not build those sets and returns zero.
 - `ctx.mark()`, `ctx.reset(pos)`, `ctx.at(i)`, `ctx.current()`, `ctx.next()`,
   `ctx.ended()`, `ctx.slice(span)` are public; `matcher`s and actions may read
   them. `reset` is for the engine's backtracking: a matcher must not move the

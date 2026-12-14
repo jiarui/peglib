@@ -218,24 +218,27 @@ add_test(NAME peglib_as_subproject
 # compile_time.cmake.
 # ---------------------------------------------------------------------------
 if(PEGLIB_BUILD_BENCHMARKS)
-    add_executable(peglib_bench
-        perf/bench.cpp)
-    target_link_libraries(peglib_bench PRIVATE peglib peglib_test_warnings)
-    target_include_directories(peglib_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/perf)
-    # Optimized build only: numbers from an unoptimized build are not
-    # comparable with BASELINE.md. The peglib INTERFACE target does not
-    # impose an optimization level, so set it here for every configuration.
-    # (MSVC has no such override: its Debug configuration stays unoptimized.)
-    target_compile_options(peglib_bench PRIVATE
-        $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-O2>)
-    # An 8 MB stack, what BASELINE.md's recursion-depth figures assume. It is
-    # the default on Linux; MSVC's link default is 1 MB, which the json deep
-    # nest workload (depth 1500) overflows before printing anything. A build
-    # with larger frames (MSVC Debug, AddressSanitizer) overflows even with
-    # 8 MB; bench.cpp gives those a shallower nest.
-    if(MSVC)
-        target_link_options(peglib_bench PRIVATE /STACK:8388608)
-    endif()
+    foreach(bench_target IN ITEMS peglib_bench peglib_bench_single)
+        add_executable(${bench_target}
+            perf/bench.cpp)
+        target_link_libraries(${bench_target} PRIVATE peglib peglib_test_warnings)
+        target_include_directories(${bench_target} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/perf)
+        # Optimized build only: numbers from an unoptimized build are not
+        # comparable with BASELINE.md. The peglib INTERFACE target does not
+        # impose an optimization level, so set it here for every configuration.
+        # (MSVC has no such override: its Debug configuration stays unoptimized.)
+        target_compile_options(${bench_target} PRIVATE
+            $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-O2>)
+        # An 8 MB stack, what BASELINE.md's recursion-depth figures assume. It is
+        # the default on Linux; MSVC's link default is 1 MB, which the json deep
+        # nest workload (depth 1500) overflows before printing anything. A build
+        # with larger frames (MSVC Debug, AddressSanitizer) overflows even with
+        # 8 MB; bench.cpp gives those a shallower nest.
+        if(MSVC)
+            target_link_options(${bench_target} PRIVATE /STACK:8388608)
+        endif()
+    endforeach()
+    target_compile_definitions(peglib_bench_single PRIVATE PEGLIB_BENCH_DIAG_SINGLE)
 
     # The real Lua frontend is independent of yueshi's POSIX-only evaluator.
     # Keep it here, outside add_subdirectory(yueshi), so this target also builds
