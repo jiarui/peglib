@@ -24,6 +24,7 @@ build-bench/test/peglib_bench            # a measurement run with diag_full
 build-bench/test/peglib_bench --quick    # a smoke run: a tenth of the iterations
 build-bench/test/peglib_bench_single --quick       # the same, with diag_single
 build-bench/test/peglib_bench_single --sizes       # diagnostic storage sizes
+build-bench/test/peglib_bench --capture-lr         # the same LR grammar and AST through tree/capture
 cmake -DBUILD_DIR=build-bench/ct -P test/perf/compile_time.cmake
 ```
 
@@ -40,6 +41,12 @@ ordinary arithmetic grammar reuses its memo, while the LR workload pays for
 the deliberate generation invalidation at each public entry. `json end
 failure` includes taking the diagnostic; `diag positional text` uses a zero
 memo limit to exercise collection of distinct owned expectation strings.
+`--capture-lr` runs only `LR tree AST` and `LR capture AST`: the same typed
+left-recursive grammar, input and AST span result through the two executors.
+`--lr-tree` or `--lr-capture` selects one side in a separate process, including
+for process-peak comparisons. The `nodes` column is the Context's TreeNode
+count; capture records are a separate, executor-local structure and are not
+included in that column.
 
 For the five original workloads, any old `peglib_bench` can be paired with the
 new one. To compare the added workloads against an older engine, compile this
@@ -185,6 +192,40 @@ single (+6.0%); maximum private bytes were 24,436,736 and 26,107,904 (+6.8%).
 These are whole-process observations, not allocation counts or a general
 memory ratio. They are the reason single is opt-in and why a compact static
 expectation ID is a separate follow-up experiment, not an assumed improvement.
+
+### Capture left recursion, 2026-12-14
+
+`--capture-lr` uses the same typed `CaptureExprLR` grammar and 9,999-byte,
+5,000-operand input through both executors, including the final AST span fold.
+Each side ran in a separate process for seven alternating rounds per diagnostic
+policy, pinned to logical processor 0 at high priority. The medians below are
+ns/parse; every round consumed the whole input. Capture allocates no TreeNodes
+and writes no rule memo, including while its active frames grow LR seeds.
+
+| policy | tree | capture | change | TreeNodes, tree -> capture |
+|---|---:|---:|---:|---:|
+| full | 11,865,815 | 4,723,810 | -60.2% | 30,005 -> 0 |
+| single | 11,756,152 | 4,726,652 | -59.8% | 30,005 -> 0 |
+
+The node column does not count capture records, so it is not a memory ratio.
+Process peaks were measured independently with `GetProcessMemoryInfo`, polling
+each running process every 2 ms and using `PeakWorkingSetSize` and
+`PeakPagefileUsage`, the same private-commit field as the frontend probe. These
+are medians of three separate default runs per mode, in bytes:
+
+| policy | executor | peak working set | peak private |
+|---|---|---:|---:|
+| full | tree | 10,649,600 | 7,229,440 |
+| full | capture | 11,382,784 | 8,577,024 |
+| single | tree | 10,784,768 | 7,376,896 |
+| single | capture | 11,313,152 | 8,908,800 |
+
+For full, capture raises the two peaks by 6.9% and 18.6%; for single, by 4.9%
+and 20.8%. The retained value is only a `Span` in this probe. The retained seed
+history and root-sharing records therefore have a real memory cost despite the
+larger speedup and zero TreeNode/memo count; this workload is not evidence of a
+memory improvement. Capture records remain call-local and are released before
+the next fresh-Context iteration.
 
 ### The previous API, for the record
 

@@ -42,6 +42,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <vector>
 
 #include "fixtures.hpp"
 
@@ -220,6 +221,16 @@ struct PEG_GRAMMAR(ExprLR, void)
 {
     RULE(num) { return +digit; };
     RULE(expr) { return (expr >> ch('+') >> num) | num; };
+    PEG_START(expr);
+};
+
+struct PEG_GRAMMAR(CaptureExprLR, peg::Span)
+{
+    RULE(num, peg::Span) { return lexeme(+tok(digit)); };
+    ACT(num) = [](peg::Span sp, std::vector<char>) -> peg::Span { return sp; };
+    RULE(tail, peg::Span) { return expr >> ch('+') >> num; };
+    ACT(tail) = [](peg::Span sp, peg::Span, peg::Span) -> peg::Span { return sp; };
+    RULE(expr, peg::Span) { return tail | num; };
     PEG_START(expr);
 };
 
@@ -430,7 +441,21 @@ constexpr int deep_nest_depth()
 int main(int argc, char** argv)
 {
     bool quick = false;
+    bool capture_lr = false;
+    bool lr_tree_only = false;
+    bool lr_capture_only = false;
     for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--capture-lr") == 0) {
+            capture_lr = true;
+        }
+        if (std::strcmp(argv[i], "--lr-tree") == 0) {
+            capture_lr = true;
+            lr_tree_only = true;
+        }
+        if (std::strcmp(argv[i], "--lr-capture") == 0) {
+            capture_lr = true;
+            lr_capture_only = true;
+        }
         if (std::strcmp(argv[i], "--sizes") == 0) {
             using Full = peg::Context<char, void, peg::diag_full>;
             using Single = peg::Context<char, void, peg::diag_single>;
@@ -475,6 +500,26 @@ int main(int argc, char** argv)
     const int warmup = 3;
 
     print_header();
+
+    if (capture_lr) {
+        const auto input = peglib_bench::fixtures::left_recursive_chain(lr_n);
+        if (!lr_capture_only) {
+            const auto tree = run("LR tree AST", input, warmup, iters_large, [](Ctx& ctx) {
+                const auto result = CaptureExprLR::parse_ast(ctx);
+                return result.has_value() && result->end == ctx.input_size();
+            });
+            print_result(tree);
+        }
+        if (!lr_tree_only) {
+            const auto capture = run("LR capture AST", input, warmup, iters_large, [](Ctx& ctx) {
+                const auto result = CaptureExprLR::parse_ast_capture(ctx);
+                return result.has_value() && result->end == ctx.input_size() &&
+                       ctx.node_count() == 0 && ctx.memo_count() == 0;
+            });
+            print_result(capture);
+        }
+        return 0;
+    }
 
     // --- JSON: wide array (allocation + memo pressure) ---
     {

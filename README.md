@@ -210,12 +210,20 @@ std::pair<std::string, std::string>)`); the others take the grammar's.
 | `G::parse(ctx)`, `G::parse(G::rule, ctx)` | `bool`: the rule matched at `ctx.mark()` (a partial match; add `>> eof` for the whole input) |
 | `G::parse_tree(ctx)`, `G::parse_tree(G::rule, ctx)` | `peg::TreeNode*` or `nullptr`: the structure, for inspection |
 | `G::parse_ast(ctx)`, `G::parse_ast(G::rule, ctx)` | `std::optional<result type>` |
+| `G::parse_ast_capture(ctx)`, `G::parse_ast_capture(G::rule, ctx)` | experimental capture executor, the same AST result |
 | `G::parse_string(input)`, `G::parse_string(G::rule, input)` | `bool`, from a `std::string_view` |
 | `G::to_dot()`, `G::to_dot(G::rule)` | the Graphviz picture, a `std::string` |
 
 The Context owns the input's view, the memo, the node arena and the error
 state. One Context, one input; it can be reused for later parses on the same
 input, from any position.
+
+The capture entry builds no intermediate TreeNodes and writes no rule memo. It
+supports direct, indirect and mutual left recursion with seed/grow state on
+active rule frames; seed captures are shared and only the final result is
+folded. Skippers and recovery are not supported, and custom value leaves need
+a capture adapter. Without memoization, pathological backtracking can repeat
+work and matcher/predicate call counts can differ from `parse_ast`.
 
 ### Errors
 

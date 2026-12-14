@@ -525,10 +525,14 @@ capture 用 `uint32_t` 索引保存首尾子节点和兄弟链接；失败的分
 
 - 支持内建带值叶子、规则引用、sequence、alternation、`*` / `+` / `n*` / `-e`、谓词和
   `commit` / `attempt`；自定义产生值的叶子需要专用 capture 适配。
-- 不支持 skipper（编译期拒绝）和 recovery（运行期 `logic_error`）。直接、间接左递归在同规则同位置
-  重入时以 `logic_error` 拒绝，不提供 seed/grow。
-- 无 memo 的 PEG 在病态回溯下可能重复甚至指数执行；matcher 及谓词的调用次数可与 `parse_ast` 不同。
-  需要在同一规则/位置复用识别结果或这些调用次数时，应使用原入口。
+- 直接、间接和互递归使用活动规则帧上的 capture seed/grow。重入返回当前 body seed，head 重复执行
+  body 并保留最长结果；每轮只回滚该轮新增记录。seed 引用浅复制根记录以隔离兄弟链接，子树共享，
+  不做整棵复制。frame 的 `history` 重放已完成轮次的诊断，Abort 覆盖临时 seed，最终 body 再包规则
+  capture 并 fold，语义对应 `RuleEntity::grow()` 的 body 发布边界。
+- 不支持 skipper（编译期拒绝）和 recovery（运行期 `logic_error`）。
+- 普通规则及已完成的 LR 规则都不写 memo；活动帧的 seed 只在其所属规则调用活动期间存活，不进入完成
+  规则缓存，也不跨公开入口保留。无 memo 的 PEG 在病态回溯下可能重复甚至指数执行；matcher 及谓词的
+  调用次数可与 `parse_ast` 不同。需要在同一规则/位置复用识别结果或这些调用次数时，应使用原入口。
 - `CaptureLog` 不跨入口保留。动作异常按 I5 清理 Context；不支持的能力不会静默退回兼容执行器。
 
 性能计划及实测见 `docs/PERFORMANCE.md` 和 `test/perf/FRONTEND_BASELINE.md`。Lua 的

@@ -106,6 +106,19 @@ public:
         ++parent_record.child_count;
     }
 
+    std::uint32_t share(std::uint32_t index)
+    {
+        assert(index < m_records.size());
+        if (m_records.size() >= no_capture) {
+            throw std::length_error{"peglib: too many captures"};
+        }
+        // A seed occurrence needs its own sibling link; its children stay shared.
+        const auto record = m_records[index];
+        m_records.push_back(record);
+        m_records.back().next_sibling = no_capture;
+        return static_cast<std::uint32_t>(m_records.size() - 1);
+    }
+
     void finish(std::uint32_t index, std::size_t end) { m_records[index].end = end; }
     void set_tag(std::uint32_t index, std::uint32_t tag) { m_records[index].tag = tag; }
     void set_winner(std::uint32_t index, std::size_t winner) { m_records[index].alt_winner = winner; }
@@ -216,12 +229,22 @@ struct CaptureResult
 };
 
 template<class Ctx>
+struct CaptureRuleState
+{
+    typename Ctx::LRFrame* frame;
+    CaptureResult result;
+    std::size_t end;
+    CaptureRuleState* next;
+};
+
+template<class Ctx>
 struct CaptureContext
 {
     explicit CaptureContext(Ctx& input_) : input{&input_} {}
 
     Ctx* input;
     CaptureLog log;
+    CaptureRuleState<Ctx>* rules = nullptr;
 };
 
 template<class Ctx, class E>
@@ -282,17 +305,24 @@ CaptureResult capture_rule(CaptureContext<Ctx>& ctx)
     auto& input = *ctx.input;
     const std::size_t start = input.mark();
     const auto log_mark = ctx.log.mark();
-    const auto& ordinary = rule_entity<G, Tag, Ctx, Skip>();
-    // A lexeme's skip specialization is the same rule for recursion detection.
-    const auto& lr_identity = [&]() -> const RuleEntity<Ctx>& {
-        if constexpr (Skip) {
-            return ordinary;
-        } else {
-            return rule_entity<G, Tag, Ctx>();
+    const auto& lr_identity = rule_entity<G, Tag, Ctx, Skip>();
+    const auto& ordinary = lr_identity;
+    for (auto* active = ctx.rules; active != nullptr; active = active->next) {
+        auto* head = active->frame;
+        if (head->rule != &lr_identity || head->pos != start) {
+            continue;
         }
-    }();
-    if (input.lr_in_progress(&lr_identity, start)) {
-        throw std::logic_error{"peglib: parse_ast_capture does not support left recursion yet"};
+        if (!head->is_head) {
+            head->is_head = true;
+            input.lr_head(start);
+        }
+        input.absorb(head->history);
+        input.reset(active->end);
+        auto result = active->result;
+        if (result.capture != no_capture) {
+            result.capture = ctx.log.share(result.capture);
+        }
+        return result;
     }
 
     typename Ctx::LRFrame frame{.rule = &lr_identity,
@@ -303,20 +333,56 @@ CaptureResult capture_rule(CaptureContext<Ctx>& ctx)
                                 .working = {},
                                 .history = {}};
     frame.cut_depth = static_cast<std::uint32_t>(input.cut_depth());
+    CaptureRuleState<Ctx> state{.frame = &frame,
+                                .result = {},
+                                .end = start,
+                                .next = ctx.rules};
     const std::uint32_t quiet = input.open_rule(frame.quiet_call);
     input.lr_push(&frame);
-    CaptureResult result;
+    ctx.rules = &state;
     {
-        const ScopeGuard pop_frame{[&input, &frame, quiet] {
+        const ScopeGuard pop_frame{[&ctx, &input, &frame, &state, quiet] {
+            ctx.rules = state.next;
             input.restore_quiet(quiet);
             input.lr_pop(&frame);
         }};
         using Body = bind_t<G, decltype(Tag::template body<G>()), Skip>;
         static const Body body = bind_expr<G, Skip>(Tag::template body<G>());
-        result = capture_expr(ctx, body);
-        input.merge_failure(frame.history, frame.working);
-        frame.working = {};
-        if (!result.success) {
+        while (true) {
+            input.reset(start);
+            const auto attempt_mark = ctx.log.mark();
+            frame.working = {};
+            auto attempt = capture_expr(ctx, body);
+            input.merge_failure(frame.history, frame.working);
+            frame.working = {};
+            if (attempt.aborted) {
+                state.result = attempt;
+                state.end = start;
+                input.reset(start);
+                break;
+            }
+            if (!attempt.success) {
+                ctx.log.rewind(attempt_mark);
+                break;
+            }
+            const auto end = input.mark();
+            if (end <= frame.last_pos) {
+                if (!state.result.success) {
+                    state.result = attempt;
+                } else {
+                    ctx.log.rewind(attempt_mark);
+                }
+                input.reset(frame.last_pos);
+                break;
+            }
+            frame.last_pos = end;
+            state.result = attempt;
+            state.end = end;
+            if (!frame.is_head) {
+                break;
+            }
+        }
+        if (!state.result.success) {
             input.reset(start);
             const auto label = label_of<G, Tag>();
             if (!label.empty()) {
@@ -334,12 +400,14 @@ CaptureResult capture_rule(CaptureContext<Ctx>& ctx)
                                                  0,
                                                  ordinary.name().data()});
             }
+            input.merge_failure(frame.history, frame.working);
+            frame.working = {};
         }
-        input.merge_failure(frame.history, frame.working);
     }
     if (!frame.quiet_call) {
         input.absorb(frame.history);
     }
+    auto result = state.result;
     if (!result.success) {
         ctx.log.rewind(log_mark);
         return result;

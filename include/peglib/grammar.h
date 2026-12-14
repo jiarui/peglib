@@ -541,8 +541,9 @@ struct grammar
     }
 
     // Experimental: recognize into rewindable captures, then fold the final
-    // captures without allocating TreeNodes or memoizing rule results.
-    // Requires a grammar without left recursion, recovery or a skipper.
+    // captures without allocating TreeNodes or memoizing rule results. Active
+    // rule frames grow direct, indirect and mutual left recursion from body
+    // capture seeds. Recovery and skippers remain unsupported.
     // Matcher and predicate calls may differ from parse_ast() because there is
     // no memoization. Recognition failure and action exceptions leave the
     // Context with the same error reporting and cleanup guarantees.

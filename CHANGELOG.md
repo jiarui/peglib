@@ -21,7 +21,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   compares the two policies without a runtime flag; `--sizes` reports their
   summary, memo-state, LR-frame and Context sizes. The frontend benchmark's
   `--diag-single` covers the standalone parser with either executor, and its
-  memory launcher accepts `-DiagSingle`.
+  memory launcher accepts `-DiagSingle`. The generic benchmark's `--capture-lr`
+  compares the same typed left-recursive grammar through the tree and capture
+  executors.
 
 ### Added — an experimental capture executor and frontend memory measurements
 
@@ -29,9 +31,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   records, without materializing intermediate TreeNodes or memoizing rule
   results.** The initial explicit entry covers built-in value leaves, ordinary
   rules, sequences, ordered choices, repetition, optional expressions,
-  predicates and commit/attempt. It rejects left recursion and recovery and
-  does not accept skippers; custom value leaves need a capture adapter.
-  `parse`, `parse_tree` and `parse_ast` retain their existing behavior.
+  predicates and commit/attempt. Direct, indirect and mutual left recursion use
+  capture seed/grow on active rule frames, retaining the longest body capture
+  without introducing rule memoization. Recovery and skippers remain
+  unsupported; custom value leaves need a capture adapter. `parse`,
+  `parse_tree` and `parse_ast` retain their existing behavior.
 - **The Lua frontend has an opt-in `ParserMode::capture`.** Its grammar and AST
   actions are unchanged; the default remains `ParserMode::tree`. The frontend
   benchmark's `--capture` switch compares both paths with the same Token/AST /

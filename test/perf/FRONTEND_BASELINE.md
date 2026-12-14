@@ -167,7 +167,8 @@ fingerprint version and requires a new fingerprint baseline.
 
 The explicit `--capture` mode uses the same grammar and static AST fold as the
 compatibility parser. It does not build TreeNodes or memoize rule results;
-left-recursive rules, recovery and skippers are outside this prototype. The
+recovery and skippers are outside this prototype. Left recursion has a separate
+capture seed/grow path, which these Lua workloads do not exercise. The
 benchmark prepares its reference Token/AST/error fingerprints with the original
 parser in both modes. All 33 corpus files, the directed inputs and the two error
 inputs agreed, including the corpus, micro and recovery aggregate fingerprints. The new core

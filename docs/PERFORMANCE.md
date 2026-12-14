@@ -72,9 +72,9 @@ capture 是识别过程中的轻量记录，不是公开 TreeNode。一个记录
 - `parse_tree()` 从最终 capture 物化公开树；需要现有节点身份和 memo 行为时走兼容路径。
 - `parse_ast()` 的快速策略直接 fold capture，按原顺序执行 ACT，保留“回溯分支不执行动作”的语义。
 
-capture 路径首先通过显式 `parse_ast_capture` 入口实验。初始切片覆盖内建叶子、规则引用、
-sequence、alternation、repetition、optional 和谓词；要求文法不依赖左递归，并明确限制尚未覆盖的
-高级能力。它不是默认执行器，也不允许在不支持的文法上静默退回成另一套可观察语义。
+capture 路径首先通过显式 `parse_ast_capture` 入口实验。当前切片覆盖内建叶子、规则引用、
+sequence、alternation、repetition、optional、谓词和直接/间接/互递归；skipper 与 recovery 仍有明确
+能力边界。它不是默认执行器，也不允许在不支持的文法上静默退回成另一套可观察语义。
 
 ## 4. 通用算法，而不是 Lua 特判
 
@@ -86,6 +86,13 @@ sequence、alternation、repetition、optional 和谓词；要求文法不依赖
 这一阶段验证最重要的假设：能否在通用 PEG 的 leaf/seq/alt/repetition 子集上，避免失败分支的永久
 节点与 children 数组，并直接产生相同 AST。先验证这一小切片，再扩展高级能力，避免一次性重写所有
 语义而无法定位问题。
+
+左递归保留相同的 seed/grow 控制模型，但 seed 是 body capture 句柄而不是 TreeNode。活动规则帧保存
+当前答案和结束位置，重入以 O(1) 根记录浅复制共享子树；growth 每轮有独立日志标记，失败只回滚本轮，
+不能删除仍被 seed 引用的旧记录。诊断直接读取帧中已完成轮次的 `history`，因此不需要另建一份不受
+expectation GC 跟踪的摘要。普通规则和完成的 LR 结果仍不写 memo；活动 seed 是终止与增长所需状态，
+不是恢复全量 packrat。兼容路径在 growth 前清除 sibling memo 以重算合作规则，capture 的完成规则没有
+缓存，因此在下一轮自然按新 seed 重算，不需要另写一套 involved-set 或条目清除协议。
 
 ### 4.2 规则能力分析与专用执行计划
 
@@ -206,9 +213,9 @@ cut 或恢复进入通用路径。数字、名字、空白、运算符和字符�
 ### B. 分层诊断、完整语义与选择性 memo
 
 先实现保持 memo/quiet/LR 传播语义的 `diag_single` 原型，与 `diag_full` 双跑，并比较单值表示的
-时间和内存；默认值的迁移是独立的兼容性决定。再加入选择性 memo 和专用 LR，逐项覆盖 cut、
-recovery、skipper、流式输入、异常与公开树物化。每一能力先建立对照测试，再接入快速路径。
-未覆盖组合保留兼容入口。
+时间和内存；默认值的迁移是独立的兼容性决定。专用 LR 已采用活动帧 capture seed/grow。后续按实测
+加入选择性 memo，并逐项覆盖 recovery、skipper、流式输入与公开树物化。每一能力先建立对照测试，
+再接入快速路径；未覆盖组合保留兼容入口。
 
 ### C. 静态分派和专用识别算法
 
@@ -234,10 +241,15 @@ AOT 用于展开已经验证的规则计划，不直接实现机器码后端。S
   7 轮固定处理器交替测量中，corpus parse 591.7 → 442.3 ms（-25.2%），micro parse 113.2 → 69.7 ms
   （-38.4%），corpus full -11.6%。parser 的 2,139,336 个 TreeNode 和 164,605 个最终 memo
   均降为 0；词法与 recovery 不经过 capture。
+- capture 的活动帧 seed/grow 已覆盖直接、间接和互递归，并通过最长结果、零宽不动点、cut/Abort、
+  full/single 诊断、动作顺序、长链和 growth 中异常的对照。7 轮 MSVC 固定处理器对照中，5000 项
+  左递归链的同 AST 解析 full 11.866 → 4.724 ms（-60.2%），single 11.756 → 4.727 ms（-59.8%），
+  TreeNode 30,005 → 0。内存不是同向收益：full 的进程工作集/私有提交峰值 +6.9%/+18.6%，single
+  +4.9%/+20.8%；保留的 seed 历史与共享记录仍是后续内存优化对象，详见通用 baseline。
 - capture 的 corpus parse 累计分配 360.4 → 287.5 MB，分配次数 5,172,086 → 208,476，实时
   高水位 20.20 → 11.16 MB；corpus full 实时高水位在同二进制 tree/capture 对照中
   20.88 → 12.10 MB。AST 保留量相同。详细口径见前端 baseline，不能把这些收益外推到尚不支持
-  的 LR/recovery/skipper 或病态无 memo 回溯。
+  的 recovery/skipper 或病态无 memo 回溯；LR 使用 `--capture-lr` 单独对照。
 - 诊断策略必须把“报告几项期望”与“是否保留跨规则诊断摘要”分开。single 保留一个摘要和
   quiet/memo/LR 语义；删除摘要属于另一个 diag_none 能力级别，不能混入其收益估算。
 - inline single 原型已通过双模式语义测试。通用 7 轮 MSVC 对照中，Lua-like -25.2%、位置相关诊断
