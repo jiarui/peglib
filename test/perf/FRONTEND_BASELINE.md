@@ -738,11 +738,13 @@ The unchanged final record count is intentional: this plan removes abandoned
 work, not semantic output. Lexer final/rewound records remain 341,221/931;
 lexer rewind operations change only from 1,464,706 to 1,447,890 (-1.1%).
 
-Seven alternating full-only corpus runs gave 1020.274 -> 960.785 ms
-(**-5.8%**). Absolute times in this environment were about three times slower
-than earlier runs; the cause was not isolated. Do not compare them with the
-preceding 301.593 ms baseline. The alternating relative comparison is the
-retained result. Directed 20-
+The first seven alternating full-only corpus runs gave 1020.274 -> 960.785 ms
+(**-5.8%**). Absolute times in that environment were about three times slower
+than earlier runs; the cause was not isolated. A later quick rerun after the
+machine state recovered reported corpus lex 139.251 ms, parse 97.056 ms and
+full 240.344 ms. Seven fresh alternating full-only corpus runs then gave
+272.779 -> 255.278 ms (**-6.4%**). This normal-state paired result supersedes
+the initial -5.8% as the primary corpus comparison. Directed 20-
 iteration, seven-round comparisons gave expr-dense 51.457 -> 46.166 ms
 (**-10.3%**) and stat-dispatch 122.068 -> 120.767 ms (**-1.1%**). Single-
 iteration directed runs were too variable to use for the keep decision.

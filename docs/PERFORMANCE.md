@@ -427,7 +427,8 @@ AOT 用于展开已经验证的规则计划，不直接实现机器码后端。�
   corpus 33.4x、expr-dense 23.8x、stat-dispatch 43.8x；完整前端尚未进入 100 ms。
 - 二元 repetition 后缀 FIRST 与有界 cut 作用域省略已通过完整/full/single 对照。parser rewind
   789,645 → 135,589（-82.8%），回滚记录 370,743 → 43,715（-88.2%），最终记录保持
-  1,376,108。本轮运行整体异常低速，原因未隔离；七轮交替 corpus full paired 为 -5.8%，
-  20 次迭代 expr-dense 为 -10.3%、stat-dispatch 为 -1.1%；绝对时间不与上一轮 301.593 ms 基线拼接。累计分配、实时高水位和
+  1,376,108。首次计时的绝对值异常低速，机器状态恢复后 quick corpus full 为 240.344 ms，
+  七轮交替 corpus full paired 为 272.779 → 255.278 ms（-6.4%）；20 次迭代 expr-dense
+  为 -10.3%、stat-dispatch 为 -1.1%。累计分配、实时高水位和
   AST retained 均不变，说明该改动是时间优化。下一阶段进入消费式 Token fold/紧凑 Token 与词法
   扫描计划，并继续评估稀疏语义事件，而不是继续扩大这类局部预检。100 ms 目标仍未达到。
