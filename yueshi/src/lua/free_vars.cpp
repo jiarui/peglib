@@ -195,7 +195,7 @@ namespace ys
                         // Goto, Label, Break, Skip, etc. — no references.
                     }
                 };
-                std::visit(visit, stmt.v);
+                visit_ast(visit, stmt);
             }
         }
 
@@ -239,7 +239,7 @@ namespace ys
         // -------------------------------------------------------------------
         void walk_expr(const AstNode& expr, FreeVarState& st)
         {
-            std::visit([&](const auto& x) {
+            visit_ast([&](const auto& x) {
                 using T = std::remove_cvref_t<decltype(x)>;
                 if constexpr (std::is_same_v<T, Name>) {
                     note_reference(x.name, st);
@@ -291,7 +291,7 @@ namespace ys
                 else {
                     // Leaves: literals, FieldEntry, etc.
                 }
-            }, expr.v);
+            }, expr);
         }
 
         } // anonymous namespace

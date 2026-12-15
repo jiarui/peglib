@@ -2,9 +2,11 @@
 
 // Lua 5.4 AST node types.
 //
-// AstNode is a single std::variant and is the NodeType of the parser's
+// AstNode is a logical std::variant and is the NodeType of the parser's
 // Grammar<Token, AstNode>: semantic actions return an AstNode by value. Nil
-// is the first alternative so the variant is default-constructible.
+// is the first alternative so the variant is default-constructible. Large
+// alternatives use Boxed<T> storage; index(), holds/get and visit_ast expose
+// the original logical alternative types and order.
 //
 // Every node carries a source byte range [start, end) (matching Token) so
 // diagnostics and ASTPrinter can point at any node.
@@ -17,6 +19,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -285,10 +288,48 @@ namespace ys
             std::size_t start{0}, end{0};
         };
 
+        template<typename T>
+        struct Boxed {
+            std::unique_ptr<T> p;
+
+            template<typename U>
+            explicit Boxed(U&& value) : p(std::make_unique<T>(std::forward<U>(value))) {}
+            Boxed(const Boxed&) = delete;
+            Boxed& operator=(const Boxed&) = delete;
+            Boxed(Boxed&&) noexcept = default;
+            Boxed& operator=(Boxed&&) noexcept = default;
+            T& value() { return *p; }
+            const T& value() const { return *p; }
+        };
+
+        template<typename T>
+        inline constexpr bool is_boxed_v = false;
+        template<typename T>
+        inline constexpr bool is_boxed_v<Boxed<T>> = true;
+
+        inline constexpr std::size_t ast_inline_limit = 72;
+
+        template<typename T, bool Indirect = (sizeof(T) > ast_inline_limit)>
+        struct AstStorage;
+        template<typename T>
+        struct AstStorage<T, false> {
+            using type = T;
+            template<typename U>
+            static decltype(auto) wrap(U&& value) { return std::forward<U>(value); }
+        };
+        template<typename T>
+        struct AstStorage<T, true> {
+            using type = Boxed<T>;
+            template<typename U>
+            static Boxed<T> wrap(U&& value) { return Boxed<T>{std::forward<U>(value)}; }
+        };
+        template<typename... T>
+        using AstVariant = std::variant<typename AstStorage<T>::type...>;
+
         // The variant. Nil is first (default-constructible) so it is the
         // variant's default state.
         struct AstNode {
-            std::variant<
+            AstVariant<
                 Nil, Skip,
                 True, False, IntLit, FltLit, StrLit, Vararg,
                 Name, BinOp, UnOp, Paren, Index, Field, Call, MethodCall,
@@ -310,18 +351,25 @@ namespace ys
             // AstNode itself so it does not shadow the move constructor.
             template<typename T>
                 requires (!std::is_same_v<std::remove_cvref_t<T>, AstNode>)
-            AstNode(T&& x) : v(std::forward<T>(x)) {}
+            AstNode(T&& x)
+                : v(AstStorage<std::remove_cvref_t<T>>::wrap(std::forward<T>(x))) {}
 
             // Source span accessors. Every alternative has start/end members.
             std::size_t start() const
             {
-                return std::visit([](const auto& x) -> std::size_t { return x.start; },
-                                  v);
+                return std::visit([](const auto& x) -> std::size_t {
+                    using Stored = std::remove_cvref_t<decltype(x)>;
+                    if constexpr (is_boxed_v<Stored>) return x.value().start;
+                    else return x.start;
+                }, v);
             }
             std::size_t end() const
             {
-                return std::visit([](const auto& x) -> std::size_t { return x.end; },
-                                  v);
+                return std::visit([](const auto& x) -> std::size_t {
+                    using Stored = std::remove_cvref_t<decltype(x)>;
+                    if constexpr (is_boxed_v<Stored>) return x.value().end;
+                    else return x.end;
+                }, v);
             }
 
             std::size_t index() const noexcept { return v.index(); }
@@ -332,10 +380,27 @@ namespace ys
             : p(std::make_unique<AstNode>(std::move(x))) {}
 
         template<typename T> bool holds(const AstNode& n) noexcept {
-            return std::holds_alternative<T>(n.v);
+            return std::holds_alternative<typename AstStorage<T>::type>(n.v);
         }
-        template<typename T> T& get(AstNode& n) { return std::get<T>(n.v); }
-        template<typename T> const T& get(const AstNode& n) { return std::get<T>(n.v); }
+        template<typename T> T& get(AstNode& n) {
+            using Stored = typename AstStorage<T>::type;
+            if constexpr (is_boxed_v<Stored>) return std::get<Stored>(n.v).value();
+            else return std::get<Stored>(n.v);
+        }
+        template<typename T> const T& get(const AstNode& n) {
+            using Stored = typename AstStorage<T>::type;
+            if constexpr (is_boxed_v<Stored>) return std::get<Stored>(n.v).value();
+            else return std::get<Stored>(n.v);
+        }
+
+        template<typename Visitor>
+        decltype(auto) visit_ast(Visitor&& visitor, const AstNode& n) {
+            return std::visit([&](const auto& stored) -> decltype(auto) {
+                using Stored = std::remove_cvref_t<decltype(stored)>;
+                if constexpr (is_boxed_v<Stored>) return visitor(stored.value());
+                else return visitor(stored);
+            }, n.v);
+        }
 
     } // namespace lua
 } // namespace ys

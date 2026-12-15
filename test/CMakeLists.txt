@@ -28,7 +28,7 @@ set(peglib_no_warning_directive "-Wno-#warnings")
 target_compile_options(peglib_test_warnings INTERFACE
     $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:
         -Wall -Wextra -Wpedantic -Werror ${peglib_no_warning_directive}>
-    $<$<CXX_COMPILER_ID:MSVC>:/W4 /WX /utf-8>)
+    $<$<CXX_COMPILER_ID:MSVC>:/W4 /WX /utf-8 /bigobj>)
 # /utf-8 (MSVC): the source and execution charsets are UTF-8 whatever the
 # machine's code page is, so the UTF-8 literals in the tests are the same
 # bytes on a zh-CN desktop (code page 936) as on the en-US CI runner. Without

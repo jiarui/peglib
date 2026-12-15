@@ -28,7 +28,7 @@ namespace ys::lua::test_ast {
 
 // Typed view of a node, or nullptr if it holds a different alternative.
 template <typename T>
-const T* as(const AstNode& n) { return std::get_if<T>(&n.v); }
+const T* as(const AstNode& n) { return holds<T>(n) ? &get<T>(n) : nullptr; }
 
 // Dereference a Box to its node, or nullptr if the Box is empty.
 inline const AstNode* raw(const Box& b) { return b ? b.operator->() : nullptr; }

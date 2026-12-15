@@ -77,7 +77,7 @@ namespace ys
                 void emit(const AstNode& n)
                 {
                     indent();
-                    std::visit([this](const auto& x) { this->one(x); }, n.v);
+                    visit_ast([this](const auto& x) { this->one(x); }, n);
                 }
 
                 // --- per-kind emitters ---

@@ -112,6 +112,25 @@ TEST_CASE("capture: alternation rolls back a partial branch")
     }
 }
 
+TEST_CASE("capture: FIRST dispatch preserves diagnostics and ordered fallback")
+{
+    for (const std::string input : {std::string{"c"}, std::string{"x"}, std::string{"a"}}) {
+        peg::Context<char, void, peg::diag_full> ordinary{input};
+        peg::Context<char, void, peg::diag_full> capture{input};
+        const auto expected = CaptureShapes::parse_ast(CaptureShapes::branch, ordinary);
+        const auto actual = CaptureShapes::parse_ast_capture(CaptureShapes::branch, capture);
+        CHECK(actual.has_value() == expected.has_value());
+        CHECK(capture.mark() == ordinary.mark());
+        const auto reference = ordinary.take_error();
+        const auto error = capture.take_error();
+        REQUIRE(reference.has_value() == error.has_value());
+        if (reference.has_value()) {
+            CHECK(error->position() == reference->position());
+            CHECK(std::ranges::equal(error->expected(), reference->expected()));
+        }
+    }
+}
+
 TEST_CASE("capture: built-in value leaves, bounded repetition and predicates")
 {
     {
@@ -312,6 +331,26 @@ TEST_CASE("capture: only the final path runs actions, in post-order")
     }
 }
 
+TEST_CASE("capture: FIRST dispatch keeps diagnostics after ordered-prefix fallback")
+{
+    const std::string input{"aa"};
+    peg::Context<char, Events> ordinary{input, Events{}};
+    peg::Context<char, Events> capture{input, Events{}};
+    const auto expected = CaptureActions::parse_ast(ordinary);
+    const auto actual = CaptureActions::parse_ast_capture(capture);
+    REQUIRE(expected.has_value());
+    REQUIRE(actual.has_value());
+    CHECK(*actual == *expected);
+    CHECK(capture.user().actions == ordinary.user().actions);
+    const auto reference = ordinary.take_error();
+    const auto error = capture.take_error();
+    REQUIRE(reference.has_value() == error.has_value());
+    if (reference.has_value()) {
+        CHECK(error->position() == reference->position());
+        CHECK(std::ranges::equal(error->expected(), reference->expected()));
+    }
+}
+
 TEST_CASE("capture: cut and failed parsing run no action")
 {
     for (const auto input : {std::string{"a"}, std::string{"aa"}}) {
@@ -339,6 +378,53 @@ TEST_CASE("capture: an action exception unwinds the execution frames")
     CHECK_THROWS_AS(static_cast<void>(CaptureActions::parse_ast_capture(CaptureActions::throwing, ctx)),
                     const std::runtime_error&);
     CHECK(ctx.user().throws == 2);
+}
+
+struct PEG_GRAMMAR(CaptureFactoredChoice, int)
+{
+    RULE(prefix) { return tok(rng('a', 'z')); };
+    ACT(prefix) = [](auto&, peg::Span, char value) -> int { return value; };
+    RULE(multi) { return prefix >> +(ch(',') >> prefix) >> ch('=') >> prefix; };
+    ACT(multi) = [](auto&, peg::Span, int first, std::vector<int> more, int value) -> int {
+        return 100000 + first * 1000 + static_cast<int>(more.size()) * 100 + value;
+    };
+    RULE(single) { return prefix >> ch('=') >> prefix; };
+    ACT(single) = [](auto&, peg::Span, int first, int value) -> int {
+        return 200000 + first * 1000 + value;
+    };
+    RULE(call) { return prefix; };
+    ACT(call) = [](auto&, peg::Span, int value) -> int { return 300000 + value; };
+    RULE(root) { return multi | single | call; };
+    PEG_START(root);
+};
+
+TEST_CASE("capture: common-prefix plans preserve ordered suffix fallback")
+{
+    for (const std::string input :
+         {std::string{"a"}, std::string{"a=b"}, std::string{"a,b=c"}, std::string{"a,b"},
+          std::string{"="}}) {
+        const auto check = [&input](auto diag) {
+            using Diag = decltype(diag);
+            peg::Context<char, void, Diag> ordinary{input};
+            peg::Context<char, void, Diag> capture{input};
+            const auto expected = CaptureFactoredChoice::parse_ast(ordinary);
+            const auto actual = CaptureFactoredChoice::parse_ast_capture(capture);
+            REQUIRE(expected.has_value() == actual.has_value());
+            if (expected.has_value()) {
+                CHECK(*actual == *expected);
+            }
+            CHECK(capture.mark() == ordinary.mark());
+            const auto reference = ordinary.take_error();
+            const auto error = capture.take_error();
+            REQUIRE(reference.has_value() == error.has_value());
+            if (reference.has_value()) {
+                CHECK(error->position() == reference->position());
+                CHECK(std::ranges::equal(error->expected(), reference->expected()));
+            }
+        };
+        check(peg::diag_full{});
+        check(peg::diag_single{});
+    }
 }
 
 struct PEG_GRAMMAR(CaptureLeftRecursive, int)

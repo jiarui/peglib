@@ -997,7 +997,7 @@ namespace ys
             // pre-statement line hook fires for the correct line). m_frames is
             // never empty here (a frame is always pushed by run() or call_value
             // before eval_block runs).
-            return std::visit(
+            return visit_ast(
                 [&](const auto& x) -> Control {
                     using T = std::remove_cvref_t<decltype(x)>;
                     if constexpr (std::is_same_v<T, LocalDecl>) {
@@ -1318,7 +1318,7 @@ namespace ys
                                        node.start());
                     }
                 },
-                node.v);
+                node);
         }
 
         // -------------------------------------------------------------------
@@ -1349,7 +1349,7 @@ namespace ys
 
         LuaValue Evaluator::eval_scalar(const AstNode& node, Environment* env)
         {
-            return std::visit(
+            return visit_ast(
                 [&](const auto& x) -> LuaValue {
                     using T = std::remove_cvref_t<decltype(x)>;
                     if constexpr (std::is_same_v<T, Nil>) {
@@ -1656,7 +1656,7 @@ namespace ys
                                        node.start());
                     }
                 },
-                node.v);
+                node);
         }
 
         // -------------------------------------------------------------------

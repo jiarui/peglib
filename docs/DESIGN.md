@@ -398,6 +398,8 @@ auto tokens = Lex::parse_ast(ctx);          // std::optional<std::vector<Token>>
   左结合的运算符用一个小宏 `YS_BIN_LEFT(name, operand, ops, kind)`：展开成
   `RULE(name) { return operand >> *((ops) >> operand); };` 和一个把 `(运算符, 右操作数)` 列表
   从左向右结合的动作。是重复，不是左递归。捕获 `[bstart, bend]` 换成 `c.at(sp.start).start`。
+  `AstNode` 保持逻辑 variant 的 alternative 顺序和索引；超过 72 字节的少数大节点用 `Boxed<T>` 间接存储，
+  其余节点内联。`holds<T>` / `get<T>` / `visit_ast` 解包存储差异，动作和 AST 打印看到的逻辑类型不变。
 - 等价性：官方 Lua 5.4.8 测试集等 38 个文件的 token 流和 AST 与 v1 逐字节相同（238,832 行）；
   81 个出错或边界的片段，39 条诊断的位置和 `near '…'` 都相同。不同的只有 `expected …` 列表的
   措辞（`<terminal>` 变成 `<token>`，几个透明规则有了名字），以及上面那 8 个越界转义。
@@ -516,8 +518,10 @@ struct TreeNode {
 
 `G::parse_ast_capture(G::r, ctx)` 与 `G::parse_ast_capture(ctx)` 复用同一套 `RULE` / `ACT` 和静态
 fold，但识别结果写入调用期间的 `CaptureLog`，不建立公开 `TreeNode`，也不写规则 memo。
-capture 用 `uint32_t` 索引保存首尾子节点和兄弟链接。记录按 256 项分块分配，块内连续，块不搬移；
-checkpoint 同时保存记录数和兄弟链接 undo 深度。失败的分支、谓词及尝试按 checkpoint 回滚，
+capture 用 `uint32_t` 索引保存首尾子节点和兄弟链接。MSVC x64 下每条记录为 40 字节；
+alternation 的 winner 在识别期间占用记录 tag，并由内部标志区分，物化视图时恢复 combinator tag。
+记录按 256 项分块分配，块内连续，块不搬移；checkpoint 同时保存记录数和兄弟链接 undo 深度。
+失败的分支、谓词及尝试按 checkpoint 回滚，
 不会付出连续 vector 扩容时新旧缓冲区同时存活的高峰。只有最终保留的记录会执行动作，动作顺序、
 tuple/vector/optional 形状和 move-only 值与 `parse_ast` 一致。fold 的 `node_deref` 兼容 TreeNode
 的指针子节点与 capture 的值子视图；已有自定义带值叶子的 `fold(Ctx&, const TreeNode*)` 签名不变。
@@ -530,6 +534,15 @@ tuple/vector/optional 形状和 move-only 值与 `parse_ast` 一致。fold 的 `
   活动 capture 规则链，也不运行 seed/grow。分析沿 alternation、重复、谓词及 sequence 的可空前缀
   传播；规则引用保守视为可空，未知自定义叶子保守回退。轻量路径仍建立 Context 诊断帧，保留
   working/history、quiet、cut 深度、规则失败和异常清理。可能左重入的规则继续走下面的通用路径。
+- 普通规则没有 ACT、body 产生值且没有恢复标记时，规则 capture 不再包一层节点，直接转发 body capture；
+  fold 复用左递归 seed 已有的“节点就是 body”分支，动作、值类型和源范围不变。
+- alternation 对能精确判断首元素且不能空匹配的分支先做 FIRST 分派。首元素不匹配的分支不建立规则帧或
+  capture，但按原求值顺序补记首位置的期望和规则名；首元素相同则仍按原顺序执行并回退。nullable、未知
+  matcher/谓词和无法分析的递归回退通用路径，full/single 的诊断形状保持一致。
+- 连续规则分支若共享同一个非左递归规则前缀，先保留一次 prefix capture，再从 `prefix_end` 按原顺序执行
+  各分支后缀；失败只回滚后缀，胜出后把前缀接回该分支原有序列节点。共享期间实际遇到 matcher、非标准
+  谓词、未知自定义叶子、commit 或 LR 时，在其副作用发生前退出专用计划并执行原路径。动作仍只在最终
+  fold 执行，因而不会重复执行前缀 ACT。
 - 一般直接、间接和互递归使用活动规则帧上的 capture seed/grow。重入返回当前 body seed，head 重复执行
   body 并保留最长结果；每轮只回滚该轮新增记录。seed 记录标记为共享后复用原索引，不复制根记录；
   对共享记录 `next_sibling` 的修改保存原值，checkpoint 回滚时恢复，成功路径保留新链接。frame 的

@@ -13,6 +13,9 @@
 #include <memory>
 #if defined(PEGLIB_CAPTURE_STATS)
 #include <algorithm>
+#include <map>
+#include <string>
+#include <string_view>
 #endif
 #include <stdexcept>
 #include <utility>
@@ -23,12 +26,12 @@ namespace peg::detail
 
 inline constexpr std::uint32_t no_capture = std::numeric_limits<std::uint32_t>::max();
 inline constexpr std::uint32_t capture_shared = 0x80u;
+inline constexpr std::uint32_t capture_has_winner = 0x100u;
 
 struct CaptureRecord
 {
     std::size_t start = 0;
     std::size_t end = 0;
-    std::size_t alt_winner = static_cast<std::size_t>(-1);
     std::uint32_t tag = combinator_tag;
     std::uint32_t flags = 0;
     std::uint32_t first_child = no_capture;
@@ -38,6 +41,12 @@ struct CaptureRecord
 };
 
 #if defined(PEGLIB_CAPTURE_STATS)
+struct CaptureRuleStats
+{
+    std::size_t evaluations = 0;
+    std::size_t failures = 0;
+};
+
 struct CaptureStats
 {
     std::size_t rule_evaluations = 0;
@@ -65,6 +74,7 @@ struct CaptureStats
     std::size_t storage_allocated_bytes = 0;
     std::size_t storage_live_bytes = 0;
     std::size_t storage_peak_bytes = 0;
+    std::map<std::string, CaptureRuleStats, std::less<>> rules;
 };
 
 enum class CaptureCounter
@@ -308,6 +318,22 @@ public:
         }
     }
 
+    void note_rule(std::string_view name, bool success)
+    {
+        if (m_stats == nullptr) {
+            return;
+        }
+        auto it = m_stats->rules.find(name);
+        if (it == m_stats->rules.end()) {
+            it = m_stats->rules.emplace(std::string{name}, CaptureRuleStats{}).first;
+        }
+        auto& rule = it->second;
+        ++rule.evaluations;
+        if (!success) {
+            ++rule.failures;
+        }
+    }
+
     [[nodiscard]] CaptureStats statistics(std::uint32_t root) const
     {
         auto result = m_stats != nullptr ? *m_stats : CaptureStats{};
@@ -396,6 +422,24 @@ public:
         }
     }
 
+    void prepend_child(std::uint32_t parent, std::uint32_t child)
+    {
+        if constexpr (!Store) {
+            (void)parent;
+            (void)child;
+            return;
+        } else {
+            assert(parent != no_capture && child != no_capture);
+            auto& parent_record = m_records[parent];
+            set_next_sibling(child, parent_record.first_child);
+            if (parent_record.last_child == no_capture) {
+                parent_record.last_child = child;
+            }
+            parent_record.first_child = child;
+            ++parent_record.child_count;
+        }
+    }
+
     std::uint32_t share(std::uint32_t index)
     {
         if constexpr (!Store) {
@@ -434,7 +478,13 @@ public:
     void set_winner(std::uint32_t index, std::size_t winner)
     {
         if constexpr (Store) {
-            m_records[index].alt_winner = winner;
+            if (winner >= combinator_tag) {
+                throw std::length_error{"peglib: too many alternation branches"};
+            }
+            auto& record = m_records[index];
+            assert(record.tag == combinator_tag);
+            record.tag = static_cast<std::uint32_t>(winner);
+            record.flags |= capture_has_winner;
         } else {
             (void)index;
             (void)winner;
@@ -517,11 +567,24 @@ class CaptureView
 public:
     CaptureView(const CaptureLog<>& log, std::uint32_t index)
         : start{log.record(index).start}, end{log.record(index).end},
-          alt_winner{log.record(index).alt_winner}, tag{log.record(index).tag},
+          alt_winner{winner(log.record(index))}, tag{view_tag(log.record(index))},
           flags{log.record(index).flags &
                 (node_recovered | node_has_recovery | node_diagnostic_only)},
           children{log, index}
     {}
+
+private:
+    [[nodiscard]] static std::size_t winner(const CaptureRecord& record)
+    {
+        return (record.flags & capture_has_winner) != 0 ? record.tag
+                                                        : static_cast<std::size_t>(-1);
+    }
+    [[nodiscard]] static std::uint32_t view_tag(const CaptureRecord& record)
+    {
+        return (record.flags & capture_has_winner) != 0 ? combinator_tag : record.tag;
+    }
+
+public:
 
     [[nodiscard]] bool recovered() const noexcept { return (flags & node_recovered) != 0; }
     [[nodiscard]] bool has_recovery() const noexcept { return (flags & node_has_recovery) != 0; }
@@ -576,6 +639,9 @@ inline CaptureChildren::Iterator CaptureChildren::begin() const
 {
     return {*m_log, m_log->first_child(m_parent)};
 }
+
+struct CapturePrefixUnsupported
+{};
 
 struct CaptureResult
 {
@@ -637,14 +703,74 @@ struct CaptureContext
     Ctx* input;
     CaptureLog<store_captures_v<Ctx>> log;
     CaptureRuleState<Ctx>* rules = nullptr;
+    bool prefix_probe = false;
 #if defined(PEGLIB_CAPTURE_STATS)
     std::size_t active_rules = 0;
 #endif
 };
 
+template<class F>
+inline constexpr bool capture_first_pred_v = false;
+template<>
+inline constexpr bool capture_first_pred_v<digit_fn> = true;
+template<>
+inline constexpr bool capture_first_pred_v<xdigit_fn> = true;
+template<>
+inline constexpr bool capture_first_pred_v<alpha_fn> = true;
+template<>
+inline constexpr bool capture_first_pred_v<alnum_fn> = true;
+template<>
+inline constexpr bool capture_first_pred_v<upper_fn> = true;
+template<>
+inline constexpr bool capture_first_pred_v<lower_fn> = true;
+template<>
+inline constexpr bool capture_first_pred_v<space_fn> = true;
+template<>
+inline constexpr bool capture_first_pred_v<blank_fn> = true;
+template<>
+inline constexpr bool capture_first_pred_v<punct_fn> = true;
+
+template<class Ctx, class F>
+CaptureResult capture_expr(CaptureContext<Ctx>& ctx, const pred_t<F>& e)
+{
+    if constexpr (!capture_first_pred_v<F>) {
+        if (ctx.prefix_probe) {
+            throw CapturePrefixUnsupported{};
+        }
+    }
+    auto result = e.parse(*ctx.input);
+    return {result.success, no_capture, result.aborted};
+}
+
+template<class E>
+inline constexpr bool capture_plain_leaf_v = false;
+template<class V>
+inline constexpr bool capture_plain_leaf_v<ch<V>> = true;
+template<class V>
+inline constexpr bool capture_plain_leaf_v<rng_t<V>> = true;
+template<std::size_t N>
+inline constexpr bool capture_plain_leaf_v<set_t<N>> = true;
+template<std::size_t N>
+inline constexpr bool capture_plain_leaf_v<lit_t<N>> = true;
+template<class T, class V>
+inline constexpr bool capture_plain_leaf_v<tok_is<T, V>> = true;
+template<>
+inline constexpr bool capture_plain_leaf_v<any_t> = true;
+template<>
+inline constexpr bool capture_plain_leaf_v<eof_t> = true;
+template<>
+inline constexpr bool capture_plain_leaf_v<eol_t> = true;
+template<>
+inline constexpr bool capture_plain_leaf_v<eps_t> = true;
+
 template<class Ctx, class E>
 CaptureResult capture_expr(CaptureContext<Ctx>& ctx, const E& e)
 {
+    if constexpr (!capture_plain_leaf_v<E>) {
+        if (ctx.prefix_probe) {
+            throw CapturePrefixUnsupported{};
+        }
+    }
     static_assert(!E::template produces_node<Ctx>,
                   "peglib: this value leaf has no capture adapter");
     auto result = e.parse(*ctx.input);
@@ -655,7 +781,7 @@ template<class Ctx, class E>
 CaptureResult capture_expr(CaptureContext<Ctx>& ctx, const tok_t<E>& e)
 {
     const std::size_t start = ctx.input->mark();
-    auto result = e.inner.parse(*ctx.input);
+    auto result = capture_expr(ctx, e.inner);
     if (!result.success) {
         return {false, no_capture, result.aborted};
     }
@@ -680,6 +806,9 @@ CaptureResult capture_expr(CaptureContext<Ctx>& ctx, const tok_lit_t<N>& e)
 template<class Ctx, class F>
 CaptureResult capture_expr(CaptureContext<Ctx>& ctx, const matcher_t<F>& e)
 {
+    if (ctx.prefix_probe) {
+        throw CapturePrefixUnsupported{};
+    }
     const std::size_t start = ctx.input->mark();
     std::optional<Span> consumed = e.f(*ctx.input, Span{start, start});
     if (!consumed) {
@@ -953,9 +1082,8 @@ struct capture_lr_plan<G, Tag, Skip, alt<bound_rule<G, Tail, Skip>, Base>>
 };
 
 template<class G, class Tag, bool Skip, class Ctx>
-void record_capture_failure(CaptureContext<Ctx>& ctx, std::size_t start)
+void record_capture_input_failure(Ctx& input, std::size_t start)
 {
-    auto& input = *ctx.input;
     const auto label = label_of<G, Tag>();
     if (!label.empty()) {
         input.record_failure(start,
@@ -973,6 +1101,12 @@ void record_capture_failure(CaptureContext<Ctx>& ctx, std::size_t start)
                                      static_cast<std::uint32_t>(ordinary.name().size()),
                                      0,
                                      ordinary.name().data()});
+}
+
+template<class G, class Tag, bool Skip, class Ctx>
+void record_capture_failure(CaptureContext<Ctx>& ctx, std::size_t start)
+{
+    record_capture_input_failure<G, Tag, Skip>(*ctx.input, start);
 }
 
 template<class G, class Tag, bool Skip, class Ctx>
@@ -998,6 +1132,20 @@ CaptureResult finish_capture_rule(CaptureContext<Ctx>& ctx, std::size_t start, C
         }
     }
     return {true, capture};
+}
+
+template<class G, class Tag, bool Skip, class Ctx>
+CaptureResult finish_simple_capture_rule(CaptureContext<Ctx>& ctx,
+                                         std::size_t start,
+                                         CaptureResult result)
+{
+    using Body = bind_t<G, decltype(Tag::template body<G>()), Skip>;
+    if constexpr (!Tag::template has_action<G>() && Body::template produces_node<Ctx>) {
+        if (result.capture != no_capture && !ctx.log.has_recovery(result.capture)) {
+            return result;
+        }
+    }
+    return finish_capture_rule<G, Tag, Skip>(ctx, start, result);
 }
 
 template<class G, class Tag, bool Skip, class Ctx>
@@ -1141,12 +1289,15 @@ CaptureResult capture_simple_rule(CaptureContext<Ctx>& ctx)
         ctx.log.rewind(log_mark);
         return result;
     }
-    return finish_capture_rule<G, Tag, Skip>(ctx, start, result);
+    return finish_simple_capture_rule<G, Tag, Skip>(ctx, start, result);
 }
 
 template<class G, class Tag, bool Skip, class Ctx>
 CaptureResult capture_generic_rule(CaptureContext<Ctx>& ctx)
 {
+    if (ctx.prefix_probe) {
+        throw CapturePrefixUnsupported{};
+    }
     if constexpr (Tag::template has_recover<G>()) {
         throw std::logic_error{"peglib: parse_ast_capture does not support recovery yet"};
     }
@@ -1295,11 +1446,17 @@ CaptureResult capture_rule(CaptureContext<Ctx>& ctx)
 {
     using Body = bind_t<G, decltype(Tag::template body<G>()), Skip>;
     constexpr bool has_loop = capture_lr_plan<G, Tag, Skip, Body>::value;
+    CaptureResult result;
     if constexpr (!has_loop && !capture_may_left_recurse_v<G, Tag, Skip, Body>) {
-        return capture_simple_rule<G, Tag, Skip>(ctx);
+        result = capture_simple_rule<G, Tag, Skip>(ctx);
     } else {
-        return capture_generic_rule<G, Tag, Skip>(ctx);
+        result = capture_generic_rule<G, Tag, Skip>(ctx);
     }
+#if defined(PEGLIB_CAPTURE_STATS)
+    ctx.log.note_rule(rule_entity<G, Tag, typename CaptureBase<Ctx>::type, Skip>().name(),
+                      result.success);
+#endif
+    return result;
 }
 
 template<class G, class Tag, bool Skip, class Ctx>
@@ -1363,28 +1520,601 @@ CaptureResult capture_expr(CaptureContext<Ctx>& ctx, const seq<Skip, A...>& e)
     return result;
 }
 
-template<std::size_t I = 0, class... A, class Ctx>
+template<class E, class Seen = typelist<>>
+struct capture_first
+{
+    static constexpr bool known = false;
+    static constexpr bool nullable = false;
+};
+
+template<class V, class Seen>
+struct capture_first<ch<V>, Seen>
+{
+    static constexpr bool known = true;
+    static constexpr bool nullable = false;
+
+    template<class Ctx>
+    static bool matches(Ctx& ctx, const ch<V>& e)
+    {
+        return !ctx.ended() && elem_eq(ctx.current(), e.v);
+    }
+    template<class Ctx>
+    static void fail(Ctx& ctx, const ch<V>& e)
+    {
+        record_char(ctx, e.v);
+    }
+};
+
+template<class V, class Seen>
+struct capture_first<rng_t<V>, Seen>
+{
+    static constexpr bool known = true;
+    static constexpr bool nullable = false;
+
+    template<class Ctx>
+    static bool matches(Ctx& ctx, const rng_t<V>& e)
+    {
+        return !ctx.ended() && elem_le(e.lo, ctx.current()) && elem_le(ctx.current(), e.hi);
+    }
+    template<class Ctx>
+    static void fail(Ctx& ctx, const rng_t<V>& e)
+    {
+        record_range(ctx, e.lo, e.hi);
+    }
+};
+
+template<std::size_t N, class Seen>
+struct capture_first<set_t<N>, Seen>
+{
+    static constexpr bool known = true;
+    static constexpr bool nullable = false;
+
+    template<class Ctx>
+    static bool matches(Ctx& ctx, const set_t<N>& e)
+    {
+        if (ctx.ended()) {
+            return false;
+        }
+        for (char c : e.chars) {
+            if (elem_eq(ctx.current(), c)) {
+                return true;
+            }
+        }
+        return false;
+    }
+    template<class Ctx>
+    static void fail(Ctx& ctx, const set_t<N>& e)
+    {
+        record_set(ctx, e.chars);
+    }
+};
+
+template<class T, class V, class Seen>
+struct capture_first<tok_is<T, V>, Seen>
+{
+    static constexpr bool known = true;
+    static constexpr bool nullable = false;
+
+    template<class Ctx>
+    static bool matches(Ctx& ctx, const tok_is<T, V>& e)
+    {
+        return !ctx.ended() && e(ctx.current());
+    }
+    template<class Ctx>
+    static void fail(Ctx& ctx, const tok_is<T, V>& e)
+    {
+        record_name(ctx, e.name);
+    }
+};
+
+template<class F, class Seen>
+struct capture_first<pred_t<F>, Seen>
+{
+    static constexpr bool known = capture_first_pred_v<F>;
+    static constexpr bool nullable = false;
+
+    template<class Ctx>
+    static bool matches(Ctx& ctx, const pred_t<F>& e)
+    {
+        return !ctx.ended() && e.f(ctx.current());
+    }
+    template<class Ctx>
+    static void fail(Ctx& ctx, const pred_t<F>&)
+    {
+        if constexpr (requires { F::name; }) {
+            record_name(ctx, F::name);
+        } else {
+            record_name(ctx, "terminal");
+        }
+    }
+};
+
+template<class Seen>
+struct capture_first<any_t, Seen>
+{
+    static constexpr bool known = true;
+    static constexpr bool nullable = false;
+
+    template<class Ctx>
+    static bool matches(Ctx& ctx, const any_t&)
+    {
+        return !ctx.ended();
+    }
+    template<class Ctx>
+    static void fail(Ctx& ctx, const any_t&)
+    {
+        record_name(ctx, "any element");
+    }
+};
+
+template<class Seen>
+struct capture_first<eol_t, Seen>
+{
+    static constexpr bool known = true;
+    static constexpr bool nullable = false;
+
+    template<class Ctx>
+    static bool matches(Ctx& ctx, const eol_t&)
+    {
+        if (ctx.ended()) {
+            return false;
+        }
+        const auto c = code_of(ctx.current());
+        return c == 0x0D || c == 0x0A;
+    }
+    template<class Ctx>
+    static void fail(Ctx& ctx, const eol_t&)
+    {
+        record_char(ctx, '\n');
+    }
+};
+
+template<std::size_t N, class Seen>
+struct capture_first<lit_t<N>, Seen>
+{
+    static constexpr bool known = N > 1;
+    static constexpr bool nullable = false;
+
+    template<class Ctx>
+    static bool matches(Ctx& ctx, const lit_t<N>& e)
+    {
+        return !ctx.ended() && elem_eq(ctx.current(), e.text[0]);
+    }
+    template<class Ctx>
+    static void fail(Ctx& ctx, const lit_t<N>& e)
+    {
+        record_literal(ctx, e.text);
+    }
+};
+
+template<std::size_t N, class Seen>
+struct capture_first<tok_lit_t<N>, Seen>
+{
+    static constexpr bool known = N > 1;
+    static constexpr bool nullable = false;
+
+    template<class Ctx>
+    static bool matches(Ctx& ctx, const tok_lit_t<N>& e)
+    {
+        return !ctx.ended() && elem_eq(ctx.current(), e.text[0]);
+    }
+    template<class Ctx>
+    static void fail(Ctx& ctx, const tok_lit_t<N>& e)
+    {
+        record_literal(ctx, e.text);
+    }
+};
+
+template<class E, class Seen>
+struct capture_first<tok_t<E>, Seen>
+{
+    using First = capture_first<E, Seen>;
+    static constexpr bool known = First::known;
+    static constexpr bool nullable = First::nullable;
+
+    template<class Ctx>
+    static bool matches(Ctx& ctx, const tok_t<E>& e)
+    {
+        return First::matches(ctx, e.inner);
+    }
+    template<class Ctx>
+    static void fail(Ctx& ctx, const tok_t<E>& e)
+    {
+        First::fail(ctx, e.inner);
+    }
+};
+
+template<class G, class Tag, bool Skip, class Seen, bool Recursive>
+struct capture_first_rule
+{
+    using Body = bind_t<G, decltype(Tag::template body<G>()), Skip>;
+    using First = capture_first<Body, Seen>;
+    static constexpr bool known = First::known && !Tag::template has_recover<G>();
+    static constexpr bool nullable = First::nullable;
+
+    template<class Ctx>
+    static bool matches(Ctx& ctx, const bound_rule<G, Tag, Skip>&)
+    {
+        static const Body body = bind_expr<G, Skip>(Tag::template body<G>());
+        return First::matches(ctx, body);
+    }
+    template<class Ctx>
+    static void fail(Ctx& ctx, const bound_rule<G, Tag, Skip>&)
+    {
+        static const Body body = bind_expr<G, Skip>(Tag::template body<G>());
+        First::fail(ctx, body);
+        record_capture_input_failure<G, Tag, Skip>(ctx, ctx.mark());
+    }
+};
+
+template<class G, class Tag, bool Skip, class Seen>
+struct capture_first_rule<G, Tag, Skip, Seen, true>
+{
+    static constexpr bool known = false;
+    static constexpr bool nullable = false;
+};
+
+template<class G, class Tag, bool Skip, class... Seen>
+struct capture_first<bound_rule<G, Tag, Skip>, typelist<Seen...>>
+    : capture_first_rule<G,
+                         Tag,
+                         Skip,
+                         typelist<Seen..., Tag>,
+                         (std::is_same_v<Tag, Seen> || ...)>
+{};
+
+template<class... A, class Seen>
+struct capture_first<alt<A...>, Seen>
+{
+    static constexpr bool known = (capture_first<A, Seen>::known && ...);
+    static constexpr bool nullable = (capture_first<A, Seen>::nullable || ...);
+
+    template<class Ctx, std::size_t... I>
+    static bool matches_impl(Ctx& ctx, const alt<A...>& e, std::index_sequence<I...>)
+    {
+        return (capture_first<A, Seen>::matches(ctx, get<I>(e.kids)) || ...);
+    }
+    template<class Ctx>
+    static bool matches(Ctx& ctx, const alt<A...>& e)
+    {
+        return matches_impl(ctx, e, std::index_sequence_for<A...>{});
+    }
+    template<class Ctx, std::size_t... I>
+    static void fail_impl(Ctx& ctx, const alt<A...>& e, std::index_sequence<I...>)
+    {
+        (capture_first<A, Seen>::fail(ctx, get<I>(e.kids)), ...);
+    }
+    template<class Ctx>
+    static void fail(Ctx& ctx, const alt<A...>& e)
+    {
+        fail_impl(ctx, e, std::index_sequence_for<A...>{});
+    }
+};
+
+template<bool Skip, class A, class... Rest, class Seen>
+struct capture_first<seq<Skip, A, Rest...>, Seen>
+{
+    using First = capture_first<A, Seen>;
+    static constexpr bool known = First::known && !First::nullable;
+    static constexpr bool nullable = false;
+
+    template<class Ctx>
+    static bool matches(Ctx& ctx, const seq<Skip, A, Rest...>& e)
+    {
+        return First::matches(ctx, get<0>(e.kids));
+    }
+    template<class Ctx>
+    static void fail(Ctx& ctx, const seq<Skip, A, Rest...>& e)
+    {
+        First::fail(ctx, get<0>(e.kids));
+    }
+};
+
+template<bool Skip, class A, class Seen>
+struct capture_first<plus<Skip, A>, Seen>
+{
+    using First = capture_first<A, Seen>;
+    static constexpr bool known = First::known;
+    static constexpr bool nullable = First::nullable;
+
+    template<class Ctx>
+    static bool matches(Ctx& ctx, const plus<Skip, A>& e)
+    {
+        return First::matches(ctx, e.kid);
+    }
+    template<class Ctx>
+    static void fail(Ctx& ctx, const plus<Skip, A>& e)
+    {
+        First::fail(ctx, e.kid);
+    }
+};
+template<bool Skip, class A, class Seen>
+struct capture_first<star<Skip, A>, Seen>
+{
+    static constexpr bool known = false;
+    static constexpr bool nullable = true;
+};
+template<bool Skip, class A, class Seen>
+struct capture_first<opt<Skip, A>, Seen>
+{
+    static constexpr bool known = false;
+    static constexpr bool nullable = true;
+};
+
+template<class Body, bool Skip>
+struct capture_body_prefix
+{
+    static constexpr bool value = false;
+    static constexpr bool whole = false;
+    using Prefix = void;
+};
+template<bool Skip, class G, class Tag, bool BodySkip>
+struct capture_body_prefix<bound_rule<G, Tag, BodySkip>, Skip>
+{
+    static constexpr bool value = BodySkip == Skip;
+    static constexpr bool whole = value;
+    using Prefix = bound_rule<G, Tag, BodySkip>;
+};
+template<bool Skip, bool BodySkip, class G, class Tag, bool PrefixSkip, class... Rest>
+struct capture_body_prefix<seq<BodySkip, bound_rule<G, Tag, PrefixSkip>, Rest...>, Skip>
+{
+    static constexpr bool value = BodySkip == Skip && PrefixSkip == Skip;
+    static constexpr bool whole = false;
+    using Prefix = bound_rule<G, Tag, PrefixSkip>;
+};
+
+template<class E>
+struct capture_branch_prefix
+{
+    static constexpr bool value = false;
+    using Prefix = void;
+};
+template<class G, class Tag, bool Skip>
+struct capture_branch_prefix<bound_rule<G, Tag, Skip>>
+{
+    using Body = bind_t<G, decltype(Tag::template body<G>()), Skip>;
+    using Shape = capture_body_prefix<Body, Skip>;
+    static constexpr bool value =
+        Shape::value && !Tag::template has_recover<G>() &&
+        !capture_may_left_recurse_v<G, Tag, Skip, Body>;
+    using Prefix = typename Shape::Prefix;
+};
+
+template<class Prefix, class Branch, bool = capture_branch_prefix<Branch>::value>
+struct capture_same_prefix : std::false_type
+{};
+template<class Prefix, class Branch>
+struct capture_same_prefix<Prefix, Branch, true>
+    : std::is_same<Prefix, typename capture_branch_prefix<Branch>::Prefix>
+{};
+
+template<class Prefix, class... Branches>
+struct capture_prefix_run;
+template<class Prefix>
+struct capture_prefix_run<Prefix> : std::integral_constant<std::size_t, 0>
+{};
+template<class Prefix, class Head, class... Tail>
+struct capture_prefix_run<Prefix, Head, Tail...>
+    : std::integral_constant<std::size_t,
+                             capture_same_prefix<Prefix, Head>::value
+                                 ? 1 + capture_prefix_run<Prefix, Tail...>::value
+                                 : 0>
+{};
+
+template<std::size_t I, class... Branches>
+struct capture_prefix_plan;
+template<class Head, class... Tail>
+struct capture_prefix_plan<0, Head, Tail...>
+{
+    using Start = capture_branch_prefix<Head>;
+    using Prefix = typename Start::Prefix;
+    static constexpr std::size_t count =
+        Start::value ? 1 + capture_prefix_run<Prefix, Tail...>::value : 0;
+    static constexpr bool enabled = Start::value && count >= 2;
+};
+template<std::size_t I, class Head, class... Tail>
+struct capture_prefix_plan<I, Head, Tail...> : capture_prefix_plan<I - 1, Tail...>
+{};
+
+template<class G, class Tag, bool Skip, class Prefix, class Ctx>
+CaptureResult capture_factored_rule(CaptureContext<Ctx>& ctx,
+                                    std::size_t start,
+                                    std::size_t prefix_end,
+                                    CaptureResult prefix)
+{
+    if constexpr (Tag::template has_recover<G>()) {
+        throw std::logic_error{"peglib: parse_ast_capture does not support recovery yet"};
+    }
+#if defined(PEGLIB_CAPTURE_STATS)
+    ctx.log.note(CaptureCounter::rule_evaluation);
+    ctx.log.note(CaptureCounter::simple_rule_frame);
+#endif
+    auto& input = *ctx.input;
+    const auto& lr_identity = rule_entity<G, Tag, typename CaptureBase<Ctx>::type, Skip>();
+    typename Ctx::LRFrame frame{.rule = &lr_identity,
+                                .pos = start,
+                                .last_pos = start,
+                                .is_head = false,
+                                .next = input.lr_top(),
+                                .working = {},
+                                .history = {}};
+    frame.cut_depth = static_cast<std::uint32_t>(input.cut_depth());
+    const std::uint32_t quiet = input.open_rule(frame.quiet_call);
+    input.lr_push(&frame);
+    CaptureResult result;
+    {
+        const ScopeGuard pop_frame{[&input, &frame, quiet] {
+            input.restore_quiet(quiet);
+            input.lr_pop(&frame);
+        }};
+        using Body = bind_t<G, decltype(Tag::template body<G>()), Skip>;
+        using Shape = capture_body_prefix<Body, Skip>;
+        static const Body body = bind_expr<G, Skip>(Tag::template body<G>());
+        input.reset(prefix_end);
+        frame.working = {};
+        if constexpr (Shape::whole) {
+            result = prefix;
+        } else {
+            std::uint32_t parent = no_capture;
+            if constexpr (Body::template produces_node<Ctx>) {
+                parent = ctx.log.open(start);
+            }
+            result = capture_seq<1>(ctx, body, start, parent);
+            if (result.success && parent != no_capture) {
+                if constexpr (Prefix::template produces_node<Ctx>) {
+                    ctx.log.prepend_child(parent, prefix.capture);
+                }
+                ctx.log.finish(parent, input.mark());
+            }
+        }
+        input.merge_failure(frame.history, frame.working);
+        frame.working = {};
+        if (!result.success) {
+            input.reset(start);
+            record_capture_failure<G, Tag, Skip>(ctx, start);
+            input.merge_failure(frame.history, frame.working);
+            frame.working = {};
+        }
+    }
+    if (!frame.quiet_call) {
+        input.absorb(frame.history);
+    }
+    if (result.success) {
+        result = finish_simple_capture_rule<G, Tag, Skip>(ctx, start, result);
+    }
+#if defined(PEGLIB_CAPTURE_STATS)
+    ctx.log.note_rule(lr_identity.name(), result.success);
+#endif
+    return result;
+}
+
+template<class Prefix, class G, class Tag, bool Skip, class Ctx>
+CaptureResult capture_factored_rule_for(CaptureContext<Ctx>& ctx,
+                                        const bound_rule<G, Tag, Skip>&,
+                                        std::size_t start,
+                                        std::size_t prefix_end,
+                                        CaptureResult prefix)
+{
+    return capture_factored_rule<G, Tag, Skip, Prefix>(ctx, start, prefix_end, prefix);
+}
+
+template<std::size_t I = 0, bool Factor = true, class... A, class Ctx>
+CaptureResult capture_alt(CaptureContext<Ctx>& ctx, const alt<A...>& e, std::size_t start);
+
+template<std::size_t I, class... A, class Ctx>
+CaptureResult capture_alt_success(CaptureContext<Ctx>& ctx,
+                                  const alt<A...>&,
+                                  std::size_t start,
+                                  CaptureResult result)
+{
+    if constexpr (alt<A...>::template produces_node<Ctx>) {
+        const auto parent = ctx.log.open(start);
+        ctx.log.set_winner(parent, I);
+        ctx.log.finish(parent, ctx.input->mark());
+        if (result.capture != no_capture) {
+            ctx.log.add_child(parent, result.capture);
+            if (ctx.log.has_recovery(result.capture)) {
+                ctx.log.add_flags(parent, node_has_recovery);
+            }
+        }
+        return {true, parent};
+    } else {
+        return result;
+    }
+}
+
+template<std::size_t I, std::size_t End, class Prefix, class... A, class Ctx>
+CaptureResult capture_factored_branches(CaptureContext<Ctx>& ctx,
+                                        const alt<A...>& e,
+                                        std::size_t start,
+                                        std::size_t prefix_end,
+                                        CaptureResult prefix,
+                                        CaptureMark group_mark,
+                                        CaptureMark prefix_mark)
+{
+    if constexpr (I == End) {
+        ctx.log.rewind(group_mark);
+        ctx.input->reset(start);
+        return capture_alt<End>(ctx, e, start);
+    } else {
+        auto result = capture_factored_rule_for<Prefix>(
+            ctx, get<I>(e.kids), start, prefix_end, prefix);
+        if (result.success) {
+            return capture_alt_success<I>(ctx, e, start, result);
+        }
+#if defined(PEGLIB_CAPTURE_STATS)
+        ctx.log.note(CaptureCounter::alternative_failure);
+#endif
+        ctx.log.rewind(prefix_mark);
+        if (result.aborted) {
+            ctx.log.rewind(group_mark);
+            return result;
+        }
+        if (ctx.input->cut_here()) {
+            ctx.log.rewind(group_mark);
+            return {false, no_capture, true};
+        }
+        return capture_factored_branches<I + 1, End, Prefix>(
+            ctx, e, start, prefix_end, prefix, group_mark, prefix_mark);
+    }
+}
+
+template<std::size_t I, class Prefix, std::size_t Count, class... A, class Ctx>
+CaptureResult capture_factored_alt(CaptureContext<Ctx>& ctx,
+                                   const alt<A...>& e,
+                                   std::size_t start)
+{
+    const auto group_mark = ctx.log.mark();
+    CaptureResult prefix;
+    bool unsupported = false;
+    {
+        const bool previous = std::exchange(ctx.prefix_probe, true);
+        const ScopeGuard restore_probe{[&ctx, previous] { ctx.prefix_probe = previous; }};
+        try {
+            prefix = capture_expr(ctx, Prefix{});
+        } catch (const CapturePrefixUnsupported&) {
+            unsupported = true;
+        }
+    }
+    if (unsupported || !prefix.success) {
+        ctx.log.rewind(group_mark);
+        ctx.input->reset(start);
+        return capture_alt<I, false>(ctx, e, start);
+    }
+    const auto prefix_end = ctx.input->mark();
+    const auto prefix_mark = ctx.log.mark();
+    return capture_factored_branches<I, I + Count, Prefix>(
+        ctx, e, start, prefix_end, prefix, group_mark, prefix_mark);
+}
+
+template<std::size_t I, bool Factor, class... A, class Ctx>
 CaptureResult capture_alt(CaptureContext<Ctx>& ctx, const alt<A...>& e, std::size_t start)
 {
     if constexpr (I == sizeof...(A)) {
         return {};
     } else {
+        using Branch = child_type_t<I, child_list<A...>>;
+        using First = capture_first<Branch>;
+        if constexpr (First::known && !First::nullable) {
+            if (!First::matches(*ctx.input, get<I>(e.kids))) {
+#if defined(PEGLIB_CAPTURE_STATS)
+                ctx.log.note(CaptureCounter::alternative_failure);
+#endif
+                First::fail(*ctx.input, get<I>(e.kids));
+                return capture_alt<I + 1>(ctx, e, start);
+            }
+        }
+        using PrefixPlan = capture_prefix_plan<I, A...>;
+        if constexpr (Factor && PrefixPlan::enabled) {
+            using Prefix = typename PrefixPlan::Prefix;
+            if constexpr (Prefix::template produces_node<Ctx>) {
+                return capture_factored_alt<I, Prefix, PrefixPlan::count>(ctx, e, start);
+            }
+        }
         const auto log_mark = ctx.log.mark();
         auto result = capture_expr(ctx, get<I>(e.kids));
         if (result.success) {
-            if constexpr (alt<A...>::template produces_node<Ctx>) {
-                const auto parent = ctx.log.open(start);
-                ctx.log.set_winner(parent, I);
-                ctx.log.finish(parent, ctx.input->mark());
-                if (result.capture != no_capture) {
-                    ctx.log.add_child(parent, result.capture);
-                    if (ctx.log.has_recovery(result.capture)) {
-                        ctx.log.add_flags(parent, node_has_recovery);
-                    }
-                }
-                return {true, parent};
-            }
-            return result;
+            return capture_alt_success<I>(ctx, e, start, result);
         }
 #if defined(PEGLIB_CAPTURE_STATS)
         ctx.log.note(CaptureCounter::alternative_failure);
@@ -1572,6 +2302,9 @@ CaptureResult capture_expr(CaptureContext<Ctx>& ctx, const and_<A>& e)
 template<class A, class Ctx>
 CaptureResult capture_expr(CaptureContext<Ctx>& ctx, const commit<A>& e)
 {
+    if (ctx.prefix_probe) {
+        throw CapturePrefixUnsupported{};
+    }
     ctx.input->init_cut(Ctx::Scope::commit);
     const ScopeGuard close_scope{[&input = *ctx.input] { input.remove_cut(); }};
     auto result = capture_expr(ctx, e.kid);

@@ -245,6 +245,11 @@ void add_stats(peg::detail::CaptureStats& into, const peg::detail::CaptureStats&
     into.storage_allocations += from.storage_allocations;
     into.storage_allocated_bytes += from.storage_allocated_bytes;
     into.storage_peak_bytes = std::max(into.storage_peak_bytes, from.storage_peak_bytes);
+    for (const auto& [name, from_rule] : from.rules) {
+        auto& into_rule = into.rules[name];
+        into_rule.evaluations += from_rule.evaluations;
+        into_rule.failures += from_rule.failures;
+    }
 }
 
 peg::detail::CaptureStats parser_stats(const Prepared& expected)
@@ -284,6 +289,15 @@ void print_stats(std::string_view suite, std::string_view stage, std::size_t fil
               << stats.storage_allocated_bytes << '\t' << stats.storage_peak_bytes << '\t'
               << stats.shared_roots << "\t1\n";
 }
+
+void print_rule_stats(std::string_view suite, std::string_view stage,
+                      const peg::detail::CaptureStats& stats)
+{
+    for (const auto& [name, rule] : stats.rules) {
+        std::cout << suite << '\t' << stage << '\t' << name << '\t' << rule.evaluations << '\t'
+                  << rule.failures << "\t1\n";
+    }
+}
 #endif
 
 int positive(std::string_view text, std::string_view option)
@@ -299,8 +313,10 @@ void usage()
 {
     std::cout << "usage: yueshi_frontend_phases [--quick] [--iterations N]\n"
                  "       yueshi_frontend_phases [--suite corpus|micro] [--workload NAME]\n"
+                 "       yueshi_frontend_phases --sizes\n"
 #if defined(PEGLIB_CAPTURE_STATS)
                  "       yueshi_frontend_stats --stats-only [--suite corpus|micro] [--workload NAME]\n"
+                 "       yueshi_frontend_stats --rule-stats [--suite corpus|micro] [--workload NAME]\n"
 #endif
         ;
 }
@@ -312,6 +328,8 @@ try {
     std::string suite = "corpus";
     std::string selected;
     bool stats_only = false;
+    bool rule_stats = false;
+    bool sizes = false;
     for (int i = 1; i < argc; ++i) {
         const std::string_view arg{argv[i]};
         if (arg == "--quick") {
@@ -324,6 +342,11 @@ try {
             selected = argv[++i];
         } else if (arg == "--stats-only") {
             stats_only = true;
+        } else if (arg == "--rule-stats") {
+            stats_only = true;
+            rule_stats = true;
+        } else if (arg == "--sizes") {
+            sizes = true;
         } else if (arg == "--help") {
             usage();
             return 0;
@@ -332,6 +355,12 @@ try {
             usage();
             return 2;
         }
+    }
+    if (sizes) {
+        std::cout << "token_bytes\tast_node_bytes\tbox_bytes\tcapture_record_bytes\n"
+                  << sizeof(Token) << '\t' << sizeof(AstNode) << '\t' << sizeof(ys::lua::Box)
+                  << '\t' << sizeof(peg::detail::CaptureRecord) << '\n';
+        return 0;
     }
     require(suite == "corpus" || suite == "micro", "unknown --suite: " + suite);
     auto workloads = suite == "micro" ? peglib_bench::frontend::micro()
@@ -349,16 +378,22 @@ try {
             add_stats(lex_total, lexer_stats(workload));
             add_stats(parse_total, parser_stats(expected));
         }
-        std::cout << "suite\tstage\tfiles\trule_evaluations\tactive_rule_visits"
-                     "\tmax_active_rule_depth\tgeneric_rule_frames\tsimple_rule_frames"
-                     "\tloop_rule_frames"
-                     "\tlr_head_frames\talternative_failures\trepetition_failures"
-                     "\trewind_operations\tlr_attempts\tgrowth_rounds"
-                     "\tseed_hits\trecords\treachable\trewound\tundo\treserved_bytes"
-                     "\tstorage_allocations\tstorage_allocated_bytes\tstorage_peak_bytes"
-                     "\tshared_roots\tok\n";
-        print_stats(suite, "lex", workloads.size(), lex_total);
-        print_stats(suite, "parse", workloads.size(), parse_total);
+        if (rule_stats) {
+            std::cout << "suite\tstage\trule\tevaluations\tfailures\tok\n";
+            print_rule_stats(suite, "lex", lex_total);
+            print_rule_stats(suite, "parse", parse_total);
+        } else {
+            std::cout << "suite\tstage\tfiles\trule_evaluations\tactive_rule_visits"
+                         "\tmax_active_rule_depth\tgeneric_rule_frames\tsimple_rule_frames"
+                         "\tloop_rule_frames"
+                         "\tlr_head_frames\talternative_failures\trepetition_failures"
+                         "\trewind_operations\tlr_attempts\tgrowth_rounds"
+                         "\tseed_hits\trecords\treachable\trewound\tundo\treserved_bytes"
+                         "\tstorage_allocations\tstorage_allocated_bytes\tstorage_peak_bytes"
+                         "\tshared_roots\tok\n";
+            print_stats(suite, "lex", workloads.size(), lex_total);
+            print_stats(suite, "parse", workloads.size(), parse_total);
+        }
         return 0;
 #else
         throw std::runtime_error{"--stats-only requires yueshi_frontend_stats"};

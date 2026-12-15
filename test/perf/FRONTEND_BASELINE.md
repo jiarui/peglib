@@ -26,7 +26,9 @@ build-bench/test/Release/yueshi_frontend_bench.exe --quick
 # Separate recognition/fold/destruction phases and algorithm counters:
 cmake --build build-bench --config Release --target yueshi_frontend_phases yueshi_frontend_stats
 build-bench/test/Release/yueshi_frontend_phases.exe --suite corpus
+build-bench/test/Release/yueshi_frontend_phases.exe --sizes
 build-bench/test/Release/yueshi_frontend_stats.exe --stats-only --suite corpus
+build-bench/test/Release/yueshi_frontend_stats.exe --rule-stats --suite corpus
 
 # A measurement run, then an alternating comparison of two builds:
 build-bench/test/yueshi_frontend_bench
@@ -623,3 +625,86 @@ separate step if a strict ratio is needed.
 - `frontend_paired.sh` accepted identical builds and rejected deliberately
   changed fingerprints. The full parser corpus and structural tests continue to
   be the semantic gates; the timing harness is not a timing-threshold test.
+
+## FIRST/shared-prefix plans and compact AST on 2026-12-15
+
+This iteration adds conservative FIRST dispatch, shared rule-prefix suffix plans,
+transparent-rule forwarding and a 40-byte capture record. The Lua AST stores
+alternatives larger than 72 bytes through `Boxed<T>`; logical alternative indices
+and `holds/get/visit_ast` types are unchanged. `yueshi_frontend_phases --sizes`
+reports the MSVC x64 layout, and `--rule-stats` provides per-rule counters.
+
+| object | previous bytes | current bytes | change |
+|---|---:|---:|---:|
+| `CaptureRecord` | 48 | 40 | -16.7% |
+| `AstNode` | 152 | 80 | -47.4% |
+| `Token` | 64 | 64 | 0% |
+
+Seven alternating full-only runs against an independent `b0d0171` build gave
+corpus full 493.026 -> 301.593 ms (**-38.8%**). These absolute times belong to
+that paired run and are not combined with the phase sample below. Directed
+20-iteration, seven-round pre-AST/current comparisons gave stat-dispatch
+39.274 -> 39.222 ms (-0.1%) and expr-dense 17.028 -> 17.355 ms (+1.9%).
+Pre-AST corpus-full runs were too variable to attribute a reliable small AST
+time effect; the layout is retained for the measured retained/process-memory
+benefit and neutral directed stat result, with the expr cost recorded.
+
+Seven-run same-pair official Lua comparisons gave corpus 297.899 / 8.931 ms
+(**33.4x**), expr-dense 15.072 / 0.633 ms (**23.8x**) and stat-dispatch
+35.519 / 0.811 ms (**43.8x**). The preceding recorded ratios were 51.6x, 32.9x
+and 56.7x respectively. Official Lua emits Proto/bytecode and performs scope
+analysis, so these remain complete-frontend engineering ratios, not same-AST
+bounds.
+
+One quick phase sample reported no-record lex recognition 132.749 ms, parser
+capture recognition 84.697 ms, AST fold 44.949 ms, AST destruction 2.458 ms and
+capture-state destruction 4.500 ms. The previous 220.303 ms recognition sample
+is a separate quick run, but the new phase decomposition shows that output fold
+is now a substantial fraction of parser time. The 100 ms full milestone has not
+been reached.
+
+Algorithm counters from one instrumented corpus pass are:
+
+| counter | `b0d0171` | current | change |
+|---|---:|---:|---:|
+| lexer rule evaluations | 1,021,117 | 657,570 | -35.6% |
+| parser rule evaluations | 2,394,933 | 593,338 | -75.2% |
+| lexer rewind operations | 5,690,967 | 1,464,706 | -74.3% |
+| parser rewind operations | 5,814,235 | 789,645 | -86.4% |
+| lexer final records | 514,586 | 341,221 | -33.7% |
+| parser final records | 1,476,431 | 1,376,108 | -6.8% |
+| lexer rewound records | 163,909 | 931 | -99.4% |
+| parser rewound records | 3,265,433 | 370,743 | -88.6% |
+| parser reserved capture bytes | 71,049,216 | 55,183,360 | -22.3% |
+
+The common-prefix plan also removes nested work that used to be repeated inside
+a shared prefix; this is why expression/block rule counts fall along with
+`prefixexp`. Final Token/AST/diagnostic fingerprints remain
+`0x7ad0c3252e7f549c`, `0xfc90a4035ab98d92` and `0x2bc55d40a20f6b14`.
+The 253 core doctests passed with 38,832 assertions, including full/single
+ordered-suffix fallback and matcher-side-effect fallback. Final `ALL_BUILD`
+succeeded and all 32 CTest tests passed. The tree, capture and capture+
+diag-single quick frontend modes accepted every corpus/micro/error/recovery
+fingerprint.
+
+Independent-process corpus full memory measurements are:
+
+| measurement | `b0d0171` | current | change |
+|---|---:|---:|---:|
+| allocated bytes | 153,729,701 | 119,113,333 | -22.5% |
+| allocation calls | 232,902 | 232,416 | -0.2% |
+| live peak bytes | 8,505,625 | 6,606,395 | -22.3% |
+| AST retained bytes | 12,209,578 | 7,011,218 | -42.6% |
+| peak working set bytes | 15,433,728 | 13,615,104 | -11.8% |
+| peak private bytes | 11,190,272 | 9,080,832 | -18.8% |
+
+Micro full, including both error inputs, allocated 22,108,282 bytes in 40,322
+calls; live peak was 8,830,305 bytes and retained 1,704,429 bytes. Its process
+peaks were 15,470,592 working-set and 11,333,632 private bytes. Allocation and
+RSS executables both accepted the expected success/error behavior.
+
+The Windows configuration does not link the POSIX yueshi evaluator. Its modified
+`evaluator.cpp`, `free_vars.cpp` and `goto_check.cpp` were additionally compiled
+as MSVC object files with `/W4 /WX`; the temporary object-only target suppressed
+only the pre-existing C4100 unreferenced-parameter warnings at evaluator.cpp:1859
+and free_vars.cpp:96. No evaluator runtime result is claimed from that check.

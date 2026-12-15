@@ -75,6 +75,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   treats rule references as nullable and unknown custom leaves as unsupported
   for the proof. These rules retain their diagnostic LRFrame, quiet/cut behavior
   and capture shape but skip the active-rule chain and seed/grow protocol.
+- **Capture ordered choices have conservative FIRST and shared-prefix plans.**
+  Provably mismatched branches retain their diagnostic expectations without a
+  rule evaluation. Consecutive rule branches sharing one prefix preserve that
+  capture and try the original suffixes in order; matcher, nonstandard predicate,
+  custom-leaf, commit and LR paths fall back before their side effects.
+- **Ordinary transparent rules forward their body capture.** Alternation winners
+  reuse the internal tag field, reducing an MSVC x64 capture record from 48 to
+  40 bytes while preserving the public fold view.
+- **Large Lua AST alternatives use selective indirection.** The logical variant
+  indices and `holds/get/visit_ast` types are unchanged, while the inline object
+  no longer reserves space for the largest statement node. The frontend phase
+  benchmark's `--sizes` reports Token, AstNode, Box and capture-record sizes.
 - **Element access returns `const value_type&`.** `Context::current()` / `at()`
   and the input-source interface no longer copy an entire Token for an id test.
   Contiguous references point into the input range; paged references remain
@@ -85,6 +97,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   recognition, Token/AST fold and destruction. `yueshi_frontend_stats` reports
   real Lua rule evaluations, active-chain visits, frame plans, branch failures,
   rewind operations and capture storage in a separate instrumented build.
+  `--rule-stats` aggregates evaluations/failures by rule; MSVC test and benchmark
+  targets use `/bigobj` for the larger static-plan instantiation sets.
 
 ### Docs — the toolchain table and the record of what was verified
 

@@ -310,7 +310,7 @@ namespace ys
                         // Skip, Nil, etc. — no sub-expressions to check.
                     }
                 };
-                std::visit(visit, stmt.v);
+                visit_ast(visit, stmt);
             }
 
             // Migrate pending gotos: adjust their nactvar to the block's base.
@@ -385,7 +385,7 @@ namespace ys
         // -------------------------------------------------------------------
         void walk_expr(const AstNode& expr, CheckState& cs)
         {
-            std::visit([&](const auto& x) {
+            visit_ast([&](const auto& x) {
                 using T = std::remove_cvref_t<decltype(x)>;
                 if constexpr (std::is_same_v<T, FuncDef>) {
                     check_function(x.body, cs);
@@ -424,7 +424,7 @@ namespace ys
                     // Leaves: Nil, Skip, True, False, IntLit, FltLit, StrLit,
                     // Vararg, Name, Field, FieldEntry, FuncName, etc.
                 }
-            }, expr.v);
+            }, expr);
         }
 
         } // anonymous namespace
