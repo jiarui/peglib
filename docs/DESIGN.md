@@ -526,6 +526,10 @@ tuple/vector/optional 形状和 move-only 值与 `parse_ast` 一致。fold 的 `
 
 - 支持内建带值叶子、规则引用、sequence、alternation、`*` / `+` / `n*` / `-e`、谓词和
   `commit` / `attempt`；自定义产生值的叶子需要专用 capture 适配。
+- 类型级左边缘重入分析先区分普通规则：没有可能在不消费输入时回到自身的规则，单次执行 body，不进入
+  活动 capture 规则链，也不运行 seed/grow。分析沿 alternation、重复、谓词及 sequence 的可空前缀
+  传播；规则引用保守视为可空，未知自定义叶子保守回退。轻量路径仍建立 Context 诊断帧，保留
+  working/history、quiet、cut 深度、规则失败和异常清理。可能左重入的规则继续走下面的通用路径。
 - 一般直接、间接和互递归使用活动规则帧上的 capture seed/grow。重入返回当前 body seed，head 重复执行
   body 并保留最长结果；每轮只回滚该轮新增记录。seed 记录标记为共享后复用原索引，不复制根记录；
   对共享记录 `next_sibling` 的修改保存原值，checkpoint 回滚时恢复，成功路径保留新链接。frame 的
@@ -544,8 +548,9 @@ tuple/vector/optional 形状和 move-only 值与 `parse_ast` 一致。fold 的 `
   和日志分配高水位。`PEGLIB_CAPTURE_STATS` 不给普通计时构建增加计数器或分配器开销。
 
 性能计划及实测见 `docs/PERFORMANCE.md` 和 `test/perf/FRONTEND_BASELINE.md`。Lua 的
-`Parser::parse(ParserMode::capture)` 与 `compile_source(..., ParserMode::capture)` 使用该实验入口，
-默认 `ParserMode::tree` 保持原路径。
+`Parser::parse(ParserMode::capture)`、`Tokenizer(..., LexerMode::capture)` 与
+`compile_source(..., ParserMode::capture)` 使用该实验入口；完整 capture 编译同时覆盖词法与语法，
+默认 `ParserMode::tree` / `LexerMode::tree` 保持原路径。
 
 ### 4.4 规则实体与 memo
 
@@ -851,6 +856,10 @@ Clang 构建会在同样的单元上做同样的检查）。同一轮还抓到�
     （`/mnt/c` 上 4 KB 页慢 3–4 倍，64 KB 页 1.4 倍），页大小按文件系统选，README 写了。
     让 Context 缓存当前页能拿回的至多是那 5–13%，却要动每种输入都走的 `current()` / `at()`，
     还要处理页失效，没有做。
+24. **元素访问不复制 Token。** `Context::current()` / `at()` 与 InputSourceBase::at() 返回
+    `const value_type&`；连续输入直接引用原 range，分页输入引用当前页。按值声明的调用方仍复制，
+    只读谓词和动作可直接使用引用。引用不能越过输入所有者的生命周期；分页引用还会受页切换与
+    `release_before` 失效约束，需要长期保留时显式复制。
 
 ---
 

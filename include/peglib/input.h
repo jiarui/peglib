@@ -128,7 +128,7 @@ struct FileSource
     struct iterator;
 
     // Item at position `i`. Calling with `i >= end()` is undefined.
-    value_type get(iterator i) const
+    const value_type& get(iterator i) const
     {
         assert(i.m_pos < m_filesize && "FileSource::get: position out of range");
         if (m_bufs[m_current_buf].in(i)) {
@@ -204,7 +204,7 @@ struct FileSource
             return tmp;
         }
 
-        typename FileSource::value_type operator*() const { return m_freader->get(*this); }
+        const typename FileSource::value_type& operator*() const { return m_freader->get(*this); }
 
         std::size_t position() const { return m_pos; }
 
@@ -220,7 +220,7 @@ struct FileSource
     iterator begin() const { return {this, 0}; }
     iterator seek(std::size_t pos) const { return {this, pos}; }
 
-    value_type at(std::size_t pos) const { return get(seek(pos)); }
+    const value_type& at(std::size_t pos) const { return get(seek(pos)); }
     std::size_t size() const { return m_filesize; }
 
 protected:
@@ -258,7 +258,10 @@ protected:
 
         bool in(iterator i) const { return i.m_pos >= m_buf_from && i.m_pos < m_buf_to; }
 
-        value_type get_unchecked(iterator i) const { return m_buf[i.m_pos - m_buf_from]; }
+        const value_type& get_unchecked(iterator i) const
+        {
+            return m_buf[i.m_pos - m_buf_from];
+        }
 
         std::array<value_type, PageSize> m_buf;
         std::size_t m_valid_count = 0;
@@ -318,7 +321,7 @@ template<typename CharT>
 struct InputSourceBase
 {
     virtual ~InputSourceBase() = default;
-    virtual CharT at(std::size_t offset) const = 0;
+    virtual const CharT& at(std::size_t offset) const = 0;
     virtual std::size_t size() const = 0;
 
     // Default no-op (contiguous sources have nothing to evict); FileSourceSource
@@ -359,7 +362,7 @@ struct SpanSource : InputSourceBase<CharT>
         this->m_contiguous_data = data;
     }
 
-    CharT at(std::size_t offset) const override { return m_data[offset]; }
+    const CharT& at(std::size_t offset) const override { return m_data[offset]; }
     std::size_t size() const override { return m_size; }
 
 private:
@@ -374,7 +377,7 @@ struct FileSourceSource : InputSourceBase<CharT>
 {
     explicit FileSourceSource(FileSource<CharT, PageSize>&& fs) : m_fs{std::move(fs)} {}
 
-    CharT at(std::size_t offset) const override { return m_fs.at(offset); }
+    const CharT& at(std::size_t offset) const override { return m_fs.at(offset); }
     std::size_t size() const override { return m_fs.size(); }
 
     void release_before(std::size_t offset) override { m_fs.release_before(offset); }

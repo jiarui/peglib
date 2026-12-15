@@ -23,6 +23,11 @@ build-bench/test/yueshi_frontend_bench --quick
 # The Visual Studio Release configuration:
 build-bench/test/Release/yueshi_frontend_bench.exe --quick
 
+# Separate recognition/fold/destruction phases and algorithm counters:
+cmake --build build-bench --config Release --target yueshi_frontend_phases yueshi_frontend_stats
+build-bench/test/Release/yueshi_frontend_phases.exe --suite corpus
+build-bench/test/Release/yueshi_frontend_stats.exe --stats-only --suite corpus
+
 # A measurement run, then an alternating comparison of two builds:
 build-bench/test/yueshi_frontend_bench
 sh test/perf/frontend_paired.sh <old>/yueshi_frontend_bench <new>/yueshi_frontend_bench
@@ -43,8 +48,8 @@ Options:
   errors, and a separate peglib recovery workload.
 - `--suite all` is the default. Positional `.lua` paths instead select custom
   successful inputs.
-- `--capture` uses `parse_ast_capture` for the Lua parser in `parse` and `full`.
-  Lexing and the separate recovery workload still use the compatibility executor.
+- `--capture` uses `parse_ast_capture` for the Lua lexer and parser in `lex`,
+  `parse` and `full`. The separate recovery workload still uses the compatibility executor.
 - `--diag-single` selects `Context<Token, void, diag_single>` for the standalone
   `parse` stage only. It composes with `--capture`; `lex`, `full` and `recover`
   still use their existing Contexts and diagnostic fingerprints.
@@ -173,6 +178,26 @@ full ASTs must agree. A combined digest identifies each workload and its corpus
 aggregation. Changing the debug printer's format also changes this harness's
 fingerprint version and requires a new fingerprint baseline.
 
+### Recognition, fold and destruction phases
+
+`yueshi_frontend_phases` uses the real Lua grammar but times recognition, fold,
+returned-value destruction and parser-state destruction separately. Its
+`lex_capture` column uses the same capture control flow with compile-time record
+storage disabled, so it builds neither TreeNodes nor Tokens. `lex_tree` and
+`lex_fold` share one tree parse; `parse_capture` and `ast_fold` share one capture
+parse. The lexer rows apply Tokenizer's leading-`#` line handling. Every iteration
+checks success, consumption, Token count and AST root kind; the full Token/AST /
+diagnostic fingerprint gate remains `yueshi_frontend_bench`.
+
+`yueshi_frontend_stats --stats-only` is a separate `PEGLIB_CAPTURE_STATS` build.
+It reports one fresh lex and parser run per file, including rule evaluations,
+active-chain visits/depth, simple and generic rule frames, failed alternatives
+and repetitions, rewind operations, final/reachable/rewound records and capture
+storage. Counts are summed over files; max depth and storage live peak are maxima.
+The lexer statistics retain captures, matching `LexerMode::capture`; the phase
+benchmark's no-record lexing is a different diagnostic row. Neither instrumented
+executable is used for ordinary throughput numbers.
+
 ## Official Lua target baseline on 2026-12-14
 
 `yueshi_official_bench` measures the unmodified Lua 5.4.8 core as an end-to-end
@@ -284,6 +309,78 @@ bytes by Lua's supplied old size; allocator bookkeeping and temporary old/new
 buffer overlap are observed only by the separate process measurement. These
 numbers establish a memory target as well as a timing target, without claiming
 that the different retained outputs can be substituted for one another.
+
+## Left-edge plans, zero-copy input and capture lexing on 2026-12-15
+
+This is a combined comparison of three changes against an independently built
+`c5a15a4`: contiguous/paged input elements are read by const reference; rules
+whose left-edge graph cannot return to themselves skip the active capture chain
+and seed/grow protocol; and `--capture` also runs the real Lua lexer through
+capture. The static proof conservatively treats rule references as nullable and
+unknown custom leaves as requiring the general path. Simple rules retain their
+Context diagnostic frame, quiet/cut behavior and capture wrapping.
+
+Seven alternating runs of the same workloads used the standard paired harness.
+All Token/AST/diagnostic fingerprints and metadata agreed. The lexer and parser
+both report zero TreeNodes and memo entries in the new capture mode; recovery
+stays on the compatibility executor.
+
+| suite | stage | c5a15a4 ms | new ms | change |
+|---|---|---:|---:|---:|
+| corpus | lex | 451.231 | 179.752 | -60.2% |
+| corpus | parse | 358.270 | 256.554 | -28.4% |
+| corpus | full | 815.947 | 435.809 | -46.6% |
+| micro | lex | 92.068 | 33.813 | -63.3% |
+| micro | parse | 54.727 | 43.986 | -19.6% |
+| micro, including errors | full | 149.327 | 79.911 | -46.5% |
+| recovery | recover | 0.262 | 0.262 | +0.0% |
+
+Before the left-edge plan, one fresh corpus parser pass had 2,394,933 rule
+evaluations and 63,574,597 active-chain visits, with maximum depth 169 and no
+actual LR seed hit or growth. Afterwards every one of those rule evaluations
+uses the simple plan and active visits are zero. Final and rewound capture
+counts remain exactly 1,476,431 and 3,265,433. Rewind operations drop from
+6,954,617 to 5,814,235 because failed simple rules do not repeat the generic
+attempt/final rewind pair. These counters establish removed work; the timing
+table above establishes the observed end-to-end effect.
+
+Fresh-process allocation and Windows memory measurements now cover capture in
+both lexer and parser. Corpus totals are:
+
+| measurement | c5a15a4 capture | new capture | change |
+|---|---:|---:|---:|
+| lex allocated bytes | 836,890,000 (documented decimal-MB baseline) | 57,000,976 | about -93.2% |
+| full allocated bytes | 934,918,781 | 153,729,701 | -83.6% |
+| full allocation calls | 3,804,078 | 232,902 | -93.9% |
+| full live peak bytes | 8,505,625 | 8,505,625 | 0.0% |
+| full retained AST bytes | 12,209,578 | 12,209,578 | 0.0% |
+| full peak working set | 15,917,056 | 15,433,728 | -3.0% |
+| full peak private commit | 12,234,752 | 11,190,272 | -8.5% |
+
+Standalone corpus parse allocated 96,283,921 bytes in 187,366 calls, versus
+97,583,617 bytes in 213,806 calls before the combined change; its live peak and
+retained AST remain 7,557,547 and 12,209,578 bytes. Micro memory also passed all
+three valid inputs, both error paths and recovery. Its full total was 29,887,641
+allocated bytes in 39,755 calls, with an 11,424,959-byte live peak and 2,931,581
+retained bytes. The small process-peak change relative to the large cumulative-
+allocation reduction makes the retained AST, prepared Tokens and live output
+layout the next memory target.
+
+A separate seven-round comparison against official Lua, with each engine's
+absolute times sampled in that run, gives:
+
+| workload | new capture full ms | official ms | ratio |
+|---|---:|---:|---:|
+| corpus | 546.180 | 10.579 | 51.6x |
+| expr-dense | 21.755 | 0.661 | 32.9x |
+| stat-dispatch | 65.357 | 1.152 | 56.7x |
+
+The absolute corpus full time differs from the old/new run because these are
+independent samples under different machine conditions; ratios are calculated
+only within each alternating run. The official target still emits Proto /
+bytecode while yueshi emits its AST. The remaining gap is substantial, and the
+next candidates are deterministic dispatch, sparse semantic capture and the
+Token/AST layout rather than a claim that the target has been reached.
 
 ## Capture prototype on 2026-12-14
 

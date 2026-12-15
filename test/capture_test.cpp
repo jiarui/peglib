@@ -13,6 +13,14 @@
 namespace
 {
 
+template<class G, class Tag, class Ctx>
+std::pair<bool, std::size_t> recognize_without_captures(Ctx& input)
+{
+    peg::detail::CaptureContext<Ctx> capture{input};
+    const auto result = peg::detail::run_capture<G, Tag>(capture);
+    return {result.success, capture.log.size()};
+}
+
 struct Shape
 {
     int first = 0;
@@ -66,6 +74,29 @@ TEST_CASE("capture: tuple, vector, optional and spans agree with the tree execut
     CHECK(capture.mark() == ordinary.mark());
     CHECK(capture.node_count() == 0);
     CHECK(capture.memo_count() == 0);
+}
+
+TEST_CASE("capture: recognition-only mode preserves results and diagnostics without records")
+{
+    for (const std::string input : {std::string{"12,3,45;6"}, std::string{"12,;"}}) {
+        peg::Context ordinary{input};
+        peg::detail::CaptureRecognitionContext<peg::Context<char>> recognition{input};
+        const bool expected = CaptureShapes::parse(ordinary);
+        const auto [actual, records] =
+            recognize_without_captures<CaptureShapes, CaptureShapes::root_tag>(recognition);
+        CHECK(actual == expected);
+        CHECK(records == 0);
+        CHECK(recognition.mark() == ordinary.mark());
+        CHECK(recognition.node_count() == 0);
+        CHECK(recognition.memo_count() == 0);
+        const auto reference = ordinary.take_error();
+        const auto error = recognition.take_error();
+        REQUIRE(reference.has_value() == error.has_value());
+        if (reference.has_value()) {
+            CHECK(error->position() == reference->position());
+            CHECK(std::ranges::equal(error->expected(), reference->expected()));
+        }
+    }
 }
 
 TEST_CASE("capture: alternation rolls back a partial branch")
@@ -341,6 +372,30 @@ TEST_CASE("capture: indirect left recursion grows and folds the final seed")
         CHECK(capture.memo_count() == 0);
         CHECK(capture.lr_top() == nullptr);
         CHECK(capture.cut_depth() == 0);
+    }
+}
+
+TEST_CASE("capture: recognition-only mode keeps left-recursive growth")
+{
+    for (const std::string input :
+         {std::string{"1"}, std::string{"1+2+3+4"}, std::string{"1+"}}) {
+        peg::Context ordinary{input};
+        peg::detail::CaptureRecognitionContext<peg::Context<char>> recognition{input};
+        const bool expected = CaptureLeftRecursive::parse(ordinary);
+        const auto [actual, records] =
+            recognize_without_captures<CaptureLeftRecursive, CaptureLeftRecursive::root_tag>(
+                recognition);
+        CHECK(actual == expected);
+        CHECK(records == 0);
+        CHECK(recognition.mark() == ordinary.mark());
+        CHECK(recognition.lr_top() == nullptr);
+        const auto reference = ordinary.take_error();
+        const auto error = recognition.take_error();
+        REQUIRE(reference.has_value() == error.has_value());
+        if (reference.has_value()) {
+            CHECK(error->position() == reference->position());
+            CHECK(std::ranges::equal(error->expected(), reference->expected()));
+        }
     }
 }
 

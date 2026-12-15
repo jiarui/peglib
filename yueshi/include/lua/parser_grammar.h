@@ -177,7 +177,7 @@ namespace ys
 
             RULE(number) { return tok_id(TokenID::TK_INT) | tok_id(TokenID::TK_FLT); };
             ACT(number) = [](auto& c, peg::Span sp) -> AstNode {
-                const Token t = c.at(sp.start);
+                const Token& t = c.at(sp.start);
                 std::size_t s = bstart(c, sp), e = bend(c, sp);
                 if (t.id == static_cast<IDType>(TokenID::TK_INT))
                     return IntLit{std::get<long long>(t.info), s, e};
@@ -186,13 +186,13 @@ namespace ys
 
             RULE(literal_string) { return tok_id(TokenID::TK_STRING); };
             ACT(literal_string) = [](auto& c, peg::Span sp) -> AstNode {
-                const Token t = c.at(sp.start);
+                const Token& t = c.at(sp.start);
                 return StrLit{std::get<std::string>(t.info), bstart(c, sp), bend(c, sp)};
             };
 
             RULE(name_token) { return tok_id(TokenID::TK_NAME); };
             ACT(name_token) = [](auto& c, peg::Span sp) -> AstNode {
-                const Token t = c.at(sp.start);
+                const Token& t = c.at(sp.start);
                 return Name{std::get<std::string>(t.info), bstart(c, sp), bend(c, sp)};
             };
 

@@ -238,9 +238,10 @@ struct LexResult
     std::string fingerprint;
 };
 
-LexResult lex_once(const Workload& workload, bool canonicalize)
+LexResult lex_once(const Workload& workload, bool canonicalize, bool capture = false)
 {
-    BenchTokenizer tokenizer{workload.source};
+    BenchTokenizer tokenizer{workload.source,
+                             capture ? ys::lua::LexerMode::capture : ys::lua::LexerMode::tree};
     auto tokens = tokenizer.tokenize();
     const bool valid =
         !tokens.empty() && tokens.back().id == static_cast<Token::TokenIDType>(TokenID::TK_EOS) &&
@@ -320,13 +321,18 @@ struct Reference
     std::vector<Token> prepared;
 };
 
-Reference prepare(const Workload& workload)
+Reference prepare(const Workload& workload, bool capture = false, bool diag_single = false)
 {
     Reference reference;
     if (!workload.succeeds) {
         const auto full = full_once(workload, true);
         require(full.observation.ok,
                 workload.name + ": expected a failed compile with a diagnostic");
+        if (capture) {
+            const auto actual = full_once(workload, true, true);
+            require(actual.observation.ok && actual.fingerprint == full.fingerprint,
+                    workload.name + ": capture diagnostics differ");
+        }
         reference.auxiliary = full.errors;
         reference.fingerprint = full.fingerprint;
         return reference;
@@ -340,6 +346,21 @@ Reference prepare(const Workload& workload)
     require(full.observation.ok, workload.name + ": compile_source failed");
     require(parse.fingerprint == full.fingerprint,
             workload.name + ": pre-lexed and full ASTs differ");
+    if (capture) {
+        const auto actual_lex = lex_once(workload, true, true);
+        require(actual_lex.observation.ok && actual_lex.fingerprint == lex.fingerprint,
+                workload.name + ": capture Tokens differ");
+        const auto actual_parse = parse_once(lex.tokens, true, true, diag_single);
+        require(actual_parse.observation.ok && actual_parse.fingerprint == parse.fingerprint,
+                workload.name + ": capture AST differs");
+        const auto actual_full = full_once(workload, true, true);
+        require(actual_full.observation.ok && actual_full.fingerprint == full.fingerprint,
+                workload.name + ": capture compile_source differs");
+    } else if (diag_single) {
+        const auto actual_parse = parse_once(lex.tokens, true, false, true);
+        require(actual_parse.observation.ok && actual_parse.fingerprint == parse.fingerprint,
+                workload.name + ": single-diagnostic AST differs");
+    }
 
     reference.lex = lex.observation.stats;
     reference.parse = parse.observation.stats;
@@ -419,9 +440,10 @@ std::vector<Result> run_valid(const Workload& workload,
                               bool diag_single,
                               bool full_only)
 {
-    const auto reference = prepare(workload);
+    const auto reference = prepare(workload, capture, diag_single);
     const auto valid_lex = [&](const Observation& observed) {
-        return same_stats(observed, reference.lex) && observed.auxiliary == reference.tokens;
+        return same_stats(observed, capture ? Stats{} : reference.lex) &&
+               observed.auxiliary == reference.tokens;
     };
     const auto valid_parse = [&](const Observation& observed) {
         const auto expected = capture ? Stats{} : reference.parse;
@@ -435,7 +457,7 @@ std::vector<Result> run_valid(const Workload& workload,
         const double lex = measure(
             workload.name + "/lex",
             iterations,
-            [&] { return lex_once(workload, false).observation; },
+            [&] { return lex_once(workload, false, capture).observation; },
             valid_lex);
         const double parse = measure(
             workload.name + "/parse",
@@ -451,8 +473,8 @@ std::vector<Result> run_valid(const Workload& workload,
                            iterations,
                            lex * 1000.0,
                            reference.tokens,
-                           reference.lex.nodes,
-                           reference.lex.memo,
+                           capture ? 0 : reference.lex.nodes,
+                           capture ? 0 : reference.lex.memo,
                            reference.fingerprint});
         results.push_back({suite,
                            "parse",
@@ -487,7 +509,7 @@ std::vector<Result> run_valid(const Workload& workload,
 
 Result run_error(const Workload& workload, std::string suite, int iterations, bool capture)
 {
-    const auto reference = prepare(workload);
+    const auto reference = prepare(workload, capture);
     const double seconds = measure(
         workload.name + "/full",
         iterations,
@@ -708,9 +730,9 @@ AllocationSnapshot finish_allocations()
 
 using MemoryPass = std::pair<Observation, std::size_t>;
 
-MemoryPass memory_lex(const Workload& workload)
+MemoryPass memory_lex(const Workload& workload, bool capture)
 {
-    auto result = lex_once(workload, false);
+    auto result = lex_once(workload, false, capture);
     return {result.observation, current_live_bytes()};
 }
 
@@ -837,7 +859,7 @@ MemoryRow run_memory(const std::string& suite,
                     row,
                     workload,
                     [](const Workload& item) -> const Workload& { return item; },
-                    [](const Workload& item) { return memory_lex(item); });
+                    [capture](const Workload& item) { return memory_lex(item, capture); });
             } else if (stage == "parse") {
                 accumulate_memory(
                     row,

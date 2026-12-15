@@ -405,7 +405,7 @@ public:
 
     // Element access. Uses the contiguous cache when available (zero virtual
     // dispatch); falls back to the virtual at() for paged sources.
-    [[nodiscard]] value_type current() const
+    [[nodiscard]] const value_type& current() const
     {
         assert(m_position < m_input_size && "current() past end of input");
         if (m_fast_data) {
@@ -413,7 +413,7 @@ public:
         }
         return m_input->at(m_position);
     }
-    [[nodiscard]] value_type at(std::size_t offset) const
+    [[nodiscard]] const value_type& at(std::size_t offset) const
     {
         assert(offset < m_input_size && "at() past end of input");
         if (m_fast_data) {

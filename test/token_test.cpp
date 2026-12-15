@@ -84,6 +84,10 @@ TEST_CASE("token: a token stream folds to a value, payloads read through ctx.at"
 {
     const std::vector<Token> tokens{num(1), Token{T_PLUS}, num(2), Token{T_PLUS}, num(20)};
     peg::Context ctx{tokens};
+    static_assert(std::is_same_v<decltype(ctx.current()), const Token&>);
+    static_assert(std::is_same_v<decltype(ctx.at(0)), const Token&>);
+    CHECK(&ctx.current() == &tokens.front());
+    CHECK(&ctx.at(1) == &tokens[1]);
     auto sum = TokSum::parse_ast(ctx);
     static_assert(std::is_same_v<decltype(sum), std::optional<long long>>);
     REQUIRE(sum.has_value());

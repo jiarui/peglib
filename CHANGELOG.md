@@ -36,11 +36,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   without introducing rule memoization. Recovery and skippers remain
   unsupported; custom value leaves need a capture adapter. `parse`,
   `parse_tree` and `parse_ast` retain their existing behavior.
-- **The Lua frontend has an opt-in `ParserMode::capture`.** Its grammar and AST
-  actions are unchanged; the default remains `ParserMode::tree`. The frontend
-  benchmark's `--capture` switch compares both paths with the same Token/AST /
-  diagnostic fingerprints. MSVC measurements and the capability boundaries are
-  recorded in `test/perf/FRONTEND_BASELINE.md`.
+- **The Lua frontend has opt-in `LexerMode::capture` and `ParserMode::capture`.**
+  `compile_source(..., ParserMode::capture)` uses capture for both lexing and
+  parsing; either default tree mode remains available independently. The grammar
+  is unchanged. The frontend benchmark's `--capture` switch compares both paths
+  with the same Token/AST/diagnostic fingerprints. MSVC measurements and the
+  capability boundaries are recorded in `test/perf/FRONTEND_BASELINE.md`.
 - **Frontend memory benchmarks measure cumulative allocations, live allocation
   peaks and retained results separately from Windows process peaks.** AST
   formatting and fingerprinting stay in the throughput executable so validation
@@ -69,6 +70,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   the only LR head and the suffix uses the ordinary rule wrapper and diagnostics;
   right recursion and other cycle shapes keep the general active-frame
   seed/grow path.
+- **Rules that cannot re-enter at their starting input position use a single-
+  evaluation capture plan.** The type-level left-edge analysis conservatively
+  treats rule references as nullable and unknown custom leaves as unsupported
+  for the proof. These rules retain their diagnostic LRFrame, quiet/cut behavior
+  and capture shape but skip the active-rule chain and seed/grow protocol.
+- **Element access returns `const value_type&`.** `Context::current()` / `at()`
+  and the input-source interface no longer copy an entire Token for an id test.
+  Contiguous references point into the input range; paged references remain
+  subject to page lifetime and release. The Lua literal/name actions read Token
+  by reference while preserving their AST payloads.
+- **Frontend phase and algorithm-counter benchmarks are available.** The
+  `yueshi_frontend_phases` target separates no-record recognition, tree/capture
+  recognition, Token/AST fold and destruction. `yueshi_frontend_stats` reports
+  real Lua rule evaluations, active-chain visits, frame plans, branch failures,
+  rewind operations and capture storage in a separate instrumented build.
 
 ### Docs — the toolchain table and the record of what was verified
 

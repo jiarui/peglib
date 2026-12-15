@@ -333,9 +333,10 @@ ys::lua::Token ys::lua::lexconv::short_string_token(std::string_view body, peg::
 // Tokenizer implementation
 // ---------------------------------------------------------------------------
 
-ys::lua::Tokenizer::Tokenizer(std::string input)
+ys::lua::Tokenizer::Tokenizer(std::string input, LexerMode mode)
     : m_input(std::move(input))
     , m_context(m_input)
+    , m_mode{mode}
 {
 }
 
@@ -370,7 +371,10 @@ std::vector<ys::lua::Token> ys::lua::Tokenizer::tokenize()
     // stopped. Memo entries and input pages behind the backtrack floor are
     // released as the repetition moves forward (docs/DESIGN.md 3.8).
     try {
-        if (auto tokens = lexconv::LuaLexer::parse_ast(m_context)) {
+        auto tokens = m_mode == LexerMode::capture
+                          ? lexconv::LuaLexer::parse_ast_capture(m_context)
+                          : lexconv::LuaLexer::parse_ast(m_context);
+        if (tokens) {
             out = std::move(*tokens);
         }
     } catch (const EscapeError& e) {

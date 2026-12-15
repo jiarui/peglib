@@ -22,7 +22,8 @@ namespace ys
             std::vector<Token> tokens;
             bool lex_failed = false;
             {
-                Tokenizer tok{source};   // copy in (Tokenizer needs the bytes)
+                Tokenizer tok{source, mode == ParserMode::capture ? LexerMode::capture
+                                                                  : LexerMode::tree};
                 tok.set_chunkname(chunkname);
                 tokens = tok.tokenize();
 

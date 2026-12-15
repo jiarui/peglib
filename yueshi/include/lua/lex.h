@@ -53,12 +53,17 @@ namespace ys
 
         extern const std::map<std::string_view, TokenID> str2tkid;
 
+        enum class LexerMode {
+            tree,
+            capture
+        };
+
         class Tokenizer {
         public:
             // The lexer's grammar is over the source characters (lex_grammar.h).
             using Context = peg::Context<char>;
 
-            explicit Tokenizer(std::string input);
+            explicit Tokenizer(std::string input, LexerMode mode = LexerMode::tree);
 
             // Eagerly tokenize the entire input. Returns the full token stream
             // with a trailing TK_EOS sentinel. On a lexing error the element
@@ -91,6 +96,7 @@ namespace ys
             // destroyed at the end of the constructor — a dangling pointer.
             std::string m_input;
             Context m_context;
+            LexerMode m_mode;
             // An out-of-range escape (\ddd > 255 or \u{...} > 0x7FFFFFFF) in a
             // short string. The string rule's action throws for it (lex.cpp,
             // EscapeError); tokenize() catches that and keeps what it says:

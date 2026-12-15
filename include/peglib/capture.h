@@ -41,6 +41,15 @@ struct CaptureRecord
 struct CaptureStats
 {
     std::size_t rule_evaluations = 0;
+    std::size_t active_rule_visits = 0;
+    std::size_t max_active_rule_depth = 0;
+    std::size_t generic_rule_frames = 0;
+    std::size_t simple_rule_frames = 0;
+    std::size_t loop_rule_frames = 0;
+    std::size_t lr_head_frames = 0;
+    std::size_t alternative_failures = 0;
+    std::size_t repetition_failures = 0;
+    std::size_t rewind_operations = 0;
     std::size_t lr_attempts = 0;
     std::size_t accepted_growth_rounds = 0;
     std::size_t seed_hits = 0;
@@ -56,6 +65,22 @@ struct CaptureStats
     std::size_t storage_allocated_bytes = 0;
     std::size_t storage_live_bytes = 0;
     std::size_t storage_peak_bytes = 0;
+};
+
+enum class CaptureCounter
+{
+    rule_evaluation,
+    active_rule_visit,
+    generic_rule_frame,
+    simple_rule_frame,
+    loop_rule_frame,
+    lr_head_frame,
+    alternative_failure,
+    repetition_failure,
+    rewind_operation,
+    lr_attempt,
+    growth_round,
+    seed_hit
 };
 
 template<class T>
@@ -175,6 +200,7 @@ struct CaptureMark
     std::size_t undo;
 };
 
+template<bool Store = true>
 class CaptureLog;
 class CaptureView;
 
@@ -191,7 +217,7 @@ public:
         using reference = CaptureView;
 
         Iterator() = default;
-        Iterator(const CaptureLog& log, std::uint32_t index) : m_log{&log}, m_index{index} {}
+        Iterator(const CaptureLog<>& log, std::uint32_t index) : m_log{&log}, m_index{index} {}
 
         CaptureView operator*() const;
         Iterator& operator++();
@@ -204,11 +230,11 @@ public:
         friend bool operator==(const Iterator&, const Iterator&) noexcept = default;
 
     private:
-        const CaptureLog* m_log = nullptr;
+        const CaptureLog<>* m_log = nullptr;
         std::uint32_t m_index = no_capture;
     };
 
-    CaptureChildren(const CaptureLog& log, std::uint32_t parent) : m_log{&log}, m_parent{parent} {}
+    CaptureChildren(const CaptureLog<>& log, std::uint32_t parent) : m_log{&log}, m_parent{parent} {}
 
     [[nodiscard]] std::size_t size() const;
     [[nodiscard]] bool empty() const { return size() == 0; }
@@ -217,44 +243,68 @@ public:
     [[nodiscard]] Iterator end() const { return {*m_log, no_capture}; }
 
 private:
-    const CaptureLog* m_log;
+    const CaptureLog<>* m_log;
     std::uint32_t m_parent;
 };
 
+template<bool Store>
 class CaptureLog
 {
 public:
 #if defined(PEGLIB_CAPTURE_STATS)
-    enum class Counter
-    {
-        rule_evaluation,
-        lr_attempt,
-        growth_round,
-        seed_hit
-    };
-
     explicit CaptureLog(CaptureStats* stats = nullptr)
         : m_stats{stats}, m_undo{UndoAllocator{stats}}, m_records{RecordAllocator{stats}}
     {}
 
-    void note(Counter counter)
+    void note(CaptureCounter counter)
     {
         if (m_stats == nullptr) {
             return;
         }
         switch (counter) {
-        case Counter::rule_evaluation:
+        case CaptureCounter::rule_evaluation:
             ++m_stats->rule_evaluations;
             break;
-        case Counter::lr_attempt:
+        case CaptureCounter::active_rule_visit:
+            ++m_stats->active_rule_visits;
+            break;
+        case CaptureCounter::generic_rule_frame:
+            ++m_stats->generic_rule_frames;
+            break;
+        case CaptureCounter::simple_rule_frame:
+            ++m_stats->simple_rule_frames;
+            break;
+        case CaptureCounter::loop_rule_frame:
+            ++m_stats->loop_rule_frames;
+            break;
+        case CaptureCounter::lr_head_frame:
+            ++m_stats->lr_head_frames;
+            break;
+        case CaptureCounter::alternative_failure:
+            ++m_stats->alternative_failures;
+            break;
+        case CaptureCounter::repetition_failure:
+            ++m_stats->repetition_failures;
+            break;
+        case CaptureCounter::rewind_operation:
+            ++m_stats->rewind_operations;
+            break;
+        case CaptureCounter::lr_attempt:
             ++m_stats->lr_attempts;
             break;
-        case Counter::growth_round:
+        case CaptureCounter::growth_round:
             ++m_stats->accepted_growth_rounds;
             break;
-        case Counter::seed_hit:
+        case CaptureCounter::seed_hit:
             ++m_stats->seed_hits;
             break;
+        }
+    }
+
+    void note_active_depth(std::size_t depth)
+    {
+        if (m_stats != nullptr) {
+            m_stats->max_active_rule_depth = std::max(m_stats->max_active_rule_depth, depth);
         }
     }
 
@@ -291,6 +341,11 @@ public:
     [[nodiscard]] CaptureMark mark() const noexcept { return {m_records.size(), m_undo.size()}; }
     void rewind(CaptureMark mark)
     {
+#if defined(PEGLIB_CAPTURE_STATS)
+        if (m_stats != nullptr) {
+            ++m_stats->rewind_operations;
+        }
+#endif
         while (m_undo.size() > mark.undo) {
             const auto undo = m_undo.back();
             m_undo.pop_back();
@@ -308,50 +363,100 @@ public:
 
     std::uint32_t open(std::size_t start)
     {
-        if (m_records.size() >= no_capture) {
-            throw std::length_error{"peglib: too many captures"};
+        if constexpr (!Store) {
+            (void)start;
+            return no_capture;
+        } else {
+            if (m_records.size() >= no_capture) {
+                throw std::length_error{"peglib: too many captures"};
+            }
+            m_records.emplace_back();
+            m_records.back().start = start;
+            return static_cast<std::uint32_t>(m_records.size() - 1);
         }
-        m_records.emplace_back();
-        m_records.back().start = start;
-        return static_cast<std::uint32_t>(m_records.size() - 1);
     }
 
     void add_child(std::uint32_t parent, std::uint32_t child)
     {
-        assert(parent != no_capture && child != no_capture);
-        auto& parent_record = m_records[parent];
-        set_next_sibling(child, no_capture);
-        if (parent_record.first_child == no_capture) {
-            parent_record.first_child = child;
+        if constexpr (!Store) {
+            (void)parent;
+            (void)child;
+            return;
         } else {
-            set_next_sibling(parent_record.last_child, child);
+            assert(parent != no_capture && child != no_capture);
+            auto& parent_record = m_records[parent];
+            set_next_sibling(child, no_capture);
+            if (parent_record.first_child == no_capture) {
+                parent_record.first_child = child;
+            } else {
+                set_next_sibling(parent_record.last_child, child);
+            }
+            parent_record.last_child = child;
+            ++parent_record.child_count;
         }
-        parent_record.last_child = child;
-        ++parent_record.child_count;
     }
 
     std::uint32_t share(std::uint32_t index)
     {
-        assert(index < m_records.size());
+        if constexpr (!Store) {
+            (void)index;
+            return no_capture;
+        } else {
+            assert(index < m_records.size());
 #if defined(PEGLIB_CAPTURE_STATS)
-        if (m_stats != nullptr) {
-            ++m_stats->shared_roots;
-        }
+            if (m_stats != nullptr) {
+                ++m_stats->shared_roots;
+            }
 #endif
-        m_records[index].flags |= capture_shared;
-        return index;
+            m_records[index].flags |= capture_shared;
+            return index;
+        }
     }
 
-    void finish(std::uint32_t index, std::size_t end) { m_records[index].end = end; }
-    void set_tag(std::uint32_t index, std::uint32_t tag) { m_records[index].tag = tag; }
+    void finish(std::uint32_t index, std::size_t end)
+    {
+        if constexpr (Store) {
+            m_records[index].end = end;
+        } else {
+            (void)index;
+            (void)end;
+        }
+    }
+    void set_tag(std::uint32_t index, std::uint32_t tag)
+    {
+        if constexpr (Store) {
+            m_records[index].tag = tag;
+        } else {
+            (void)index;
+            (void)tag;
+        }
+    }
     void set_winner(std::uint32_t index, std::size_t winner)
     {
-        m_records[index].alt_winner = winner;
+        if constexpr (Store) {
+            m_records[index].alt_winner = winner;
+        } else {
+            (void)index;
+            (void)winner;
+        }
     }
-    void add_flags(std::uint32_t index, std::uint32_t flags) { m_records[index].flags |= flags; }
+    void add_flags(std::uint32_t index, std::uint32_t flags)
+    {
+        if constexpr (Store) {
+            m_records[index].flags |= flags;
+        } else {
+            (void)index;
+            (void)flags;
+        }
+    }
     [[nodiscard]] bool has_recovery(std::uint32_t index) const
     {
-        return (m_records[index].flags & node_has_recovery) != 0;
+        if constexpr (Store) {
+            return (m_records[index].flags & node_has_recovery) != 0;
+        } else {
+            (void)index;
+            return false;
+        }
     }
 
     [[nodiscard]] const CaptureRecord& record(std::uint32_t index) const
@@ -410,7 +515,7 @@ private:
 class CaptureView
 {
 public:
-    CaptureView(const CaptureLog& log, std::uint32_t index)
+    CaptureView(const CaptureLog<>& log, std::uint32_t index)
         : start{log.record(index).start}, end{log.record(index).end},
           alt_winner{log.record(index).alt_winner}, tag{log.record(index).tag},
           flags{log.record(index).flags &
@@ -433,8 +538,10 @@ public:
     CaptureChildren children;
 };
 
-inline CaptureView CaptureLog::view(std::uint32_t index) const
+template<bool Store>
+CaptureView CaptureLog<Store>::view(std::uint32_t index) const
 {
+    static_assert(Store, "recognition-only capture logs have no views");
     return {*this, index};
 }
 
@@ -493,6 +600,31 @@ struct CaptureRuleState
 };
 
 template<class Ctx>
+struct CaptureRecognitionContext : Ctx
+{
+    using Ctx::Ctx;
+    using capture_base = Ctx;
+    static constexpr bool store_captures = false;
+};
+
+template<class Ctx, class = void>
+struct CaptureBase
+{
+    using type = Ctx;
+};
+template<class Ctx>
+struct CaptureBase<Ctx, std::void_t<typename Ctx::capture_base>>
+{
+    using type = typename Ctx::capture_base;
+};
+
+template<class Ctx, class = void>
+inline constexpr bool store_captures_v = true;
+template<class Ctx>
+inline constexpr bool store_captures_v<Ctx, std::void_t<decltype(Ctx::store_captures)>> =
+    Ctx::store_captures;
+
+template<class Ctx>
 struct CaptureContext
 {
 #if defined(PEGLIB_CAPTURE_STATS)
@@ -503,8 +635,11 @@ struct CaptureContext
 #endif
 
     Ctx* input;
-    CaptureLog log;
+    CaptureLog<store_captures_v<Ctx>> log;
     CaptureRuleState<Ctx>* rules = nullptr;
+#if defined(PEGLIB_CAPTURE_STATS)
+    std::size_t active_rules = 0;
+#endif
 };
 
 template<class Ctx, class E>
@@ -586,6 +721,165 @@ template<>
 inline constexpr bool capture_lr_leaf_v<eps_t> = true;
 template<>
 inline constexpr bool capture_lr_leaf_v<cut_t> = true;
+
+template<class E, class Seen = typelist<>>
+struct capture_nullable : std::true_type
+{};
+template<class F, class Seen>
+struct capture_nullable<pred_t<F>, Seen> : std::false_type
+{};
+template<class Seen>
+struct capture_nullable<any_t, Seen> : std::false_type
+{};
+template<class Seen>
+struct capture_nullable<eof_t, Seen> : std::true_type
+{};
+template<class Seen>
+struct capture_nullable<eol_t, Seen> : std::true_type
+{};
+template<class V, class Seen>
+struct capture_nullable<ch<V>, Seen> : std::false_type
+{};
+template<class V, class Seen>
+struct capture_nullable<rng_t<V>, Seen> : std::false_type
+{};
+template<std::size_t N, class Seen>
+struct capture_nullable<set_t<N>, Seen> : std::false_type
+{};
+template<std::size_t N, class Seen>
+struct capture_nullable<lit_t<N>, Seen> : std::bool_constant<N == 1>
+{};
+template<class T, class V, class Seen>
+struct capture_nullable<tok_is<T, V>, Seen> : std::false_type
+{};
+template<class E, class Seen>
+struct capture_nullable<tok_t<E>, Seen> : std::false_type
+{};
+template<std::size_t N, class Seen>
+struct capture_nullable<tok_lit_t<N>, Seen> : std::bool_constant<N == 1>
+{};
+template<class F, class Seen>
+struct capture_nullable<matcher_t<F>, Seen> : std::true_type
+{};
+template<class Seen>
+struct capture_nullable<eps_t, Seen> : std::true_type
+{};
+template<class Seen>
+struct capture_nullable<cut_t, Seen> : std::true_type
+{};
+template<class G, class Tag, bool Skip, class... Seen>
+struct capture_nullable<bound_rule<G, Tag, Skip>, typelist<Seen...>> : std::true_type
+{};
+template<bool Skip, class... A, class Seen>
+struct capture_nullable<seq<Skip, A...>, Seen> : std::conjunction<capture_nullable<A, Seen>...>
+{};
+template<class... A, class Seen>
+struct capture_nullable<alt<A...>, Seen> : std::disjunction<capture_nullable<A, Seen>...>
+{};
+template<bool Skip, class A, class Seen>
+struct capture_nullable<star<Skip, A>, Seen> : std::true_type
+{};
+template<bool Skip, class A, class Seen>
+struct capture_nullable<plus<Skip, A>, Seen> : capture_nullable<A, Seen>
+{};
+template<bool Skip, class A, class Seen>
+struct capture_nullable<opt<Skip, A>, Seen> : std::true_type
+{};
+template<bool Skip, class A, class Seen>
+struct capture_nullable<times<Skip, A>, Seen> : std::true_type
+{};
+template<class A, class Seen>
+struct capture_nullable<not_<A>, Seen> : std::true_type
+{};
+template<class A, class Seen>
+struct capture_nullable<and_<A>, Seen> : std::true_type
+{};
+template<class A, class Seen>
+struct capture_nullable<lexeme<A>, Seen> : capture_nullable<A, Seen>
+{};
+template<class A, class Seen>
+struct capture_nullable<commit<A>, Seen> : capture_nullable<A, Seen>
+{};
+template<class A, class Seen>
+struct capture_nullable<attempt<A>, Seen> : capture_nullable<A, Seen>
+{};
+
+template<class G, class Target, class E, class Seen = typelist<>>
+struct capture_left_reentry : std::bool_constant<!capture_lr_leaf_v<E>>
+{};
+template<class G, class Target, class Tag, bool Skip, class... Seen>
+struct capture_left_reentry<G, Target, bound_rule<G, Tag, Skip>, typelist<Seen...>>
+{
+    using Body = bind_t<G, decltype(Tag::template body<G>()), Skip>;
+    static constexpr bool value = [] {
+        if constexpr (std::is_same_v<Tag, Target>) {
+            return true;
+        } else if constexpr ((std::is_same_v<Tag, Seen> || ...)) {
+            return false;
+        } else {
+            return capture_left_reentry<G, Target, Body, typelist<Seen..., Tag>>::value;
+        }
+    }();
+};
+template<class G, class Target, class Seen, class... A>
+struct capture_left_sequence;
+template<class G, class Target, class Seen>
+struct capture_left_sequence<G, Target, Seen> : std::false_type
+{};
+template<class G, class Target, class Seen, class A, class... Rest>
+struct capture_left_sequence<G, Target, Seen, A, Rest...>
+    : std::bool_constant<capture_left_reentry<G, Target, A, Seen>::value ||
+                         (capture_nullable<A, Seen>::value &&
+                          capture_left_sequence<G, Target, Seen, Rest...>::value)>
+{};
+template<class G, class Target, bool Skip, class... A, class Seen>
+struct capture_left_reentry<G, Target, seq<Skip, A...>, Seen>
+    : capture_left_sequence<G, Target, Seen, A...>
+{};
+template<class G, class Target, class... A, class Seen>
+struct capture_left_reentry<G, Target, alt<A...>, Seen>
+    : std::disjunction<capture_left_reentry<G, Target, A, Seen>...>
+{};
+template<class G, class Target, bool Skip, class A, class Seen>
+struct capture_left_reentry<G, Target, star<Skip, A>, Seen>
+    : capture_left_reentry<G, Target, A, Seen>
+{};
+template<class G, class Target, bool Skip, class A, class Seen>
+struct capture_left_reentry<G, Target, plus<Skip, A>, Seen>
+    : capture_left_reentry<G, Target, A, Seen>
+{};
+template<class G, class Target, bool Skip, class A, class Seen>
+struct capture_left_reentry<G, Target, opt<Skip, A>, Seen>
+    : capture_left_reentry<G, Target, A, Seen>
+{};
+template<class G, class Target, bool Skip, class A, class Seen>
+struct capture_left_reentry<G, Target, times<Skip, A>, Seen>
+    : capture_left_reentry<G, Target, A, Seen>
+{};
+template<class G, class Target, class A, class Seen>
+struct capture_left_reentry<G, Target, not_<A>, Seen>
+    : capture_left_reentry<G, Target, A, Seen>
+{};
+template<class G, class Target, class A, class Seen>
+struct capture_left_reentry<G, Target, and_<A>, Seen>
+    : capture_left_reentry<G, Target, A, Seen>
+{};
+template<class G, class Target, class A, class Seen>
+struct capture_left_reentry<G, Target, lexeme<A>, Seen>
+    : capture_left_reentry<G, Target, A, Seen>
+{};
+template<class G, class Target, class A, class Seen>
+struct capture_left_reentry<G, Target, commit<A>, Seen>
+    : capture_left_reentry<G, Target, A, Seen>
+{};
+template<class G, class Target, class A, class Seen>
+struct capture_left_reentry<G, Target, attempt<A>, Seen>
+    : capture_left_reentry<G, Target, A, Seen>
+{};
+
+template<class G, class Tag, bool Skip, class Body>
+inline constexpr bool capture_may_left_recurse_v =
+    capture_left_reentry<G, Tag, Body, typelist<Tag>>::value;
 
 template<class E, class Seen>
 struct capture_lr_local : std::bool_constant<capture_lr_leaf_v<E>>
@@ -672,7 +966,7 @@ void record_capture_failure(CaptureContext<Ctx>& ctx, std::size_t start)
                                          label.data()});
         return;
     }
-    const auto& ordinary = rule_entity<G, Tag, Ctx, Skip>();
+    const auto& ordinary = rule_entity<G, Tag, typename CaptureBase<Ctx>::type, Skip>();
     input.record_failure(start,
                          Expectation{ExpectedKind::RuleName,
                                      Form::rule_name,
@@ -686,7 +980,7 @@ CaptureResult finish_capture_rule(CaptureContext<Ctx>& ctx, std::size_t start, C
 {
     auto& input = *ctx.input;
     const auto capture = ctx.log.open(start);
-    ctx.log.set_tag(capture, rule_entity<G, Tag, Ctx, Skip>().tag());
+    ctx.log.set_tag(capture, rule_entity<G, Tag, typename CaptureBase<Ctx>::type, Skip>().tag());
     ctx.log.finish(capture, input.mark());
     using Result = rule_result<typename G::node_type, Tag>;
     if constexpr (std::is_void_v<Result>) {
@@ -713,7 +1007,7 @@ CaptureResult capture_loop_rule(CaptureContext<Ctx>& ctx)
         throw std::logic_error{"peglib: parse_ast_capture does not support recovery yet"};
     }
 #if defined(PEGLIB_CAPTURE_STATS)
-    ctx.log.note(CaptureLog::Counter::rule_evaluation);
+    ctx.log.note(CaptureCounter::rule_evaluation);
 #endif
     auto& input = *ctx.input;
     const std::size_t start = input.mark();
@@ -744,8 +1038,9 @@ CaptureResult capture_loop_winner(CaptureContext<Ctx>& ctx, std::size_t start, C
             }
         }
         return {true, parent};
+    } else {
+        return result;
     }
-    return result;
 }
 
 template<class G, class Tail, bool Skip, class Base, class Ctx>
@@ -796,21 +1091,79 @@ CaptureResult capture_loop_body(CaptureContext<Ctx>& ctx,
 }
 
 template<class G, class Tag, bool Skip, class Ctx>
-CaptureResult capture_rule(CaptureContext<Ctx>& ctx)
+CaptureResult capture_simple_rule(CaptureContext<Ctx>& ctx)
 {
     if constexpr (Tag::template has_recover<G>()) {
         throw std::logic_error{"peglib: parse_ast_capture does not support recovery yet"};
     }
 #if defined(PEGLIB_CAPTURE_STATS)
-    ctx.log.note(CaptureLog::Counter::rule_evaluation);
+    ctx.log.note(CaptureCounter::rule_evaluation);
+    ctx.log.note(CaptureCounter::simple_rule_frame);
 #endif
     auto& input = *ctx.input;
     const std::size_t start = input.mark();
     const auto log_mark = ctx.log.mark();
-    const auto& lr_identity = rule_entity<G, Tag, Ctx, Skip>();
+    const auto& lr_identity = rule_entity<G, Tag, typename CaptureBase<Ctx>::type, Skip>();
+    typename Ctx::LRFrame frame{.rule = &lr_identity,
+                                .pos = start,
+                                .last_pos = start,
+                                .is_head = false,
+                                .next = input.lr_top(),
+                                .working = {},
+                                .history = {}};
+    frame.cut_depth = static_cast<std::uint32_t>(input.cut_depth());
+    const std::uint32_t quiet = input.open_rule(frame.quiet_call);
+    input.lr_push(&frame);
+    CaptureResult result;
+    {
+        const ScopeGuard pop_frame{[&input, &frame, quiet] {
+            input.restore_quiet(quiet);
+            input.lr_pop(&frame);
+        }};
+        using Body = bind_t<G, decltype(Tag::template body<G>()), Skip>;
+        static const Body body = bind_expr<G, Skip>(Tag::template body<G>());
+        input.reset(start);
+        frame.working = {};
+        result = capture_expr(ctx, body);
+        input.merge_failure(frame.history, frame.working);
+        frame.working = {};
+        if (!result.success) {
+            input.reset(start);
+            record_capture_failure<G, Tag, Skip>(ctx, start);
+            input.merge_failure(frame.history, frame.working);
+            frame.working = {};
+        }
+    }
+    if (!frame.quiet_call) {
+        input.absorb(frame.history);
+    }
+    if (!result.success) {
+        ctx.log.rewind(log_mark);
+        return result;
+    }
+    return finish_capture_rule<G, Tag, Skip>(ctx, start, result);
+}
+
+template<class G, class Tag, bool Skip, class Ctx>
+CaptureResult capture_generic_rule(CaptureContext<Ctx>& ctx)
+{
+    if constexpr (Tag::template has_recover<G>()) {
+        throw std::logic_error{"peglib: parse_ast_capture does not support recovery yet"};
+    }
+#if defined(PEGLIB_CAPTURE_STATS)
+    ctx.log.note(CaptureCounter::rule_evaluation);
+#endif
+    auto& input = *ctx.input;
+    const std::size_t start = input.mark();
+    const auto log_mark = ctx.log.mark();
+    const auto& lr_identity =
+        rule_entity<G, Tag, typename CaptureBase<Ctx>::type, Skip>();
     using Body = bind_t<G, decltype(Tag::template body<G>()), Skip>;
     constexpr bool has_loop = capture_lr_plan<G, Tag, Skip, Body>::value;
     for (auto* active = ctx.rules; active != nullptr; active = active->next) {
+#if defined(PEGLIB_CAPTURE_STATS)
+        ctx.log.note(CaptureCounter::active_rule_visit);
+#endif
         auto* head = active->frame;
         if (head->rule != &lr_identity || head->pos != start) {
             continue;
@@ -818,11 +1171,14 @@ CaptureResult capture_rule(CaptureContext<Ctx>& ctx)
         if (!head->is_head) {
             head->is_head = true;
             input.lr_head(start);
+#if defined(PEGLIB_CAPTURE_STATS)
+            ctx.log.note(CaptureCounter::lr_head_frame);
+#endif
         }
         input.absorb(head->history);
         input.reset(head->last_pos);
 #if defined(PEGLIB_CAPTURE_STATS)
-        ctx.log.note(CaptureLog::Counter::seed_hit);
+        ctx.log.note(CaptureCounter::seed_hit);
 #endif
         auto result = active->result;
         if (result.capture != no_capture) {
@@ -831,6 +1187,13 @@ CaptureResult capture_rule(CaptureContext<Ctx>& ctx)
         return result;
     }
 
+#if defined(PEGLIB_CAPTURE_STATS)
+    ctx.log.note(CaptureCounter::generic_rule_frame);
+    if constexpr (has_loop) {
+        ctx.log.note(CaptureCounter::loop_rule_frame);
+        ctx.log.note(CaptureCounter::lr_head_frame);
+    }
+#endif
     typename Ctx::LRFrame frame{.rule = &lr_identity,
                                 .pos = start,
                                 .last_pos = start,
@@ -846,8 +1209,15 @@ CaptureResult capture_rule(CaptureContext<Ctx>& ctx)
         input.lr_head(start);
     }
     ctx.rules = &state;
+#if defined(PEGLIB_CAPTURE_STATS)
+    ++ctx.active_rules;
+    ctx.log.note_active_depth(ctx.active_rules);
+#endif
     {
         const ScopeGuard pop_frame{[&ctx, &input, &frame, &state, quiet] {
+#if defined(PEGLIB_CAPTURE_STATS)
+            --ctx.active_rules;
+#endif
             ctx.rules = state.next;
             input.restore_quiet(quiet);
             input.lr_pop(&frame);
@@ -857,7 +1227,7 @@ CaptureResult capture_rule(CaptureContext<Ctx>& ctx)
         while (true) {
             input.reset(start);
 #if defined(PEGLIB_CAPTURE_STATS)
-            ctx.log.note(CaptureLog::Counter::lr_attempt);
+            ctx.log.note(CaptureCounter::lr_attempt);
 #endif
             const auto attempt_mark = ctx.log.mark();
             frame.working = {};
@@ -893,7 +1263,7 @@ CaptureResult capture_rule(CaptureContext<Ctx>& ctx)
             }
 #if defined(PEGLIB_CAPTURE_STATS)
             if (state.result.success) {
-                ctx.log.note(CaptureLog::Counter::growth_round);
+                ctx.log.note(CaptureCounter::growth_round);
             }
 #endif
             frame.last_pos = end;
@@ -918,6 +1288,18 @@ CaptureResult capture_rule(CaptureContext<Ctx>& ctx)
         return result;
     }
     return finish_capture_rule<G, Tag, Skip>(ctx, start, result);
+}
+
+template<class G, class Tag, bool Skip, class Ctx>
+CaptureResult capture_rule(CaptureContext<Ctx>& ctx)
+{
+    using Body = bind_t<G, decltype(Tag::template body<G>()), Skip>;
+    constexpr bool has_loop = capture_lr_plan<G, Tag, Skip, Body>::value;
+    if constexpr (!has_loop && !capture_may_left_recurse_v<G, Tag, Skip, Body>) {
+        return capture_simple_rule<G, Tag, Skip>(ctx);
+    } else {
+        return capture_generic_rule<G, Tag, Skip>(ctx);
+    }
 }
 
 template<class G, class Tag, bool Skip, class Ctx>
@@ -1004,6 +1386,9 @@ CaptureResult capture_alt(CaptureContext<Ctx>& ctx, const alt<A...>& e, std::siz
             }
             return result;
         }
+#if defined(PEGLIB_CAPTURE_STATS)
+        ctx.log.note(CaptureCounter::alternative_failure);
+#endif
         ctx.log.rewind(log_mark);
         if (result.aborted) {
             return result;
@@ -1053,6 +1438,9 @@ CaptureResult capture_repeat(CaptureContext<Ctx>& ctx,
         const auto before_log = ctx.log.mark();
         auto result = child(ctx);
         if (!result.success) {
+#if defined(PEGLIB_CAPTURE_STATS)
+            ctx.log.note(CaptureCounter::repetition_failure);
+#endif
             ctx.log.rewind(before_log);
             if (result.aborted) {
                 input.reset(initial);

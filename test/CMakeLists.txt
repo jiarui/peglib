@@ -272,6 +272,20 @@ if(PEGLIB_BUILD_BENCHMARKS)
     target_compile_options(yueshi_frontend_bench PRIVATE
         $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-O2>)
 
+    foreach(phase_target IN ITEMS yueshi_frontend_phases yueshi_frontend_stats)
+        add_executable(${phase_target}
+            perf/frontend_phases.cpp
+            ../yueshi/src/lua/lex.cpp)
+        target_link_libraries(${phase_target} PRIVATE peglib peglib_test_warnings)
+        target_include_directories(${phase_target} PRIVATE
+            ${PROJECT_SOURCE_DIR}/yueshi/include)
+        target_compile_definitions(${phase_target} PRIVATE
+            YUESHI_CORPUS_DIR="${PROJECT_SOURCE_DIR}/yueshi/test/corpus/lua-5.4.8-tests")
+        target_compile_options(${phase_target} PRIVATE
+            $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-O2>)
+    endforeach()
+    target_compile_definitions(yueshi_frontend_stats PRIVATE PEGLIB_CAPTURE_STATS)
+
     add_executable(yueshi_official_bench perf/official_lua_bench.cpp)
     target_link_libraries(yueshi_official_bench PRIVATE peglib_test_warnings peglib_lua_548)
     target_compile_definitions(yueshi_official_bench PRIVATE
