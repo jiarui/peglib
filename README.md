@@ -211,6 +211,7 @@ std::pair<std::string, std::string>)`); the others take the grammar's.
 | `G::parse_tree(ctx)`, `G::parse_tree(G::rule, ctx)` | `peg::TreeNode*` or `nullptr`: the structure, for inspection |
 | `G::parse_ast(ctx)`, `G::parse_ast(G::rule, ctx)` | `std::optional<result type>` |
 | `G::parse_ast_capture(ctx)`, `G::parse_ast_capture(G::rule, ctx)` | experimental capture executor, the same AST result |
+| `G::parse_ast_consuming(...)`, `G::parse_ast_capture_consuming(...)` | move fold values out of mutable contiguous input after successful recognition |
 | `G::parse_string(input)`, `G::parse_string(G::rule, input)` | `bool`, from a `std::string_view` |
 | `G::to_dot()`, `G::to_dot(G::rule)` | the Graphviz picture, a `std::string` |
 
@@ -471,7 +472,12 @@ recovered markers in the final tree; taking them leaves the memo intact.
 
 A grammar works over any element type: `Context<Token>` parses what a lexer
 produced. Tokens are matched by id, and an action reads the rest of the token
-through the Context. The stream ends where the input ends: `eof` is its end,
+through the Context. `fold_at(index)` copies in an ordinary fold and moves in an
+explicit `parse_ast_consuming` / `parse_ast_capture_consuming` fold.
+`fold_value_at(index, fn)` projects a payload without an intermediate Token:
+`fn` receives a const reference ordinarily and an rvalue reference when consuming.
+Those entries require mutable contiguous input; failed recognition consumes nothing. The stream
+ends where the input ends: `eof` is its end,
 and no EOF token is needed.
 
 ```cpp

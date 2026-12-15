@@ -42,6 +42,7 @@
 #include <optional>
 #include <ranges>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -221,6 +222,33 @@ Node node_deref(const Node& node)
     return tag_ < names_.size() ? names_[tag_] : std::string_view{};
 }
 
+namespace detail
+{
+
+template<class Ctx>
+class ConsumingFold
+{
+public:
+    explicit ConsumingFold(Ctx& ctx) : m_ctx{ctx}, m_previous{ctx.m_consuming_fold}
+    {
+        if (ctx.m_mutable_data == nullptr) {
+            throw std::invalid_argument{
+                "peglib: consuming fold requires mutable contiguous input"};
+        }
+        ctx.m_consuming_fold = true;
+    }
+    ~ConsumingFold() { m_ctx.m_consuming_fold = m_previous; }
+
+    ConsumingFold(const ConsumingFold&) = delete;
+    ConsumingFold& operator=(const ConsumingFold&) = delete;
+
+private:
+    Ctx& m_ctx;
+    bool m_previous;
+};
+
+} // namespace detail
+
 template<class CharT, class UserData = void, class Diag = diag_full>
 class Context
 {
@@ -235,6 +263,17 @@ public:
     static constexpr bool full_diagnostics = std::same_as<Diag, diag_full>;
     using TreeNode = peg::TreeNode;
     using Entity = detail::RuleEntity<Context>;
+
+    template<class Range>
+    [[nodiscard]] static CharT* mutable_range_data(Range& range) noexcept
+    {
+        if constexpr (std::is_const_v<
+                          std::remove_reference_t<std::ranges::range_reference_t<Range>>>) {
+            return nullptr;
+        } else {
+            return std::ranges::data(range);
+        }
+    }
 
     // -----------------------------------------------------------------------
     // Lifetime.
@@ -253,6 +292,7 @@ public:
     explicit Context(Range& t)
         : m_input{std::make_unique<SpanSource<CharT>>(std::span<const CharT>(t).data(),
                                                       std::span<const CharT>(t).size())},
+          m_mutable_data{mutable_range_data(t)},
           m_fast_data{m_input->contiguous_data()}, m_input_size{m_input->size()}
     {}
 
@@ -423,6 +463,27 @@ public:
     }
 
     [[nodiscard]] const InputSourceBase<CharT>& input() const noexcept { return *m_input; }
+
+    // A fold value copies by default. The explicit consuming parse entries
+    // enable a move from mutable contiguous input during the final fold only.
+    [[nodiscard]] value_type fold_at(std::size_t offset)
+    {
+        if (m_consuming_fold) {
+            assert(m_mutable_data != nullptr && offset < m_input_size);
+            return std::move(m_mutable_data[offset]);
+        }
+        return at(offset);
+    }
+
+    template<class F>
+    decltype(auto) fold_value_at(std::size_t offset, F&& fold)
+    {
+        if (m_consuming_fold) {
+            assert(m_mutable_data != nullptr && offset < m_input_size);
+            return std::forward<F>(fold)(std::move(m_mutable_data[offset]));
+        }
+        return std::forward<F>(fold)(at(offset));
+    }
 
     void next() noexcept
     {
@@ -1380,8 +1441,13 @@ private:
 
     static constexpr std::size_t sweep_slack = 64;
 
+    template<class>
+    friend class detail::ConsumingFold;
+
     std::unique_ptr<InputSourceBase<CharT>> m_input;
+    CharT* m_mutable_data = nullptr;
     const CharT* m_fast_data;
+    bool m_consuming_fold = false;
     std::size_t m_position = 0;
     std::size_t m_input_size = 0;
     // Node arena: owns every TreeNode for this parse's lifetime. A deque

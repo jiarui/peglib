@@ -1,4 +1,5 @@
 #pragma once
+#include <algorithm>
 #include <cassert>
 #include <climits> // UCHAR_MAX (used for the TokenID base offset below)
 #include <cstddef>
@@ -10,7 +11,7 @@
 #include <string>
 #include <string_view>
 #include <type_traits>
-#include <variant>
+#include <utility>
 #include <vector>
 
 #include "peglib.h"
@@ -19,7 +20,7 @@ namespace ys
 {
     namespace lua
     {
-        enum class TokenID : std::intmax_t {
+        enum class TokenID : std::int32_t {
             TK_AND = UCHAR_MAX + 1, TK_BREAK,
             TK_DO, TK_ELSE, TK_ELSEIF, TK_END, TK_FALSE, TK_FOR, TK_FUNCTION,
             TK_GOTO, TK_IF, TK_IN, TK_LOCAL, TK_NIL, TK_NOT, TK_OR, TK_REPEAT,
@@ -31,11 +32,115 @@ namespace ys
             TK_FLT, TK_INT, TK_NAME, TK_STRING
         };
 
-        struct Token{
-            using TokenInfo = std::variant<long long, double, std::string>;
+        struct SmallText {
+            char data[15]{};
+            unsigned char size{0};
+        };
+
+        union TokenInfo {
+            long long integer;
+            double floating;
+            SmallText small;
+            std::string* owned;
+            constexpr TokenInfo() : integer{0} {}
+        };
+
+        // Numeric payloads share storage with text. Text up to 15 bytes is
+        // inline; longer text owns a std::string. Token's id discriminates the
+        // payload, so the vector does not carry a std::variant discriminator.
+        struct Token {
             using TokenIDType = std::underlying_type_t<TokenID>;
+
             Token() = default;
+            Token(const Token& rhs)
+                : id{rhs.id}, m_owned{rhs.m_owned}, info{rhs.info}, start{rhs.start}, end{rhs.end}
+            {
+                if (m_owned) info.owned = new std::string{*rhs.info.owned};
+            }
+            Token(Token&& rhs) noexcept
+                : id{rhs.id}, m_owned{rhs.m_owned}, info{rhs.info}, start{rhs.start}, end{rhs.end}
+            {
+                if (rhs.m_owned) {
+                    rhs.m_owned = false;
+                    rhs.info.small = {};
+                }
+            }
+            Token& operator=(const Token& rhs)
+            {
+                if (this != &rhs) {
+                    Token copy{rhs};
+                    swap(copy);
+                }
+                return *this;
+            }
+            Token& operator=(Token&& rhs) noexcept
+            {
+                if (this != &rhs) {
+                    Token moved{std::move(rhs)};
+                    swap(moved);
+                }
+                return *this;
+            }
+            ~Token()
+            {
+                if (m_owned) delete info.owned;
+            }
+
+            void swap(Token& rhs) noexcept
+            {
+                std::swap(id, rhs.id);
+                std::swap(m_owned, rhs.m_owned);
+                std::swap(info, rhs.info);
+                std::swap(start, rhs.start);
+                std::swap(end, rhs.end);
+            }
+
+            [[nodiscard]] long long integer() const
+            {
+                assert(id == static_cast<TokenIDType>(TokenID::TK_INT));
+                return info.integer;
+            }
+            [[nodiscard]] double floating() const
+            {
+                assert(id == static_cast<TokenIDType>(TokenID::TK_FLT));
+                return info.floating;
+            }
+            [[nodiscard]] std::string_view text() const
+            {
+                assert(id == static_cast<TokenIDType>(TokenID::TK_NAME) ||
+                       id == static_cast<TokenIDType>(TokenID::TK_STRING));
+                return m_owned ? std::string_view{*info.owned}
+                               : std::string_view{info.small.data, info.small.size};
+            }
+            [[nodiscard]] std::string take_text()
+            {
+                return m_owned ? std::move(*info.owned) : std::string{text()};
+            }
+            void set_text(std::string_view value)
+            {
+                release();
+                if (value.size() <= sizeof(info.small.data)) {
+                    std::copy(value.begin(), value.end(), info.small.data);
+                    info.small.size = static_cast<unsigned char>(value.size());
+                } else {
+                    info.owned = new std::string{value};
+                    m_owned = true;
+                }
+            }
+            void set_owned_text(std::string value)
+            {
+                release();
+                if (value.size() <= sizeof(info.small.data)) {
+                    std::copy(value.begin(), value.end(), info.small.data);
+                    info.small.size = static_cast<unsigned char>(value.size());
+                } else {
+                    info.owned = new std::string{std::move(value)};
+                    m_owned = true;
+                }
+            }
+
             TokenIDType id{-1};
+            bool m_owned{false};
             TokenInfo info;
             // Source range as byte offsets into the original input. start is
             // inclusive, end is exclusive (length == end - start). Used for
@@ -45,6 +150,14 @@ namespace ys
             friend std::ostream& operator<<(std::ostream&, const Token&);
             // const so Token satisfies std::equality_comparable.
             bool operator==(const Token& rhs) const;
+
+        private:
+            void release() noexcept
+            {
+                if (m_owned) delete info.owned;
+                m_owned = false;
+                info.small = {};
+            }
         };
 
         // Declared in the namespace (not just as a friend inside Token) so the

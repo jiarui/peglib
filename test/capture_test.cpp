@@ -244,6 +244,56 @@ TEST_CASE("capture: repetition FIRST preserves results and diagnostics in both m
     }
 }
 
+struct PEG_GRAMMAR(CaptureScalarLoop, std::string)
+{
+    RULE(identifier) { return alpha >> *alnum; };
+    ACT(identifier) = [](auto& ctx, peg::Span sp) -> std::string { return ctx.slice(sp); };
+    RULE(digits) { return +digit; };
+    ACT(digits) = [](auto& ctx, peg::Span sp) -> std::string { return ctx.slice(sp); };
+    RULE(custom, std::size_t) { return +pred([](char c) { return c == 'x'; }); };
+    ACT(custom) = [](peg::Span sp) -> std::size_t { return sp.end - sp.start; };
+    RULE(backtrack) { return (*digit >> ch('!')) | *digit; };
+    PEG_START(identifier);
+};
+
+static_assert(peg::detail::capture_scalar_leaf_v<peg::pred_t<peg::detail::alnum_fn>>);
+static_assert(!peg::detail::capture_scalar_leaf_v<peg::tok_t<peg::ch<char>>>);
+static_assert(!peg::detail::capture_scalar_leaf_v<peg::lit_t<2>>);
+
+TEST_CASE("capture: scalar loops preserve values, backtracking and diagnostics")
+{
+    const auto check = []<class Diag>(auto rule, const std::string& input) {
+        peg::Context<char, void, Diag> ordinary{input};
+        peg::Context<char, void, Diag> capture{input};
+        const auto expected = CaptureScalarLoop::parse_ast(rule, ordinary);
+        const auto actual = CaptureScalarLoop::parse_ast_capture(rule, capture);
+        CHECK(actual.has_value() == expected.has_value());
+        if (expected) {
+            REQUIRE(actual.has_value());
+            CHECK(*actual == *expected);
+        }
+        CHECK(capture.mark() == ordinary.mark());
+        CHECK(capture.cut_depth() == 0);
+        const auto reference = ordinary.take_error();
+        const auto error = capture.take_error();
+        REQUIRE(reference.has_value() == error.has_value());
+        if (reference) {
+            CHECK(error->position() == reference->position());
+            CHECK(std::ranges::equal(error->expected(), reference->expected()));
+        }
+    };
+    const auto check_both = [&](auto rule, const std::string& input) {
+        check.operator()<peg::diag_full>(rule, input);
+        check.operator()<peg::diag_single>(rule, input);
+    };
+    check_both(CaptureScalarLoop::identifier, "abc123!");
+    check_both(CaptureScalarLoop::digits, "123!");
+    check_both(CaptureScalarLoop::digits, "!");
+    check_both(CaptureScalarLoop::custom, "xxx!");
+    check_both(CaptureScalarLoop::custom, "!");
+    check_both(CaptureScalarLoop::backtrack, "123");
+}
+
 struct PEG_GRAMMAR(CaptureMatcher, int)
 {
     RULE(value) {

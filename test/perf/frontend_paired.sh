@@ -1,6 +1,6 @@
 #!/bin/sh
 # frontend_paired.sh <bench A> <bench B> [rounds]
-# Alternates complete runs, compares output fingerprints, and reports medians.
+# Alternates complete runs in AB/BA order, compares fingerprints and reports medians.
 # FRONTEND_BENCH_ARGS supplies the same whitespace-separated options to both.
 # FRONTEND_BENCH_ARGS_A/B append options to one side, such as B's --capture.
 # FRONTEND_BENCH_REFERENCE=1 compares different output kinds (for example AST
@@ -17,6 +17,8 @@ if [ $# -lt 2 ] || [ $# -gt 3 ]; then
     echo "usage: $0 <bench A> <bench B> [rounds]" >&2
     exit 2
 fi
+bench_a=$1
+bench_b=$2
 rounds=${3:-7}
 case $rounds in
     ''|*[!0-9]*|0) echo "rounds must be a positive integer" >&2; exit 2 ;;
@@ -34,15 +36,30 @@ if ! "$2" $args_b --quick >"$tmp/smoke-b" 2>&1; then
     exit 1
 fi
 
-i=0
-while [ "$i" -lt "$rounds" ]; do
-    if ! "$1" $args_a >>"$tmp/a" 2>"$tmp/error-a"; then
+run_a()
+{
+    if ! "$bench_a" $args_a >>"$tmp/a" 2>"$tmp/error-a"; then
         cat "$tmp/error-a" >&2
         exit 1
     fi
-    if ! "$2" $args_b >>"$tmp/b" 2>"$tmp/error-b"; then
+}
+
+run_b()
+{
+    if ! "$bench_b" $args_b >>"$tmp/b" 2>"$tmp/error-b"; then
         cat "$tmp/error-b" >&2
         exit 1
+    fi
+}
+
+i=0
+while [ "$i" -lt "$rounds" ]; do
+    if [ $((i % 2)) -eq 0 ]; then
+        run_a
+        run_b
+    else
+        run_b
+        run_a
     fi
     i=$((i + 1))
 done
@@ -121,7 +138,7 @@ END {
     if (bad) exit 1
     print "A: " a
     print "B: " b
-    print "median of " rounds " alternating runs; ms per file or summed per-file means for a suite"
+    print "median of " rounds " AB/BA-balanced runs; ms per file or summed per-file means for a suite"
     printf "%-8s %-18s %12s %12s %9s %12s %12s %12s %12s\n", \
         "stage", "workload", "A_ms", "B_ms", "change", "nodes_A", "nodes_B", "memo_A", "memo_B"
     for (i = 1; i <= keys; ++i) {

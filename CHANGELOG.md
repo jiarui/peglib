@@ -46,7 +46,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   peaks and retained results separately from Windows process peaks.** AST
   formatting and fingerprinting stay in the throughput executable so validation
   strings do not inflate the memory samples. `frontend_paired.sh` supports
-  different additional arguments for its two executables.
+  different additional arguments for its two executables and balances AB/BA
+  order; an optional round count supports even, position-balanced comparisons.
 - **The frontend benchmark has an unmodified Lua 5.4.8 source-to-Proto
   reference.** `yueshi_official_bench` measures `luaL_loadbuffer` and state
   destruction without executing chunks; separate MSVC targets cover its Lua
@@ -99,8 +100,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **Element access returns `const value_type&`.** `Context::current()` / `at()`
   and the input-source interface no longer copy an entire Token for an id test.
   Contiguous references point into the input range; paged references remain
-  subject to page lifetime and release. The Lua literal/name actions read Token
-  by reference while preserving their AST payloads.
+  subject to page lifetime and release. Explicit `parse_ast_consuming` and
+  `parse_ast_capture_consuming` entries move `tok(...)` and `fold_at()` values
+  from mutable contiguous input only after successful recognition. The Lua
+  capture frontend uses this to transfer literal/name text into its AST;
+  ordinary parse entries retain the input. `fold_value_at()` lets an action
+  project a payload directly from a const or consuming reference without an
+  intermediate Token copy.
+- **Lua Tokens use a compact payload instead of a wide string variant.**
+  Numeric values and text share storage, text up to 15 bytes is inline, and
+  longer text owns a string. `integer()`, `floating()`, `text()` and
+  `take_text()` replace the old `std::get` payload access. Source spans retain
+  their size_t representation and Token copies deep-copy owned text.
+- **Capture compiles repetitions of single-element void leaves into scalar
+  scan loops.** The loops cover character/range/set/predicate/token-id/any
+  leaves and retain the same terminating failure, cut scope and backtrack floor.
+  Composite expressions, value captures and multi-element line breaks retain
+  the generic repetition path.
 - **Frontend phase and algorithm-counter benchmarks are available.** The
   `yueshi_frontend_phases` target separates no-record recognition, tree/capture
   recognition, Token/AST fold and destruction. `yueshi_frontend_stats` reports

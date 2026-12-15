@@ -55,7 +55,8 @@ std::optional<AstNode> Parser::parse(ParserMode mode)
     // The explicit capture mode uses the same grammar and fold, without
     // materializing the intermediate TreeNodes or memoizing rule results.
     auto ast = mode == ParserMode::capture
-                   ? parserconv::LuaParser::parse_ast_capture(parserconv::LuaParser::chunk, m_context)
+                   ? parserconv::LuaParser::parse_ast_capture_consuming(parserconv::LuaParser::chunk,
+                                                                       m_context)
                    : parserconv::LuaParser::parse_ast(parserconv::LuaParser::chunk, m_context);
     m_consumed = m_context.mark();
 #ifdef YS_PARSER_DEBUG

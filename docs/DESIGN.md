@@ -245,6 +245,11 @@ struct PEG_GRAMMAR(Name, NodeType)   // 展开成 Name : ::peg::grammar<Name, No
   `Context&` 和 `Span` 两个参数可以省略，三种形式按这个顺序试。参数可以按值，也可以是
   `const T&`。（原型的检查是函数指针转换，会拒掉 `const T&`；v1 接受的写法都保留。）
 - 动作只为最终树里的匹配运行：被回溯的匹配不运行动作。
+- `parse_ast_consuming` / `parse_ast_capture_consuming` 是显式的消费式 fold 入口。识别和普通入口相同，
+  成功后才在最终树/capture 上 fold；`tok(...)` 与动作里的 `ctx.fold_at(i)` 此时从可变的连续输入移动值，
+  `ctx.fold_value_at(i, fn)` 则直接给回调普通 const 引用或消费时的右值引用，避免投影负载前复制整个元素。
+  普通入口和 `ctx.at(i)` 仍只读。const 输入与分页输入不能消费，入口抛出 `std::invalid_argument`；识别失败
+  不移动任何输入。消费后只能再依赖未移动的元素和仍有效的位置/id，不能假设原负载仍完整。
 - 动作可以抛异常。异常原样离开 `parse_ast`；离开前入口清空 memo，Context 仍可重用（I5）。
 - 入口用句柄指定规则（3.7）：`Calc::parse_ast(Calc::number, ctx)` 返回
   `std::optional<该规则的结果类型>`；`Calc::parse_ast(ctx)` 从 start 开始。两个都带
@@ -543,6 +548,10 @@ tuple/vector/optional 形状和 move-only 值与 `parse_ast` 一致。fold 的 `
   大型递归规则上重复实例化全图分析。首部分已知且非 nullable、但当前输入不可能开始下一轮时，按原顺序
   补记期望并结束，不再建立随后必定回滚的一轮 sequence/alternation 记录；预检通过后仍执行原表达式，
   因此成功路径的 capture、ACT 参数和 fold 顺序不变。其他重复形状保留原协议。
+- `*` / `+` 直接包裹不产生值的单元素叶子时，词法扫描计划用一个循环完成消费。字符、范围、集合、
+  元素谓词、`tok_is` 和 `any` 复用 FIRST 叶子的匹配/失败记录；循环结束仍记录同一次终止期望，
+  repetition 的 cut/backtrack floor 保留。字面量、产生 capture 的 `tok(...)`、matcher、规则与复合表达式
+  继续走通用路径，skipper 仍在 capture 入口编译期拒绝。
 - 类型级作用域需求分析覆盖内建叶子和容器，规则引用只展开当前一层，未知自定义叶子、matcher、嵌套与
   递归规则边界保守保留。静态无 cut、内部也没有无界 repetition 的 alternation/predicate 不建立 Context cut 作用域；含
   `commit` / cut、无界重复或能力未知的子树保持原路径。内部 repetition 的 `iteration_matched()` 会推进
@@ -858,7 +867,8 @@ Clang 构建会在同样的单元上做同样的检查）。同一轮还抓到�
     `expectation_set_count()` 用于观察和测试这个上界。
     single 删除集合扩展与并集，但摘要直接保存 24 字节的 `Expectation`。MSVC x64 下 full → single 的
     `FailureSummary` 为 16 → 32 字节、`RuleState` 为 48 → 64、`LRFrame` 为 80 → 112，而
-    `Context<char>` 为 520 → 448。通用整套默认负载的进程峰值因此仍需实测，不能拿 Context 变小
+    `Context<char>` 为 536 → 464（消费式 fold 的可变输入指针与状态使两种策略各增加 16 字节）。
+    通用整套默认负载的进程峰值因此仍需实测，不能拿 Context 变小
     推断总内存变小。两种策略都保留 memo/quiet/LR 摘要，成功解析的 `take_error()` 仍返回探索摘要。
 21. **LR 的保守跨入口失效是有意的成本。** 同一公开解析内继续按轮次清理同位置依赖；发生过
     LR 后，下一公开入口清整张旧表，避免相互环的入口历史污染识别答案。无 LR 语法不受影响。
@@ -877,9 +887,10 @@ Clang 构建会在同样的单元上做同样的检查）。同一轮还抓到�
     （`/mnt/c` 上 4 KB 页慢 3–4 倍，64 KB 页 1.4 倍），页大小按文件系统选，README 写了。
     让 Context 缓存当前页能拿回的至多是那 5–13%，却要动每种输入都走的 `current()` / `at()`，
     还要处理页失效，没有做。
-24. **元素访问不复制 Token。** `Context::current()` / `at()` 与 InputSourceBase::at() 返回
-    `const value_type&`；连续输入直接引用原 range，分页输入引用当前页。按值声明的调用方仍复制，
-    只读谓词和动作可直接使用引用。引用不能越过输入所有者的生命周期；分页引用还会受页切换与
+24. **元素访问不复制 Token，消费必须显式选择。** `Context::current()` / `at()` 与 InputSourceBase::at()
+    返回 `const value_type&`；连续输入直接引用原 range，分页输入引用当前页。按值声明的调用方仍复制，
+    只读谓词和动作可直接使用引用。`fold_at()` 在普通 fold 中复制，在两个 consuming 入口中从可变连续
+    输入移动；识别阶段从不消费。引用不能越过输入所有者的生命周期；分页引用还会受页切换与
     `release_before` 失效约束，需要长期保留时显式复制。
 
 ---

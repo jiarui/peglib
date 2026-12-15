@@ -673,7 +673,7 @@ struct tok_t
     template<class Ctx>
     static auto fold(Ctx& ctx, const auto& node)
     {
-        return ctx.at(detail::node_deref(node).start);
+        return ctx.fold_at(detail::node_deref(node).start);
     }
 
     template<class Ctx>

@@ -2353,28 +2353,83 @@ CaptureResult capture_repeat(CaptureContext<Ctx>& ctx,
     return {true, parent};
 }
 
+template<class E>
+inline constexpr bool capture_scalar_leaf_v = false;
+template<class F>
+inline constexpr bool capture_scalar_leaf_v<pred_t<F>> = true;
+template<class V>
+inline constexpr bool capture_scalar_leaf_v<ch<V>> = true;
+template<class V>
+inline constexpr bool capture_scalar_leaf_v<rng_t<V>> = true;
+template<std::size_t N>
+inline constexpr bool capture_scalar_leaf_v<set_t<N>> = true;
+template<class T, class V>
+inline constexpr bool capture_scalar_leaf_v<tok_is<T, V>> = true;
+template<>
+inline constexpr bool capture_scalar_leaf_v<any_t> = true;
+
+template<class A, class Ctx>
+CaptureResult capture_scalar_repeat(CaptureContext<Ctx>& ctx, const A& e, std::size_t min_rep)
+{
+    auto& input = *ctx.input;
+    const std::size_t initial = input.mark();
+    input.init_cut(Ctx::Scope::rep);
+    const ScopeGuard close_scope{[&input] { input.remove_cut(); }};
+    std::size_t count = 0;
+    using First = capture_first<A>;
+    if constexpr (!First::known) {
+        if (ctx.prefix_probe) {
+            throw CapturePrefixUnsupported{};
+        }
+    }
+    while (First::matches(input, e)) {
+        input.next();
+        ++count;
+    }
+    First::fail(input, e);
+#if defined(PEGLIB_CAPTURE_STATS)
+    ctx.log.note(CaptureCounter::repetition_failure);
+#endif
+    if (count < min_rep) {
+        input.reset(initial);
+        return {};
+    }
+    if (count != 0) {
+        input.iteration_matched(input.mark());
+    }
+    return {true, no_capture};
+}
+
 template<bool Skip, class A, class Ctx>
 CaptureResult capture_expr(CaptureContext<Ctx>& ctx, const star<Skip, A>& e)
 {
-    return capture_repeat<Skip>(
-        ctx,
-        e.kid,
-        [&](CaptureContext<Ctx>& c) { return capture_expr(c, e.kid); },
-        0,
-        -1,
-        star<Skip, A>::template produces_node<Ctx>);
+    if constexpr (capture_scalar_leaf_v<A> && !star<Skip, A>::template produces_node<Ctx>) {
+        return capture_scalar_repeat(ctx, e.kid, 0);
+    } else {
+        return capture_repeat<Skip>(
+            ctx,
+            e.kid,
+            [&](CaptureContext<Ctx>& c) { return capture_expr(c, e.kid); },
+            0,
+            -1,
+            star<Skip, A>::template produces_node<Ctx>);
+    }
 }
 
 template<bool Skip, class A, class Ctx>
 CaptureResult capture_expr(CaptureContext<Ctx>& ctx, const plus<Skip, A>& e)
 {
-    return capture_repeat<Skip>(
-        ctx,
-        e.kid,
-        [&](CaptureContext<Ctx>& c) { return capture_expr(c, e.kid); },
-        1,
-        -1,
-        plus<Skip, A>::template produces_node<Ctx>);
+    if constexpr (capture_scalar_leaf_v<A> && !plus<Skip, A>::template produces_node<Ctx>) {
+        return capture_scalar_repeat(ctx, e.kid, 1);
+    } else {
+        return capture_repeat<Skip>(
+            ctx,
+            e.kid,
+            [&](CaptureContext<Ctx>& c) { return capture_expr(c, e.kid); },
+            1,
+            -1,
+            plus<Skip, A>::template produces_node<Ctx>);
+    }
 }
 
 template<bool Skip, class A, class Ctx>

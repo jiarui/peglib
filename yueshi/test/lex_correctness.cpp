@@ -33,10 +33,10 @@ TEST_CASE("H1 signed_literal_is_unary_op") {
         auto toks = lex_ok("3-2");
         REQUIRE(toks.size() == 4); // 3 - 2 EOS
         CHECK(toks[0].id == id_of(TokenID::TK_INT));
-        CHECK(std::get<0>(toks[0].info) == 3);
+        CHECK(toks[0].integer() == 3);
         CHECK(toks[1].id == '-');
         CHECK(toks[2].id == id_of(TokenID::TK_INT));
-        CHECK(std::get<0>(toks[2].info) == 2);
+        CHECK(toks[2].integer() == 2);
         CHECK(toks[3].id == id_of(TokenID::TK_EOS));
     }
     SUBCASE("unary minus -3") {
@@ -44,14 +44,14 @@ TEST_CASE("H1 signed_literal_is_unary_op") {
         REQUIRE(toks.size() == 3);
         CHECK(toks[0].id == '-');
         CHECK(toks[1].id == id_of(TokenID::TK_INT));
-        CHECK(std::get<0>(toks[1].info) == 3);
+        CHECK(toks[1].integer() == 3);
     }
     SUBCASE("negated hex float -0x1p4") {
         auto toks = lex_ok("-0x1p4");
         REQUIRE(toks.size() == 3);
         CHECK(toks[0].id == '-');
         CHECK(toks[1].id == id_of(TokenID::TK_FLT));
-        CHECK(std::get<1>(toks[1].info) == 16.0);
+        CHECK(toks[1].floating() == 16.0);
     }
 }
 
@@ -64,19 +64,19 @@ TEST_CASE("H2b hex_integer") {
         auto toks = lex_ok("0xFF");
         REQUIRE(toks.size() == 2);
         CHECK(toks[0].id == id_of(TokenID::TK_INT));
-        CHECK(std::get<0>(toks[0].info) == 255);
+        CHECK(toks[0].integer() == 255);
     }
     SUBCASE("0xDEADBEEF (needs >32 bits)") {
         auto toks = lex_ok("0xDEADBEEF");
         REQUIRE(toks.size() == 2);
         CHECK(toks[0].id == id_of(TokenID::TK_INT));
-        CHECK(std::get<0>(toks[0].info) == 0xDEADBEEFLL); // 3735928559
+        CHECK(toks[0].integer() == 0xDEADBEEFLL); // 3735928559
     }
     SUBCASE("uppercase 0X1a") {
         auto toks = lex_ok("0X1a");
         REQUIRE(toks.size() == 2);
         CHECK(toks[0].id == id_of(TokenID::TK_INT));
-        CHECK(std::get<0>(toks[0].info) == 26);
+        CHECK(toks[0].integer() == 26);
     }
 }
 
@@ -88,7 +88,7 @@ TEST_CASE("H2a int_overflow_becomes_float") {
     auto toks = lex_ok("99999999999999999999"); // ~1e20, overflows long long
     REQUIRE(toks.size() == 2);
     CHECK(toks[0].id == id_of(TokenID::TK_FLT));
-    CHECK(std::get<1>(toks[0].info) == doctest::Approx(1e20));
+    CHECK(toks[0].floating() == doctest::Approx(1e20));
 }
 
 // ---------------------------------------------------------------------------
@@ -100,20 +100,20 @@ TEST_CASE("H3 hex_float") {
         auto toks = lex_ok("0x1.8p3");
         REQUIRE(toks.size() == 2);
         CHECK(toks[0].id == id_of(TokenID::TK_FLT));
-        CHECK(std::get<1>(toks[0].info) == doctest::Approx(12.0));
+        CHECK(toks[0].floating() == doctest::Approx(12.0));
     }
     SUBCASE("0x1p4 == 16.0") {
         auto toks = lex_ok("0x1p4");
         REQUIRE(toks.size() == 2);
         CHECK(toks[0].id == id_of(TokenID::TK_FLT));
-        CHECK(std::get<1>(toks[0].info) == doctest::Approx(16.0));
+        CHECK(toks[0].floating() == doctest::Approx(16.0));
     }
     SUBCASE("negative exponent 0xA23p-4") {
         auto toks = lex_ok("0xA23p-4");
         REQUIRE(toks.size() == 2);
         CHECK(toks[0].id == id_of(TokenID::TK_FLT));
         // 0xA23 = 2595; p-4 => /16 => 162.1875
-        CHECK(std::get<1>(toks[0].info) == doctest::Approx(2595.0 / 16.0));
+        CHECK(toks[0].floating() == doctest::Approx(2595.0 / 16.0));
     }
 }
 
@@ -124,33 +124,33 @@ TEST_CASE("H4a escape_decode") {
     SUBCASE("backslash-n") {
         auto toks = lex_ok("\"a\\nb\"");
         REQUIRE(toks.size() == 2);
-        const auto& s = std::get<2>(toks[0].info);
+        const auto& s = toks[0].text();
         CHECK(s.size() == 3);
         CHECK(s == std::string{"a\nb"});
     }
     SUBCASE("control escapes") {
         auto toks = lex_ok("\"\\a\\b\\f\\n\\r\\t\\v\"");
         REQUIRE(toks.size() == 2);
-        const auto& s = std::get<2>(toks[0].info);
+        const auto& s = toks[0].text();
         CHECK(s == std::string{"\a\b\f\n\r\t\v", 7});
     }
     SUBCASE("decimal escape \\65 == 'A'") {
         auto toks = lex_ok("\"\\65\"");
         REQUIRE(toks.size() == 2);
-        const auto& s = std::get<2>(toks[0].info);
+        const auto& s = toks[0].text();
         CHECK(s == "A");
     }
     SUBCASE("hex escape \\xAB") {
         auto toks = lex_ok("\"\\xAB\"");
         REQUIRE(toks.size() == 2);
-        const auto& s = std::get<2>(toks[0].info);
+        const auto& s = toks[0].text();
         CHECK(s.size() == 1);
         CHECK(static_cast<unsigned char>(s[0]) == 0xAB);
     }
     SUBCASE("unicode escape \\u{3B1} == α (UTF-8 CE B1)") {
         auto toks = lex_ok("\"\\u{3B1}\"");
         REQUIRE(toks.size() == 2);
-        const auto& s = std::get<2>(toks[0].info);
+        const auto& s = toks[0].text();
         CHECK(s.size() == 2);
         CHECK(static_cast<unsigned char>(s[0]) == 0xCE);
         CHECK(static_cast<unsigned char>(s[1]) == 0xB1);
@@ -158,7 +158,7 @@ TEST_CASE("H4a escape_decode") {
     SUBCASE("\\z skips following whitespace") {
         auto toks = lex_ok("\"a\\z   b\"");
         REQUIRE(toks.size() == 2);
-        const auto& s = std::get<2>(toks[0].info);
+        const auto& s = toks[0].text();
         CHECK(s == "ab");
     }
 }
@@ -170,7 +170,7 @@ TEST_CASE("H4a escape_decode") {
 TEST_CASE("H4b escaped_double_quote") {
     auto toks = lex_ok("\"a\\\"b\"");
     REQUIRE(toks.size() == 2);
-    CHECK(std::get<2>(toks[0].info) == "a\"b");
+    CHECK(toks[0].text() == "a\"b");
 }
 
 // ---------------------------------------------------------------------------
@@ -230,7 +230,7 @@ TEST_CASE("H8.1 eof_comment") {
         auto toks = lex_ok("-- c\nx");
         REQUIRE(toks.size() == 2);
         CHECK(toks[0].id == id_of(TokenID::TK_NAME));
-        CHECK(std::get<2>(toks[0].info) == "x");
+        CHECK(toks[0].text() == "x");
         CHECK(toks[1].id == id_of(TokenID::TK_EOS));
     }
 }
@@ -280,18 +280,18 @@ TEST_CASE("decimal_escape ddd 1-to-3 digits") {
         auto toks = lex_ok("\"\\0\"");
         REQUIRE(toks.size() == 2);
         CHECK(toks[0].id == id_of(TokenID::TK_STRING));
-        CHECK(std::get<2>(toks[0].info) == std::string{'\0'});
+        CHECK(toks[0].text() == std::string{'\0'});
     }
     SUBCASE("two digit \\65") {
         auto toks = lex_ok("\"\\65\"");
         REQUIRE(toks.size() == 2);
-        CHECK(std::get<2>(toks[0].info) == std::string{'A'}); // ASCII 65
+        CHECK(toks[0].text() == std::string{'A'}); // ASCII 65
     }
     SUBCASE("three digit \\065 stops at three") {
         // \065 is 'A'; the following "1" is a separate token (numeral).
         auto toks = lex_ok("\"\\065\"1");
         REQUIRE(toks.size() == 3);
-        CHECK(std::get<2>(toks[0].info) == std::string{'A'});
+        CHECK(toks[0].text() == std::string{'A'});
         CHECK(toks[1].id == id_of(TokenID::TK_INT));
     }
     SUBCASE("corpus case alo\\0\\0a") {
@@ -300,7 +300,7 @@ TEST_CASE("decimal_escape ddd 1-to-3 digits") {
         REQUIRE(toks.size() == 2);
         CHECK(toks[0].id == id_of(TokenID::TK_STRING));
         std::string expected{'a','l','o','\0','\0','a'};
-        CHECK(std::get<2>(toks[0].info) == expected);
+        CHECK(toks[0].text() == expected);
     }
 }
 
@@ -332,13 +332,13 @@ TEST_CASE("backslash and z escapes") {
         // Lua source "a\\b" -> decoded "a\b".
         auto toks = lex_ok("\"a\\\\b\"");
         REQUIRE(toks.size() == 2);
-        CHECK(std::get<2>(toks[0].info) == std::string{'a', '\\', 'b'});
+        CHECK(toks[0].text() == std::string{'a', '\\', 'b'});
     }
     SUBCASE("z span skips a newline") {
         // \z eats whitespace across lines; "a\z\nb" decodes to "ab".
         auto toks = lex_ok("\"a\\z\nb\"");
         REQUIRE(toks.size() == 2);
-        CHECK(std::get<2>(toks[0].info) == std::string{'a', 'b'});
+        CHECK(toks[0].text() == std::string{'a', 'b'});
     }
 }
 
@@ -381,7 +381,7 @@ TEST_CASE("H8.2 bare carriage returns") {
         auto toks = lex_ok("-- c\rx");
         REQUIRE(toks.size() == 2);
         CHECK(toks[0].id == id_of(TokenID::TK_NAME));
-        CHECK(std::get<2>(toks[0].info) == "x");
+        CHECK(toks[0].text() == "x");
     }
     SUBCASE("mixed CRLF, LF, and CR") {
         // All three line endings in one chunk must lex cleanly.

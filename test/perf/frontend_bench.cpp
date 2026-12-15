@@ -184,22 +184,21 @@ std::string token_fingerprint(const std::vector<Token>& tokens)
         hash.number(static_cast<std::uint64_t>(token.id));
         hash.number(token.start);
         hash.number(token.end);
-        std::visit(
-            [&](const auto& value) {
-                using T = std::decay_t<decltype(value)>;
-                if constexpr (std::is_same_v<T, long long>) {
-                    hash.number(1);
-                    hash.number(static_cast<std::uint64_t>(value));
-                } else if constexpr (std::is_same_v<T, double>) {
-                    static_assert(sizeof(double) == sizeof(std::uint64_t));
-                    hash.number(2);
-                    hash.number(std::bit_cast<std::uint64_t>(value));
-                } else {
-                    hash.number(3);
-                    hash.text(value);
-                }
-            },
-            token.info);
+        if (token.id == static_cast<Token::TokenIDType>(TokenID::TK_INT)) {
+            hash.number(1);
+            hash.number(static_cast<std::uint64_t>(token.integer()));
+        } else if (token.id == static_cast<Token::TokenIDType>(TokenID::TK_FLT)) {
+            static_assert(sizeof(double) == sizeof(std::uint64_t));
+            hash.number(2);
+            hash.number(std::bit_cast<std::uint64_t>(token.floating()));
+        } else if (token.id == static_cast<Token::TokenIDType>(TokenID::TK_NAME) ||
+                   token.id == static_cast<Token::TokenIDType>(TokenID::TK_STRING)) {
+            hash.number(3);
+            hash.text(token.text());
+        } else {
+            hash.number(1);
+            hash.number(0);
+        }
     }
     return hash.str();
 }

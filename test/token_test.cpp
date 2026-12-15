@@ -103,6 +103,58 @@ TEST_CASE("token: a token stream folds to a value, payloads read through ctx.at"
     CHECK(ctx2.mark() == 1);
 }
 
+struct PEG_GRAMMAR(TokConsume, std::string)
+{
+    RULE(root)
+    {
+        return tok(tok_id(T_NAME)) >> tok(tok_id(T_PLUS)) >> tok(tok_id(T_NAME)) >> eof;
+    };
+    ACT(root) = [](Token left, Token, Token right) -> std::string {
+        return std::get<std::string>(std::move(left.payload)) + "+" +
+               std::get<std::string>(std::move(right.payload));
+    };
+    PEG_START(root);
+};
+
+TEST_CASE("token: consuming fold moves values only after successful recognition")
+{
+    for (bool capture : {false, true}) {
+        for (bool consume : {false, true}) {
+            std::vector<Token> tokens{Token{T_NAME, std::string{"left"}},
+                                      Token{T_PLUS},
+                                      Token{T_NAME, std::string{"right"}}};
+            peg::Context ctx{tokens};
+            auto value = capture ? (consume ? TokConsume::parse_ast_capture_consuming(ctx)
+                                            : TokConsume::parse_ast_capture(ctx))
+                                 : (consume ? TokConsume::parse_ast_consuming(ctx)
+                                            : TokConsume::parse_ast(ctx));
+            REQUIRE(value.has_value());
+            CHECK(*value == "left+right");
+            const std::string expected_left = consume ? "" : "left";
+            const std::string expected_right = consume ? "" : "right";
+            CHECK(std::get<std::string>(tokens[0].payload) == expected_left);
+            CHECK(std::get<std::string>(tokens[2].payload) == expected_right);
+        }
+
+        std::vector<Token> incomplete{Token{T_NAME, std::string{"left"}}, Token{T_PLUS}};
+        peg::Context ctx{incomplete};
+        const auto value = capture ? TokConsume::parse_ast_capture_consuming(ctx)
+                                   : TokConsume::parse_ast_consuming(ctx);
+        CHECK_FALSE(value.has_value());
+        CHECK(std::get<std::string>(incomplete[0].payload) == "left");
+    }
+}
+
+TEST_CASE("token: consuming fold refuses const or paged input")
+{
+    const std::vector<Token> tokens{Token{T_NAME, std::string{"left"}},
+                                    Token{T_PLUS},
+                                    Token{T_NAME, std::string{"right"}}};
+    peg::Context ctx{tokens};
+    CHECK_THROWS_AS((void)TokConsume::parse_ast_capture_consuming(ctx), std::invalid_argument);
+    CHECK(std::get<std::string>(tokens[0].payload) == "left");
+}
+
 TEST_CASE("token: a failure names the rule and the token that was expected")
 {
     const std::vector<Token> tokens{Token{T_NAME, std::string{"x"}}};

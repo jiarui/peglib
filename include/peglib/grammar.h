@@ -540,6 +540,21 @@ struct grammar
         return parse_ast(Derived::_peg_start, ctx);
     }
 
+    // Fold values out of mutable contiguous input. Recognition is unchanged;
+    // values are moved only after a successful match, on the final tree.
+    template<class Tag, class Ctx>
+    [[nodiscard]] static std::optional<detail::rule_result<NodeType, Tag>>
+    parse_ast_consuming(rule_ref<Tag> rule, Ctx& ctx)
+    {
+        const detail::ConsumingFold consuming{ctx};
+        return parse_ast(rule, ctx);
+    }
+    template<class Ctx>
+    [[nodiscard]] static auto parse_ast_consuming(Ctx& ctx)
+    {
+        return parse_ast_consuming(Derived::_peg_start, ctx);
+    }
+
     // Experimental: recognize into rewindable captures, then fold the final
     // captures without allocating TreeNodes or memoizing rule results. Active
     // rule frames grow direct, indirect and mutual left recursion from body
@@ -582,6 +597,30 @@ struct grammar
     [[nodiscard]] static auto parse_ast_capture(Ctx& ctx)
     {
         return parse_ast_capture(Derived::_peg_start, ctx);
+    }
+
+    template<class Tag, class Ctx>
+    [[nodiscard]] static std::optional<detail::rule_result<NodeType, Tag>>
+    parse_ast_capture_consuming(rule_ref<Tag> rule,
+                                Ctx& ctx
+#if defined(PEGLIB_CAPTURE_STATS)
+                                ,
+                                detail::CaptureStats* stats = nullptr
+#endif
+    )
+    {
+        const detail::ConsumingFold consuming{ctx};
+#if defined(PEGLIB_CAPTURE_STATS)
+        return parse_ast_capture(rule, ctx, stats);
+#else
+        (void)rule;
+        return parse_ast_capture(rule, ctx);
+#endif
+    }
+    template<class Ctx>
+    [[nodiscard]] static auto parse_ast_capture_consuming(Ctx& ctx)
+    {
+        return parse_ast_capture_consuming(Derived::_peg_start, ctx);
     }
 
     // Graphviz DOT digraph of the rules reachable from the start rule (or

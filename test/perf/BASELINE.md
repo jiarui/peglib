@@ -183,10 +183,13 @@ logical processor 0 at high priority; medians in ns/parse:
 
 | policy | FailureSummary | RuleState | LRFrame | Context<char> |
 |---|---:|---:|---:|---:|
-| full | 16 | 48 | 80 | 520 |
-| single | 32 | 64 | 112 | 448 |
+| full | 16 | 48 | 80 | 536 |
+| single | 32 | 64 | 112 | 464 |
 
-Single removes expectation-set tables from the Context but stores a complete
+The consuming-fold input pointer and state later added 16 bytes to both Context
+layouts; the table reflects the current `--sizes`, while the process observations
+below belong to the original diagnostic-policy experiment. Single removes
+expectation-set tables from the Context but stores a complete
 24-byte `Expectation` in every nonempty summary. The larger memo entries and LR
 frames matter more than the smaller Context on memo-heavy inputs. In one
 paired observation of complete default runs, sampling each live process every

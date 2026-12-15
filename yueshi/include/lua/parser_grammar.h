@@ -32,6 +32,7 @@
 #include <optional>
 #include <string>
 #include <tuple>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -57,6 +58,19 @@ namespace ys
         std::size_t bend(const Ctx& c, peg::Span sp) {
             std::size_t last = sp.end > 0 ? sp.end - 1 : 0;
             return c.at(last).end;
+        }
+
+        template<class Ctx>
+        std::string fold_text(Ctx& c, std::size_t pos)
+        {
+            return c.fold_value_at(pos, [](auto&& token) -> std::string {
+                using T = std::remove_reference_t<decltype(token)>;
+                if constexpr (std::is_const_v<T>) {
+                    return std::string{token.text()};
+                } else {
+                    return token.take_text();
+                }
+            });
         }
 
         // Binary operator node: `lhs op rhs`, spanning the match.
@@ -180,20 +194,18 @@ namespace ys
                 const Token& t = c.at(sp.start);
                 std::size_t s = bstart(c, sp), e = bend(c, sp);
                 if (t.id == static_cast<IDType>(TokenID::TK_INT))
-                    return IntLit{std::get<long long>(t.info), s, e};
-                return FltLit{std::get<double>(t.info), s, e};
+                    return IntLit{t.integer(), s, e};
+                return FltLit{t.floating(), s, e};
             };
 
             RULE(literal_string) { return tok_id(TokenID::TK_STRING); };
             ACT(literal_string) = [](auto& c, peg::Span sp) -> AstNode {
-                const Token& t = c.at(sp.start);
-                return StrLit{std::get<std::string>(t.info), bstart(c, sp), bend(c, sp)};
+                return StrLit{fold_text(c, sp.start), bstart(c, sp), bend(c, sp)};
             };
 
             RULE(name_token) { return tok_id(TokenID::TK_NAME); };
             ACT(name_token) = [](auto& c, peg::Span sp) -> AstNode {
-                const Token& t = c.at(sp.start);
-                return Name{std::get<std::string>(t.info), bstart(c, sp), bend(c, sp)};
+                return Name{fold_text(c, sp.start), bstart(c, sp), bend(c, sp)};
             };
 
             // =================================================================

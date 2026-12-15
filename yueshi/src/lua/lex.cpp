@@ -216,7 +216,7 @@ ys::lua::Token ys::lua::lexconv::name_token(std::string_view text, peg::Span sp)
     auto iter = str2tkid.find(text);
     if (iter == str2tkid.end()) {
         t.id = static_cast<Token::TokenIDType>(TokenID::TK_NAME);
-        t.info = std::string{text};
+        t.set_text(text);
     } else {
         t.id = static_cast<Token::TokenIDType>(iter->second);
     }
@@ -273,7 +273,7 @@ ys::lua::Token ys::lua::lexconv::numeral_token(std::string_view text, peg::Span 
             double dval{};
             std::from_chars(hfirst, last, dval, std::chars_format::hex);
             t.id = static_cast<Token::TokenIDType>(TokenID::TK_FLT);
-            t.info = dval;
+            t.info.floating = dval;
         } else {
             // Hex integer (no dot, no exponent): Lua 5.4 says these
             // ALWAYS denote an integer value; on overflow they wrap
@@ -291,14 +291,14 @@ ys::lua::Token ys::lua::lexconv::numeral_token(std::string_view text, peg::Span 
                 uval = uval * 16 + digit;
             }
             t.id = static_cast<Token::TokenIDType>(TokenID::TK_INT);
-            t.info = static_cast<long long>(uval);
+            t.info.integer = static_cast<long long>(uval);
         }
     } else if (has_dot || has_exp) {
         // Decimal float.
         double dval{};
         std::from_chars(first, last, dval);
         t.id = static_cast<Token::TokenIDType>(TokenID::TK_FLT);
-        t.info = dval;
+        t.info.floating = dval;
     } else {
         // Decimal integer. Lua re-reads an out-of-range integer
         // literal as a float, so check ec and fall back.
@@ -308,10 +308,10 @@ ys::lua::Token ys::lua::lexconv::numeral_token(std::string_view text, peg::Span 
             double dval{};
             std::from_chars(first, last, dval);
             t.id = static_cast<Token::TokenIDType>(TokenID::TK_FLT);
-            t.info = dval;
+            t.info.floating = dval;
         } else {
             t.id = static_cast<Token::TokenIDType>(TokenID::TK_INT);
-            t.info = ivalue;
+            t.info.integer = ivalue;
         }
     }
     t.start = sp.start;
@@ -323,7 +323,7 @@ ys::lua::Token ys::lua::lexconv::short_string_token(std::string_view body, peg::
 {
     Token t;
     t.id = static_cast<Token::TokenIDType>(TokenID::TK_STRING);
-    t.info = decode_escapes(body, sp.start, sp.end);
+    t.set_owned_text(decode_escapes(body, sp.start, sp.end));
     t.start = sp.start;
     t.end = sp.end;
     return t;
@@ -609,7 +609,13 @@ bool ys::lua::Token::operator==(const Token& rhs) const {
         // Operators / keywords / single-char terminals carry no payload.
         return true;
     }
+    else if (id == static_cast<TokenIDType>(TokenID::TK_INT)) {
+        return integer() == rhs.integer();
+    }
+    else if (id == static_cast<TokenIDType>(TokenID::TK_FLT)) {
+        return floating() == rhs.floating();
+    }
     else {
-        return info == rhs.info;
+        return text() == rhs.text();
     }
 }

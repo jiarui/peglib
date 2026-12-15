@@ -77,7 +77,7 @@ namespace ys
                 const std::size_t body_end = sp.end - level - 2;
                 Token t;
                 t.id = static_cast<Token::TokenIDType>(TokenID::TK_STRING);
-                t.info = c.slice(body_start, body_end - body_start);
+                t.set_owned_text(c.slice(body_start, body_end - body_start));
                 t.start = sp.start;
                 t.end = sp.end;
                 return t;

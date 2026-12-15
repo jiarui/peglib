@@ -63,8 +63,9 @@ Options:
   frontend. It defaults to corpus; micro requires a workload because the
   official compiler rejects `lex-scan` as explained below.
 
-`frontend_paired.sh` runs each executable seven times alternately and takes a
-median for every stage/workload. `FRONTEND_BENCH_ARGS` passes the same options to
+`frontend_paired.sh` runs each executable seven times in AB/BA order and takes a
+median for every stage/workload. Pass a positive third argument for more rounds;
+an even count gives both executables the same number of first/second positions. `FRONTEND_BENCH_ARGS` passes the same options to
 both executables, for example:
 
 ```sh
@@ -767,5 +768,89 @@ allocation optimization.
 Final MSVC `ALL_BUILD` succeeded and all 32 CTest tests passed. The 254 core
 doctests passed 38,896 assertions. Tree, capture and capture+diag-single quick
 modes accepted all corpus/micro/error/recovery fingerprints, which remain
+`0x7ad0c3252e7f549c`, `0xfc90a4035ab98d92` and `0x2bc55d40a20f6b14`.
+
+## Consuming Token fold, compact Tokens and scalar lexer loops on 2026-12-15
+
+The explicit `parse_ast_consuming` / `parse_ast_capture_consuming` entries move
+fold values from mutable contiguous input after successful recognition. Plain
+`parse_ast` / `parse_ast_capture` retain their input. `fold_value_at` passes an
+action either a const reference or a consuming rvalue reference, avoiding an
+intermediate Token copy; the Lua capture frontend uses it for names and strings.
+Const or paged input rejects the consuming entry, and failed recognition moves
+nothing.
+
+Lua Token replaces its wide string variant with a 16-byte numeric/text payload.
+Text up to 15 bytes is inline and longer text owns a string; source spans remain
+`size_t`. The MSVC x64 Token size falls from 64 to 40 bytes. `integer()`,
+`floating()`, `text()` and `take_text()` replace `std::get` access. Name scanning
+fills the representation directly from the source view, while decoded and long
+strings transfer an existing string. Capture also compiles `*` / `+` over a void
+single-element character/range/set/predicate/token-id/any leaf into one scalar
+loop. Terminating diagnostics and the repetition backtrack floor are preserved;
+value captures, literals, composite expressions and multi-element `eol` keep the
+generic path.
+
+Early ABAB... comparisons ranged from a 10.2% speedup to a 6.9% slowdown for
+the same configuration. Reversing the executable order also reversed the sign,
+exposing a second-position bias. `frontend_paired.sh` now alternates AB/BA; an
+even round count balances first and second positions. An eight-round, 20-
+iteration same-executable control still measured -1.5%, which is the residual
+noise scale for these small effects.
+
+The final eight-round, 20-iteration corpus comparison against the independent
+`b0c2d91` executable was 293.337 -> 301.471 ms (**+2.8%**). This is a small
+end-to-end time cost, alongside the memory benefits below, not a full-compile
+speedup. Balanced directed full comparisons were lex-scan 5.135 -> 5.193 ms
+(+1.1%), expr-dense 12.723 -> 12.925 ms (+1.6%) and stat-dispatch
+30.602 -> 30.530 ms (-0.2%). They are near the control's noise scale.
+
+A separate eight-round, 20-iteration comparison disabled only the scalar scan
+loop while holding compact Tokens and non-consuming fold constant. Lex changed
+145.038 -> 144.300 ms (-0.5%), parse 104.546 -> 105.733 ms (+1.1%, although the
+parser plan was untouched), and full 253.130 -> 253.139 ms (0.0%). The scanner's
+large rewind-count reduction therefore has no demonstrated end-to-end time
+benefit yet. It remains a verified execution-plan building block, not a claimed
+handwritten-scanner equivalence result.
+
+The instrumented corpus confirms the scanner's narrower algorithmic effect:
+
+| lexer counter | previous | current | change |
+|---|---:|---:|---:|
+| rule evaluations | 657,570 | 657,570 | 0% |
+| rewind operations | 1,447,890 | 1,217,283 | -15.9% |
+| final records | 341,221 | 341,221 | 0% |
+| rewound records | 931 | 931 | 0% |
+| reserved capture bytes | 13,803,520 | 13,803,520 | 0% |
+
+Parser counters remain at 593,338 rule evaluations, 135,589 rewinds, 1,376,108
+final records and 43,715 rewound records. The scalar loop removes per-character
+repetition protocol; it does not reduce rule dispatch or diagnostic expectations.
+
+Independent-process allocation measurements show where the representation pays:
+
+| measurement | previous | current | change |
+|---|---:|---:|---:|
+| lex allocated bytes | 47,420,614 | 43,474,430 | -8.3% |
+| lex allocation calls | 47,487 | 48,452 | +2.0% |
+| lex live peak bytes | 2,574,732 | 2,246,212 | -12.8% |
+| lex retained Token bytes | 10,663,863 | 6,716,031 | -37.0% |
+| full allocated bytes | 119,113,333 | 114,912,221 | -3.5% |
+| full allocation calls | 232,416 | 232,416 | 0% |
+| full live peak bytes | 6,606,395 | 6,265,811 | -5.2% |
+| full AST retained bytes | 7,011,218 | 7,011,586 | +368 bytes |
+
+The additional 965 lex allocations are string objects for long text; consuming
+fold removes 965 AST text copies, leaving full's call count unchanged. Standalone
+parse allocated 71,247,915 -> 71,048,043 bytes (-0.3%), with allocation calls,
+live peak and AST retained unchanged. Separate uninstrumented processes measured
+lex working-set/private peaks 8,691,712/5,222,400 -> 7,856,128/5,148,672 bytes
+(-9.6%/-1.4%), and full peaks 13,524,992/9,101,312 -> 13,160,448/8,818,688 bytes
+(-2.7%/-3.1%). Thus the retained-Token improvement is substantial, while the
+whole-process improvement is smaller.
+
+Final MSVC `ALL_BUILD` succeeded and all 32 CTest tests passed. The 257 core
+doctests passed 39,006 assertions. Tree, capture and capture+diag-single quick
+modes accepted every corpus/micro/error/recovery input with unchanged fingerprints
 `0x7ad0c3252e7f549c`, `0xfc90a4035ab98d92` and `0x2bc55d40a20f6b14`.
 The 100 ms full milestone has not been reached.
