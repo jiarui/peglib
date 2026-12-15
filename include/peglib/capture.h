@@ -852,6 +852,111 @@ template<>
 inline constexpr bool capture_lr_leaf_v<cut_t> = true;
 
 template<class E, class Seen = typelist<>>
+struct capture_requires_cut_scope : std::true_type
+{};
+template<class F, class Seen>
+struct capture_requires_cut_scope<pred_t<F>, Seen> : std::false_type
+{};
+template<class Seen>
+struct capture_requires_cut_scope<any_t, Seen> : std::false_type
+{};
+template<class Seen>
+struct capture_requires_cut_scope<eof_t, Seen> : std::false_type
+{};
+template<class Seen>
+struct capture_requires_cut_scope<eol_t, Seen> : std::false_type
+{};
+template<class V, class Seen>
+struct capture_requires_cut_scope<ch<V>, Seen> : std::false_type
+{};
+template<class V, class Seen>
+struct capture_requires_cut_scope<rng_t<V>, Seen> : std::false_type
+{};
+template<std::size_t N, class Seen>
+struct capture_requires_cut_scope<set_t<N>, Seen> : std::false_type
+{};
+template<std::size_t N, class Seen>
+struct capture_requires_cut_scope<lit_t<N>, Seen> : std::false_type
+{};
+template<class T, class V, class Seen>
+struct capture_requires_cut_scope<tok_is<T, V>, Seen> : std::false_type
+{};
+template<class E, class Seen>
+struct capture_requires_cut_scope<tok_t<E>, Seen> : capture_requires_cut_scope<E, Seen>
+{};
+template<std::size_t N, class Seen>
+struct capture_requires_cut_scope<tok_lit_t<N>, Seen> : std::false_type
+{};
+template<class Seen>
+struct capture_requires_cut_scope<eps_t, Seen> : std::false_type
+{};
+template<class G, class Tag, bool Skip, class... Seen>
+struct capture_requires_cut_scope<bound_rule<G, Tag, Skip>, typelist<Seen...>>
+{
+    using Rule = bound_rule<G, Tag, Skip>;
+    using Body = bind_t<G, decltype(Tag::template body<G>()), Skip>;
+    static constexpr bool value = [] {
+        if constexpr (sizeof...(Seen) != 0) {
+            return true;
+        } else {
+            return capture_requires_cut_scope<Body, typelist<Rule>>::value;
+        }
+    }();
+};
+template<bool Skip, class... A, class Seen>
+struct capture_requires_cut_scope<seq<Skip, A...>, Seen> : std::disjunction<capture_requires_cut_scope<A, Seen>...>
+{};
+template<class... A, class Seen>
+struct capture_requires_cut_scope<alt<A...>, Seen> : std::disjunction<capture_requires_cut_scope<A, Seen>...>
+{};
+template<bool Skip, class A, class Seen>
+struct capture_requires_cut_scope<star<Skip, A>, Seen> : std::true_type
+{};
+template<bool Skip, class A, class Seen>
+struct capture_requires_cut_scope<plus<Skip, A>, Seen> : std::true_type
+{};
+template<bool Skip, class A, class Seen>
+struct capture_requires_cut_scope<opt<Skip, A>, Seen> : capture_requires_cut_scope<A, Seen>
+{};
+template<bool Skip, class A, class Seen>
+struct capture_requires_cut_scope<times<Skip, A>, Seen> : capture_requires_cut_scope<A, Seen>
+{};
+template<class A, class Seen>
+struct capture_requires_cut_scope<not_<A>, Seen> : capture_requires_cut_scope<A, Seen>
+{};
+template<class A, class Seen>
+struct capture_requires_cut_scope<and_<A>, Seen> : capture_requires_cut_scope<A, Seen>
+{};
+template<class A, class Seen>
+struct capture_requires_cut_scope<lexeme<A>, Seen> : capture_requires_cut_scope<A, Seen>
+{};
+template<class A, class Seen>
+struct capture_requires_cut_scope<attempt<A>, Seen> : capture_requires_cut_scope<A, Seen>
+{};
+
+template<class E, class Ctx, bool Active = capture_requires_cut_scope<E>::value>
+class CaptureCutScope;
+template<class E, class Ctx>
+class CaptureCutScope<E, Ctx, true>
+{
+public:
+    CaptureCutScope(Ctx& input, typename Ctx::Scope scope) : m_input{input}
+    {
+        m_input.init_cut(scope);
+    }
+    ~CaptureCutScope() { m_input.remove_cut(); }
+
+private:
+    Ctx& m_input;
+};
+template<class E, class Ctx>
+class CaptureCutScope<E, Ctx, false>
+{
+public:
+    CaptureCutScope(Ctx&, typename Ctx::Scope) {}
+};
+
+template<class E, class Seen = typelist<>>
 struct capture_nullable : std::true_type
 {};
 template<class F, class Seen>
@@ -1199,8 +1304,7 @@ CaptureResult capture_loop_body(CaptureContext<Ctx>& ctx,
 {
     using Body = alt<bound_rule<G, Tail, Skip>, Base>;
     auto& input = *ctx.input;
-    input.init_cut(Ctx::Scope::alt);
-    const ScopeGuard close_scope{[&input] { input.remove_cut(); }};
+    const CaptureCutScope<Body, Ctx> cut_scope{input, Ctx::Scope::alt};
     const auto log_mark = ctx.log.mark();
     CaptureResult result;
     if (seed) {
@@ -1841,6 +1945,31 @@ struct capture_first<opt<Skip, A>, Seen>
     static constexpr bool nullable = true;
 };
 
+template<class E>
+struct capture_repetition_first
+{
+    static constexpr bool known = false;
+    static constexpr bool nullable = true;
+};
+template<bool Skip, class Ops, class Operand>
+struct capture_repetition_first<seq<Skip, Ops, Operand>>
+{
+    using First = capture_first<Ops>;
+    static constexpr bool known = First::known;
+    static constexpr bool nullable = First::nullable;
+
+    template<class Ctx>
+    static bool matches(Ctx& ctx, const seq<Skip, Ops, Operand>& e)
+    {
+        return First::matches(ctx, get<0>(e.kids));
+    }
+    template<class Ctx>
+    static void fail(Ctx& ctx, const seq<Skip, Ops, Operand>& e)
+    {
+        First::fail(ctx, get<0>(e.kids));
+    }
+};
+
 template<class Body, bool Skip>
 struct capture_body_prefix
 {
@@ -2134,13 +2263,13 @@ CaptureResult capture_alt(CaptureContext<Ctx>& ctx, const alt<A...>& e, std::siz
 template<class... A, class Ctx>
 CaptureResult capture_expr(CaptureContext<Ctx>& ctx, const alt<A...>& e)
 {
-    ctx.input->init_cut(Ctx::Scope::alt);
-    const ScopeGuard close_scope{[&input = *ctx.input] { input.remove_cut(); }};
+    const CaptureCutScope<alt<A...>, Ctx> cut_scope{*ctx.input, Ctx::Scope::alt};
     return capture_alt(ctx, e, ctx.input->mark());
 }
 
-template<bool Skip, class Ctx, class Child>
+template<bool Skip, class Ctx, class E, class Child>
 CaptureResult capture_repeat(CaptureContext<Ctx>& ctx,
+                             const E& e,
                              Child&& child,
                              std::size_t min_rep,
                              std::int64_t max_rep,
@@ -2166,6 +2295,17 @@ CaptureResult capture_repeat(CaptureContext<Ctx>& ctx,
         }
         const std::size_t before = input.mark();
         const auto before_log = ctx.log.mark();
+        using First = capture_repetition_first<E>;
+        if constexpr (First::known && !First::nullable) {
+            if (!First::matches(input, e)) {
+                First::fail(input, e);
+#if defined(PEGLIB_CAPTURE_STATS)
+                ctx.log.note(CaptureCounter::repetition_failure);
+#endif
+                failed = true;
+                break;
+            }
+        }
         auto result = child(ctx);
         if (!result.success) {
 #if defined(PEGLIB_CAPTURE_STATS)
@@ -2218,6 +2358,7 @@ CaptureResult capture_expr(CaptureContext<Ctx>& ctx, const star<Skip, A>& e)
 {
     return capture_repeat<Skip>(
         ctx,
+        e.kid,
         [&](CaptureContext<Ctx>& c) { return capture_expr(c, e.kid); },
         0,
         -1,
@@ -2229,6 +2370,7 @@ CaptureResult capture_expr(CaptureContext<Ctx>& ctx, const plus<Skip, A>& e)
 {
     return capture_repeat<Skip>(
         ctx,
+        e.kid,
         [&](CaptureContext<Ctx>& c) { return capture_expr(c, e.kid); },
         1,
         -1,
@@ -2240,6 +2382,7 @@ CaptureResult capture_expr(CaptureContext<Ctx>& ctx, const times<Skip, A>& e)
 {
     return capture_repeat<Skip>(
         ctx,
+        e.kid,
         [&](CaptureContext<Ctx>& c) { return capture_expr(c, e.kid); },
         e.n,
         static_cast<std::int64_t>(e.n),
@@ -2251,18 +2394,18 @@ CaptureResult capture_expr(CaptureContext<Ctx>& ctx, const opt<Skip, A>& e)
 {
     return capture_repeat<Skip>(
         ctx,
+        e.kid,
         [&](CaptureContext<Ctx>& c) { return capture_expr(c, e.kid); },
         0,
         1,
         opt<Skip, A>::template produces_node<Ctx>);
 }
 
-template<class Ctx, class Child>
+template<class E, class Ctx, class Child>
 CaptureResult capture_predicate(CaptureContext<Ctx>& ctx, Child&& child, bool negate)
 {
     auto& input = *ctx.input;
-    input.init_cut(Ctx::Scope::pred);
-    const ScopeGuard close_scope{[&input] { input.remove_cut(); }};
+    const CaptureCutScope<E, Ctx> cut_scope{input, Ctx::Scope::pred};
     const std::size_t start = input.mark();
     const auto log_mark = ctx.log.mark();
     if (negate) {
@@ -2288,14 +2431,14 @@ CaptureResult capture_predicate(CaptureContext<Ctx>& ctx, Child&& child, bool ne
 template<class A, class Ctx>
 CaptureResult capture_expr(CaptureContext<Ctx>& ctx, const not_<A>& e)
 {
-    return capture_predicate(
+    return capture_predicate<A>(
         ctx, [&](CaptureContext<Ctx>& c) { return capture_expr(c, e.kid); }, true);
 }
 
 template<class A, class Ctx>
 CaptureResult capture_expr(CaptureContext<Ctx>& ctx, const and_<A>& e)
 {
-    return capture_predicate(
+    return capture_predicate<A>(
         ctx, [&](CaptureContext<Ctx>& c) { return capture_expr(c, e.kid); }, false);
 }
 

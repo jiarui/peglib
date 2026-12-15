@@ -5,6 +5,7 @@
 #include <ranges>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -174,6 +175,72 @@ TEST_CASE("capture: built-in value leaves, bounded repetition and predicates")
         REQUIRE(result.has_value());
         CHECK(*result == 'x');
         CHECK(ctx.mark() == 1);
+    }
+}
+
+struct PEG_GRAMMAR(CaptureLoopFirst, int)
+{
+    RULE(number) { return tok(digit); };
+    ACT(number) = [](auto&, peg::Span, char digit) -> int { return digit - '0'; };
+    RULE(sum) { return number >> *((tok(ch('+')) | tok(ch('-'))) >> number); };
+    ACT(sum) = [](auto&, peg::Span, int first, std::vector<std::tuple<char, int>> rest) -> int {
+        int value = first;
+        for (const auto& [op, rhs] : rest) {
+            value = op == '+' ? value + rhs : value - rhs;
+        }
+        return value;
+    };
+    RULE(root) { return sum >> eof; };
+    RULE(committed) { return commit(ch('+') >> cut >> number); };
+    PEG_START(root);
+};
+
+using CaptureLoopNumber =
+    peg::detail::bound_rule<CaptureLoopFirst, CaptureLoopFirst::number_tag, true>;
+using CaptureLoopSuffix =
+    peg::seq<true,
+             peg::alt<peg::tok_t<peg::ch<char>>, peg::tok_t<peg::ch<char>>>,
+             CaptureLoopNumber>;
+static_assert(peg::detail::capture_repetition_first<CaptureLoopSuffix>::known);
+static_assert(!peg::detail::capture_repetition_first<CaptureLoopSuffix>::nullable);
+static_assert(!peg::detail::capture_requires_cut_scope<CaptureLoopNumber>::value);
+static_assert(!peg::detail::capture_requires_cut_scope<CaptureLoopSuffix>::value);
+static_assert(peg::detail::capture_requires_cut_scope<peg::star<true, peg::ch<char>>>::value);
+static_assert(peg::detail::capture_requires_cut_scope<peg::plus<true, peg::ch<char>>>::value);
+static_assert(peg::detail::capture_requires_cut_scope<peg::commit<peg::cut_t>>::value);
+static_assert(peg::detail::capture_requires_cut_scope<
+              peg::detail::bound_rule<CaptureLoopFirst, CaptureLoopFirst::committed_tag, true>>::value);
+
+TEST_CASE("capture: repetition FIRST preserves results and diagnostics in both modes")
+{
+    const auto check = []<class Diag>(const std::string& input, std::optional<int> expected_value) {
+        peg::Context<char, void, Diag> ordinary{input};
+        peg::Context<char, void, Diag> capture{input};
+        const auto expected = CaptureLoopFirst::parse_ast(ordinary);
+        const auto actual = CaptureLoopFirst::parse_ast_capture(capture);
+        CHECK(actual.has_value() == expected.has_value());
+        CHECK(actual.has_value() == expected_value.has_value());
+        if (expected_value) {
+            REQUIRE(actual.has_value());
+            CHECK(*actual == *expected_value);
+        }
+        CHECK(capture.mark() == ordinary.mark());
+        CHECK(capture.cut_depth() == 0);
+        const auto reference = ordinary.take_error();
+        const auto error = capture.take_error();
+        REQUIRE(reference.has_value() == error.has_value());
+        if (reference) {
+            CHECK(error->position() == reference->position());
+            CHECK(std::ranges::equal(error->expected(), reference->expected()));
+        }
+    };
+    for (const auto& [input, value] :
+         {std::pair<std::string, std::optional<int>>{"1+2-3", 0},
+          {"1", 1},
+          {"1+", std::nullopt},
+          {"1*2", std::nullopt}}) {
+        check.operator()<peg::diag_full>(input, value);
+        check.operator()<peg::diag_single>(input, value);
     }
 }
 

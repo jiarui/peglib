@@ -539,6 +539,14 @@ tuple/vector/optional 形状和 move-only 值与 `parse_ast` 一致。fold 的 `
 - alternation 对能精确判断首元素且不能空匹配的分支先做 FIRST 分派。首元素不匹配的分支不建立规则帧或
   capture，但按原求值顺序补记首位置的期望和规则名；首元素相同则仍按原顺序执行并回退。nullable、未知
   matcher/谓词和无法分析的递归回退通用路径，full/single 的诊断形状保持一致。
+- repetition 只对 `ops >> operand` 形式的二元 sequence 后缀启用 FIRST 入口预检，避免在 `*stat` 等
+  大型递归规则上重复实例化全图分析。首部分已知且非 nullable、但当前输入不可能开始下一轮时，按原顺序
+  补记期望并结束，不再建立随后必定回滚的一轮 sequence/alternation 记录；预检通过后仍执行原表达式，
+  因此成功路径的 capture、ACT 参数和 fold 顺序不变。其他重复形状保留原协议。
+- 类型级作用域需求分析覆盖内建叶子和容器，规则引用只展开当前一层，未知自定义叶子、matcher、嵌套与
+  递归规则边界保守保留。静态无 cut、内部也没有无界 repetition 的 alternation/predicate 不建立 Context cut 作用域；含
+  `commit` / cut、无界重复或能力未知的子树保持原路径。内部 repetition 的 `iteration_matched()` 会推进
+  backtrack floor，不能越过外层选择/谓词自身的回退点释放分页输入或 memo。
 - 连续规则分支若共享同一个非左递归规则前缀，先保留一次 prefix capture，再从 `prefix_end` 按原顺序执行
   各分支后缀；失败只回滚后缀，胜出后把前缀接回该分支原有序列节点。共享期间实际遇到 matcher、非标准
   谓词、未知自定义叶子、commit 或 LR 时，在其副作用发生前退出专用计划并执行原路径。动作仍只在最终

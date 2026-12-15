@@ -80,6 +80,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   rule evaluation. Consecutive rule branches sharing one prefix preserve that
   capture and try the original suffixes in order; matcher, nonstandard predicate,
   custom-leaf, commit and LR paths fall back before their side effects.
+- **Capture repetitions preflight two-element `ops >> operand` suffixes.**
+  When the first part has a known, non-nullable FIRST set, a failed preflight
+  records the same expectations without opening and rewinding a sequence/choice
+  iteration. Large recursive rule references keep the original repetition plan.
+  Successful iterations keep their original capture
+  and fold shape. Alternations and predicates whose subtrees contain neither
+  cut nor unbounded repetition also omit their Context cut scopes; matchers,
+  unknown leaves and nested or recursive rule boundaries remain conservative. Inner
+  repetitions retain the outer scope when it is needed as a backtrack floor.
 - **Ordinary transparent rules forward their body capture.** Alternation winners
   reuse the internal tag field, reducing an MSVC x64 capture record from 48 to
   40 bytes while preserving the public fold view.

@@ -708,3 +708,62 @@ The Windows configuration does not link the POSIX yueshi evaluator. Its modified
 as MSVC object files with `/W4 /WX`; the temporary object-only target suppressed
 only the pre-existing C4100 unreferenced-parameter warnings at evaluator.cpp:1859
 and free_vars.cpp:96. No evaluator runtime result is claimed from that check.
+
+
+## Repetition-suffix FIRST and bounded cut-scope elision on 2026-12-15
+
+This iteration adds a FIRST preflight for two-element `ops >> operand`
+repetition suffixes. A failed preflight records the same expectations without
+opening and rewinding that iteration's sequence/choice records. Successful
+iterations and final captures keep their existing shape. Alternations and
+predicates omit their Context cut scopes only when their subtree contains
+neither cut nor unbounded repetition. Rule analysis expands one level; nested
+or recursive rule references, matchers and unknown leaves conservatively keep
+the scope. Unbounded repetitions can advance the backtrack floor, so an outer
+choice/predicate scope remains necessary when it must rewind across one.
+
+One instrumented corpus pass gives:
+
+| parser counter | previous | current | change |
+|---|---:|---:|---:|
+| rule evaluations | 593,338 | 593,338 | 0% |
+| alternative failures | 989,406 | 604,250 | -38.9% |
+| repetition failures | 391,663 | 391,663 | 0% |
+| rewind operations | 789,645 | 135,589 | -82.8% |
+| final records | 1,376,108 | 1,376,108 | 0% |
+| rewound records | 370,743 | 43,715 | -88.2% |
+| reserved capture bytes | 55,183,360 | 55,183,360 | 0% |
+
+The unchanged final record count is intentional: this plan removes abandoned
+work, not semantic output. Lexer final/rewound records remain 341,221/931;
+lexer rewind operations change only from 1,464,706 to 1,447,890 (-1.1%).
+
+Seven alternating full-only corpus runs gave 1020.274 -> 960.785 ms
+(**-5.8%**). Absolute times in this environment were about three times slower
+than earlier runs; the cause was not isolated. Do not compare them with the
+preceding 301.593 ms baseline. The alternating relative comparison is the
+retained result. Directed 20-
+iteration, seven-round comparisons gave expr-dense 51.457 -> 46.166 ms
+(**-10.3%**) and stat-dispatch 122.068 -> 120.767 ms (**-1.1%**). Single-
+iteration directed runs were too variable to use for the keep decision.
+
+Independent-process corpus full memory measurements are:
+
+| measurement | previous | current | change |
+|---|---:|---:|---:|
+| allocated bytes | 119,113,333 | 119,113,333 | 0% |
+| allocation calls | 232,416 | 232,416 | 0% |
+| live peak bytes | 6,606,395 | 6,606,395 | 0% |
+| AST retained bytes | 7,011,218 | 7,011,218 | 0% |
+| peak working set bytes | 13,520,896 | 13,479,936 | -0.3% |
+| peak private bytes | 9,216,000 | 9,023,488 | -2.1% |
+
+Allocation and retained-memory neutrality agrees with the unchanged capture
+reservation. The small process-peak differences are not claimed as an
+allocation optimization.
+
+Final MSVC `ALL_BUILD` succeeded and all 32 CTest tests passed. The 254 core
+doctests passed 38,896 assertions. Tree, capture and capture+diag-single quick
+modes accepted all corpus/micro/error/recovery fingerprints, which remain
+`0x7ad0c3252e7f549c`, `0xfc90a4035ab98d92` and `0x2bc55d40a20f6b14`.
+The 100 ms full milestone has not been reached.

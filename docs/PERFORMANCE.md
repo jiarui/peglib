@@ -51,53 +51,61 @@ baseline 已经显示其量级：33 个 Lua 文件的一次词法和语法识别
 
 ### 2.1 官方 Lua 对照揭示的端到端上限
 
-官方 Lua 目标建立后，局部 capture 收益与完整前端目标之间出现了明确断层。当前 capture full
-为 832.374 ms，官方 `luaL_loadbuffer` 为 8.525 ms（97.6x）。同一 capture 布局的独立阶段测量约为
-lex 451.676 ms、parse 366.506 ms；parse 包含 capture 识别、AST fold 和 AST 析构。用完整入口减去
-这两个阶段的近似余量只有 14 ms，因此即使不作跨阶段归因，也能得到以下数量级约束：
+官方 Lua 目标建立后，局部 capture 收益与完整前端目标之间仍有明确差距。用于跨阶段账面的上一轮独立七轮 paired
+corpus full 为 301.593 ms；另一组同轮对照中 capture 为 297.899 ms、官方 `luaL_loadbuffer`
+为 8.931 ms（33.4x）。这两个绝对时间属于不同运行，不与下面的 quick 阶段数据拼接。
 
-| 假设的阶段改进 | 近似 full | capture / 官方 |
-|---|---:|---:|
-| 当前 | 832 ms | 97.6x |
-| parser 2x | 649 ms | 76.1x |
-| parser 4x | 558 ms | 65.4x |
-| parser 10x | 503 ms | 58.9x |
-| parser 成本完全消失 | 466 ms | 54.6x |
-| lexer 8x，同时 parser 4x | 162 ms | 19.0x |
+最新一次 quick 分解为：无记录词法识别 132.749 ms、parser capture 识别 84.697 ms、AST fold
+44.949 ms、AST 析构 2.458 ms、capture 状态析构 4.500 ms。它们说明：
 
-这是按阶段独立缩放的账面上限，不是优化预测，也不包含 Token/AST 改造可能带来的跨阶段联动。
-它说明继续只优化 parser，即使达到 10x，也不足以接近目标。若把“同一级别”暂定为不超过官方约
-3x，完整前端需要进入约 26 ms；第一工程里程碑可定为 100 ms，再冲击 25–30 ms。AST 与 Proto
-输出不同，严格同输出下界仍需另建参照，但上述账面对本前端自身的阶段优先级有效。
+- 即使 parser capture 识别成本完全消失，按 300 ms full 账面估算也仍远高于 100 ms；
+- 词法识别若进入 25–35 ms 区间可释放约 100 ms，但仍需同时降低 Token fold、parser 和 AST fold；
+- AST 析构不是主要时间项，arena AST 必须以 fold、分配和缓存收益证明价值；
+- 100 ms 里程碑要求词法扫描、Token 表示、确定性 parser 和输出协议共同改进，不能靠单一规则帧或
+  FIRST 微调达到。
 
-内存账面进一步把词法提升为第一优化对象：capture full 的 934.9 MB 累计分配中，独立 lex 为
-836.9 MB（约 90%）；3,804,078 次 full 分配调用中，lex 为 3,590,305 次（约 94%）。capture
-已大幅压缩 parser 中间状态，但 lexer 仍执行永久 TreeNode、全量 memo、诊断集合和最终 fold。
+若把“同一级别”暂定为不超过官方约 3x，完整前端需要进入约 26–30 ms；第一工程里程碑仍为
+100 ms。AST 与 Proto 输出不同，严格同输出下界仍需另建参照，但上述账面对本前端自身的阶段优先级
+有效。
+
+内存也已从早期 capture full 的 934.9 MB 累计分配、3,804,078 次分配调用降至当前基线的
+119.1 MB、232,416 次；AST retained 为 7.0 MB。独立 lex 仍占约 47.4 MB 累计分配，Token 字符串
+和输出所有权仍是主要对象。早期“词法占 full 分配约 90%”的结论不能沿用到当前表示。
 
 ### 2.2 需要单独核算的执行与输出成本
 
-- **普通 capture 仍有完整规则协议。** 每次调用扫描活动规则链，建立含 working/history 的 LRFrame，
-  再为规则、sequence、alternation 和 repetition 建立记录。`CaptureRecord` 当前为 48 字节，fold
-  沿兄弟链重新遍历。轻量规则帧有收益空间，但它只是 parse 的一部分。
-- **有序选择不等于分派。** Lua `stat` 有 16 个有序分支，表达式经过多层优先级规则；FIRST 只能跳过
-  首终结符不可能匹配的分支，不能自动消除多个赋值/调用分支共享的 prefixexp，也不会自行把优先级
-  链变成 Pratt 循环。FIRST、公共前缀、suffix loop 和 precedence climbing 必须作为同一个计划问题
-  评估。
+- **普通 capture 仍有完整规则协议。** 非 LR 规则已不扫描活动链，但仍建立含 working/history 的
+  LRFrame，执行 quiet/cut/诊断协议；规则、sequence、alternation 和 repetition 仍按值与结构需要建立
+  记录。`CaptureRecord` 当前为 40 字节，fold 沿兄弟链重新遍历。最新一次 corpus 插桩中 parser 最终
+  保留 1,376,108 条、回滚 370,743 条记录，因此后续重点已从失败分支回滚转向成功路径的记录和 fold。
+- **确定性计划已落地，但表达式循环尚未专用化。** Lua `stat` 的 FIRST 与多个赋值/调用分支的公共
+  prefixexp 已进入 capture 计划，parser 规则求值由 2,394,933 降至 593,338，约 5.6 次/token。
+  固定优先级链仍逐层执行 `operand >> *((ops) >> operand)`。下一步先做保持原 capture/fold 形状的
+  循环入口 FIRST 与操作符循环，再评估跨层 precedence climbing；后者必须另行证明结合性、动作顺序
+  和诊断等价。
+- **无 cut 不等于所有 Context 状态都可删除。** alternation/predicate 的作用域只在子树静态不含 cut、
+  也不含可能推进 floor 的无界 repetition 时省略，matcher 和无法分析的边界必须保守处理。这是因为外层
+  选择/谓词自身还会回退位置，内部 repetition 的 `iteration_matched()` 不能越过该回退点释放输入/memo。
+  repetition 自身的作用域也保留；capture 无完成规则 memo 不能推出分页输入不需要该协议。
 - **输入引用与输出复制要分开。** `Context<Token>::current()` / `at()` 已返回 const 引用，`tok_is`
-  只检查 id 时不再复制整个 Token，Lua 的名字、数字和字符串动作也引用 Token。名字和字符串仍须
-  复制进当前拥有独立生命周期的 AST；消费式 fold 与输出存储仍是后续独立探针，不与规则帧收益混合。
-- **输出对象不是零成本。** corpus 的返回 AST 保留约 12.2 MB，源文本为 446 KB；AstNode 是宽
-  variant，子节点通过 Box 独立堆分配。若识别与 fold 分解后显示 AST 构造/析构已经接近最终时间
-  预算，就必须引入紧凑 Token、arena AST 或连续子节点存储。API 可以演进，逻辑 AST 与指纹不变。
-- **诊断可以延迟，但语义边界要具体。** capture 的普通完成规则没有 memo，因而未必需要逐规则保存、
-  合并和回放摘要；可研究记录位置与静态 expectation ID、读取时构造集合的事件日志。LR、memo、
-  quiet、matcher 对诊断的中间观察仍须逐项证明，无法证明时保留原协议。此前 tree+memo 的结论不能
-  直接套到无 memo 的普通 capture。
+  只检查 id 时不复制 Token；但 `tok_t::fold()` 按值返回元素，Token 中的名字和字符串随后又被复制进
+  当前拥有独立生命周期的 AST。消费式 fold、紧凑 Token、源码借用和 AST 字符串所有权是不同实验。
+  AST 若直接引用源码，返回对象必须同时持有源码或明确延长其生命周期。
+- **输出对象不是零成本。** 大 alternative 的选择性间接存储已使 AstNode 从 152 降至 80 字节，corpus
+  retained 从 12.2 降至 7.0 MB；子节点仍通过 Box 独立堆分配。最新一次 quick 分解中 AST fold 为
+  44.949 ms、析构为 2.458 ms，因此 arena/index AST 的主要预期收益是减少 fold 临时对象、分配和缓存
+  访问，不是单凭 O(1) 析构获得数量级提速。
+- **流式化不是零拷贝的同义词。** 通用 PEG 的回溯、LR 和 fold 都可能重新访问 Token，pull 输入仍需
+  可回放缓冲区。先做紧凑 Token 与一次所有权转移，再依据真实缓冲成本评估流式接口。
+- **诊断可以延迟，但语义边界要具体。** capture 的普通完成规则没有 memo，因而可研究更轻的摘要协议；
+  LR、quiet、matcher 对诊断的中间观察仍须逐项证明。提前执行 ACT 或语义构造也不能作为默认替代：
+  任意动作可能有副作用，当前契约要求回溯分支不执行 ACT。只有显式 pure-action 能力或延迟语义事件，
+  才能在融合识别和输出时保持这一约束。
 
-轻量帧暂以 parser 降低 10–25%、简单 FIRST 降低 15–40% 作为待证伪的工程假设；它们对应 full
-的收益远小于同比例 parser 收益。词法无树扫描可先以 5–10x 为阶段目标，稀疏 capture 以 parser
-1.5–3x 为探索目标，紧凑 AST 以保留内存降低 2–4x 为探索目标。这些区间不是测量结果，是否继续
-投入由分阶段计数和七轮对照决定。
+用于跨阶段账面的上一轮独立七轮 paired corpus full 为 301.593 ms；同轮官方对照为 297.899 / 8.931 ms（33.4x）。
+一次 quick 分解中无记录词法识别 132.749 ms、parser capture 识别 84.697 ms、AST fold 44.949 ms。
+这些绝对时间来自不同测量区，不能拼成一次 full，但足以确定两条并行主线：词法扫描与 Token 表示，
+以及 parser 的确定性循环与稀疏输出协议。100 ms 目标需要两条主线共同推进。
 
 ## 3. 目标架构：兼容执行器与 capture 快速执行器
 
@@ -175,8 +183,10 @@ capture 当前实现了保守的 FIRST 前缀计划：内建 Token/字符叶子�
 capture 并分别执行原后缀，胜出后重建原分支的序列链接。共享期间实际遇到 matcher、非标准谓词、
 未知叶子、commit 或 LR 时在副作用前回到通用路径，因而不靠展开整棵规则图证明纯度。
 无 ACT 的普通规则直接转发 body capture；alternation winner 复用记录 tag 存储，MSVC x64 的通用记录
-从 48 降至 40 字节。上述计划仍是实验入口的一部分，必须由 Token/AST/full/single 指纹和 paired
-时间共同验收。
+从 48 降至 40 字节。repetition 还对 `ops >> operand` 二元后缀启用 FIRST 预检，失败时保留期望但不建立
+该轮 capture；静态无 cut、内部也没有无界 repetition 的 alternation/predicate 省略 Context cut 作用域。
+后者只展开一层规则引用，嵌套规则与 matcher 保守保留，避免完整规则图在多个表达式入口重复实例化。
+上述计划仍是实验入口的一部分，必须由 Token/AST/full/single 指纹和 paired 时间共同验收。
 
 ### 4.3 选择性 memo，而不是全局开关
 
@@ -248,9 +258,9 @@ Token 的显示仍可能调用用户的 `to_display`，分页输入还受页面�
 对可证明等价的正规子集生成带 PEG 优先级的自动机，保留有序选择和重复语义；复杂 matcher、
 cut 或恢复进入通用路径。数字、名字、空白、运算符和字符串是值得验证的通用词法模式。
 
-对固定的 `operand >> *((op) >> operand)` 链生成 precedence-climbing，对公共前缀只解析一次再选择
-后续分支。这些变换由现有文法类型获得，不要求 Lua 或其他用户重写文法。只有静态证明充分时才
-省略通用协议；动作仍按原最终路径执行。
+对固定的 `operand >> *((op) >> operand)` 先生成保持原输出形状的单层操作符循环，再对完整优先级链
+评估 precedence-climbing；对公共前缀只解析一次再选择后续分支。这些变换由现有文法类型获得，不要求
+Lua 或其他用户重写文法。只有静态证明充分时才省略通用协议；动作仍按原最终路径执行。
 
 输出布局的首个保留改动只改变存储，不改变逻辑 AST：超过 72 字节的少数 alternative 使用
 `Boxed<T>`，其余保持内联，`index()` 与 `holds/get/visit_ast` 的逻辑类型不变。MSVC x64 的
@@ -292,31 +302,47 @@ expr-dense 有 1.9% 成本。后续布局改动仍以 fold/析构 paired 时间�
 这一阶段要回答词法、PEG 执行和 AST 各自能否进入最终时间预算。增加无输出识别入口时必须保持
 原诊断、消费位置、cut/Abort 和 matcher 调用语义；不能只测一个更弱文法的快速成功路径。
 
-### B. 零拷贝基础与词法扫描计划
+### B. 统一静态计划、确定性循环与 cut 能力
 
-先做连续输入的引用访问和消费式 fold 探针，隔离 Token 复制、字符串复制及其分配成本。词法主线则
-把 set/range/literal/pred/repetition 编译成紧凑标量循环，把可证明互斥的 token 分支按首终结符或
-短前缀分派，成功 token 直接形成输出记录。ACT 只在最终接受路径执行；复杂 matcher、无法证明的回溯
-组合继续使用兼容执行器。
+将分散的 FIRST、left-edge、LR 和输出trait整理为可组合的 RulePlan 信息：nullable、FIRST、是否包含
+cut/recover/matcher、是否产生值、regular/operator-loop 形状及所需 capture 形状。RulePlan 首先是共享的
+编译期分析接口，不为了引入 IR 而增加运行期分派；它也是后续显式 IR/AOT 的能力描述来源。
 
-普通 capture 的延迟诊断、透明规则省略和轻量帧作为同一组有停止条件的实验：若 parser 收益不足约
-20%，就不继续扩展复杂分类器，把投入转向扫描和确定性执行计划。诊断的 quiet、LR、失败与成功后可
-观察状态均须对照，不能把 single 的集合缩小误当成完整摘要可以无条件删除。
+第一步实现保持原 capture/fold 形状的循环入口计划：只对 `ops >> operand` 形式的二元 sequence
+重复后缀计算 FIRST；首部分已知且非 nullable 时先做预检，不可能进入下一轮则补记同等期望并直接结束，
+避免为预期失败的一轮建立再回滚 sequence/alternation 记录。大型递归规则不在每个重复入口展开全图
+FIRST，留待可缓存的 RulePlan。随后识别 `operand >> *((ops) >> operand)`，让操作符循环只在当前 Token 可能属于
+ops 时进入后缀。跨层 precedence climbing 是独立实验，不能因 Lua 的优先级表存在就跳过结合性、动作
+顺序、失败位置和最长匹配证明。
 
-### C. 确定性 parser、稀疏语义记录与输出布局
+无 cut 且内部没有无界 repetition 的 alternation/predicate 通过 `if constexpr` 删除作用域建立和清理；
+matcher 默认视为能力未知，规则引用只展开当前一层，嵌套与递归边界保守保留。内部 repetition
+可能推进 floor，而外层选择/谓词仍需回退到自身起点，因此这种组合必须保留外层作用域。诊断 full/single、cut/Abort、matcher 调用次数、
+分页输入和成功后可观察错误状态都必须对照。
 
-FIRST、公共前缀、suffix loop 和 precedence climbing 统一进入 RulePlan，减少规则层数与公共前缀
-重复识别。非 LR 输出优先研究连续 begin/end 事件：透明规则直接转发，无 ACT/无语义输出的包装不
-物化，alternation 只保存必要 winner，值叶子保存源位置。现有支持共享子树的 capture 结构继续服务
-复杂 LR。动作顺序和“回溯分支不执行 ACT”保持不变。
+### C. Token 所有权、词法扫描与稀疏输出
 
-Token/AST 表示按 fold/析构结果决定。先做不改变输出类型的优化，再评估紧凑 Token、arena AST 和
-连续子节点数组；这些属于输出 API 演进，不要求改变 PEG 文法形状。选择性 memo 只保留给真实存在
-重复求值且需要渐进保证的规则，不能为了恢复旧模型而抵消稀疏记录的收益。
+Token 侧按三个可独立回退的步骤推进：消费式 fold 将字符串移动进 AST；用 id、span、数值联合体和
+文本引用/缓冲区索引构成紧凑 Token；名字扫描后用长度和首字符分派关键字，运算符由通用 literal/trie
+计划处理。源码借用必须由返回对象的所有权支持。全量 pull-streaming 排在紧凑 Token 之后，因为任意
+PEG 回溯和 fold 仍要求可重读输入。
+
+词法主线把 set/range/literal/可分析 pred/repetition 编译成紧凑标量循环，把可证明互斥的 token 分支
+按首终结符或短前缀分派，成功 token 只形成 fold 所需的最小输出记录。ACT 只在最终接受路径执行；
+复杂 matcher、无法证明的回溯组合继续使用兼容执行器。库提供通用扫描计划，Lua 的 TokenID 分类留在
+词法转换函数中，不把某个语言的映射硬编码进引擎。
+
+普通 capture 的下一阶段从缩小单条记录转向减少最终图与二次遍历：确定性规则使用扁平的值叶子、
+winner、repetition 范围/计数和必要规则边界，fold 由静态计划驱动。sequence、透明规则和纯控制包装不再
+默认拥有完整父子链节点，复杂 LR 保留共享子树图。不能假设 ACT 纯净而提前执行；若需要语义值随识别
+构造，必须增加显式 pure-action 能力或继续使用可回滚的延迟事件。
+
+AST arena/index 输出主要依据 fold、分配次数、retained 和缓存行为验收，不以析构单独决策。先提供
+拥有节点、列表和字符串存储的 AstDocument/NodeId 实验，再决定公开输出 API 迁移。选择性 memo 只保留
+给真实存在重复求值且需要渐进保证的规则。
 
 每个阶段使用相同 Token/AST/诊断指纹验收。先把 corpus full 降到 100 ms 内，再冲击 25–30 ms；
-若现有 AST 构造和析构本身就超过最终预算，输出布局即成为主线。严格同输出比较仍另建同 Token、
-同 AST 的手写参照。
+严格同输出比较仍另建同 Token、同 AST 的手写参照。
 
 ### D. 默认策略、完整能力、AOT 与 SIMD
 
@@ -399,3 +425,9 @@ AOT 用于展开已经验证的规则计划，不直接实现机器码后端。�
   stat-dispatch -0.1%、expr-dense +1.9%。输出 fold 在最新 quick 分解中仍为 44.949 ms，
   因而消费式 fold、列表/字符串存储和更紧凑 AST 仍是后续重点。同一轮官方 Lua 对照为
   corpus 33.4x、expr-dense 23.8x、stat-dispatch 43.8x；完整前端尚未进入 100 ms。
+- 二元 repetition 后缀 FIRST 与有界 cut 作用域省略已通过完整/full/single 对照。parser rewind
+  789,645 → 135,589（-82.8%），回滚记录 370,743 → 43,715（-88.2%），最终记录保持
+  1,376,108。本轮运行整体异常低速，原因未隔离；七轮交替 corpus full paired 为 -5.8%，
+  20 次迭代 expr-dense 为 -10.3%、stat-dispatch 为 -1.1%；绝对时间不与上一轮 301.593 ms 基线拼接。累计分配、实时高水位和
+  AST retained 均不变，说明该改动是时间优化。下一阶段进入消费式 Token fold/紧凑 Token 与词法
+  扫描计划，并继续评估稀疏语义事件，而不是继续扩大这类局部预检。100 ms 目标仍未达到。
