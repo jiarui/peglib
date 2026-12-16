@@ -89,29 +89,41 @@ namespace ys
                 return t;
             }
 
+            struct not_linebreak_fn
+            {
+                static constexpr bool contains(char c)
+                {
+                    return c != '\n' && c != '\r';
+                }
+                constexpr bool operator()(char c) const { return contains(c); }
+            };
+            struct name_start_fn
+            {
+                static constexpr bool contains(char c)
+                {
+                    const auto u = static_cast<unsigned char>(c);
+                    return (u >= 'A' && u <= 'Z') || (u >= 'a' && u <= 'z') || u == '_';
+                }
+                constexpr bool operator()(char c) const { return contains(c); }
+            };
+            struct name_cont_fn
+            {
+                static constexpr bool contains(char c)
+                {
+                    const auto u = static_cast<unsigned char>(c);
+                    return (u >= 'A' && u <= 'Z') || (u >= 'a' && u <= 'z') ||
+                           (u >= '0' && u <= '9') || u == '_';
+                }
+                constexpr bool operator()(char c) const { return contains(c); }
+            };
+
             struct PEG_GRAMMAR(LuaLexer, StreamToken)
             {
-                static constexpr auto not_linebreak()
-                {
-                    return pred([](char c) { return c != '\n' && c != '\r'; });
-                }
+                static constexpr auto not_linebreak() { return pred(not_linebreak_fn{}); }
                 // Lua names are ASCII only. Explicit ranges, not std::isalpha:
                 // that is undefined for a negative char and locale dependent.
-                static constexpr auto name_start()
-                {
-                    return pred([](char c) {
-                        auto u = static_cast<unsigned char>(c);
-                        return (u >= 'A' && u <= 'Z') || (u >= 'a' && u <= 'z') || u == '_';
-                    });
-                }
-                static constexpr auto name_cont()
-                {
-                    return pred([](char c) {
-                        auto u = static_cast<unsigned char>(c);
-                        return (u >= 'A' && u <= 'Z') || (u >= 'a' && u <= 'z') ||
-                               (u >= '0' && u <= '9') || u == '_';
-                    });
-                }
+                static constexpr auto name_start() { return pred(name_start_fn{}); }
+                static constexpr auto name_cont() { return pred(name_cont_fn{}); }
                 // One line break: \r\n, \n, or a lone \r. \r\n comes first
                 // (ordered choice), so a lone \r cannot eat the CR of a CRLF.
                 // An object, not a function: the quoted<Q>() template below
@@ -177,10 +189,11 @@ namespace ys
                 template<char Q>
                 struct body_char
                 {
-                    constexpr bool operator()(char c) const noexcept
+                    static constexpr bool contains(char c)
                     {
                         return c != Q && c != '\n' && c != '\r';
                     }
+                    constexpr bool operator()(char c) const { return contains(c); }
                 };
                 // A short string quoted with Q: Q (escape | body char)* Q.
                 template<char Q>
@@ -298,3 +311,43 @@ namespace ys
         } // namespace lexconv
     } // namespace lua
 } // namespace ys
+
+template<>
+struct peg::predicate_class<ys::lua::lexconv::not_linebreak_fn>
+{
+    static constexpr bool known = true;
+    static constexpr bool contains(char c)
+    {
+        return ys::lua::lexconv::not_linebreak_fn::contains(c);
+    }
+};
+
+template<>
+struct peg::predicate_class<ys::lua::lexconv::name_start_fn>
+{
+    static constexpr bool known = true;
+    static constexpr bool contains(char c)
+    {
+        return ys::lua::lexconv::name_start_fn::contains(c);
+    }
+};
+
+template<>
+struct peg::predicate_class<ys::lua::lexconv::name_cont_fn>
+{
+    static constexpr bool known = true;
+    static constexpr bool contains(char c)
+    {
+        return ys::lua::lexconv::name_cont_fn::contains(c);
+    }
+};
+
+template<char Q>
+struct peg::predicate_class<ys::lua::lexconv::LuaLexer::body_char<Q>>
+{
+    static constexpr bool known = true;
+    static constexpr bool contains(char c)
+    {
+        return ys::lua::lexconv::LuaLexer::body_char<Q>::contains(c);
+    }
+};

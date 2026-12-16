@@ -5,6 +5,8 @@
 #pragma once
 #include "peglib/expr.h"
 
+#include <algorithm>
+#include <array>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
@@ -15,11 +17,24 @@
 #include <algorithm>
 #include <map>
 #include <string>
-#include <string_view>
 #endif
+#include <string_view>
 #include <stdexcept>
 #include <utility>
 #include <vector>
+
+namespace peg
+{
+
+// Optional static classification for a user predicate used by capture plans.
+// The classification must accept exactly the same elements as the predicate.
+template<class F>
+struct predicate_class
+{
+    static constexpr bool known = false;
+};
+
+} // namespace peg
 
 namespace peg::detail
 {
@@ -40,11 +55,30 @@ struct CaptureRecord
     std::uint32_t child_count = 0;
 };
 
+enum class CaptureChoiceResult : unsigned char
+{
+    no_match,
+    direct,
+    group,
+    generic
+};
+
+struct CaptureChoiceEntry
+{
+    std::uint32_t first = no_capture;
+    CaptureChoiceResult result = CaptureChoiceResult::no_match;
+};
+
 #if defined(PEGLIB_CAPTURE_STATS)
 struct CaptureRuleStats
 {
     std::size_t evaluations = 0;
     std::size_t failures = 0;
+    std::size_t choice_direct = 0;
+    std::size_t choice_groups = 0;
+    std::size_t choice_no_match = 0;
+    std::size_t choice_generic = 0;
+    std::size_t choice_skipped = 0;
 };
 
 struct CaptureStats
@@ -58,6 +92,11 @@ struct CaptureStats
     std::size_t lr_head_frames = 0;
     std::size_t alternative_failures = 0;
     std::size_t repetition_failures = 0;
+    std::size_t choice_direct = 0;
+    std::size_t choice_groups = 0;
+    std::size_t choice_no_match = 0;
+    std::size_t choice_generic = 0;
+    std::size_t choice_skipped = 0;
     std::size_t rewind_operations = 0;
     std::size_t lr_attempts = 0;
     std::size_t accepted_growth_rounds = 0;
@@ -87,6 +126,11 @@ enum class CaptureCounter
     lr_head_frame,
     alternative_failure,
     repetition_failure,
+    choice_direct,
+    choice_group,
+    choice_no_match,
+    choice_generic,
+    choice_skipped,
     rewind_operation,
     lr_attempt,
     growth_round,
@@ -296,6 +340,21 @@ public:
         case CaptureCounter::repetition_failure:
             ++m_stats->repetition_failures;
             break;
+        case CaptureCounter::choice_direct:
+            ++m_stats->choice_direct;
+            break;
+        case CaptureCounter::choice_group:
+            ++m_stats->choice_groups;
+            break;
+        case CaptureCounter::choice_no_match:
+            ++m_stats->choice_no_match;
+            break;
+        case CaptureCounter::choice_generic:
+            ++m_stats->choice_generic;
+            break;
+        case CaptureCounter::choice_skipped:
+            ++m_stats->choice_skipped;
+            break;
         case CaptureCounter::rewind_operation:
             ++m_stats->rewind_operations;
             break;
@@ -331,6 +390,29 @@ public:
         ++rule.evaluations;
         if (!success) {
             ++rule.failures;
+        }
+    }
+
+    void note_choice(std::string_view name, CaptureChoiceEntry choice, std::size_t skipped)
+    {
+        if (m_stats == nullptr) {
+            return;
+        }
+        auto& rule = m_stats->rules[std::string{name}];
+        rule.choice_skipped += skipped;
+        switch (choice.result) {
+        case CaptureChoiceResult::direct:
+            ++rule.choice_direct;
+            break;
+        case CaptureChoiceResult::group:
+            ++rule.choice_groups;
+            break;
+        case CaptureChoiceResult::no_match:
+            ++rule.choice_no_match;
+            break;
+        case CaptureChoiceResult::generic:
+            ++rule.choice_generic;
+            break;
         }
     }
 
@@ -710,25 +792,28 @@ struct CaptureContext
 };
 
 template<class F>
-inline constexpr bool capture_first_pred_v = false;
+inline constexpr bool capture_builtin_pred_v = false;
 template<>
-inline constexpr bool capture_first_pred_v<digit_fn> = true;
+inline constexpr bool capture_builtin_pred_v<digit_fn> = true;
 template<>
-inline constexpr bool capture_first_pred_v<xdigit_fn> = true;
+inline constexpr bool capture_builtin_pred_v<xdigit_fn> = true;
 template<>
-inline constexpr bool capture_first_pred_v<alpha_fn> = true;
+inline constexpr bool capture_builtin_pred_v<alpha_fn> = true;
 template<>
-inline constexpr bool capture_first_pred_v<alnum_fn> = true;
+inline constexpr bool capture_builtin_pred_v<alnum_fn> = true;
 template<>
-inline constexpr bool capture_first_pred_v<upper_fn> = true;
+inline constexpr bool capture_builtin_pred_v<upper_fn> = true;
 template<>
-inline constexpr bool capture_first_pred_v<lower_fn> = true;
+inline constexpr bool capture_builtin_pred_v<lower_fn> = true;
 template<>
-inline constexpr bool capture_first_pred_v<space_fn> = true;
+inline constexpr bool capture_builtin_pred_v<space_fn> = true;
 template<>
-inline constexpr bool capture_first_pred_v<blank_fn> = true;
+inline constexpr bool capture_builtin_pred_v<blank_fn> = true;
 template<>
-inline constexpr bool capture_first_pred_v<punct_fn> = true;
+inline constexpr bool capture_builtin_pred_v<punct_fn> = true;
+
+template<class F>
+inline constexpr bool capture_first_pred_v = capture_builtin_pred_v<F> || predicate_class<F>::known;
 
 template<class Ctx, class F>
 CaptureResult capture_expr(CaptureContext<Ctx>& ctx, const pred_t<F>& e)
@@ -1343,6 +1428,9 @@ CaptureResult capture_loop_body(CaptureContext<Ctx>& ctx,
 }
 
 template<class G, class Tag, bool Skip, class Ctx>
+CaptureResult capture_planned_rule_body(CaptureContext<Ctx>& ctx);
+
+template<class G, class Tag, bool Skip, class Ctx>
 CaptureResult capture_simple_rule(CaptureContext<Ctx>& ctx)
 {
     if constexpr (Tag::template has_recover<G>()) {
@@ -1372,11 +1460,9 @@ CaptureResult capture_simple_rule(CaptureContext<Ctx>& ctx)
             input.restore_quiet(quiet);
             input.lr_pop(&frame);
         }};
-        using Body = bind_t<G, decltype(Tag::template body<G>()), Skip>;
-        static const Body body = bind_expr<G, Skip>(Tag::template body<G>());
         input.reset(start);
         frame.working = {};
-        result = capture_expr(ctx, body);
+        result = capture_planned_rule_body<G, Tag, Skip>(ctx);
         input.merge_failure(frame.history, frame.working);
         frame.working = {};
         if (!result.success) {
@@ -1624,11 +1710,47 @@ CaptureResult capture_expr(CaptureContext<Ctx>& ctx, const seq<Skip, A...>& e)
     return result;
 }
 
+enum class CaptureKeyKind : unsigned char
+{
+    unknown,
+    character,
+    token_id,
+    mixed
+};
+
+template<class Key, CaptureKeyKind Kind>
+struct CaptureKeyProbe;
+
+template<class Key>
+struct CaptureKeyProbe<Key, CaptureKeyKind::character>
+{
+    Key key;
+
+    constexpr bool ended() const noexcept { return false; }
+    constexpr Key current() const noexcept { return key; }
+};
+
+template<class Key>
+struct CaptureKeyToken
+{
+    Key id;
+};
+
+template<class Key>
+struct CaptureKeyProbe<Key, CaptureKeyKind::token_id>
+{
+    Key key;
+
+    constexpr bool ended() const noexcept { return false; }
+    constexpr CaptureKeyToken<Key> current() const noexcept { return {key}; }
+};
+
 template<class E, class Seen = typelist<>>
 struct capture_first
 {
     static constexpr bool known = false;
     static constexpr bool nullable = false;
+    static constexpr CaptureKeyKind key_kind = CaptureKeyKind::unknown;
 };
 
 template<class V, class Seen>
@@ -1636,9 +1758,10 @@ struct capture_first<ch<V>, Seen>
 {
     static constexpr bool known = true;
     static constexpr bool nullable = false;
+    static constexpr CaptureKeyKind key_kind = CaptureKeyKind::character;
 
     template<class Ctx>
-    static bool matches(Ctx& ctx, const ch<V>& e)
+    static constexpr bool matches(Ctx& ctx, const ch<V>& e)
     {
         return !ctx.ended() && elem_eq(ctx.current(), e.v);
     }
@@ -1654,9 +1777,10 @@ struct capture_first<rng_t<V>, Seen>
 {
     static constexpr bool known = true;
     static constexpr bool nullable = false;
+    static constexpr CaptureKeyKind key_kind = CaptureKeyKind::character;
 
     template<class Ctx>
-    static bool matches(Ctx& ctx, const rng_t<V>& e)
+    static constexpr bool matches(Ctx& ctx, const rng_t<V>& e)
     {
         return !ctx.ended() && elem_le(e.lo, ctx.current()) && elem_le(ctx.current(), e.hi);
     }
@@ -1672,9 +1796,10 @@ struct capture_first<set_t<N>, Seen>
 {
     static constexpr bool known = true;
     static constexpr bool nullable = false;
+    static constexpr CaptureKeyKind key_kind = CaptureKeyKind::character;
 
     template<class Ctx>
-    static bool matches(Ctx& ctx, const set_t<N>& e)
+    static constexpr bool matches(Ctx& ctx, const set_t<N>& e)
     {
         if (ctx.ended()) {
             return false;
@@ -1698,11 +1823,12 @@ struct capture_first<tok_is<T, V>, Seen>
 {
     static constexpr bool known = true;
     static constexpr bool nullable = false;
+    static constexpr CaptureKeyKind key_kind = CaptureKeyKind::token_id;
 
     template<class Ctx>
-    static bool matches(Ctx& ctx, const tok_is<T, V>& e)
+    static constexpr bool matches(Ctx& ctx, const tok_is<T, V>& e)
     {
-        return !ctx.ended() && e(ctx.current());
+        return !ctx.ended() && ctx.current().id == e.v;
     }
     template<class Ctx>
     static void fail(Ctx& ctx, const tok_is<T, V>& e)
@@ -1716,11 +1842,18 @@ struct capture_first<pred_t<F>, Seen>
 {
     static constexpr bool known = capture_first_pred_v<F>;
     static constexpr bool nullable = false;
+    static constexpr CaptureKeyKind key_kind = CaptureKeyKind::character;
 
     template<class Ctx>
-    static bool matches(Ctx& ctx, const pred_t<F>& e)
+    static constexpr bool matches(Ctx& ctx, const pred_t<F>& e)
     {
-        return !ctx.ended() && e.f(ctx.current());
+        if constexpr (capture_builtin_pred_v<F>) {
+            return !ctx.ended() && e.f(ctx.current());
+        } else if constexpr (predicate_class<F>::known) {
+            return !ctx.ended() && predicate_class<F>::contains(ctx.current());
+        } else {
+            return !ctx.ended() && e.f(ctx.current());
+        }
     }
     template<class Ctx>
     static void fail(Ctx& ctx, const pred_t<F>&)
@@ -1738,9 +1871,10 @@ struct capture_first<any_t, Seen>
 {
     static constexpr bool known = true;
     static constexpr bool nullable = false;
+    static constexpr CaptureKeyKind key_kind = CaptureKeyKind::unknown;
 
     template<class Ctx>
-    static bool matches(Ctx& ctx, const any_t&)
+    static constexpr bool matches(Ctx& ctx, const any_t&)
     {
         return !ctx.ended();
     }
@@ -1756,9 +1890,10 @@ struct capture_first<eol_t, Seen>
 {
     static constexpr bool known = true;
     static constexpr bool nullable = false;
+    static constexpr CaptureKeyKind key_kind = CaptureKeyKind::character;
 
     template<class Ctx>
-    static bool matches(Ctx& ctx, const eol_t&)
+    static constexpr bool matches(Ctx& ctx, const eol_t&)
     {
         if (ctx.ended()) {
             return false;
@@ -1778,9 +1913,10 @@ struct capture_first<lit_t<N>, Seen>
 {
     static constexpr bool known = N > 1;
     static constexpr bool nullable = false;
+    static constexpr CaptureKeyKind key_kind = CaptureKeyKind::character;
 
     template<class Ctx>
-    static bool matches(Ctx& ctx, const lit_t<N>& e)
+    static constexpr bool matches(Ctx& ctx, const lit_t<N>& e)
     {
         return !ctx.ended() && elem_eq(ctx.current(), e.text[0]);
     }
@@ -1796,9 +1932,10 @@ struct capture_first<tok_lit_t<N>, Seen>
 {
     static constexpr bool known = N > 1;
     static constexpr bool nullable = false;
+    static constexpr CaptureKeyKind key_kind = CaptureKeyKind::character;
 
     template<class Ctx>
-    static bool matches(Ctx& ctx, const tok_lit_t<N>& e)
+    static constexpr bool matches(Ctx& ctx, const tok_lit_t<N>& e)
     {
         return !ctx.ended() && elem_eq(ctx.current(), e.text[0]);
     }
@@ -1815,9 +1952,10 @@ struct capture_first<tok_t<E>, Seen>
     using First = capture_first<E, Seen>;
     static constexpr bool known = First::known;
     static constexpr bool nullable = First::nullable;
+    static constexpr CaptureKeyKind key_kind = First::key_kind;
 
     template<class Ctx>
-    static bool matches(Ctx& ctx, const tok_t<E>& e)
+    static constexpr bool matches(Ctx& ctx, const tok_t<E>& e)
     {
         return First::matches(ctx, e.inner);
     }
@@ -1835,9 +1973,10 @@ struct capture_first_rule
     using First = capture_first<Body, Seen>;
     static constexpr bool known = First::known && !Tag::template has_recover<G>();
     static constexpr bool nullable = First::nullable;
+    static constexpr CaptureKeyKind key_kind = First::key_kind;
 
     template<class Ctx>
-    static bool matches(Ctx& ctx, const bound_rule<G, Tag, Skip>&)
+    static constexpr bool matches(Ctx& ctx, const bound_rule<G, Tag, Skip>&)
     {
         static const Body body = bind_expr<G, Skip>(Tag::template body<G>());
         return First::matches(ctx, body);
@@ -1856,6 +1995,7 @@ struct capture_first_rule<G, Tag, Skip, Seen, true>
 {
     static constexpr bool known = false;
     static constexpr bool nullable = false;
+    static constexpr CaptureKeyKind key_kind = CaptureKeyKind::unknown;
 };
 
 template<class G, class Tag, bool Skip, class... Seen>
@@ -1867,19 +2007,46 @@ struct capture_first<bound_rule<G, Tag, Skip>, typelist<Seen...>>
                          (std::is_same_v<Tag, Seen> || ...)>
 {};
 
+consteval CaptureKeyKind capture_common_key(CaptureKeyKind a, CaptureKeyKind b)
+{
+    if (a == CaptureKeyKind::unknown) {
+        return b;
+    }
+    if (b == CaptureKeyKind::unknown) {
+        return a;
+    }
+    return a == b ? a : CaptureKeyKind::mixed;
+}
+
+template<CaptureKeyKind... K>
+struct capture_key_union;
+template<>
+struct capture_key_union<>
+{
+    static constexpr CaptureKeyKind value = CaptureKeyKind::unknown;
+};
+template<CaptureKeyKind Head, CaptureKeyKind... Rest>
+struct capture_key_union<Head, Rest...>
+{
+    static constexpr CaptureKeyKind value =
+        capture_common_key(Head, capture_key_union<Rest...>::value);
+};
+
 template<class... A, class Seen>
 struct capture_first<alt<A...>, Seen>
 {
     static constexpr bool known = (capture_first<A, Seen>::known && ...);
     static constexpr bool nullable = (capture_first<A, Seen>::nullable || ...);
+    static constexpr CaptureKeyKind key_kind =
+        capture_key_union<capture_first<A, Seen>::key_kind...>::value;
 
     template<class Ctx, std::size_t... I>
-    static bool matches_impl(Ctx& ctx, const alt<A...>& e, std::index_sequence<I...>)
+    static constexpr bool matches_impl(Ctx& ctx, const alt<A...>& e, std::index_sequence<I...>)
     {
         return (capture_first<A, Seen>::matches(ctx, get<I>(e.kids)) || ...);
     }
     template<class Ctx>
-    static bool matches(Ctx& ctx, const alt<A...>& e)
+    static constexpr bool matches(Ctx& ctx, const alt<A...>& e)
     {
         return matches_impl(ctx, e, std::index_sequence_for<A...>{});
     }
@@ -1895,22 +2062,89 @@ struct capture_first<alt<A...>, Seen>
     }
 };
 
+template<class Seen, bool Skip, class... A>
+struct capture_first_seq_info;
+template<class Seen, bool Skip>
+struct capture_first_seq_info<Seen, Skip>
+{
+    static constexpr bool known = true;
+    static constexpr bool nullable = true;
+    static constexpr CaptureKeyKind key_kind = CaptureKeyKind::unknown;
+};
+template<class Seen, bool Skip, bool Nullable, class Head, class... Rest>
+struct capture_first_seq_step;
+template<class Seen, bool Skip, class Head, class... Rest>
+struct capture_first_seq_step<Seen, Skip, false, Head, Rest...>
+{
+    using First = capture_first<Head, Seen>;
+    static constexpr bool known = First::known;
+    static constexpr bool nullable = false;
+    static constexpr CaptureKeyKind key_kind = First::key_kind;
+};
+template<class Seen, bool Skip, class Head, class... Rest>
+struct capture_first_seq_step<Seen, Skip, true, Head, Rest...>
+{
+    using First = capture_first<Head, Seen>;
+    using Tail = capture_first_seq_info<Seen, Skip, Rest...>;
+    static constexpr bool known = First::known && Tail::known;
+    static constexpr bool nullable = Tail::nullable;
+    static constexpr CaptureKeyKind key_kind =
+        capture_common_key(First::key_kind, Tail::key_kind);
+};
+
+template<class Seen, bool Skip, class Head, class... Rest>
+struct capture_first_seq_info<Seen, Skip, Head, Rest...>
+    : capture_first_seq_step<Seen,
+                             Skip,
+                             capture_first<Head, Seen>::nullable,
+                             Head,
+                             Rest...>
+{};
+
 template<bool Skip, class A, class... Rest, class Seen>
 struct capture_first<seq<Skip, A, Rest...>, Seen>
+    : capture_first_seq_info<Seen, Skip, A, Rest...>
 {
-    using First = capture_first<A, Seen>;
-    static constexpr bool known = First::known && !First::nullable;
-    static constexpr bool nullable = false;
+    using Sequence = seq<Skip, A, Rest...>;
 
-    template<class Ctx>
-    static bool matches(Ctx& ctx, const seq<Skip, A, Rest...>& e)
+    template<std::size_t I, class Ctx>
+    static constexpr bool matches_at(Ctx& ctx, const Sequence& e)
     {
-        return First::matches(ctx, get<0>(e.kids));
+        if constexpr (I == Sequence::arity) {
+            return false;
+        } else {
+            using Head = child_type_t<I, child_list<A, Rest...>>;
+            using First = capture_first<Head, Seen>;
+            const bool matched = First::matches(ctx, get<I>(e.kids));
+            if constexpr (First::nullable) {
+                return matched || matches_at<I + 1>(ctx, e);
+            } else {
+                return matched;
+            }
+        }
     }
     template<class Ctx>
-    static void fail(Ctx& ctx, const seq<Skip, A, Rest...>& e)
+    static constexpr bool matches(Ctx& ctx, const Sequence& e)
     {
-        First::fail(ctx, get<0>(e.kids));
+        return matches_at<0>(ctx, e);
+    }
+
+    template<std::size_t I, class Ctx>
+    static void fail_at(Ctx& ctx, const Sequence& e)
+    {
+        if constexpr (I < Sequence::arity) {
+            using Head = child_type_t<I, child_list<A, Rest...>>;
+            using First = capture_first<Head, Seen>;
+            First::fail(ctx, get<I>(e.kids));
+            if constexpr (First::nullable) {
+                fail_at<I + 1>(ctx, e);
+            }
+        }
+    }
+    template<class Ctx>
+    static void fail(Ctx& ctx, const Sequence& e)
+    {
+        fail_at<0>(ctx, e);
     }
 };
 
@@ -1920,9 +2154,10 @@ struct capture_first<plus<Skip, A>, Seen>
     using First = capture_first<A, Seen>;
     static constexpr bool known = First::known;
     static constexpr bool nullable = First::nullable;
+    static constexpr CaptureKeyKind key_kind = First::key_kind;
 
     template<class Ctx>
-    static bool matches(Ctx& ctx, const plus<Skip, A>& e)
+    static constexpr bool matches(Ctx& ctx, const plus<Skip, A>& e)
     {
         return First::matches(ctx, e.kid);
     }
@@ -1935,14 +2170,40 @@ struct capture_first<plus<Skip, A>, Seen>
 template<bool Skip, class A, class Seen>
 struct capture_first<star<Skip, A>, Seen>
 {
-    static constexpr bool known = false;
+    using First = capture_first<A, Seen>;
+    static constexpr bool known = First::known;
     static constexpr bool nullable = true;
+    static constexpr CaptureKeyKind key_kind = First::key_kind;
+
+    template<class Ctx>
+    static constexpr bool matches(Ctx& ctx, const star<Skip, A>& e)
+    {
+        return First::matches(ctx, e.kid);
+    }
+    template<class Ctx>
+    static void fail(Ctx& ctx, const star<Skip, A>& e)
+    {
+        First::fail(ctx, e.kid);
+    }
 };
 template<bool Skip, class A, class Seen>
 struct capture_first<opt<Skip, A>, Seen>
 {
-    static constexpr bool known = false;
+    using First = capture_first<A, Seen>;
+    static constexpr bool known = First::known;
     static constexpr bool nullable = true;
+    static constexpr CaptureKeyKind key_kind = First::key_kind;
+
+    template<class Ctx>
+    static constexpr bool matches(Ctx& ctx, const opt<Skip, A>& e)
+    {
+        return First::matches(ctx, e.kid);
+    }
+    template<class Ctx>
+    static void fail(Ctx& ctx, const opt<Skip, A>& e)
+    {
+        First::fail(ctx, e.kid);
+    }
 };
 
 template<class E>
@@ -1959,7 +2220,7 @@ struct capture_repetition_first<seq<Skip, Ops, Operand>>
     static constexpr bool nullable = First::nullable;
 
     template<class Ctx>
-    static bool matches(Ctx& ctx, const seq<Skip, Ops, Operand>& e)
+    static constexpr bool matches(Ctx& ctx, const seq<Skip, Ops, Operand>& e)
     {
         return First::matches(ctx, get<0>(e.kids));
     }
@@ -1968,6 +2229,334 @@ struct capture_repetition_first<seq<Skip, Ops, Operand>>
     {
         First::fail(ctx, get<0>(e.kids));
     }
+};
+
+template<class Body, class Ctx>
+class CaptureChoicePlan;
+
+template<class... A>
+struct capture_alt_key_types;
+template<>
+struct capture_alt_key_types<>
+{
+    static constexpr CaptureKeyKind value = CaptureKeyKind::unknown;
+};
+template<class Head, class... Rest>
+struct capture_alt_key_types<Head, Rest...>
+{
+    using First = capture_first<Head>;
+    static constexpr CaptureKeyKind current = [] {
+        if constexpr (First::known && !First::nullable) {
+            return First::key_kind;
+        } else {
+            return CaptureKeyKind::unknown;
+        }
+    }();
+    static constexpr CaptureKeyKind value =
+        capture_common_key(current, capture_alt_key_types<Rest...>::value);
+};
+
+template<class Body>
+struct capture_alt_key;
+template<class... A>
+struct capture_alt_key<alt<A...>>
+{
+    static constexpr CaptureKeyKind value = capture_alt_key_types<A...>::value;
+};
+
+template<class Body, class Ctx>
+consteval bool capture_choice_supported()
+{
+    if constexpr (!is_alt_v<Body>) {
+        return false;
+    } else if constexpr (Body::arity < 4) {
+        return false;
+    } else {
+        constexpr auto kind = capture_alt_key<Body>::value;
+        if constexpr (kind == CaptureKeyKind::character) {
+            return sizeof(typename Ctx::value_type) == 1;
+        } else if constexpr (kind == CaptureKeyKind::token_id) {
+            using Value = typename Ctx::value_type;
+            if constexpr (requires(const Value& value) { value.id; }) {
+                using Key = std::remove_cv_t<decltype(std::declval<const Value&>().id)>;
+                return std::is_integral_v<Key> || std::is_enum_v<Key>;
+            } else {
+                return false;
+            }
+        } else {
+            return false;
+        }
+    }
+}
+
+template<class Ctx, CaptureKeyKind Kind>
+struct CaptureChoiceKey;
+
+template<class Ctx>
+struct CaptureChoiceKey<Ctx, CaptureKeyKind::character>
+{
+    using type = typename Ctx::value_type;
+
+    static type current(const Ctx& ctx) { return ctx.current(); }
+    static std::int64_t number(type value)
+    {
+        return static_cast<unsigned char>(value);
+    }
+    static type from_number(std::int64_t value) { return static_cast<type>(value); }
+};
+
+template<class Ctx>
+struct CaptureChoiceKey<Ctx, CaptureKeyKind::token_id>
+{
+    using type = std::remove_cv_t<decltype(std::declval<const typename Ctx::value_type&>().id)>;
+
+    static type current(const Ctx& ctx) { return ctx.current().id; }
+    static std::int64_t number(type value)
+    {
+        if constexpr (std::is_enum_v<type>) {
+            return static_cast<std::int64_t>(
+                static_cast<std::underlying_type_t<type>>(value));
+        } else {
+            return static_cast<std::int64_t>(value);
+        }
+    }
+    static type from_number(std::int64_t value) { return static_cast<type>(value); }
+};
+
+template<class V>
+std::int64_t capture_choice_number(const V& value)
+{
+    if constexpr (std::is_enum_v<V>) {
+        return static_cast<std::int64_t>(static_cast<std::underlying_type_t<V>>(value));
+    } else {
+        return static_cast<std::int64_t>(value);
+    }
+}
+
+template<class E>
+bool capture_first_token_bounds(const E&, std::int64_t&, std::int64_t&)
+{
+    return false;
+}
+
+template<class T, class V>
+bool capture_first_token_bounds(const tok_is<T, V>& e,
+                                std::int64_t& lowest,
+                                std::int64_t& highest)
+{
+    const auto value = capture_choice_number(e.v);
+    lowest = std::min(lowest, value);
+    highest = std::max(highest, value);
+    return true;
+}
+
+template<class E>
+bool capture_first_token_bounds(const tok_t<E>& e, std::int64_t& lowest, std::int64_t& highest)
+{
+    return capture_first_token_bounds(e.inner, lowest, highest);
+}
+
+template<class... A>
+bool capture_first_token_bounds(const alt<A...>&, std::int64_t&, std::int64_t&);
+template<bool Skip, class... A>
+bool capture_first_token_bounds(const seq<Skip, A...>&, std::int64_t&, std::int64_t&);
+template<bool Skip, class A>
+bool capture_first_token_bounds(const plus<Skip, A>&, std::int64_t&, std::int64_t&);
+template<bool Skip, class A>
+bool capture_first_token_bounds(const star<Skip, A>&, std::int64_t&, std::int64_t&);
+template<bool Skip, class A>
+bool capture_first_token_bounds(const opt<Skip, A>&, std::int64_t&, std::int64_t&);
+
+template<class G, class Tag, bool Skip>
+bool capture_first_token_bounds(const bound_rule<G, Tag, Skip>&,
+                                std::int64_t& lowest,
+                                std::int64_t& highest)
+{
+    using Body = bind_t<G, decltype(Tag::template body<G>()), Skip>;
+    static const Body body = bind_expr<G, Skip>(Tag::template body<G>());
+    return capture_first_token_bounds(body, lowest, highest);
+}
+
+template<class... A>
+bool capture_first_token_bounds(const alt<A...>& e,
+                                std::int64_t& lowest,
+                                std::int64_t& highest)
+{
+    return e.map_children([&](const auto&... child) {
+        return (capture_first_token_bounds(child, lowest, highest) && ...);
+    });
+}
+
+template<std::size_t I, bool Skip, class... A>
+bool capture_first_token_bounds_seq(const seq<Skip, A...>& e,
+                                    std::int64_t& lowest,
+                                    std::int64_t& highest)
+{
+    if constexpr (I == sizeof...(A)) {
+        return true;
+    } else {
+        using Child = child_type_t<I, child_list<A...>>;
+        if (!capture_first_token_bounds(get<I>(e.kids), lowest, highest)) {
+            return false;
+        }
+        if constexpr (capture_first<Child>::nullable) {
+            return capture_first_token_bounds_seq<I + 1>(e, lowest, highest);
+        } else {
+            return true;
+        }
+    }
+}
+
+template<bool Skip, class... A>
+bool capture_first_token_bounds(const seq<Skip, A...>& e,
+                                std::int64_t& lowest,
+                                std::int64_t& highest)
+{
+    return capture_first_token_bounds_seq<0>(e, lowest, highest);
+}
+
+template<bool Skip, class A>
+bool capture_first_token_bounds(const plus<Skip, A>& e,
+                                std::int64_t& lowest,
+                                std::int64_t& highest)
+{
+    return capture_first_token_bounds(e.kid, lowest, highest);
+}
+template<bool Skip, class A>
+bool capture_first_token_bounds(const star<Skip, A>& e,
+                                std::int64_t& lowest,
+                                std::int64_t& highest)
+{
+    return capture_first_token_bounds(e.kid, lowest, highest);
+}
+template<bool Skip, class A>
+bool capture_first_token_bounds(const opt<Skip, A>& e,
+                                std::int64_t& lowest,
+                                std::int64_t& highest)
+{
+    return capture_first_token_bounds(e.kid, lowest, highest);
+}
+
+template<class... A, class Ctx>
+class CaptureChoicePlan<alt<A...>, Ctx>
+{
+    using Alt = alt<A...>;
+    static constexpr CaptureKeyKind kind = capture_alt_key_types<A...>::value;
+    static constexpr std::size_t table_size = kind == CaptureKeyKind::character ? 256 : 512;
+    using KeyTraits = CaptureChoiceKey<Ctx, kind>;
+    using Key = typename KeyTraits::type;
+
+public:
+    explicit CaptureChoicePlan(const Alt& e, std::string_view name) : m_name{name}
+    {
+        m_outside = classify<false>(e, {});
+        m_table.fill(m_outside);
+        if constexpr (kind == CaptureKeyKind::character) {
+            m_last_key = 255;
+            for (std::int64_t value = 0; value < 256; ++value) {
+                m_table[static_cast<std::size_t>(value)] =
+                    classify<true>(e, KeyTraits::from_number(value));
+            }
+        } else {
+            std::int64_t lowest = std::numeric_limits<std::int64_t>::max();
+            std::int64_t highest = std::numeric_limits<std::int64_t>::min();
+            bool valid = true;
+            e.map_children([&]<class... E>(const E&... branch) {
+                const auto add = [&]<class B>(const B& value) {
+                    using First = capture_first<B>;
+                    if constexpr (First::known && !First::nullable &&
+                                  First::key_kind == CaptureKeyKind::token_id) {
+                        valid = capture_first_token_bounds(value, lowest, highest) && valid;
+                    }
+                };
+                (add(branch), ...);
+            });
+            if (!valid || lowest > highest || lowest < 0 || highest >= static_cast<std::int64_t>(table_size)) {
+                m_usable = false;
+                m_outside = {0, CaptureChoiceResult::generic};
+                return;
+            }
+            m_first_key = lowest;
+            m_last_key = highest;
+            for (auto value = lowest; value <= highest; ++value) {
+                m_table[static_cast<std::size_t>(value - lowest)] =
+                    classify<true>(e, KeyTraits::from_number(value));
+            }
+        }
+    }
+
+    std::string_view name() const noexcept { return m_name; }
+
+    CaptureChoiceEntry choose(const Ctx& ctx) const
+    {
+        if (!m_usable) {
+            return {0, CaptureChoiceResult::generic};
+        }
+        if (ctx.ended()) {
+            return m_outside;
+        }
+        const auto value = KeyTraits::number(KeyTraits::current(ctx));
+        if (value < m_first_key || value > m_last_key) {
+            return m_outside;
+        }
+        return m_table[static_cast<std::size_t>(value - m_first_key)];
+    }
+
+private:
+    template<bool Match, std::size_t... I>
+    static CaptureChoiceEntry classify(const Alt& e, Key key, std::index_sequence<I...>)
+    {
+        CaptureChoiceEntry out;
+        std::uint32_t candidates = 0;
+        bool stopped = false;
+        CaptureKeyProbe<Key, kind> probe{key};
+        const auto branch = [&](std::size_t index, const auto& value) {
+            if (stopped) {
+                return;
+            }
+            using Branch = std::remove_cvref_t<decltype(value)>;
+            using First = capture_first<Branch>;
+            if constexpr (First::known && !First::nullable && First::key_kind == kind) {
+                if constexpr (Match) {
+                    if (First::matches(probe, value)) {
+                        if (out.first == no_capture) {
+                            out.first = static_cast<std::uint32_t>(index);
+                        }
+                        ++candidates;
+                    }
+                }
+            } else {
+                if (out.first == no_capture) {
+                    out.first = static_cast<std::uint32_t>(index);
+                    out.result = CaptureChoiceResult::generic;
+                } else {
+                    ++candidates;
+                }
+                stopped = true;
+            }
+        };
+        (branch(I, get<I>(e.kids)), ...);
+        if (out.result != CaptureChoiceResult::generic) {
+            out.result = out.first == no_capture
+                ? CaptureChoiceResult::no_match
+                : (candidates == 1 ? CaptureChoiceResult::direct
+                                   : CaptureChoiceResult::group);
+        }
+        return out;
+    }
+
+    template<bool Match>
+    static CaptureChoiceEntry classify(const Alt& e, Key key)
+    {
+        return classify<Match>(e, key, std::index_sequence_for<A...>{});
+    }
+
+    std::array<CaptureChoiceEntry, table_size> m_table{};
+    CaptureChoiceEntry m_outside;
+    std::string_view m_name;
+    std::int64_t m_first_key = 0;
+    std::int64_t m_last_key = 0;
+    bool m_usable = true;
 };
 
 template<class Body, bool Skip>
@@ -2127,7 +2716,7 @@ CaptureResult capture_factored_rule_for(CaptureContext<Ctx>& ctx,
     return capture_factored_rule<G, Tag, Skip, Prefix>(ctx, start, prefix_end, prefix);
 }
 
-template<std::size_t I = 0, bool Factor = true, class... A, class Ctx>
+template<std::size_t I = 0, bool Factor = true, bool Probe = true, class... A, class Ctx>
 CaptureResult capture_alt(CaptureContext<Ctx>& ctx, const alt<A...>& e, std::size_t start);
 
 template<std::size_t I, class... A, class Ctx>
@@ -2216,7 +2805,7 @@ CaptureResult capture_factored_alt(CaptureContext<Ctx>& ctx,
         ctx, e, start, prefix_end, prefix, group_mark, prefix_mark);
 }
 
-template<std::size_t I, bool Factor, class... A, class Ctx>
+template<std::size_t I, bool Factor, bool Probe, class... A, class Ctx>
 CaptureResult capture_alt(CaptureContext<Ctx>& ctx, const alt<A...>& e, std::size_t start)
 {
     if constexpr (I == sizeof...(A)) {
@@ -2224,7 +2813,7 @@ CaptureResult capture_alt(CaptureContext<Ctx>& ctx, const alt<A...>& e, std::siz
     } else {
         using Branch = child_type_t<I, child_list<A...>>;
         using First = capture_first<Branch>;
-        if constexpr (First::known && !First::nullable) {
+        if constexpr (Probe && First::known && !First::nullable) {
             if (!First::matches(*ctx.input, get<I>(e.kids))) {
 #if defined(PEGLIB_CAPTURE_STATS)
                 ctx.log.note(CaptureCounter::alternative_failure);
@@ -2260,11 +2849,200 @@ CaptureResult capture_alt(CaptureContext<Ctx>& ctx, const alt<A...>& e, std::siz
     }
 }
 
+template<std::size_t I, class... A, class Ctx>
+void capture_alt_skipped_before(CaptureContext<Ctx>& ctx, const alt<A...>& e, std::size_t first)
+{
+    if constexpr (I < sizeof...(A)) {
+        if (I == first) {
+            return;
+        }
+        using Branch = child_type_t<I, child_list<A...>>;
+        using First = capture_first<Branch>;
+        if constexpr (First::known && !First::nullable &&
+                      First::key_kind != CaptureKeyKind::unknown &&
+                      First::key_kind != CaptureKeyKind::mixed) {
+            First::fail(*ctx.input, get<I>(e.kids));
+#if defined(PEGLIB_CAPTURE_STATS)
+            ctx.log.note(CaptureCounter::alternative_failure);
+            ctx.log.note(CaptureCounter::choice_skipped);
+#endif
+        }
+        capture_alt_skipped_before<I + 1>(ctx, e, first);
+    }
+}
+
+template<std::size_t I, class... A, class Ctx>
+CaptureResult capture_alt_run_one(CaptureContext<Ctx>& ctx,
+                                  const alt<A...>& e,
+                                  std::size_t start,
+                                  bool generic)
+{
+    if (generic) {
+        return capture_alt<I>(ctx, e, start);
+    }
+    return capture_alt<I, true, false>(ctx, e, start);
+}
+
+#define PEGLIB_DETAIL_CAPTURE_CHOICE_CASE(I)                                                        \
+    case I:                                                                                         \
+        if constexpr (I < sizeof...(A)) {                                                          \
+            return capture_alt_run_one<I>(                                                          \
+                ctx, e, start, choice.result == CaptureChoiceResult::generic);                       \
+        } else {                                                                                    \
+            assert(false);                                                                          \
+            return {};                                                                              \
+        }
+
+template<class... A, class Ctx, std::size_t... I>
+CaptureResult capture_alt_run(CaptureContext<Ctx>& ctx,
+                              const alt<A...>& e,
+                              std::size_t start,
+                              CaptureChoiceEntry choice,
+                              std::index_sequence<I...>)
+{
+    if constexpr (sizeof...(A) <= 32) {
+        switch (choice.first) {
+            PEGLIB_DETAIL_CAPTURE_CHOICE_CASE(0)
+            PEGLIB_DETAIL_CAPTURE_CHOICE_CASE(1)
+            PEGLIB_DETAIL_CAPTURE_CHOICE_CASE(2)
+            PEGLIB_DETAIL_CAPTURE_CHOICE_CASE(3)
+            PEGLIB_DETAIL_CAPTURE_CHOICE_CASE(4)
+            PEGLIB_DETAIL_CAPTURE_CHOICE_CASE(5)
+            PEGLIB_DETAIL_CAPTURE_CHOICE_CASE(6)
+            PEGLIB_DETAIL_CAPTURE_CHOICE_CASE(7)
+            PEGLIB_DETAIL_CAPTURE_CHOICE_CASE(8)
+            PEGLIB_DETAIL_CAPTURE_CHOICE_CASE(9)
+            PEGLIB_DETAIL_CAPTURE_CHOICE_CASE(10)
+            PEGLIB_DETAIL_CAPTURE_CHOICE_CASE(11)
+            PEGLIB_DETAIL_CAPTURE_CHOICE_CASE(12)
+            PEGLIB_DETAIL_CAPTURE_CHOICE_CASE(13)
+            PEGLIB_DETAIL_CAPTURE_CHOICE_CASE(14)
+            PEGLIB_DETAIL_CAPTURE_CHOICE_CASE(15)
+            PEGLIB_DETAIL_CAPTURE_CHOICE_CASE(16)
+            PEGLIB_DETAIL_CAPTURE_CHOICE_CASE(17)
+            PEGLIB_DETAIL_CAPTURE_CHOICE_CASE(18)
+            PEGLIB_DETAIL_CAPTURE_CHOICE_CASE(19)
+            PEGLIB_DETAIL_CAPTURE_CHOICE_CASE(20)
+            PEGLIB_DETAIL_CAPTURE_CHOICE_CASE(21)
+            PEGLIB_DETAIL_CAPTURE_CHOICE_CASE(22)
+            PEGLIB_DETAIL_CAPTURE_CHOICE_CASE(23)
+            PEGLIB_DETAIL_CAPTURE_CHOICE_CASE(24)
+            PEGLIB_DETAIL_CAPTURE_CHOICE_CASE(25)
+            PEGLIB_DETAIL_CAPTURE_CHOICE_CASE(26)
+            PEGLIB_DETAIL_CAPTURE_CHOICE_CASE(27)
+            PEGLIB_DETAIL_CAPTURE_CHOICE_CASE(28)
+            PEGLIB_DETAIL_CAPTURE_CHOICE_CASE(29)
+            PEGLIB_DETAIL_CAPTURE_CHOICE_CASE(30)
+            PEGLIB_DETAIL_CAPTURE_CHOICE_CASE(31)
+            default:
+                break;
+        }
+        assert(false);
+        return {};
+    } else {
+        using Runner = CaptureResult (*)(
+            CaptureContext<Ctx>&, const alt<A...>&, std::size_t, bool);
+        static constexpr Runner runners[] = {
+            [](CaptureContext<Ctx>& c,
+               const alt<A...>& value,
+               std::size_t position,
+               bool generic) {
+                return capture_alt_run_one<I>(c, value, position, generic);
+            }...};
+        return runners[choice.first](
+            ctx, e, start, choice.result == CaptureChoiceResult::generic);
+    }
+}
+
+#undef PEGLIB_DETAIL_CAPTURE_CHOICE_CASE
+
+template<class... A, class Ctx>
+CaptureResult capture_expr(CaptureContext<Ctx>& ctx,
+                           const alt<A...>& e,
+                           const CaptureChoicePlan<alt<A...>, Ctx>& plan)
+{
+    const CaptureCutScope<alt<A...>, Ctx> cut_scope{*ctx.input, Ctx::Scope::alt};
+    const auto start = ctx.input->mark();
+    auto choice = plan.choose(*ctx.input);
+    if (choice.first == 0 && choice.result != CaptureChoiceResult::no_match) {
+        choice.result = CaptureChoiceResult::generic;
+    }
+    capture_alt_skipped_before<0>(ctx, e, choice.first);
+#if defined(PEGLIB_CAPTURE_STATS)
+    switch (choice.result) {
+    case CaptureChoiceResult::direct:
+        ctx.log.note(CaptureCounter::choice_direct);
+        break;
+    case CaptureChoiceResult::group:
+        ctx.log.note(CaptureCounter::choice_group);
+        break;
+    case CaptureChoiceResult::no_match:
+        ctx.log.note(CaptureCounter::choice_no_match);
+        break;
+    case CaptureChoiceResult::generic:
+        ctx.log.note(CaptureCounter::choice_generic);
+        break;
+    }
+    ctx.log.note_choice(
+        plan.name(), choice, choice.first == no_capture ? sizeof...(A) : choice.first);
+#endif
+    if (choice.result == CaptureChoiceResult::no_match) {
+        return {};
+    }
+    if (choice.first == 0) {
+        return capture_alt(ctx, e, start);
+    }
+    return capture_alt_run(
+        ctx, e, start, choice, std::index_sequence_for<A...>{});
+}
+
 template<class... A, class Ctx>
 CaptureResult capture_expr(CaptureContext<Ctx>& ctx, const alt<A...>& e)
 {
     const CaptureCutScope<alt<A...>, Ctx> cut_scope{*ctx.input, Ctx::Scope::alt};
     return capture_alt(ctx, e, ctx.input->mark());
+}
+
+template<class G,
+         class Tag,
+         bool Skip,
+         class Ctx,
+         class Body = bind_t<G, decltype(Tag::template body<G>()), Skip>,
+         bool UseChoice = capture_choice_supported<Body, Ctx>()>
+class CaptureRulePlan;
+
+template<class G, class Tag, bool Skip, class Ctx, class Body>
+class CaptureRulePlan<G, Tag, Skip, Ctx, Body, false>
+{
+public:
+    CaptureRulePlan() : body{bind_expr<G, Skip>(Tag::template body<G>())} {}
+
+    CaptureResult run(CaptureContext<Ctx>& ctx) const { return capture_expr(ctx, body); }
+
+private:
+    Body body;
+};
+
+template<class G, class Tag, bool Skip, class Ctx, class Body>
+class CaptureRulePlan<G, Tag, Skip, Ctx, Body, true>
+{
+public:
+    CaptureRulePlan()
+        : body{bind_expr<G, Skip>(Tag::template body<G>())}, choice{body, Tag::name}
+    {}
+
+    CaptureResult run(CaptureContext<Ctx>& ctx) const { return capture_expr(ctx, body, choice); }
+
+private:
+    Body body;
+    CaptureChoicePlan<Body, Ctx> choice;
+};
+
+template<class G, class Tag, bool Skip, class Ctx>
+CaptureResult capture_planned_rule_body(CaptureContext<Ctx>& ctx)
+{
+    static const CaptureRulePlan<G, Tag, Skip, Ctx> plan;
+    return plan.run(ctx);
 }
 
 template<bool Skip, class Ctx, class E, class Child>

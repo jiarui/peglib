@@ -132,6 +132,154 @@ TEST_CASE("capture: FIRST dispatch preserves diagnostics and ordered fallback")
     }
 }
 
+struct PEG_GRAMMAR(CaptureDenseChoice, char)
+{
+    RULE(root) {
+        return (lit("ab") >> tok('!')) | (ch('a') >> tok('?')) | tok('b') | tok('c') | tok('d');
+    };
+    RULE(unknown) {
+        return tok('a') | (pred([](char c) { return c == 'x'; }) >> tok(any)) | tok('b') |
+               tok('c') | tok('d');
+    };
+    RULE(nullable) {
+        return (*digit >> ch('.') >> tok('!')) | tok('a') | tok('b') | tok('c') | tok('d');
+    };
+    RULE(wide) {
+        return tok('0') | tok('1') | tok('2') | tok('3') | tok('4') | tok('5') | tok('6') |
+               tok('7') | tok('8') | tok('9') | tok('a') | tok('b') | tok('c') | tok('d') |
+               tok('e') | tok('f') | tok('g') | tok('h') | tok('i') | tok('j') | tok('k') |
+               tok('l') | tok('m') | tok('n') | tok('o') | tok('p') | tok('q') | tok('r') |
+               tok('s') | tok('t') | tok('u') | tok('v') | tok('w') | tok('x') | tok('y') |
+               tok('z');
+    };
+    PEG_START(root);
+};
+
+struct CaptureChoiceToken
+{
+    int id = 0;
+    friend bool operator==(const CaptureChoiceToken&, const CaptureChoiceToken&) = default;
+};
+
+struct PEG_GRAMMAR(CaptureTokenChoice, CaptureChoiceToken)
+{
+    static constexpr auto id(int value) { return peg::tok_is<CaptureChoiceToken, int>{value}; }
+    RULE(root) {
+        return (id(256) >> id(1) >> tok(id(10))) | (id(256) >> tok(id(11))) | tok(id(300)) |
+               tok(id(301)) | tok(id(302));
+    };
+    RULE(low) {
+        return tok(id(300)) | tok(id(301)) | tok(id(302)) | tok(id(303)) | tok(id(304));
+    };
+    RULE(high) {
+        return tok(id(400)) | tok(id(401)) | tok(id(402)) | tok(id(403)) | tok(id(404));
+    };
+    PEG_START(root);
+};
+
+using CaptureDenseRootBody =
+    peg::detail::bind_t<CaptureDenseChoice,
+                        decltype(CaptureDenseChoice::root_tag::body<CaptureDenseChoice>()),
+                        true>;
+using CaptureDenseNullableBody =
+    peg::detail::bind_t<CaptureDenseChoice,
+                        decltype(CaptureDenseChoice::nullable_tag::body<CaptureDenseChoice>()),
+                        true>;
+using CaptureDenseWideBody =
+    peg::detail::bind_t<CaptureDenseChoice,
+                        decltype(CaptureDenseChoice::wide_tag::body<CaptureDenseChoice>()),
+                        true>;
+using CaptureTokenRootBody =
+    peg::detail::bind_t<CaptureTokenChoice,
+                        decltype(CaptureTokenChoice::root_tag::body<CaptureTokenChoice>()),
+                        true>;
+using CaptureTokenHighBody =
+    peg::detail::bind_t<CaptureTokenChoice,
+                        decltype(CaptureTokenChoice::high_tag::body<CaptureTokenChoice>()),
+                        true>;
+static_assert(peg::detail::capture_choice_supported<CaptureDenseRootBody, peg::Context<char>>());
+static_assert(
+    peg::detail::capture_choice_supported<CaptureDenseNullableBody, peg::Context<char>>());
+static_assert(peg::detail::capture_choice_supported<CaptureDenseWideBody, peg::Context<char>>());
+static_assert(peg::detail::capture_choice_supported<CaptureTokenRootBody,
+                                                    peg::Context<CaptureChoiceToken>>());
+static_assert(peg::detail::capture_choice_supported<CaptureTokenHighBody,
+                                                    peg::Context<CaptureChoiceToken>>());
+
+TEST_CASE("capture: dense choice plans preserve ordered fallback and diagnostics")
+{
+    const auto check = []<class Diag>(auto rule, const std::string& input) {
+        peg::Context<char, void, Diag> ordinary{input};
+        peg::Context<char, void, Diag> capture{input};
+        const auto expected = CaptureDenseChoice::parse_ast(rule, ordinary);
+        const auto actual = CaptureDenseChoice::parse_ast_capture(rule, capture);
+        REQUIRE(expected.has_value() == actual.has_value());
+        if (expected) {
+            CHECK(*actual == *expected);
+        }
+        CHECK(capture.mark() == ordinary.mark());
+        const auto reference = ordinary.take_error();
+        const auto error = capture.take_error();
+        REQUIRE(reference.has_value() == error.has_value());
+        if (reference) {
+            CHECK(error->position() == reference->position());
+            CHECK(std::ranges::equal(error->expected(), reference->expected()));
+        }
+    };
+    for (const std::string input : {"ab!", "a?", "b", "c", "d", "a", "x", ""}) {
+        check.operator()<peg::diag_full>(CaptureDenseChoice::root, input);
+        check.operator()<peg::diag_single>(CaptureDenseChoice::root, input);
+    }
+    for (const std::string input : {"a", "x", "b", "c", "d", "y", ""}) {
+        check.operator()<peg::diag_full>(CaptureDenseChoice::unknown, input);
+        check.operator()<peg::diag_single>(CaptureDenseChoice::unknown, input);
+    }
+    for (const std::string input : {".!", "123.!", "a", "b", "x", "123a", ""}) {
+        check.operator()<peg::diag_full>(CaptureDenseChoice::nullable, input);
+        check.operator()<peg::diag_single>(CaptureDenseChoice::nullable, input);
+    }
+    for (const std::string input : {"0", "9", "a", "z", "!", ""}) {
+        check.operator()<peg::diag_full>(CaptureDenseChoice::wide, input);
+        check.operator()<peg::diag_single>(CaptureDenseChoice::wide, input);
+    }
+}
+
+TEST_CASE("capture: Token choice plans use each bound rule's terminal values")
+{
+    const auto check = []<class Diag>(auto rule, const std::vector<CaptureChoiceToken>& input) {
+        peg::Context<CaptureChoiceToken, void, Diag> ordinary{input};
+        peg::Context<CaptureChoiceToken, void, Diag> capture{input};
+        const auto expected = CaptureTokenChoice::parse_ast(rule, ordinary);
+        const auto actual = CaptureTokenChoice::parse_ast_capture(rule, capture);
+        REQUIRE(expected.has_value() == actual.has_value());
+        if (expected) {
+            CHECK(*actual == *expected);
+        }
+        CHECK(capture.mark() == ordinary.mark());
+        const auto reference = ordinary.take_error();
+        const auto error = capture.take_error();
+        REQUIRE(reference.has_value() == error.has_value());
+        if (reference) {
+            CHECK(error->position() == reference->position());
+            CHECK(std::ranges::equal(error->expected(), reference->expected()));
+        }
+    };
+    const auto check_both = [&](auto rule, const std::vector<CaptureChoiceToken>& input) {
+        check.operator()<peg::diag_full>(rule, input);
+        check.operator()<peg::diag_single>(rule, input);
+    };
+    check_both(CaptureTokenChoice::root, {{256}, {1}, {10}});
+    check_both(CaptureTokenChoice::root, {{256}, {11}});
+    check_both(CaptureTokenChoice::root, {{300}});
+    check_both(CaptureTokenChoice::root, {{301}});
+    check_both(CaptureTokenChoice::root, {{302}});
+    check_both(CaptureTokenChoice::root, {{299}});
+    check_both(CaptureTokenChoice::root, {});
+    check_both(CaptureTokenChoice::low, {{304}});
+    check_both(CaptureTokenChoice::high, {{401}});
+    check_both(CaptureTokenChoice::high, {{304}});
+}
+
 TEST_CASE("capture: built-in value leaves, bounded repetition and predicates")
 {
     {

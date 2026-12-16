@@ -243,6 +243,11 @@ void add_stats(peg::detail::CaptureStats& into, const peg::detail::CaptureStats&
     into.lr_head_frames += from.lr_head_frames;
     into.alternative_failures += from.alternative_failures;
     into.repetition_failures += from.repetition_failures;
+    into.choice_direct += from.choice_direct;
+    into.choice_groups += from.choice_groups;
+    into.choice_no_match += from.choice_no_match;
+    into.choice_generic += from.choice_generic;
+    into.choice_skipped += from.choice_skipped;
     into.rewind_operations += from.rewind_operations;
     into.lr_attempts += from.lr_attempts;
     into.accepted_growth_rounds += from.accepted_growth_rounds;
@@ -262,6 +267,11 @@ void add_stats(peg::detail::CaptureStats& into, const peg::detail::CaptureStats&
         auto& into_rule = into.rules[name];
         into_rule.evaluations += from_rule.evaluations;
         into_rule.failures += from_rule.failures;
+        into_rule.choice_direct += from_rule.choice_direct;
+        into_rule.choice_groups += from_rule.choice_groups;
+        into_rule.choice_no_match += from_rule.choice_no_match;
+        into_rule.choice_generic += from_rule.choice_generic;
+        into_rule.choice_skipped += from_rule.choice_skipped;
     }
 }
 
@@ -296,7 +306,10 @@ void print_stats(std::string_view suite, std::string_view stage, std::size_t fil
               << stats.generic_rule_frames << '\t' << stats.simple_rule_frames << '\t'
               << stats.loop_rule_frames << '\t'
               << stats.lr_head_frames << '\t' << stats.alternative_failures << '\t'
-              << stats.repetition_failures << '\t' << stats.rewind_operations << '\t'
+              << stats.repetition_failures << '\t' << stats.choice_direct << '\t'
+              << stats.choice_groups << '\t' << stats.choice_no_match << '\t'
+              << stats.choice_generic << '\t' << stats.choice_skipped << '\t'
+              << stats.rewind_operations << '\t'
               << stats.lr_attempts << '\t' << stats.accepted_growth_rounds << '\t'
               << stats.seed_hits << '\t' << stats.record_count << '\t' << stats.reachable_records
               << '\t' << stats.rewound_records << '\t' << stats.undo_count << '\t'
@@ -310,7 +323,9 @@ void print_rule_stats(std::string_view suite, std::string_view stage,
 {
     for (const auto& [name, rule] : stats.rules) {
         std::cout << suite << '\t' << stage << '\t' << name << '\t' << rule.evaluations << '\t'
-                  << rule.failures << "\t1\n";
+                  << rule.failures << '\t' << rule.choice_direct << '\t' << rule.choice_groups
+                  << '\t' << rule.choice_no_match << '\t' << rule.choice_generic << '\t'
+                  << rule.choice_skipped << "\t1\n";
     }
 }
 #endif
@@ -396,7 +411,8 @@ try {
             add_stats(parse_total, parser_stats(expected));
         }
         if (rule_stats) {
-            std::cout << "suite\tstage\trule\tevaluations\tfailures\tok\n";
+            std::cout << "suite\tstage\trule\tevaluations\tfailures\tchoice_direct"
+                         "\tchoice_groups\tchoice_no_match\tchoice_generic\tchoice_skipped\tok\n";
             print_rule_stats(suite, "lex", lex_total);
             print_rule_stats(suite, "parse", parse_total);
         } else {
@@ -404,7 +420,8 @@ try {
                          "\tmax_active_rule_depth\tgeneric_rule_frames\tsimple_rule_frames"
                          "\tloop_rule_frames"
                          "\tlr_head_frames\talternative_failures\trepetition_failures"
-                         "\trewind_operations\tlr_attempts\tgrowth_rounds"
+                         "\tchoice_direct\tchoice_groups\tchoice_no_match\tchoice_generic"
+                         "\tchoice_skipped\trewind_operations\tlr_attempts\tgrowth_rounds"
                          "\tseed_hits\trecords\treachable\trewound\tundo\treserved_bytes"
                          "\tstorage_allocations\tstorage_allocated_bytes\tstorage_peak_bytes"
                          "\tshared_roots\tok\n";
