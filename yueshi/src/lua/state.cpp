@@ -16,8 +16,8 @@ namespace ys
         State::State()
             : m_out(&std::cout), m_eval(m_heap, *m_out) {}
 
-        std::optional<AstNode> State::parse_string(const std::string& source,
-                                                   std::vector<std::string>& errors)
+        std::optional<AstDocument> State::parse_string(const std::string& source,
+                                                       std::vector<std::string>& errors)
         {
             auto pr = compile_source(source);
             errors = std::move(pr.errors);

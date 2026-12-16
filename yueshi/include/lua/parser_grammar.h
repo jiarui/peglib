@@ -21,7 +21,7 @@
 //   - A rule is `RULE(name) { return body; };`, its action `ACT(name) = lambda;`.
 //     The action's positional args are the body's non-void results, in order:
 //     the tok_id()/tok_char() leaves are void and filtered out, the op_tok_*()
-//     leaves survive as a Token.
+//     leaves survive as a StreamToken.
 //   - `Span` holds TOKEN indices; source bytes come from bstart()/bend().
 //   - `*(op >> opd)` -> vector<tuple<Token, AstNode>>; `*x`/`+x` -> vector<T>;
 //     `-x` -> optional<T> (void if x is void); `A | B` -> common type T.
@@ -47,8 +47,8 @@ namespace ys
         namespace parserconv
         {
 
-        // Forward decl (defined after the grammar); used by the attnamelist action.
-        inline Attrib attrib_of(const std::string& s);
+        // Forward decl (defined after the grammar); used by attnamelist.
+        inline Attrib attrib_of(std::string_view s);
 
         // Source byte span of a match (Span carries token indices).
         template<class Ctx>
@@ -60,93 +60,97 @@ namespace ys
             return c.at(last).end;
         }
 
-        template<class Ctx>
-        std::string fold_text(Ctx& c, std::size_t pos)
+        template<class Ctx, class T>
+        AstNode make_ast(Ctx& c, T&& node)
         {
-            return c.fold_value_at(pos, [](auto&& token) -> std::string {
-                using T = std::remove_reference_t<decltype(token)>;
-                if constexpr (std::is_const_v<T>) {
-                    return std::string{token.text()};
-                } else {
-                    return token.take_text();
-                }
-            });
+            return c.user().doc->make<std::remove_cvref_t<T>>(std::forward<T>(node));
+        }
+
+        // A token's text remains a zero-copy AstText view into the shared
+        // TextStore (source slice or decoded arena).
+        template<class Ctx>
+        AstText fold_text(Ctx& c, std::size_t pos)
+        {
+            const StreamToken& token = c.at(pos);
+            return AstText{c.user().store, token.info.text};
+        }
+
+        // Names are immutable views; "taking" simply copies the two-word
+        // AstText handle into the consuming node.
+        inline AstText take_name(const AstNode& node)
+        {
+            return get<Name>(node).name;
         }
 
         // Binary operator node: `lhs op rhs`, spanning the match.
         template<class Ctx>
-        AstNode binary(const Ctx& c, peg::Span sp, BinOpKind op, AstNode lhs, AstNode rhs)
+        AstNode binary(Ctx& c, peg::Span sp, BinOpKind op, AstNode lhs, AstNode rhs)
         {
             BinOp b;
             b.op = op;
-            b.lhs = Box{std::move(lhs)};
-            b.rhs = Box{std::move(rhs)};
+            b.lhs = lhs;
+            b.rhs = rhs;
             b.start = bstart(c, sp);
             b.end = bend(c, sp);
-            return b;
+            return make_ast(c, std::move(b));
         }
 
         // A left-associative binary chain: `first`, then one node per
-        // (operator, operand) pair from left to right, so a + b + c is
-        // (a + b) + c.
+        // (operator, operand) pair from left to right.
         template<class Ctx, class KindFn>
-        AstNode left_assoc(const Ctx& c,
+        AstNode left_assoc(Ctx& c,
                            peg::Span sp,
                            AstNode first,
-                           std::vector<std::tuple<Token, AstNode>> rest,
+                           std::vector<std::tuple<StreamToken, AstNode>> rest,
                            KindFn kind)
         {
-            AstNode acc = std::move(first);
+            AstNode acc = first;
             for (auto& [opt, rhs] : rest)
-                acc = binary(c, sp, kind(opt), std::move(acc), std::move(rhs));
+                acc = binary(c, sp, kind(opt), acc, rhs);
             return acc;
         }
 
-        // One left-associative binary level of the expression ladder:
-        //   name = operand (ops operand)*
-        // `ops` is an expression over the op_tok_*() leaves; `kind` names the
-        // function that maps the operator token to its BinOpKind.
 #define YS_BIN_LEFT(name, operand, ops, kind)                                                        \
     RULE(name) { return operand >> *((ops) >> operand); };                                          \
-    ACT(name) = [](auto& c, peg::Span sp, AstNode first, std::vector<std::tuple<Token, AstNode>> rest) \
+    ACT(name) = [](auto& c, peg::Span sp, AstNode first, std::vector<std::tuple<StreamToken, AstNode>> rest) \
                     -> AstNode {                                                                    \
-        return left_assoc(c, sp, std::move(first), std::move(rest), kind);                          \
+        return left_assoc(c, sp, first, std::move(rest), kind);                                     \
     }
 
-        // A Block holding `first` and the elements of `rest` as its
-        // statements: the carrier of every list (explist, namelist, fieldlist).
-        inline AstNode list_of(AstNode first, std::vector<AstNode> rest)
+        template<class T>
+        std::vector<T> list_of(T first, std::vector<T> rest)
         {
-            Block list;
-            list.stmts.emplace_back(Box{std::move(first)});
-            for (auto& r : rest) list.stmts.emplace_back(Box{std::move(r)});
-            return list;
+            std::vector<T> values;
+            values.reserve(rest.size() + 1);
+            values.emplace_back(std::move(first));
+            for (auto& value : rest) values.emplace_back(std::move(value));
+            return values;
         }
 
         // One or more unary operators applied to an operand: one UnOp node
         // per operator, folded right to left so that `--x` is Neg(Neg(x)).
         template<class Ctx>
-        AstNode unary_chain(const Ctx& c, peg::Span sp, std::vector<Token> ops, AstNode operand)
+        AstNode unary_chain(Ctx& c, peg::Span sp, std::vector<StreamToken> ops, AstNode operand)
         {
-            AstNode acc = std::move(operand);
+            AstNode acc = operand;
             for (auto it = ops.rbegin(); it != ops.rend(); ++it) {
                 UnOp u;
-                const Token& op = *it;
+                const StreamToken& op = *it;
                 if (op.id == '-') u.op = UnOpKind::Neg;
-                else if (op.id == static_cast<Token::TokenIDType>(TokenID::TK_NOT)) u.op = UnOpKind::Not;
+                else if (op.id == static_cast<StreamToken::TokenIDType>(TokenID::TK_NOT)) u.op = UnOpKind::Not;
                 else if (op.id == '#') u.op = UnOpKind::Len;
                 else u.op = UnOpKind::BNot;  // '~'
-                u.operand = Box{std::move(acc)};
+                u.operand = acc;
                 u.start = bstart(c, sp);
                 u.end = bend(c, sp);
-                acc = std::move(u);
+                acc = make_ast(c, std::move(u));
             }
             return acc;
         }
 
         struct PEG_GRAMMAR(LuaParser, AstNode)
         {
-            using IDType = Token::TokenIDType;
+            using IDType = StreamToken::TokenIDType;
 
             // -----------------------------------------------------------------
             // Terminal helpers.
@@ -157,11 +161,11 @@ namespace ys
             // -----------------------------------------------------------------
             static constexpr auto tok_id(TokenID id)
             {
-                return peg::tok_is<Token, IDType>{static_cast<IDType>(id)};
+                return peg::tok_is<StreamToken, IDType>{static_cast<IDType>(id)};
             }
             static constexpr auto tok_char(int ch)
             {
-                return peg::tok_is<Token, IDType>{static_cast<IDType>(ch)};
+                return peg::tok_is<StreamToken, IDType>{static_cast<IDType>(ch)};
             }
             static constexpr auto op_tok_id(TokenID id) { return tok(tok_id(id)); }
             static constexpr auto op_tok_char(int ch) { return tok(tok_char(ch)); }
@@ -171,109 +175,104 @@ namespace ys
             // =================================================================
             RULE(nil) { return tok_id(TokenID::TK_NIL); };
             ACT(nil) = [](auto& c, peg::Span sp) -> AstNode {
-                return Nil{bstart(c, sp), bend(c, sp)};
+                return make_ast(c, Nil{bstart(c, sp), bend(c, sp)});
             };
 
             RULE(true_) { return tok_id(TokenID::TK_TRUE); };
             ACT(true_) = [](auto& c, peg::Span sp) -> AstNode {
-                return True{bstart(c, sp), bend(c, sp)};
+                return make_ast(c, True{bstart(c, sp), bend(c, sp)});
             };
 
             RULE(false_) { return tok_id(TokenID::TK_FALSE); };
             ACT(false_) = [](auto& c, peg::Span sp) -> AstNode {
-                return False{bstart(c, sp), bend(c, sp)};
+                return make_ast(c, False{bstart(c, sp), bend(c, sp)});
             };
 
             RULE(dots) { return tok_id(TokenID::TK_DOTS); };
             ACT(dots) = [](auto& c, peg::Span sp) -> AstNode {
-                return Vararg{bstart(c, sp), bend(c, sp)};
+                return make_ast(c, Vararg{bstart(c, sp), bend(c, sp)});
             };
 
             RULE(number) { return tok_id(TokenID::TK_INT) | tok_id(TokenID::TK_FLT); };
             ACT(number) = [](auto& c, peg::Span sp) -> AstNode {
-                const Token& t = c.at(sp.start);
+                const StreamToken& t = c.at(sp.start);
                 std::size_t s = bstart(c, sp), e = bend(c, sp);
                 if (t.id == static_cast<IDType>(TokenID::TK_INT))
-                    return IntLit{t.integer(), s, e};
-                return FltLit{t.floating(), s, e};
+                    return make_ast(c, IntLit{t.integer(), s, e});
+                return make_ast(c, FltLit{t.floating(), s, e});
             };
 
             RULE(literal_string) { return tok_id(TokenID::TK_STRING); };
             ACT(literal_string) = [](auto& c, peg::Span sp) -> AstNode {
-                return StrLit{fold_text(c, sp.start), bstart(c, sp), bend(c, sp)};
+                return make_ast(c, StrLit{fold_text(c, sp.start), bstart(c, sp), bend(c, sp)});
             };
 
             RULE(name_token) { return tok_id(TokenID::TK_NAME); };
             ACT(name_token) = [](auto& c, peg::Span sp) -> AstNode {
-                return Name{fold_text(c, sp.start), bstart(c, sp), bend(c, sp)};
+                return make_ast(c, Name{fold_text(c, sp.start), bstart(c, sp), bend(c, sp)});
             };
 
             // =================================================================
-            // explist / namelist / parlist (§9)
-            // Each is `head {',' tail}` with a void ','. The list travels in a
-            // Block node (reused as a generic vector of Box), the convention
-            // every list below follows.
+            // explist / namelist / parlist (§9): lists remain fold values and
+            // become fields of their final consumer without an AST carrier node.
             // =================================================================
-            RULE(explist) { return exp >> *(tok_char(',') >> exp); };
-            ACT(explist) = [](auto&, peg::Span, AstNode first, std::vector<AstNode> rest) -> AstNode {
-                return list_of(std::move(first), std::move(rest));
+            RULE(explist, std::vector<AstNode>) { return exp >> *(tok_char(',') >> exp); };
+            ACT(explist) = [](auto&, peg::Span, AstNode first, std::vector<AstNode> rest) -> std::vector<AstNode> {
+                return list_of(first, std::move(rest));
             };
 
-            RULE(namelist) { return name_token >> *(tok_char(',') >> name_token); };
-            ACT(namelist) = [](auto&, peg::Span, AstNode first, std::vector<AstNode> rest) -> AstNode {
-                return list_of(std::move(first), std::move(rest));
+            RULE(namelist, std::vector<AstNode>) { return name_token >> *(tok_char(',') >> name_token); };
+            ACT(namelist) = [](auto&, peg::Span, AstNode first, std::vector<AstNode> rest) -> std::vector<AstNode> {
+                return list_of(first, std::move(rest));
             };
 
-            // parlist_names = namelist [',' '...']. ',' void -> optional<AstNode>.
-            RULE(parlist_names) { return namelist >> -(tok_char(',') >> dots); };
-            ACT(parlist_names) = [](auto&, peg::Span, AstNode names, std::optional<AstNode> vararg) -> AstNode {
-                Block list = std::move(get<Block>(names));
-                if (vararg) list.stmts.emplace_back(Box{std::move(*vararg)});
-                return list;
+            RULE(parlist_names, std::vector<AstNode>) { return namelist >> -(tok_char(',') >> dots); };
+            ACT(parlist_names) = [](auto&, peg::Span, std::vector<AstNode> names,
+                                    std::optional<AstNode> vararg) -> std::vector<AstNode> {
+                if (vararg) names.push_back(*vararg);
+                return names;
             };
 
-            RULE(parlist_dots) { return dots; };
-            ACT(parlist_dots) = [](auto&, peg::Span, AstNode d) -> AstNode {
-                Block list;
-                list.stmts.emplace_back(Box{std::move(d)});
-                return list;
+            RULE(parlist_dots, std::vector<AstNode>) { return dots; };
+            ACT(parlist_dots) = [](auto&, peg::Span, AstNode d) -> std::vector<AstNode> {
+                return {d};
             };
 
-            RULE(parlist) { return parlist_names | parlist_dots; };
+            RULE(parlist, std::vector<AstNode>) { return parlist_names | parlist_dots; };
 
             // =================================================================
             // tableconstructor + fields (defined before args, which can be a table).
             // =================================================================
-            RULE(field_named) { return name_token >> tok_char('=') >> exp; };
-            ACT(field_named) = [](auto& c, peg::Span sp, AstNode nm, AstNode val) -> AstNode {
+            RULE(field_named, FieldEntry) { return name_token >> tok_char('=') >> exp; };
+            ACT(field_named) = [](auto& c, peg::Span sp, AstNode nm, AstNode val) -> FieldEntry {
                 FieldEntry f;
                 f.kind = FieldEntry::Kind::Named;
-                f.name = get<Name>(nm).name;
-                f.value = Box{std::move(val)};
+                f.name = take_name(nm);
+                f.value = val;
                 f.start = bstart(c, sp);
                 f.end = bend(c, sp);
                 return f;
             };
 
-            RULE(field_bracketed)
+            RULE(field_bracketed, FieldEntry)
             {
                 return tok_char('[') >> exp >> tok_char(']') >> tok_char('=') >> exp;
             };
-            ACT(field_bracketed) = [](auto& c, peg::Span sp, AstNode key, AstNode val) -> AstNode {
+            ACT(field_bracketed) = [](auto& c, peg::Span sp, AstNode key, AstNode val) -> FieldEntry {
                 FieldEntry f;
                 f.kind = FieldEntry::Kind::Bracketed;
-                f.key = Box{std::move(key)};
-                f.value = Box{std::move(val)};
+                f.key = key;
+                f.value = val;
                 f.start = bstart(c, sp);
                 f.end = bend(c, sp);
                 return f;
             };
 
-            RULE(field_positional) { return exp; };
-            ACT(field_positional) = [](auto& c, peg::Span sp, AstNode val) -> AstNode {
+            RULE(field_positional, FieldEntry) { return exp; };
+            ACT(field_positional) = [](auto& c, peg::Span sp, AstNode val) -> FieldEntry {
                 FieldEntry f;
                 f.kind = FieldEntry::Kind::Positional;
-                f.value = Box{std::move(val)};
+                f.value = val;
                 f.start = bstart(c, sp);
                 f.end = bend(c, sp);
                 return f;
@@ -281,40 +280,39 @@ namespace ys
 
             // Ordered: bracketed/named before positional so `x = 1` and `[k]=v`
             // are not misread as positional exps.
-            RULE(field) { return field_bracketed | field_named | field_positional; };
+            RULE(field, FieldEntry) { return field_bracketed | field_named | field_positional; };
 
             static constexpr auto fieldsep() { return tok_char(',') | tok_char(';'); }
-            // field {fieldsep field} [fieldsep]. The trailing optional
-            // fieldsep is void, so the action sees (first, rest).
-            RULE(fieldlist) { return field >> *(fieldsep() >> field) >> -fieldsep(); };
-            ACT(fieldlist) = [](auto&, peg::Span, AstNode first, std::vector<AstNode> rest) -> AstNode {
-                return list_of(std::move(first), std::move(rest));
+            RULE(fieldlist, std::vector<FieldEntry>)
+            {
+                return field >> *(fieldsep() >> field) >> -fieldsep();
+            };
+            ACT(fieldlist) = [](auto&, peg::Span, FieldEntry first,
+                                std::vector<FieldEntry> rest) -> std::vector<FieldEntry> {
+                return list_of(first, std::move(rest));
             };
 
             RULE(tableconstructor) { return tok_char('{') >> -fieldlist >> tok_char('}'); };
-            ACT(tableconstructor) = [](auto& c, peg::Span sp, std::optional<AstNode> listnode) -> AstNode {
+            ACT(tableconstructor) = [](auto& c, peg::Span sp,
+                                       std::optional<std::vector<FieldEntry>> fields) -> AstNode {
                 TableCtor t;
-                if (listnode) {
-                    for (auto& box : get<Block>(*listnode).stmts)
-                        t.fields.push_back(std::move(get<FieldEntry>(*box)));
-                }
+                if (fields) t.fields = std::move(*fields);
                 t.start = bstart(c, sp);
                 t.end = bend(c, sp);
-                return t;
+                return make_ast(c, std::move(t));
             };
 
             // args (§9).
             RULE(args_paren) { return tok_char('(') >> -explist >> tok_char(')'); };
             // The parameter is not called `args`: that is the handle of the
             // rule below, and a class-scope action must not hide it (MSVC C4458).
-            ACT(args_paren) = [](auto& c, peg::Span sp, std::optional<AstNode> arglist) -> AstNode {
+            ACT(args_paren) = [](auto& c, peg::Span sp,
+                                 std::optional<std::vector<AstNode>> arglist) -> AstNode {
                 Call node;
-                if (arglist)
-                    for (auto& box : get<Block>(*arglist).stmts)
-                        node.args.emplace_back(std::move(box));
+                if (arglist) node.args = std::move(*arglist);
                 node.start = bstart(c, sp);
                 node.end = bend(c, sp);
-                return node;
+                return make_ast(c, std::move(node));
             };
             // args = paren | table | string. All three yield an AstNode
             // (Call / TableCtor / StrLit): the rule is transparent.
@@ -348,10 +346,10 @@ namespace ys
             RULE(primary_parens) { return tok_char('(') >> exp >> tok_char(')'); };
             ACT(primary_parens) = [](auto& c, peg::Span sp, AstNode e) -> AstNode {
                 Paren node;
-                node.exp = Box{std::move(e)};
+                node.exp = e;
                 node.start = bstart(c, sp);
                 node.end = bend(c, sp);
-                return node;
+                return make_ast(c, std::move(node));
             };
             // primary ::= Name | '(' exp ')'. Both yield an AstNode.
             RULE(primary) { return name_token | primary_parens; };
@@ -359,33 +357,33 @@ namespace ys
             RULE(suffix_field) { return tok_char('.') >> name_token; };
             ACT(suffix_field) = [](auto& c, peg::Span sp, AstNode nm) -> AstNode {
                 Field node;
-                node.name = get<Name>(nm).name;  // no leading dot; printer adds it
+                node.name = take_name(nm);  // no leading dot; printer adds it
                 node.start = bstart(c, sp);
                 node.end = bend(c, sp);
-                return node;
+                return make_ast(c, std::move(node));
             };
 
             RULE(suffix_index) { return tok_char('[') >> exp >> tok_char(']'); };
             ACT(suffix_index) = [](auto& c, peg::Span sp, AstNode key) -> AstNode {
                 Index node;
-                node.key = Box{std::move(key)};
+                node.key = key;
                 node.start = bstart(c, sp);
                 node.end = bend(c, sp);
-                return node;
+                return make_ast(c, std::move(node));
             };
 
             RULE(suffix_method) { return tok_char(':') >> name_token >> args; };
             ACT(suffix_method) = [](auto& c, peg::Span sp, AstNode nm, AstNode argsnode) -> AstNode {
                 MethodCall node;
-                node.method = get<Name>(nm).name;  // no colon; printer adds it
+                node.method = take_name(nm);  // no colon; printer adds it
                 if (holds<Call>(argsnode)) {
                     node.args = std::move(get<Call>(argsnode).args);
                 } else {
-                    node.args.emplace_back(Box{std::move(argsnode)});
+                    node.args.emplace_back(argsnode);
                 }
                 node.start = bstart(c, sp);
                 node.end = bend(c, sp);
-                return node;
+                return make_ast(c, std::move(node));
             };
 
             RULE(prefixexp)
@@ -396,28 +394,28 @@ namespace ys
                 AstNode acc = std::move(first);
                 for (auto& r : rest) {
                     if (holds<Field>(r)) {
-                        get<Field>(r).obj = Box{std::move(acc)};
+                        get<Field>(r).obj = acc;
                         acc = std::move(r);
                     } else if (holds<Index>(r)) {
-                        get<Index>(r).obj = Box{std::move(acc)};
+                        get<Index>(r).obj = acc;
                         acc = std::move(r);
                     } else if (holds<MethodCall>(r)) {
-                        get<MethodCall>(r).obj = Box{std::move(acc)};
+                        get<MethodCall>(r).obj = acc;
                         acc = std::move(r);
                     } else if (holds<Call>(r)) {
                         // args_paren -> a Call with func empty: fill it.
-                        get<Call>(r).func = Box{std::move(acc)};
+                        get<Call>(r).func = acc;
                         acc = std::move(r);
                     } else {
                         // tableconstructor or literal_string (from args): the
                         // whole value is the single argument of a fresh Call
                         // whose function is the value so far.
                         Call node;
-                        node.func = Box{std::move(acc)};
-                        node.args.emplace_back(Box{std::move(r)});
+                        node.func = acc;
+                        node.args.push_back(r);
                         node.start = bstart(c, sp);
                         node.end = bend(c, sp);
-                        acc = std::move(node);
+                        acc = make_ast(c, std::move(node));
                     }
                 }
                 return acc;
@@ -428,18 +426,20 @@ namespace ys
             //   functiondef ::= function funcbody
             //   funcbody    ::= '(' [parlist] ')' block end
             // =================================================================
-            RULE(funcbody)
+            RULE(funcbody, FuncBody)
             {
                 return tok_char('(') >> -parlist >> tok_char(')') >> block >> tok_id(TokenID::TK_END);
             };
-            ACT(funcbody) = [](auto& c, peg::Span sp, std::optional<AstNode> parlistnode, AstNode bodynode) -> AstNode {
+            ACT(funcbody) = [](auto& c, peg::Span sp,
+                               std::optional<std::vector<AstNode>> parlist,
+                               AstNode bodynode) -> FuncBody {
                 FuncBody fb;
-                if (parlistnode) {
-                    for (auto& box : get<Block>(*parlistnode).stmts) {
+                if (parlist) {
+                    for (auto& box : *parlist) {
                         Param p;
-                        if (holds<Name>(*box)) {
+                        if (holds<Name>(box)) {
                             p.kind = Param::Kind::Name;
-                            p.name = get<Name>(*box).name;
+                            p.name = take_name(box);
                         } else {
                             p.kind = Param::Kind::Vararg;
                         }
@@ -448,19 +448,19 @@ namespace ys
                         fb.params.push_back(std::move(p));
                     }
                 }
-                fb.body = Box{std::move(bodynode)};
+                fb.body = bodynode;
                 fb.start = bstart(c, sp);
                 fb.end = bend(c, sp);
                 return fb;
             };
 
             RULE(functiondef) { return tok_id(TokenID::TK_FUNCTION) >> funcbody; };
-            ACT(functiondef) = [](auto& c, peg::Span sp, AstNode bodynode) -> AstNode {
+            ACT(functiondef) = [](auto& c, peg::Span sp, FuncBody body) -> AstNode {
                 FuncDef fd;
-                fd.body = std::move(get<FuncBody>(bodynode));
+                fd.body = std::move(body);
                 fd.start = bstart(c, sp);
                 fd.end = bend(c, sp);
-                return fd;
+                return make_ast(c, std::move(fd));
             };
 
             // =================================================================
@@ -478,7 +478,7 @@ namespace ys
             // unop (level 11) sits between mul (10) and pow (12): -2^2 == -4, 2^-2 == .25.
             RULE(pow_exp) { return simple_exp >> -(op_tok_char('^') >> unop_exp); };
             ACT(pow_exp) = [](auto& c, peg::Span sp, AstNode lhs,
-                              std::optional<std::tuple<Token, AstNode>> rhs) -> AstNode {
+                              std::optional<std::tuple<StreamToken, AstNode>> rhs) -> AstNode {
                 if (!rhs) return lhs;
                 return binary(c, sp, BinOpKind::Pow, std::move(lhs), std::get<1>(std::move(*rhs)));
             };
@@ -491,27 +491,27 @@ namespace ys
                        op_tok_char('~');
             }
             RULE(unop_exp) { return *unop_op() >> pow_exp; };
-            ACT(unop_exp) = [](auto& c, peg::Span sp, std::vector<Token> ops, AstNode operand) -> AstNode {
+            ACT(unop_exp) = [](auto& c, peg::Span sp, std::vector<StreamToken> ops, AstNode operand) -> AstNode {
                 return unary_chain(c, sp, std::move(ops), std::move(operand));
             };
 
             // The kind of each operator of a level, by its token.
-            static BinOpKind mul_kind(const Token& o)
+            static BinOpKind mul_kind(const StreamToken& o)
             {
                 if (o.id == '*') return BinOpKind::Mul;
                 if (o.id == '/') return BinOpKind::Div;
                 if (o.id == static_cast<IDType>(TokenID::TK_IDIV)) return BinOpKind::FloorDiv;
                 return BinOpKind::Mod;
             }
-            static BinOpKind add_kind(const Token& o) { return o.id == '+' ? BinOpKind::Add : BinOpKind::Sub; }
-            static BinOpKind shift_kind(const Token& o)
+            static BinOpKind add_kind(const StreamToken& o) { return o.id == '+' ? BinOpKind::Add : BinOpKind::Sub; }
+            static BinOpKind shift_kind(const StreamToken& o)
             {
                 return o.id == static_cast<IDType>(TokenID::TK_SHL) ? BinOpKind::Shl : BinOpKind::Shr;
             }
-            static BinOpKind band_kind(const Token&) { return BinOpKind::BAnd; }
-            static BinOpKind bxor_kind(const Token&) { return BinOpKind::BXor; }
-            static BinOpKind bor_kind(const Token&) { return BinOpKind::BOr; }
-            static BinOpKind rel_kind(const Token& o)
+            static BinOpKind band_kind(const StreamToken&) { return BinOpKind::BAnd; }
+            static BinOpKind bxor_kind(const StreamToken&) { return BinOpKind::BXor; }
+            static BinOpKind bor_kind(const StreamToken&) { return BinOpKind::BOr; }
+            static BinOpKind rel_kind(const StreamToken& o)
             {
                 if (o.id == '<') return BinOpKind::Lt;
                 if (o.id == '>') return BinOpKind::Gt;
@@ -520,8 +520,8 @@ namespace ys
                 if (o.id == static_cast<IDType>(TokenID::TK_NE)) return BinOpKind::Ne;
                 return BinOpKind::Eq;
             }
-            static BinOpKind and_kind(const Token&) { return BinOpKind::And; }
-            static BinOpKind or_kind(const Token&) { return BinOpKind::Or; }
+            static BinOpKind and_kind(const StreamToken&) { return BinOpKind::And; }
+            static BinOpKind or_kind(const StreamToken&) { return BinOpKind::Or; }
 
             static constexpr auto mul_op()
             {
@@ -545,7 +545,7 @@ namespace ys
             // concat (level 8, right-assoc): add ('..' concat)?.
             RULE(concat_exp) { return add_exp >> -(concat_op() >> concat_exp); };
             ACT(concat_exp) = [](auto& c, peg::Span sp, AstNode lhs,
-                                 std::optional<std::tuple<Token, AstNode>> rhs) -> AstNode {
+                                 std::optional<std::tuple<StreamToken, AstNode>> rhs) -> AstNode {
                 if (!rhs) return lhs;
                 return binary(c, sp, BinOpKind::Concat, std::move(lhs), std::get<1>(std::move(*rhs)));
             };
@@ -571,23 +571,23 @@ namespace ys
                 Block b;
                 for (auto& s : stats) {
                     if (holds<Skip>(s) || holds<Nil>(s)) continue;
-                    b.stmts.emplace_back(Box{std::move(s)});
+                    b.stmts.emplace_back(s);
                 }
                 if (ret && !holds<Skip>(*ret) && !holds<Nil>(*ret))
-                    b.stmts.emplace_back(Box{std::move(*ret)});
+                    b.stmts.emplace_back(*ret);
                 b.start = bstart(c, sp);
                 b.end = bend(c, sp);
-                return b;
+                return make_ast(c, std::move(b));
             };
 
             RULE(stat_break) { return tok_id(TokenID::TK_BREAK); };
             ACT(stat_break) = [](auto& c, peg::Span sp) -> AstNode {
-                return Break{bstart(c, sp), bend(c, sp)};
+                return make_ast(c, Break{bstart(c, sp), bend(c, sp)});
             };
 
             RULE(stat_goto) { return tok_id(TokenID::TK_GOTO) >> name_token; };
             ACT(stat_goto) = [](auto& c, peg::Span sp, AstNode nm) -> AstNode {
-                return Goto{get<Name>(nm).name, bstart(c, sp), bend(c, sp)};
+                return make_ast(c, Goto{take_name(nm), bstart(c, sp), bend(c, sp)});
             };
 
             RULE(stat_label)
@@ -595,16 +595,16 @@ namespace ys
                 return tok_id(TokenID::TK_DBCOLON) >> name_token >> tok_id(TokenID::TK_DBCOLON);
             };
             ACT(stat_label) = [](auto& c, peg::Span sp, AstNode nm) -> AstNode {
-                return Label{get<Name>(nm).name, bstart(c, sp), bend(c, sp)};
+                return make_ast(c, Label{take_name(nm), bstart(c, sp), bend(c, sp)});
             };
 
             RULE(stat_do) { return tok_id(TokenID::TK_DO) >> block >> tok_id(TokenID::TK_END); };
             ACT(stat_do) = [](auto& c, peg::Span sp, AstNode body) -> AstNode {
                 Do node;
-                node.body = Box{std::move(body)};
+                node.body = body;
                 node.start = bstart(c, sp);
                 node.end = bend(c, sp);
-                return node;
+                return make_ast(c, std::move(node));
             };
 
             RULE(stat_while)
@@ -614,11 +614,11 @@ namespace ys
             };
             ACT(stat_while) = [](auto& c, peg::Span sp, AstNode cond, AstNode body) -> AstNode {
                 While node;
-                node.cond = Box{std::move(cond)};
-                node.body = Box{std::move(body)};
+                node.cond = cond;
+                node.body = body;
                 node.start = bstart(c, sp);
                 node.end = bend(c, sp);
-                return node;
+                return make_ast(c, std::move(node));
             };
 
             RULE(stat_repeat)
@@ -627,11 +627,11 @@ namespace ys
             };
             ACT(stat_repeat) = [](auto& c, peg::Span sp, AstNode body, AstNode cond) -> AstNode {
                 Repeat node;
-                node.body = Box{std::move(body)};
-                node.cond = Box{std::move(cond)};
+                node.body = body;
+                node.cond = cond;
                 node.start = bstart(c, sp);
                 node.end = bend(c, sp);
-                return node;
+                return make_ast(c, std::move(node));
             };
 
             // if exp then block {elseif exp then block} [else block] end.
@@ -648,13 +648,13 @@ namespace ys
                               std::vector<std::tuple<AstNode, AstNode>> elseifs,
                               std::optional<AstNode> else_block) -> AstNode {
                 If node;
-                node.branches.emplace_back(Box{std::move(cond0)}, Box{std::move(body0)});
+                node.branches.emplace_back(cond0, body0);
                 for (auto& [cond, body] : elseifs)
-                    node.branches.emplace_back(Box{std::move(cond)}, Box{std::move(body)});
-                if (else_block) node.else_body = Box{std::move(*else_block)};
+                    node.branches.emplace_back(cond, body);
+                if (else_block) node.else_body = *else_block;
                 node.start = bstart(c, sp);
                 node.end = bend(c, sp);
-                return node;
+                return make_ast(c, std::move(node));
             };
 
             // numeric for: for Name '=' exp ',' exp [',' exp] do block end.
@@ -667,14 +667,14 @@ namespace ys
             ACT(stat_numfor) = [](auto& c, peg::Span sp, AstNode varnm, AstNode init, AstNode limit,
                                  std::optional<AstNode> step, AstNode body) -> AstNode {
                 NumericFor node;
-                node.var = get<Name>(varnm).name;
-                node.init = Box{std::move(init)};
-                node.limit = Box{std::move(limit)};
-                if (step) node.step = Box{std::move(*step)};
-                node.body = Box{std::move(body)};
+                node.var = take_name(varnm);
+                node.init = init;
+                node.limit = limit;
+                if (step) node.step = *step;
+                node.body = body;
                 node.start = bstart(c, sp);
                 node.end = bend(c, sp);
-                return node;
+                return make_ast(c, std::move(node));
             };
 
             // generic for: for namelist in explist do block end.
@@ -683,51 +683,49 @@ namespace ys
                 return tok_id(TokenID::TK_FOR) >> namelist >> tok_id(TokenID::TK_IN) >> explist >>
                        tok_id(TokenID::TK_DO) >> block >> tok_id(TokenID::TK_END);
             };
-            ACT(stat_genfor) = [](auto& c, peg::Span sp, AstNode namesnode, AstNode exprsnode, AstNode body) -> AstNode {
+            ACT(stat_genfor) = [](auto& c, peg::Span sp, std::vector<AstNode> names,
+                                  std::vector<AstNode> exprs, AstNode body) -> AstNode {
                 GenericFor node;
-                for (auto& box : get<Block>(namesnode).stmts)
-                    node.names.push_back(get<Name>(*box).name);
-                for (auto& box : get<Block>(exprsnode).stmts)
-                    node.exprs.emplace_back(std::move(box));
-                node.body = Box{std::move(body)};
+                for (auto& name : names) node.names.push_back(take_name(name));
+                node.exprs = std::move(exprs);
+                node.body = body;
                 node.start = bstart(c, sp);
                 node.end = bend(c, sp);
-                return node;
+                return make_ast(c, std::move(node));
             };
 
             // attrib / attnamelist (§9). attrib ::= '<' Name '>'; the
             // attribute travels as a Name so attnamelist can map it.
-            RULE(attrib) { return tok_char('<') >> name_token >> tok_char('>'); };
-            ACT(attrib) = [](auto& c, peg::Span sp, AstNode nm) -> AstNode {
-                return Name{get<Name>(nm).name, bstart(c, sp), bend(c, sp)};
+            RULE(attrib, AstText) { return tok_char('<') >> name_token >> tok_char('>'); };
+            ACT(attrib) = [](auto&, peg::Span, AstNode nm) -> AstText {
+                return take_name(nm);
             };
 
             // attnamelist ::= Name attrib {',' Name attrib}. Each Name with
             // its optional attribute is a (AstNode, optional<AstNode>) pair;
             // the whole list is packed into a LocalDecl carrier.
-            RULE(attnamelist)
+            RULE(attnamelist, LocalDecl)
             {
                 return name_token >> -attrib >> *(tok_char(',') >> name_token >> -attrib);
             };
-            ACT(attnamelist) = [](auto&, peg::Span, AstNode first_nm, std::optional<AstNode> first_attr,
-                                 std::vector<std::tuple<AstNode, std::optional<AstNode>>> rest) -> AstNode {
+            ACT(attnamelist) = [](auto&, peg::Span, AstNode first_nm,
+                                  std::optional<AstText> first_attr,
+                                  std::vector<std::tuple<AstNode, std::optional<AstText>>> rest) -> LocalDecl {
                 LocalDecl carrier;
-                carrier.names.push_back(get<Name>(first_nm).name);
+                carrier.names.push_back(take_name(first_nm));
                 if (first_attr) {
-                    std::string attr = get<Name>(*first_attr).name;
-                    Attrib a = attrib_of(attr);
+                    Attrib a = attrib_of(first_attr->view());
                     carrier.attribs.push_back(a);
-                    if (a == Attrib::Invalid) carrier.invalid_attr_names.push_back(attr);
+                    if (a == Attrib::Invalid) carrier.invalid_attr_names.push_back(*first_attr);
                 } else {
                     carrier.attribs.push_back(Attrib::None);
                 }
                 for (auto& [nm, attr] : rest) {
-                    carrier.names.push_back(get<Name>(nm).name);
+                    carrier.names.push_back(take_name(nm));
                     if (attr) {
-                        std::string attr_name = get<Name>(*attr).name;
-                        Attrib a = attrib_of(attr_name);
+                        Attrib a = attrib_of(attr->view());
                         carrier.attribs.push_back(a);
-                        if (a == Attrib::Invalid) carrier.invalid_attr_names.push_back(attr_name);
+                        if (a == Attrib::Invalid) carrier.invalid_attr_names.push_back(*attr);
                     } else {
                         carrier.attribs.push_back(Attrib::None);
                     }
@@ -740,16 +738,12 @@ namespace ys
             {
                 return tok_id(TokenID::TK_LOCAL) >> attnamelist >> -(tok_char('=') >> explist);
             };
-            ACT(stat_local) = [](auto& c, peg::Span sp, AstNode carrier, std::optional<AstNode> values) -> AstNode {
-                LocalDecl node = std::move(get<LocalDecl>(carrier));
-                if (values) {
-                    std::vector<Box> vals;
-                    for (auto& box : get<Block>(*values).stmts) vals.emplace_back(std::move(box));
-                    node.values = std::move(vals);
-                }
+            ACT(stat_local) = [](auto& c, peg::Span sp, LocalDecl node,
+                                 std::optional<std::vector<AstNode>> values) -> AstNode {
+                if (values) node.values = std::move(*values);
                 node.start = bstart(c, sp);
                 node.end = bend(c, sp);
-                return node;
+                return make_ast(c, std::move(node));
             };
 
             // local function Name funcbody. Not desugared here: the parser
@@ -759,46 +753,45 @@ namespace ys
                 return tok_id(TokenID::TK_LOCAL) >> tok_id(TokenID::TK_FUNCTION) >> name_token >>
                        funcbody;
             };
-            ACT(stat_localfunc) = [](auto& c, peg::Span sp, AstNode nm, AstNode bodynode) -> AstNode {
+            ACT(stat_localfunc) = [](auto& c, peg::Span sp, AstNode nm, FuncBody body) -> AstNode {
                 LocalFunction node;
-                node.name = get<Name>(nm).name;
-                node.body = std::move(get<FuncBody>(bodynode));
+                node.name = take_name(nm);
+                node.body = std::move(body);
                 node.start = bstart(c, sp);
                 node.end = bend(c, sp);
-                return node;
+                return make_ast(c, std::move(node));
             };
 
             // function funcname funcbody (§9). funcname ::= Name {'.' Name} [':' Name].
-            RULE(funcname)
+            RULE(funcname, FuncName)
             {
                 return name_token >> *(tok_char('.') >> name_token) >> -(tok_char(':') >> name_token);
             };
             ACT(funcname) = [](auto&, peg::Span, AstNode base, std::vector<AstNode> dotted,
-                               std::optional<AstNode> method) -> AstNode {
+                               std::optional<AstNode> method) -> FuncName {
                 FuncName fn;
-                fn.fields.push_back(get<Name>(base).name);
-                for (auto& nm : dotted) fn.fields.push_back(get<Name>(nm).name);
-                if (method) fn.method = get<Name>(*method).name;
+                fn.fields.push_back(take_name(base));
+                for (auto& nm : dotted) fn.fields.push_back(take_name(nm));
+                if (method) fn.method = take_name(*method);
                 return fn;
             };
 
             RULE(stat_function) { return tok_id(TokenID::TK_FUNCTION) >> funcname >> funcbody; };
-            ACT(stat_function) = [](auto& c, peg::Span sp, AstNode fnname, AstNode bodynode) -> AstNode {
+            ACT(stat_function) = [](auto& c, peg::Span sp, FuncName fnname, FuncBody body) -> AstNode {
                 FuncStat node;
-                node.name = std::move(get<FuncName>(fnname));
-                node.body = std::move(get<FuncBody>(bodynode));
-                // §3.4.11 sugar: `function a.b:c (...) body end` is equivalent
-                // to `a.b.c = function(self, ...) body end`. A method name
-                // gets the implicit `self` parameter (the receiver).
+                node.name = std::move(fnname);
+                node.body = std::move(body);
+                // §3.4.11 sugar: `function a.b:c (...) body end` gets an
+                // implicit `self` parameter (the receiver).
                 if (node.name.method) {
                     Param self;
                     self.kind = Param::Kind::Name;
-                    self.name = "self";
+                    self.name = c.user().doc->add_text("self");
                     node.body.params.insert(node.body.params.begin(), std::move(self));
                 }
                 node.start = bstart(c, sp);
                 node.end = bend(c, sp);
-                return node;
+                return make_ast(c, std::move(node));
             };
 
             // Assignment versus function-call statement (§9).
@@ -808,25 +801,27 @@ namespace ys
             {
                 return prefixexp >> +(tok_char(',') >> prefixexp) >> tok_char('=') >> explist;
             };
-            ACT(stat_assign) = [](auto& c, peg::Span sp, AstNode first, std::vector<AstNode> more, AstNode values) -> AstNode {
+            ACT(stat_assign) = [](auto& c, peg::Span sp, AstNode first, std::vector<AstNode> more,
+                                  std::vector<AstNode> values) -> AstNode {
                 Assign a;
-                a.targets.emplace_back(Box{std::move(first)});
-                for (auto& v : more) a.targets.emplace_back(Box{std::move(v)});
-                for (auto& box : get<Block>(values).stmts) a.values.emplace_back(std::move(box));
+                a.targets.emplace_back(first);
+                for (auto& v : more) a.targets.emplace_back(v);
+                a.values = std::move(values);
                 a.start = bstart(c, sp);
                 a.end = bend(c, sp);
-                return a;
+                return make_ast(c, std::move(a));
             };
 
             // One target: prefixexp '=' explist.
             RULE(stat_assign1) { return prefixexp >> tok_char('=') >> explist; };
-            ACT(stat_assign1) = [](auto& c, peg::Span sp, AstNode target, AstNode values) -> AstNode {
+            ACT(stat_assign1) = [](auto& c, peg::Span sp, AstNode target,
+                                   std::vector<AstNode> values) -> AstNode {
                 Assign a;
-                a.targets.emplace_back(Box{std::move(target)});
-                for (auto& box : get<Block>(values).stmts) a.values.emplace_back(std::move(box));
+                a.targets.emplace_back(target);
+                a.values = std::move(values);
                 a.start = bstart(c, sp);
                 a.end = bend(c, sp);
-                return a;
+                return make_ast(c, std::move(a));
             };
 
             // A function call used as a statement (§9: stat ::= functioncall).
@@ -837,30 +832,27 @@ namespace ys
             RULE(stat_call) { return prefixexp; };
             ACT(stat_call) = [](auto& c, peg::Span sp, AstNode call) -> AstNode {
                 CallStat cs;
-                cs.call = Box{std::move(call)};
+                cs.call = call;
                 cs.start = bstart(c, sp);
                 cs.end = bend(c, sp);
-                return cs;
+                return make_ast(c, std::move(cs));
             };
 
             // retstat ::= return [explist] [';']. ';' void -> no trailing param.
             RULE(retstat) { return tok_id(TokenID::TK_RETURN) >> -explist >> -tok_char(';'); };
-            ACT(retstat) = [](auto& c, peg::Span sp, std::optional<AstNode> values) -> AstNode {
+            ACT(retstat) = [](auto& c, peg::Span sp,
+                              std::optional<std::vector<AstNode>> values) -> AstNode {
                 Return r;
-                if (values) {
-                    std::vector<Box> vals;
-                    for (auto& box : get<Block>(*values).stmts) vals.emplace_back(std::move(box));
-                    r.values = std::move(vals);
-                }
+                if (values) r.values = std::move(*values);
                 r.start = bstart(c, sp);
                 r.end = bend(c, sp);
-                return r;
+                return make_ast(c, std::move(r));
             };
 
             // ';' empty statement -> Skip, which block drops.
             RULE(stat_empty) { return tok_char(';'); };
             ACT(stat_empty) = [](auto& c, peg::Span sp) -> AstNode {
-                return Skip{bstart(c, sp), bend(c, sp)};
+                return make_ast(c, Skip{bstart(c, sp), bend(c, sp)});
             };
 
             // stat dispatch (ordered alternation). stat_localfunc before
@@ -896,7 +888,7 @@ namespace ys
                 node.body = std::move(get<Block>(bodynode));
                 node.start = bstart(c, sp);
                 node.end = bend(c, sp);
-                return node;
+                return make_ast(c, std::move(node));
             };
 
             PEG_START(chunk);
@@ -907,7 +899,7 @@ namespace ys
         // Map an attribute spelling to the Attrib enum. Attrib::Invalid for an
         // unknown one: rejected later by a compile-time check, since an
         // unknown attribute is not a parse error.
-        inline Attrib attrib_of(const std::string& s)
+        inline Attrib attrib_of(std::string_view s)
         {
             if (s == "const") return Attrib::Const;
             if (s == "close") return Attrib::Close;

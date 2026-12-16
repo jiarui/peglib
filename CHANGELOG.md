@@ -55,6 +55,60 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   paired script's explicit different-output reference mode align the input
   workloads without comparing AST and bytecode fingerprints as equal outputs.
 
+### Added — owning TokenStream and compact frontend text references
+
+- **The Lua lexer/parser frontend has an owning `TokenStream` with compact
+  `StreamToken`s.** `Tokenizer::tokenize_stream()` returns a stream that owns
+  the source string and a decoded-text arena (`TextStore`); `StreamToken` is a
+  24-byte trivially copyable value carrying a source span and numeric payload or
+  an 8-byte `TextRef`. Names and unescaped short strings reference source
+  slices; escaped strings append only their decoded bytes to the arena, and
+  long-bracket bodies remain source slices. No Token owns a string or has a
+  destructor. `Tokenizer::tokenize()` and `Parser(std::vector<Token>)` remain
+  as compatibility adapters that materialize owned token strings.
+- **The parser grammar consumes `StreamToken` and resolves text through the
+  stream's `TextStore`.** `Context<StreamToken, TokenText>` supplies the text
+  resolver to actions; `fold_text` materializes each AST name/string once.
+  Transient `Name` payloads are moved into consuming fields (`Field`,
+  `MethodCall`, `FieldEntry`, `Param`, `Goto`, `Label`, numeric/generic `for`
+  variables, locals, `FuncName`), eliminating the second copy. AST nodes still
+  own their final strings; the document arena and `TextRef` AST below remove
+  that final materialization step.
+- **Lua parser output is an owning, slot-free `AstDocument` with `TextRef`
+  AST text.** The document shares the `TextStore` and owns stable per-type
+  payload slabs. `AstNode`/`Box` are 16-byte, trivially copyable pointer
+  variants; `index()` retains its logical-alternative meaning. There is no
+  per-node AstSlot or child Box allocation. All AST text fields are 16-byte
+  `AstText` views into source/decoded storage, and synthetic `self` lives in a
+  document-owned auxiliary store. Lists, function helpers, local-declaration
+  carriers and FieldEntry values move through fold without becoming AST nodes.
+  `Parser::parse` / `compile_source` return `std::optional<AstDocument>` and
+  each parse creates only one document. `AstDocument::memory_usage()` and the
+  memory executable's `--ownership` option separate source, decoded text,
+  Tokens, AST payload/list capacities, arena overhead and synthetic storage.
+- **Closures share the complete chunk owner and release it through GC.**
+  `ChunkOwner` contains the AstDocument, upvalue analysis, label caches and
+  source name. Main-chunk, nested, load/dofile/package closures and active
+  frames share it, covering globals, returned closures and nested loaded
+  closures. The old evaluator-lifetime document vector and raw-pointer metadata
+  maps are removed; a weak-owner regression test checks release after GC.
+- **Final D3 measurements show lower time and retained memory.** Eight-round
+  MSVC AB/BA, 20-iteration corpus full against independent `7b1cefb` was
+  242.728 → 219.506 ms (-9.6%), with a +0.8% same-executable control. Full
+  allocation calls fell 232,416 → 131,176 (-43.6%); full retained bytes fell
+  7,011,586 → 5,246,033 (-25.2%), and pre-lexed parse retained fell
+  7,011,218 → 4,789,640 (-31.7%). The saved pre-carrier arena executable to
+  final revision comparison was -2.6% on corpus full. See
+  `test/perf/FRONTEND_BASELINE.md` for directed, memory and ownership tables.
+- **Frontend tests cover ownership and compatibility on Windows and POSIX.**
+  `peglib_yueshi_frontend_test` checks standalone `TokenStream` lifetime after
+  `Tokenizer` destruction, movement, escapes/embedded NUL, trivially copyable
+  `StreamToken`, legacy `tokenize()` adapters, AST capacity accounting, and
+  tree/capture AST equality. Evaluator regressions cover main/loaded closures
+  across runs, returned closures, upvalues and GC owner release. The existing
+  yueshi lexer/parser/corpus unit tests are also built as
+  `peglib_yueshi_compat_test` on platforms without the POSIX evaluator.
+
 ### Changed — capture storage and left-recursive execution
 
 - **Capture records use 256-record segments instead of one reallocating

@@ -32,8 +32,8 @@ namespace ys
             std::unordered_map<const FuncBody*, UpvalueInfo> result;
 
             // Push a local in the current scope/generation.
-            void push_local(std::string name)
-            { locals.push_back({std::move(name), cur_gen}); }
+            void push_local(std::string_view name)
+            { locals.push_back({std::string{name}, cur_gen}); }
 
             // Is `name` bound as a local in the CURRENT function (gen == cur_gen)?
             bool is_local_here(std::string_view name) const noexcept

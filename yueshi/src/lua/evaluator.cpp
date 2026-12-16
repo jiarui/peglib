@@ -50,10 +50,11 @@ namespace ys
             install_builtins();
         }
 
-        ValueVec Evaluator::run(AstNode root)
+        ValueVec Evaluator::run(AstDocument doc)
         {
-            m_labels.clear();  // stale Block* from a previous run would dangle
-            m_upvalue_info = analyze_free_vars(root);
+            auto owner = std::make_shared<ChunkOwner>(std::move(doc), m_source);
+            AstNode root = owner->document.root();
+            owner->free_variables = analyze_free_vars(owner->document);
 
             if (!holds<Chunk>(root))
                 throw LuaError("expected a chunk at the AST root", root.start());
@@ -65,12 +66,13 @@ namespace ys
             chunk_env->has_varargs = true;
             EnvGuard g{*this, chunk_env};
             FrameInfo frame{};
+            frame.chunk = owner;
             frame.env = chunk_env;
             frame.func = LuaValue::nil();
             frame.name = "?";
             frame.namewhat = "main";
-            frame.source = m_source;
-            frame.source_text = &m_source_text;
+            frame.source = owner->name;
+            frame.source_text = &owner->document.text_store().source;
             m_frames.push_back(std::move(frame));
             FrameGuard frame_pop{*this, /*with_depth=*/false};
             Control c = eval_block(chunk.body, chunk_env);
@@ -81,6 +83,13 @@ namespace ys
                 throw LuaError("no visible label '" + c.label +
                                "' for <goto> at chunk level", c.off);
             return {};
+        }
+
+        Closure* Evaluator::make_closure(const FuncBody* body, Environment* env,
+                                         Table* env_table, bool is_vararg)
+        {
+            return m_heap.make_closure(body, env, env_table, is_vararg,
+                                       m_frames.back().chunk);
         }
 
         // -------------------------------------------------------------------
@@ -647,9 +656,6 @@ namespace ys
                 ? args[1].as_str()->data
                 : (source.size() <= 40 ? source : source.substr(0, 40));
 
-            // Pass the chunkname so errors carry it; keep a source copy for
-            // runtime error line-resolution.
-            std::string source_copy = source;
             ParseResult pr = compile_source(std::move(source), name);
             if (!pr) {
                 std::string errmsg;
@@ -673,10 +679,9 @@ namespace ys
                         LuaValue::str(ev.heap().make_string(msg))};
             }
 
-            const FuncBody* fb = ev.retain_chunk_ast(std::move(*pr.ast),
-                                                     std::move(source_copy),
-                                                     name);
-            Closure* clo = ev.heap().make_closure(fb, nullptr, env_table, true);
+            auto owner = ev.retain_chunk_ast(std::move(*pr.ast), name);
+            Closure* clo = ev.heap().make_closure(owner->entry, nullptr, env_table,
+                                                  true, owner);
             return {LuaValue::closure(clo)};
         }
 
@@ -698,7 +703,6 @@ namespace ys
                                ": No such file or directory", 0);
             }
             std::string source{std::istreambuf_iterator<char>{is}, {}};
-            std::string source_copy = source;  // for goto check error messages
 
             ParseResult pr = compile_source(std::move(source), path);
             if (!pr) {
@@ -706,10 +710,11 @@ namespace ys
                 throw LuaError(msg, 0);
             }
 
-            check_goto_scopes(*pr.ast, source_copy);
+            check_goto_scopes(*pr.ast, pr.ast->text_store().source);
 
-            const FuncBody* fb = ev.retain_chunk_ast(std::move(*pr.ast));
-            Closure* clo = ev.heap().make_closure(fb, nullptr, &ev.globals(), true);
+            auto owner = ev.retain_chunk_ast(std::move(*pr.ast));
+            Closure* clo = ev.heap().make_closure(owner->entry, nullptr,
+                                                  &ev.globals(), true, owner);
             return ev.call_value(LuaValue::closure(clo), {}, 0);
         }
 
@@ -758,42 +763,28 @@ namespace ys
             add("dofile",    builtins::b_dofile);
         }
 
-        const FuncBody* Evaluator::retain_chunk_ast(AstNode root,
-                                                     std::string source_text,
-                                                     std::string source_name)
+        std::shared_ptr<ChunkOwner>
+        Evaluator::retain_chunk_ast(AstDocument chunk_doc, std::string source_name)
         {
+            auto owner = std::make_shared<ChunkOwner>(std::move(chunk_doc),
+                                                      std::move(source_name));
+            AstNode root = owner->document.root();
             if (!holds<Chunk>(root))
                 throw LuaError("expected a chunk AST", root.start());
             Chunk& chunk = get<Chunk>(root);
-            // Synthesize a FuncBody wrapping the chunk's Block. The main
-            // chunk is vararg, so include a Vararg param marker — this is
-            // what call_value checks to collect leftover args into `...`.
+            // The outer chunk is vararg; nested closures share this owner.
+            AstNode block_node = owner->document.make<Block>(std::move(chunk.body));
             FuncBody fb;
             fb.params.push_back({Param::Kind::Vararg, {}, 0, 0});
-            fb.body = Box{AstNode{std::move(chunk.body)}};
+            fb.body = block_node;
             fb.start = chunk.start;
             fb.end = chunk.end;
-            // Move into the retention vector.
-            m_loaded_chunks.push_back(AstNode{std::move(fb)});
-            const AstNode& retained = m_loaded_chunks.back();
+            AstNode retained = owner->document.make<FuncBody>(std::move(fb));
             const FuncBody* fbp = &get<FuncBody>(retained);
-            // Compute upvalue info for the retained chunk AND every nested
-            // FuncBody within it. A loaded chunk's outer body has no upvalues
-            // (top-level), but nested closures may capture from it.
-            auto info = analyze_free_vars(retained);
-            for (auto& [k, v] : info)
-                m_upvalue_info[k] = std::move(v);
-            // Ensure the outer body itself has an entry (empty if absent).
-            if (!m_upvalue_info.count(fbp))
-                m_upvalue_info[fbp] = UpvalueInfo{};
-            // Store per-chunk source text so runtime errors in load()'d chunks
-            // can resolve line numbers + source names.
-            if (!source_text.empty()) {
-                m_chunk_sources.push_back({std::move(source_text),
-                                           std::move(source_name)});
-                m_chunk_source[fbp] = &m_chunk_sources.back();
-            }
-            return fbp;
+            owner->free_variables = analyze_free_vars(retained);
+            owner->free_variables.try_emplace(fbp);
+            owner->entry = fbp;
+            return owner;
         }
 
         // -------------------------------------------------------------------
@@ -939,19 +930,19 @@ namespace ys
         // Block + statement evaluation
         // -------------------------------------------------------------------
         // Index-driven so goto can resume at a matching Label. The label cache
-        // is memoized in m_labels: each Block is scanned exactly once per run
-        // (re-entered loop/function bodies reuse the cached map). Goto whose
+        // lives in the ChunkOwner, so a freed chunk cannot leave stale pointers
+        // for a later allocation to reuse. Goto whose
         // label lives in THIS block resumes here; otherwise it propagates to an
         // enclosing block (which may catch it), or to call_value/run, which
         // report "no visible label".
         Control Evaluator::eval_block(const Block& blk, Environment* env)
         {
-            LabelCache& labels = m_labels[&blk];
+            LabelCache& labels = m_frames.back().chunk->labels[&blk];
             if (!labels.built) {
                 for (std::size_t i = 0; i < blk.stmts.size(); ++i) {
                     const Box* s = &blk.stmts[i];
                     if (*s && holds<Label>(**s))
-                        labels.m[get<Label>(**s).name] = i;   // last-wins
+                        labels.m[get<Label>(**s).name.str()] = i;   // last-wins
                 }
                 labels.built = true;
             }
@@ -1009,7 +1000,7 @@ namespace ys
                                                  : ValueVec{};
                         for (std::size_t i = 0; i < x.names.size(); ++i) {
                             LuaValue v = i < vals.size() ? vals[i] : LuaValue::nil();
-                            env->vars[x.names[i]] = v;
+                            env->vars[x.names[i].str()] = v;
                             // Invalidate any stale upval_cache entry for
                             // this name. A `local x` re-executed via a goto loop
                             // (goto re-enters the SAME block Environment) must
@@ -1018,19 +1009,19 @@ namespace ys
                             // For the normal (non-goto) case this is a no-op:
                             // the cache is empty until the first closure captures
                             // the name, and that happens AFTER this declaration.
-                            env->upval_cache.erase(x.names[i]);
+                            env->upval_cache.erase(x.names[i].str());
                             // Record declaration order for debug.getlocal.
-                            env->var_order.push_back(x.names[i]);
+                            env->var_order.push_back(x.names[i].str());
                             // Record <const> attribute for later enforcement.
                             if (i < x.attribs.size() &&
                                 x.attribs[i] == Attrib::Const) {
-                                env->consts.insert(x.names[i]);
+                                env->consts.insert(x.names[i].str());
                             }
                             // Record <close> attribute for scope-exit finalization.
                             // The value is read from vars at close time; nil/false are skipped.
                             if (i < x.attribs.size() &&
                                 x.attribs[i] == Attrib::Close) {
-                                env->close_vars.push_back(x.names[i]);
+                                env->close_vars.push_back(x.names[i].str());
                             }
                             // _ENV rebind: `local _ENV = tbl` changes the
                             // scope's globals table to tbl.
@@ -1163,10 +1154,10 @@ namespace ys
                             }
                             tick_count_hook();
                             Environment* scope = m_heap.make_env(env);
-                            scope->vars[x.var] = int_loop
+                            scope->vars[x.var.str()] = int_loop
                                 ? LuaValue::integer(ii)
                                 : LuaValue::flt(init);
-                            scope->var_order.push_back(x.var);
+                            scope->var_order.push_back(x.var.str());
                             EnvGuard g{*this, scope};
                             Control c = eval_block_box(x.body, scope);
                             if (c.flow == Flow::Break)    break;
@@ -1204,9 +1195,9 @@ namespace ys
                             // Bind loop vars: first gets `next`, rest get the
                             // additional returns (multires on the iterator call).
                             for (std::size_t i = 0; i < x.names.size(); ++i) {
-                                scope->vars[x.names[i]] =
+                                scope->vars[x.names[i].str()] =
                                     i < out.size() ? out[i] : LuaValue::nil();
-                                scope->var_order.push_back(x.names[i]);
+                                scope->var_order.push_back(x.names[i].str());
                             }
                             EnvGuard g{*this, scope};
                             Control c = eval_block_box(x.body, scope);
@@ -1225,12 +1216,12 @@ namespace ys
                         // so the body can reference f recursively. We bind f
                         // first (to nil), then create the closure in the SAME
                         // scope so it captures the binding.
-                        env->vars[x.name] = LuaValue::nil();
+                        env->vars[x.name.str()] = LuaValue::nil();
                         bool va = false;
                         for (const auto& p : x.body.params)
                             if (p.kind == Param::Kind::Vararg) va = true;
                         LuaValue clo = LuaValue::closure(
-                            m_heap.make_closure(&x.body, env, env->env_table, va));
+                            make_closure(&x.body, env, env->env_table, va));
                         // Eagerly materialize upvalues NOW, while env->vars
                         // reflects only locals declared so far. A closure
                         // created before a shadowing `local x` in this block
@@ -1238,7 +1229,7 @@ namespace ys
                         // scope only after its declaration). Lazy materialization
                         // (at first debug access) would resolve the wrong x.
                         materialize_upvalues(clo.as_closure());
-                        env->vars[x.name] = clo;
+                        env->vars[x.name.str()] = clo;
                         return {};
                     }
                     else if constexpr (std::is_same_v<T, FuncStat>) {
@@ -1253,29 +1244,29 @@ namespace ys
                         for (const auto& p : x.body.params)
                             if (p.kind == Param::Kind::Vararg) va = true;
                         LuaValue clo = LuaValue::closure(
-                            m_heap.make_closure(&x.body, env, env->env_table, va));
+                            make_closure(&x.body, env, env->env_table, va));
                         materialize_upvalues(clo.as_closure());  // eager (§3.3.7)
                         // Base name.
-                        LuaValue base = lookup(env, nm.fields[0]);
+                        LuaValue base = lookup(env, nm.fields[0].view());
                         // Intermediate table fields.
                         for (std::size_t i = 1; i + 1 < nm.fields.size(); ++i) {
-                            base = index_get(base, nm.fields[i], node.start());
+                            base = index_get(base, nm.fields[i].view(), node.start());
                         }
                         if (nm.fields.size() == 1 && !nm.method) {
                             // function f() ... end  -> global/local f
-                            assign(env, nm.fields[0], clo, node.start());
+                            assign(env, nm.fields[0].view(), clo, node.start());
                         }
                         else if (nm.method) {
                             // parent:m  ->  store 'm' (the method) into parent,
                             // with the method's implicit self = parent.
                             index_set(base,
-                                      LuaValue::str(m_heap.make_string(*nm.method)),
+                                      LuaValue::str(m_heap.make_string(nm.method->str())),
                                       clo, node.start());
                         }
                         else {
                             // a.b = closure
                             index_set(base,
-                                      LuaValue::str(m_heap.make_string(nm.fields.back())),
+                                      LuaValue::str(m_heap.make_string(nm.fields.back().str())),
                                       clo, node.start());
                         }
                         return {};
@@ -1371,10 +1362,10 @@ namespace ys
                         return LuaValue::flt(x.value);
                     }
                     else if constexpr (std::is_same_v<T, StrLit>) {
-                        return LuaValue::str(m_heap.make_string(x.value));
+                        return LuaValue::str(m_heap.make_string(x.value.str()));
                     }
                     else if constexpr (std::is_same_v<T, Name>) {
-                        return lookup(env, x.name);
+                        return lookup(env, x.name.view());
                     }
                     else if constexpr (std::is_same_v<T, BinOp>) {
                         LuaValue lhs = eval_scalar(*x.lhs, env);
@@ -1574,7 +1565,7 @@ namespace ys
                         bool va = false;
                         for (const auto& p : x.body.params)
                             if (p.kind == Param::Kind::Vararg) va = true;
-                        Closure* clp = m_heap.make_closure(
+                        Closure* clp = make_closure(
                             &x.body, env, env->env_table, va);
                         materialize_upvalues(clp);  // eager (§3.3.7)
                         return LuaValue::closure(clp);
@@ -1598,7 +1589,7 @@ namespace ys
                         // prefixexp . Name
                         LuaValue obj = eval_scalar(*x.obj, env);
                         NameDesc nd = describe_prefix(*x.obj, env);
-                        return index_get(obj, x.name, node.start(), nd);
+                        return index_get(obj, x.name.view(), node.start(), nd);
                     }
                     else if constexpr (std::is_same_v<T, TableCtor>) {
                         // { fieldlist }. Positional fields get keys 1, 2, ...;
@@ -1612,7 +1603,7 @@ namespace ys
                             const FieldEntry& f = x.fields[fi];
                             if (f.kind == FieldEntry::Kind::Named) {
                                 LuaValue v = eval_scalar(*f.value, env);
-                                LuaKey k = str_key(f.name);
+                                LuaKey k = str_key(f.name.view());
                                 if (!v.is_nil()) t->hash[k] = v;
                             }
                             else if (f.kind == FieldEntry::Kind::Bracketed) {
@@ -1687,7 +1678,7 @@ namespace ys
                                       LuaValue v, std::size_t off)
         {
             if (holds<Name>(target)) {
-                assign(env, get<Name>(target).name, v, off);
+                assign(env, get<Name>(target).name.view(), v, off);
                 return;
             }
             if (holds<Index>(target)) {
@@ -1703,7 +1694,7 @@ namespace ys
                 const Field& fld = get<Field>(target);
                 LuaValue obj = eval_scalar(*fld.obj, env);
                 index_set(obj,
-                          LuaValue::str(m_heap.make_string(fld.name)),
+                          LuaValue::str(m_heap.make_string(fld.name.str())),
                           v, off);
                 return;
             }
@@ -1799,7 +1790,7 @@ namespace ys
                         frame->varargs.push_back(args[j]);
                     break;
                 }
-                std::string pname = fb.params[i].name;
+                std::string pname = fb.params[i].name.str();
                 frame->vars[pname] = i < args.size() ? args[i] : LuaValue::nil();
                 // Params come first in declaration order (debug.getlocal).
                 frame->var_order.push_back(pname);
@@ -1812,19 +1803,15 @@ namespace ys
             // When invoked as a hook callback, mark the frame namewhat="hook"
             // so debug.getinfo(1) inside the hook reports the hook context.
             FrameInfo df{};
+            df.chunk = clo->chunk;
             df.func = f;
             df.env = frame;
             df.call_off = off;
-            df.source = m_source;
-            // Set the frame's source text + name from the chunk's retained
-            // source so runtime errors resolve line numbers + names
-            // for load()'d chunks. Falls back to m_source/m_source_text (the
-            // outer chunk's).
-            auto sit = m_chunk_source.find(clo->body);
-            if (sit != m_chunk_source.end()) {
-                df.source = sit->second->name;
-                df.source_text = &sit->second->text;
+            if (df.chunk) {
+                df.source = df.chunk->name.empty() ? m_source : df.chunk->name;
+                df.source_text = &df.chunk->document.text_store().source;
             } else {
+                df.source = m_source;
                 df.source_text = &m_source_text;
             }
             if (m_hook_active) df.namewhat = "hook";
@@ -1871,7 +1858,7 @@ namespace ys
             std::size_t off = node.start();
             LuaValue self = eval_scalar(*mc.obj, env);
             NameDesc nd = describe_prefix(node, env);
-            LuaValue func = index_get(self, mc.method, off, nd);
+            LuaValue func = index_get(self, mc.method.view(), off, nd);
             ValueVec args;
             args.push_back(self);
             for (LuaValue& a : eval_explist(mc.args, env))
@@ -1949,7 +1936,7 @@ namespace ys
                 // Walk the scope chain: local vars, then upvalue cells, else
                 // global. This mirrors lookup()'s tier logic.
                 for (Environment* e = env; e; e = e->parent) {
-                    if (e->vars.count(nm.name)) {
+                    if (e->vars.count(nm.name.str())) {
                         nd.kind = NameKind::Local;
                         nd.name = nm.name;
                         return nd;
@@ -1960,7 +1947,7 @@ namespace ys
                     const LuaValue& fv = m_frames.back().func;
                     if (fv.is_closure()) {
                         Closure* clo = fv.as_closure();
-                        const UpvalueInfo* ui = upvalue_info(clo->body);
+                        const UpvalueInfo* ui = upvalue_info(clo);
                         if (ui) {
                             for (const auto& un : ui->names) {
                                 if (un == nm.name) {
@@ -2314,7 +2301,7 @@ namespace ys
                 const LuaValue& f = m_frames.back().func;
                 if (f.is_closure()) {
                     Closure* clo = f.as_closure();
-                    const UpvalueInfo* ui = upvalue_info(clo->body);
+                    const UpvalueInfo* ui = upvalue_info(clo);
                     if (ui) {
                         for (std::size_t i = 0; i < ui->names.size(); ++i) {
                             if (ui->names[i] != key) continue;
@@ -2390,7 +2377,7 @@ namespace ys
                 const LuaValue& f = m_frames.back().func;
                 if (f.is_closure()) {
                     Closure* clo = f.as_closure();
-                    const UpvalueInfo* ui = upvalue_info(clo->body);
+                    const UpvalueInfo* ui = upvalue_info(clo);
                     if (ui) {
                         for (std::size_t i = 0; i < ui->names.size(); ++i) {
                             if (ui->names[i] != key) continue;
@@ -2460,7 +2447,7 @@ namespace ys
         void Evaluator::materialize_upvalues(Closure* clo)
         {
             if (!clo->upvalues.empty()) return;   // idempotent
-            const UpvalueInfo* ui = upvalue_info(clo->body);
+            const UpvalueInfo* ui = upvalue_info(clo);
             bool has_env = !ui || ui->references_global;
             if (has_env) {
                 // _ENV: a closed cell holding the captured globals table.

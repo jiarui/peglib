@@ -2,15 +2,17 @@
 
 // yueshi's Lua 5.4 lexer, as a peglib grammar (docs/DESIGN.md 3.8).
 //
-// The lexer is a grammar whose result type is Token, and it parses the whole
-// input at once: `lexer` is `+token`, and Tokenizer::tokenize() (lex.cpp)
-// checks that the input was consumed. What the v1 lexer did with on_match
-// hooks writing into a member buffer is an ACT here; the keyword table and
-// the numeral conversions are data dependent, so they live in lex.cpp.
+// The lexer is a grammar whose result type is StreamToken, and it parses the
+// whole input at once: `lexer` is `+token`, and Tokenizer::tokenize_stream()
+// (lex.cpp) checks that the input was consumed. What the v1 lexer did with
+// on_match hooks writing into a member buffer is an ACT here; the keyword
+// table and the numeral conversions are data dependent, so they live in
+// lex.cpp.
 //
-// Whitespace, line breaks and the two kinds of comment are rules with a void
-// body and no ACT: they yield a default Token (id == -1, the "no token"
-// sentinel), and the lexer's action drops those.
+// StreamToken carries source offsets / TextRefs into the owning TokenStream's
+// TextStore; the lexer does not allocate a std::string per name or literal.
+// Whitespace, line breaks and comments are values with a void body: they
+// yield a default StreamToken (id == -1), and the lexer's action drops those.
 //
 // Parts of a token that are no token of their own (the pieces of a numeral,
 // the escape codes) are member functions of the grammar, not rules: a rule
@@ -35,24 +37,28 @@ namespace ys
         // Each takes the token's text and its byte range in the source.
         namespace lexconv
         {
-            // A name: the id of the keyword it is, or TK_NAME with its text.
-            Token name_token(std::string_view text, peg::Span sp);
+            // A name: the id of the keyword it is, or TK_NAME referencing its
+            // source slice through TextRef.
+            StreamToken name_token(std::string_view text, peg::Span sp);
             // A numeral, an integer or a float by its lexical shape: every
             // hexadecimal one is an integer unless it has a fraction or a
             // binary exponent; a decimal one is a float when it has a
             // fraction, an exponent, or overflows the integer range.
-            Token numeral_token(std::string_view text, peg::Span sp);
+            StreamToken numeral_token(std::string_view text, peg::Span sp);
             // An operator: a single character is its own id, a longer one
             // comes from the table.
-            Token operator_token(std::string_view text, peg::Span sp);
-            // A short string: `body` is the token without its quotes, with its
-            // escapes decoded. Throws EscapeError (lex.cpp) when an escape is
-            // out of range: \ddd above 255, or \u{XXX} above 0x7FFFFFFF.
-            Token short_string_token(std::string_view body, peg::Span sp);
+            StreamToken operator_token(std::string_view text, peg::Span sp);
+            // A short string: `body` is the token without its quotes. Without
+            // escapes it references the source slice; escaped strings decode
+            // into the TextStore arena. Throws EscapeError (lex.cpp) when an
+            // escape is out of range: \ddd above 255, or \u{XXX} above
+            // 0x7FFFFFFF.
+            StreamToken short_string_token(TextStore& store, std::string_view body,
+                                           peg::Span sp);
 
             // A long-bracket string: what is between [=*[ and ]=*], raw.
             template<class Ctx>
-            Token long_string_token(const Ctx& c, peg::Span sp)
+            StreamToken long_string_token(const Ctx& c, peg::Span sp)
             {
                 // The level is the number of '=' in the opening bracket.
                 std::size_t level = 0;
@@ -75,15 +81,15 @@ namespace ys
                 }
                 // The closing bracket is ']' + level x '=' + ']'.
                 const std::size_t body_end = sp.end - level - 2;
-                Token t;
+                StreamToken t;
                 t.id = static_cast<Token::TokenIDType>(TokenID::TK_STRING);
-                t.set_owned_text(c.slice(body_start, body_end - body_start));
-                t.start = sp.start;
-                t.end = sp.end;
+                t.info.text = TextRef::source(body_start, body_end - body_start);
+                t.start = static_cast<std::uint32_t>(sp.start);
+                t.end = static_cast<std::uint32_t>(sp.end);
                 return t;
             }
 
-            struct PEG_GRAMMAR(LuaLexer, Token)
+            struct PEG_GRAMMAR(LuaLexer, StreamToken)
             {
                 static constexpr auto not_linebreak()
                 {
@@ -140,12 +146,12 @@ namespace ys
                     return hexadecimal() |
                            ((fractional() | decimal()) >> -((ch('e') | 'E') >> -signed_decimal()));
                 };
-                ACT(numeral) = [](auto& c, peg::Span sp) -> Token {
+                ACT(numeral) = [](auto& c, peg::Span sp) -> StreamToken {
                     return numeral_token(c.slice(sp), sp);
                 };
 
                 RULE(name) { return name_start() >> *name_cont(); };
-                ACT(name) = [](auto& c, peg::Span sp) -> Token {
+                ACT(name) = [](auto& c, peg::Span sp) -> StreamToken {
                     return name_token(c.slice(sp), sp);
                 };
 
@@ -184,8 +190,9 @@ namespace ys
                            ch(Q);
                 }
                 RULE(string_short) { return quoted<'\''>() | quoted<'"'>(); };
-                ACT(string_short) = [](auto& c, peg::Span sp) -> Token {
-                    return short_string_token(c.slice(sp.start + 1, sp.end - sp.start - 2), sp);
+                ACT(string_short) = [](auto& c, peg::Span sp) -> StreamToken {
+                    return short_string_token(*c.user(),
+                                              c.slice(sp.start + 1, sp.end - sp.start - 2), sp);
                 };
 
                 // The long-bracket matcher (a match-time primitive): the level
@@ -235,7 +242,7 @@ namespace ys
                 };
                 // The matcher's span is the rule's: the whole bracket.
                 RULE(string_long) { return matcher(long_bracket); };
-                ACT(string_long) = [](auto& c, peg::Span, peg::Span whole) -> Token {
+                ACT(string_long) = [](auto& c, peg::Span, peg::Span whole) -> StreamToken {
                     return long_string_token(c, whole);
                 };
                 // Both forms yield a Token: the rule is transparent.
@@ -248,7 +255,9 @@ namespace ys
                 // Neither yields a token: the first says so (its body yields a
                 // span), the second has a void body.
                 RULE(comment_long) { return matcher(long_bracket); };
-                ACT(comment_long) = [](auto&, peg::Span, peg::Span) -> Token { return Token{}; };
+                ACT(comment_long) = [](auto&, peg::Span, peg::Span) -> StreamToken {
+                    return StreamToken{};
+                };
                 RULE(comment_line) { return *not_linebreak() >> -newline; };
                 RULE(comment) { return ch('-') >> ch('-') >> (comment_long | comment_line); };
 
@@ -266,7 +275,7 @@ namespace ys
                            ch('|') | ch('<') | ch('>') | ch('=') | ch('(') | ch(')') | ch('{') |
                            ch('}') | ch('[') | ch(']') | ch(';') | ch(':') | ch(',') | ch('.');
                 };
-                ACT(ops) = [](auto& c, peg::Span sp) -> Token {
+                ACT(ops) = [](auto& c, peg::Span sp) -> StreamToken {
                     return operator_token(c.slice(sp), sp);
                 };
 
@@ -275,12 +284,12 @@ namespace ys
                     return comment | ws | numeral | name | string_literal | ops | linebreak;
                 };
                 // As many tokens as the input holds. The rules that yield no
-                // token give a default Token (id == -1); it is dropped here.
-                RULE(lexer, std::vector<Token>) { return +token; };
-                ACT(lexer) = [](auto&, peg::Span, std::vector<Token> v) -> std::vector<Token> {
+                // token give a default StreamToken (id == -1); it is dropped here.
+                RULE(lexer, std::vector<StreamToken>) { return +token; };
+                ACT(lexer) = [](auto&, peg::Span, std::vector<StreamToken> v) -> std::vector<StreamToken> {
                     v.erase(std::remove_if(v.begin(),
                                            v.end(),
-                                           [](const Token& t) { return t.id == -1; }),
+                                           [](const StreamToken& t) { return t.id == -1; }),
                             v.end());
                     return v;
                 };

@@ -6,7 +6,9 @@
 #include <cstdint>
 #include <iostream>
 #include <map>
+#include <memory>
 #include <optional>
+#include <stdexcept>
 #include <ostream>
 #include <string>
 #include <string_view>
@@ -15,6 +17,7 @@
 #include <vector>
 
 #include "peglib.h"
+#include "lua/text.h"
 
 namespace ys
 {
@@ -166,6 +169,119 @@ namespace ys
 
         extern const std::map<std::string_view, TokenID> str2tkid;
 
+        // -------------------------------------------------------------------
+        // Compact stream tokens.
+        // Compact, trivially copyable token used by TokenStream and the
+        // parser. It carries no owning strings or destructor: text payloads
+        // are TextRef offsets resolved through the owning TokenStream.
+        struct StreamToken {
+            using TokenIDType = std::underlying_type_t<TokenID>;
+
+            union Payload {
+                long long integer;
+                double floating;
+                TextRef text;
+                constexpr Payload() noexcept : integer{0} {}
+            };
+
+            StreamToken() noexcept = default;
+
+            TokenIDType id{-1};
+            std::uint32_t start{0};
+            std::uint32_t end{0};
+            Payload info{};
+
+            [[nodiscard]] long long integer() const noexcept
+            {
+                assert(id == static_cast<TokenIDType>(TokenID::TK_INT));
+                return info.integer;
+            }
+            [[nodiscard]] double floating() const noexcept
+            {
+                assert(id == static_cast<TokenIDType>(TokenID::TK_FLT));
+                return info.floating;
+            }
+            [[nodiscard]] std::string_view text(const TextStore& store) const noexcept
+            {
+                assert(id == static_cast<TokenIDType>(TokenID::TK_NAME) ||
+                       id == static_cast<TokenIDType>(TokenID::TK_STRING));
+                return store.resolve(info.text);
+            }
+        };
+
+        static_assert(std::is_trivially_copyable_v<StreamToken>,
+                      "StreamToken must stay trivially copyable for fast vector moves");
+
+        class TokenStream {
+        public:
+            using value_type = StreamToken;
+
+            TokenStream() = default;
+            TokenStream(std::shared_ptr<TextStore> store,
+                        std::vector<StreamToken> tokens)
+                : m_text{std::move(store)}, m_tokens{std::move(tokens)}
+            {}
+
+            [[nodiscard]] const TextStore& store() const noexcept { return *m_text; }
+            [[nodiscard]] TextStore& store() noexcept { return *m_text; }
+            [[nodiscard]] std::shared_ptr<TextStore> shared_store() const noexcept
+            {
+                return m_text;
+            }
+            [[nodiscard]] std::vector<StreamToken>& tokens() noexcept { return m_tokens; }
+            [[nodiscard]] const std::vector<StreamToken>& tokens() const noexcept
+            {
+                return m_tokens;
+            }
+            [[nodiscard]] std::size_t size() const noexcept { return m_tokens.size(); }
+            [[nodiscard]] bool empty() const noexcept { return m_tokens.empty(); }
+            [[nodiscard]] StreamToken& operator[](std::size_t i) noexcept
+            {
+                return m_tokens[i];
+            }
+            [[nodiscard]] const StreamToken& operator[](std::size_t i) const noexcept
+            {
+                return m_tokens[i];
+            }
+            [[nodiscard]] StreamToken& back() noexcept { return m_tokens.back(); }
+            [[nodiscard]] const StreamToken& back() const noexcept { return m_tokens.back(); }
+            [[nodiscard]] auto begin() noexcept { return m_tokens.begin(); }
+            [[nodiscard]] auto end() noexcept { return m_tokens.end(); }
+            [[nodiscard]] auto begin() const noexcept { return m_tokens.begin(); }
+            [[nodiscard]] auto end() const noexcept { return m_tokens.end(); }
+
+            [[nodiscard]] std::string_view text(const StreamToken& token) const noexcept
+            {
+                return m_text->resolve(token.info.text);
+            }
+            [[nodiscard]] std::string_view text_at(std::size_t i) const noexcept
+            {
+                return text(m_tokens[i]);
+            }
+
+        private:
+            std::shared_ptr<TextStore> m_text;
+            std::vector<StreamToken> m_tokens;
+        };
+
+        class AstDocument;
+
+        // Context UserData for token-level parsing: resolves StreamToken text
+        // through the shared TextStore and gives grammar actions the owning
+        // AstDocument whose arena receives every AST node.
+        struct ParserUser {
+            const TextStore* store{nullptr};
+            AstDocument* doc{nullptr};
+
+            [[nodiscard]] std::string_view resolve(const StreamToken& token) const noexcept
+            {
+                return store->resolve(token.info.text);
+            }
+        };
+
+        // Backward-compatible name for callers that only need token text.
+        using TokenText = ParserUser;
+
         enum class LexerMode {
             tree,
             capture
@@ -174,9 +290,15 @@ namespace ys
         class Tokenizer {
         public:
             // The lexer's grammar is over the source characters (lex_grammar.h).
-            using Context = peg::Context<char>;
+            // The user pointer gives lexer actions the shared TextStore so
+            // decoded escapes and source slices can be recorded as TextRefs.
+            using Context = peg::Context<char, TextStore*>;
 
             explicit Tokenizer(std::string input, LexerMode mode = LexerMode::tree);
+
+            // New owning token stream: tokens refer to source/decoded text in
+            // the returned TokenStream, with no per-token string allocations.
+            [[nodiscard]] TokenStream tokenize_stream();
 
             // Eagerly tokenize the entire input. Returns the full token stream
             // with a trailing TK_EOS sentinel. On a lexing error the element
@@ -185,10 +307,9 @@ namespace ys
             // an unlexable character are still returned; after an escape that
             // is out of range (which aborts the scan) they are not.
             //
-            // This is the primary interface for the parser: peglib's token-
-            // level Context<Token> needs a contiguous token sequence, which a
-            // pull-style next() cannot provide. The pull-style API was removed
-            // in favour of this single eager entry point.
+            // Compatibility adapter for existing users of owned Tokens. The
+            // parser's preferred input is tokenize_stream(); its contiguous
+            // StreamToken sequence supports peglib's backtracking and fold.
             std::vector<Token> tokenize();
 
             // Pop the furthest lexing failure (if any) formatted as
@@ -202,12 +323,11 @@ namespace ys
             void set_chunkname(std::string name) { m_chunkname = std::move(name); }
             const std::string& chunkname() const noexcept { return m_chunkname; }
         protected:
-            // m_input MUST be declared before m_context: members are initialized
+            // m_text MUST be declared before m_context: members are initialized
             // in declaration order, and Context holds a non-owning SpanSource
-            // pointing into this string. If m_context were initialized first it
-            // would capture the constructor's by-value parameter, which is
-            // destroyed at the end of the constructor — a dangling pointer.
-            std::string m_input;
+            // pointing into m_text->source. The shared TextStore owns the source
+            // for the Tokenizer lifetime and for every TokenStream it returns.
+            std::shared_ptr<TextStore> m_text;
             Context m_context;
             LexerMode m_mode;
             // An out-of-range escape (\ddd > 255 or \u{...} > 0x7FFFFFFF) in a
@@ -220,6 +340,8 @@ namespace ys
             std::size_t m_escape_end{0};
             // Chunk name for error messages (load()'s 2nd arg, or "input").
             std::string m_chunkname{"input"};
+
+            [[nodiscard]] TokenStream lex_stream();
         };
 
     } // namespace lua

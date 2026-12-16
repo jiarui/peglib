@@ -21,17 +21,16 @@ namespace ys
         };
 
         struct ParseResult {
-            std::optional<AstNode> ast;
+            std::optional<AstDocument> ast;
             std::vector<std::string> errors;
             // Convenience: did the compile succeed?
             explicit operator bool() const noexcept { return ast.has_value(); }
         };
 
-        // Lex + parse a source string. The returned AstNode (if present) owns
-        // its entire subtree (move-only). On failure, `errors` holds the
-        // diagnostic strings and `ast` is std::nullopt. `chunkname` is the
-        // source name used in error messages (load()'s 2nd arg; default
-        // "input").
+        // Lex + parse a source string. The returned AstDocument owns the AST
+        // node arena and shares the source/decoded TextStore. On failure,
+        // `errors` holds the diagnostic strings and `ast` is std::nullopt.
+        // `chunkname` is the source name used in error messages.
         ParseResult compile_source(std::string source,
                                    std::string chunkname = "input",
                                    ParserMode mode = ParserMode::tree);

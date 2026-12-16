@@ -1,7 +1,7 @@
 #pragma once
 
 // Value model: by-value scalars (nil/bool/int/float) + Heap-owned GC objects.
-// No shared_ptr — aliasing is non-owning (many references, one Heap owner).
+// GC references are non-owning aliases; closures separately share their AST owner.
 
 #include <cstddef>
 #include <cstdint>
@@ -19,7 +19,8 @@ namespace ys
     {
         class Evaluator;   // forward; builtins receive it by reference
         class Heap;        // forward (heap.h includes value.h)
-        struct FuncBody;   // forward (ast.h); a Closure references it, non-owning
+        struct FuncBody;    // forward (ast.h); a Closure references it, non-owning
+        struct ChunkOwner;  // shared owner of a closure's AST and metadata
 
         // -------------------------------------------------------------------
         // Intrusive GC header. Mirrors reference Lua's GCheader: every
@@ -229,7 +230,8 @@ namespace ys
         };
 
         struct Closure : GCObject {
-            const FuncBody* body;   // non-owning; the AST (parser) owns it
+            const FuncBody* body;   // non-owning pointer into chunk->document
+            std::shared_ptr<ChunkOwner> chunk;
             Environment*    env;    // non-owning; the Heap owns it
             Table*          env_table;   // _ENV upvalue (captured globals table)
             bool            is_vararg;
@@ -242,8 +244,10 @@ namespace ys
             // access. Index 0 = _ENV (if globals referenced); subsequent entries
             // correspond to the free-variable names from upvalue_info().
             std::vector<UpValCell*> upvalues;
-            Closure(const FuncBody* b, Environment* e, Table* et, bool v)
-                : GCObject{}, body(b), env(e), env_table(et), is_vararg(v) {}
+            Closure(const FuncBody* b, Environment* e, Table* et, bool v,
+                    std::shared_ptr<ChunkOwner> c)
+                : GCObject{}, body(b), chunk(std::move(c)), env(e),
+                  env_table(et), is_vararg(v) {}
         };
 
         struct Builtin : GCObject {

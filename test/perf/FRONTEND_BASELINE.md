@@ -79,6 +79,24 @@ FRONTEND_BENCH_ARGS_B="--capture" \
 
 `FRONTEND_BENCH_ARGS_A` and `FRONTEND_BENCH_ARGS_B` append options to only one
 side. The last example therefore compares the two parser executors in one binary.
+
+Current optimization keep/reject decisions use eight balanced rounds and 20 timed
+iterations, with a same-executable noise control:
+
+```sh
+FRONTEND_BENCH_ARGS="--capture --full-only --suite corpus --iterations 20" \
+    sh test/perf/frontend_paired.sh <old>/yueshi_frontend_bench.exe \
+                                    <new>/yueshi_frontend_bench.exe 8
+FRONTEND_BENCH_ARGS="--capture --full-only --suite corpus --iterations 20" \
+    sh test/perf/frontend_paired.sh <new>/yueshi_frontend_bench.exe \
+                                    <new>/yueshi_frontend_bench.exe 8
+```
+
+Run the three directed micro workloads with the same round/iteration counts.
+`--quick` is a correctness smoke check only. Effects within the same-executable
+noise range are reported as unproven. The full protocol, phase/counter targets and
+correctness gates are summarized in `docs/PERFORMANCE.md` section 5.1.
+
 For the different-output official comparison, `FRONTEND_BENCH_REFERENCE=1`
 keeps the metadata and per-engine stability checks but does not compare AST and
 bytecode digests or their token-count fields. Use it with `--full-only` on the
@@ -164,6 +182,26 @@ Token vector. They are whole-process comparisons, not a sum of parsing objects.
 Allocation headers used by the instrumented executable are excluded from its
 requested-byte counters, which is why process memory is measured in the other
 executable. Full's internal lex/parse Contexts are included naturally.
+
+For an ownership breakdown, run the allocation-instrumented executable directly
+with `--ownership` (the normal launcher and TSV schema are unchanged):
+
+```powershell
+build-bench/test/Release/yueshi_frontend_memory.exe `
+    --stage full --suite corpus --capture --ownership
+# Also use --stage lex or --stage parse.
+```
+
+The extra columns report reserved capacities for owned source, decoded text,
+the Token vector, synthetic text, AST payloads, AST list buffers and arena
+overhead, plus total arena node count. The full result owns its TextStore.
+Standalone parse shares the prepared external TokenStream, so its source,
+decoded and Token capacities are intentionally zero in this incremental-output
+report. These are capacity/ownership categories, not an alternative allocation
+counter: inline storage, shared-control blocks, allocator headers and other
+small retained objects mean the columns must not be summed and equated with
+`retained_bytes`. The existing global-new `retained_bytes` remains the total
+returned-object measurement.
 
 Memory runs validate success, consumption and expected errors without producing
 S-expressions or fingerprints. That formatting is deliberately done by the
@@ -854,3 +892,272 @@ doctests passed 39,006 assertions. Tree, capture and capture+diag-single quick
 modes accepted every corpus/micro/error/recovery input with unchanged fingerprints
 `0x7ad0c3252e7f549c`, `0xfc90a4035ab98d92` and `0x2bc55d40a20f6b14`.
 The 100 ms full milestone has not been reached.
+
+## Owning TokenStream and single-materialization AST on 2026-12-15
+
+`Tokenizer::tokenize_stream()` now returns an owning `TokenStream` (source
+string, decoded-text arena and `vector<StreamToken>`). `StreamToken` is a
+24-byte trivially copyable value: names and unescaped strings are `TextRef`
+source slices, escaped strings append only decoded bytes to the arena, and
+long-bracket bodies remain source slices. No hot-path token allocates or owns a
+`std::string`. The legacy `tokenize()` vector and `Parser(vector<Token>)` keep
+working as compatibility adapters that materialize owned strings.
+
+The parser grammar consumes `StreamToken` through
+`Context<StreamToken, TokenText>`; `fold_text` resolves one AST string per name
+or literal from the source/arena. Transient `Name` payloads are moved into
+their consumer nodes (fields, methods, params, loop variables, locals, goto and
+label names, funcname components), eliminating the second copy. AST nodes still
+own their final strings, so `AstNode` lifetime and the evaluator are unchanged;
+a full `AstDocument`/`TextRef` AST remains the next stage.
+
+An eight-round AB/BA-balanced, 20-iteration corpus full-only comparison against
+the independent `7b1cefb` executable gave:
+
+| stage/workload | old ms | new ms | change |
+|---|---:|---:|---:|
+| corpus full | 242.031 | 236.507 | -2.3% |
+| micro full `lex-scan` | 5.552 | 5.281 | -4.9% |
+| micro full `expr-dense` | 12.330 | 11.944 | -3.1% |
+| micro full `stat-dispatch` | 30.484 | 29.096 | -4.6% |
+
+The same-executable eight-round control measured -0.8%, so the corpus and
+directed changes are above the residual noise scale. Rule-evaluation,
+alternative-failure, rewind, final-record and reserved-capture counters are
+unchanged from the previous baseline, and tree/capture/AST/diagnostic
+fingerprints remain identical (`0x7ad0c3252e7f549c`, `0xfc90a4035ab98d92`,
+`0x2bc55d40a20f6b14`).
+
+Independent-process allocation measurements with `--capture` on corpus:
+
+| measurement | previous | current | change |
+|---|---:|---:|---:|
+| lex allocated bytes | 43,474,430 | 40,760,723 | -6.2% |
+| lex allocation calls | 48,452 | 46,770 | -3.5% |
+| lex live peak bytes | 2,246,212 | 2,005,242 | -10.7% |
+| lex retained bytes | 6,716,031 | 4,434,744 | -34.0% |
+| parse allocated bytes | 71,048,043 | 70,914,251 | -0.2% |
+| full allocated bytes | 114,912,221 | 111,672,302 | -2.8% |
+| full allocation calls | 232,416 | 231,657 | -0.3% |
+| full live peak bytes | 6,265,811 | 6,036,496 | -3.7% |
+| full AST retained bytes | 7,011,586 | 7,011,218 | -0.0004% |
+| full peak working set bytes | 15,745,024 | 15,368,192 | -2.4% |
+| full peak private bytes | 10,555,392 | 10,047,488 | -4.8% |
+
+`yueshi_frontend_phases --sizes` reports `StreamToken` 24 bytes, legacy `Token`
+40 bytes, `AstNode` 80 bytes, `Box` 8 bytes and `CaptureRecord` 40 bytes. The
+modest parse-byte change is expected: token-string ownership was removed from
+the lex/Token stage, while parse allocations are dominated by AST nodes,
+boxes, vectors and capture storage; the `Name` move removes the secondary
+string copy but AST strings are still materialized once.
+
+MSVC `ALL_BUILD` targets, all 34 CTest tests (including the new cross-platform
+`peglib_yueshi_frontend_test` and `peglib_yueshi_compat_test` with the official
+Lua corpus), and quick tree/capture/capture+diag-single frontend modes passed.
+The 100 ms full milestone has not been reached.
+
+## Initial arena AstDocument / TextRef AST on 2026-12-16
+
+The parser now returns an owning `AstDocument` rather than a materialized
+`AstNode` tree. The document shares the `TokenStream`'s `TextStore` (source +
+decoded arena) and owns the AST nodes in per-type stable-address slab stores.
+`AstNode`/`Box` are 16-byte `(arena*, uint32 id)` handles; each arena slot is a
+16-byte `variant<T*>` tag + pointer, and payload structs live once in their
+slab with exact size (no max-alternative padding, no per-node heap allocation).
+Every AST string field is `AstText` (16 bytes: `TextStore*` + `TextRef`), so
+names, unescaped strings and long-bracket bodies are source slices, escaped
+strings reference the decoded arena, and no AST node owns a `std::string`.
+Synthetic `self` is materialized in a document-owned auxiliary store, avoiding
+mutation of the shared TokenStream store during parsing.
+
+`Context<StreamToken, ParserUser>` passes both the TextStore and AstDocument to
+grammar actions; actions allocate nodes directly into the arena. A node handle
+is valid while its `AstDocument` lives; both `AstDocument` and `AstText` remain
+valid across document moves because the arena and TextStore are heap-owned.
+`Evaluator::run`, `retain_chunk_ast`, `analyze_free_vars` and
+`check_goto_scopes` take/use the owning document so parsed chunks and closure
+bodies stay alive. `yueshi_frontend_phases --sizes` now reports:
+
+| value | bytes |
+|---|---:|
+| `Token` | 40 |
+| `StreamToken` | 24 |
+| `AstNode` / `Box` handle | 16 |
+| `AstText` | 16 |
+| `AstSlot` (arena index) | 16 |
+| `CaptureRecord` | 40 |
+
+Eight-round AB/BA-balanced, 20-iteration corpus full-only comparisons (run
+under concurrent machine load, so use within-run ratios; absolute values are
+inflated relative to the earlier quiet-machine runs):
+
+| comparison | reference ms | arena ms | change |
+|---|---:|---:|---:|
+| corpus full vs `7b1cefb` | 963.717 | 895.302 | -7.1% |
+| corpus full vs previous TokenStream phase | 946.192 | 874.490 | -7.6% |
+
+Directed micro full-only, same balanced protocol:
+
+| workload | vs `7b1cefb` | vs previous phase |
+|---|---:|---:|
+| `lex-scan` | +0.7% | +1.3% |
+| `expr-dense` | -11.1% | -6.3% |
+| `stat-dispatch` | -1.4% | -7.9% |
+
+`lex-scan` is within noise; the arena changes expression/statement-heavy
+parsing most. Independent-process allocation measurements on corpus:
+
+| measurement | previous phase | arena | change |
+|---|---:|---:|---:|
+| parse allocated bytes | 70,914,251 | 69,644,282 | -1.8% |
+| parse allocation calls | 184,953 | 117,332 | -36.6% |
+| parse live peak bytes | 5,658,317 | 5,701,114 | +0.8% |
+| parse AST retained bytes | 7,011,218 | 8,028,742 | +14.5% |
+| full allocated bytes | 111,672,302 | 110,443,517 | -1.1% |
+| full allocation calls | 231,657 | 164,069 | -29.2% |
+| full live peak bytes | 6,036,496 | 6,079,293 | +0.7% |
+| full AST retained bytes | 7,011,218 | 8,485,135 | +21.0% |
+| full peak working set bytes | 15,495,168 | 14,897,152 | -3.8% |
+| full peak private bytes | 10,133,504 | 9,629,696 | -5.0% |
+
+The allocation-call reduction comes from eliminating per-child `Box`
+allocations and all AST-owned string allocations. Parse retained bytes rise
+because the arena keeps transient parser carrier nodes (list Blocks, moved-out
+FuncBody/FuncName/LocalDecl carriers) and copied `TableCtor::FieldEntry`
+payloads that the old move-only tree freed immediately. Full retained also
+includes the newly owned source and decoded TextStore; its pre-lexed parse row
+shares the external TokenStream instead, so the two retained scopes are not
+interchangeable. The final revision below removes those transient carriers and
+adds an explicit ownership breakdown. Micro `lex-scan` parse calls fell
+4,830 → 2,905 and small AST retained rose 239,583 → 257,630 (+7.5%) for the
+same carrier reason.
+
+MSVC `ALL_BUILD` and all 34 CTest tests passed, including the expanded
+`peglib_yueshi_frontend_test` (arena ownership, TextRef source/decoded checks,
+document move) and `peglib_yueshi_compat_test`. The POSIX evaluator could not
+be linked in this Windows environment; evaluator/free_vars/goto_check/state/
+packagelib were MSVC syntax-checked and a Windows-linked smoke executable
+(stubbing only stdlib installers) validated closures, method `self`, escaped
+strings, goto/loops and `load()` chunk retention. Fingerprints for tree/capture/
+full remain identical.
+
+
+## Shared chunk ownership and slot-free arena on 2026-12-16
+
+The final D3 revision removes the intermediate arena's slot array and transient
+structural carriers. `AstNode`/`Box` are still 16 bytes and remain trivially
+copyable, but now directly contain `variant<T*>` pointing to a stable payload.
+`AstNode::index()` again reports the logical alternative index. Payloads live in
+per-type slabs; there is no per-node `AstSlot`, arena-index lookup or child Box
+allocation. `AstText` remains a 16-byte `(TextStore*, TextRef)` view.
+
+`explist`, `namelist`, parameter lists and field lists return ordinary vectors;
+`FuncBody`, `FuncName`, the `LocalDecl` parser carrier and `FieldEntry` remain
+fold values until their final consumer moves them. FieldEntry nodes and their
+copies into `TableCtor` are gone. The fold protocol moves these values through
+rule boundaries. `Parser` creates one local AstDocument per parse rather than
+allocating one in its constructor and replacing it in `parse()`.
+
+Every Lua closure now shares a `ChunkOwner`, which owns the AstDocument, its
+free-variable analysis, label caches and chunk name. Active `FrameInfo`s share
+the same owner, and nested functions inherit it from the executing frame.
+`load`, `dofile` and package chunks use the same owner; the old evaluator-lifetime
+`m_loaded_chunks`, raw-pointer upvalue map, chunk-source map and global label
+cache are removed. Source text is read from the owned TextStore. This covers
+main-chunk closures stored in `_G`, closures escaping as `run()` return values,
+nested loaded closures and GC release. The evaluator regression tests include
+these cases and a weak-owner check after collection.
+
+### Final timing against the independent `7b1cefb` source
+
+Eight AB/BA-balanced rounds and 20 timed iterations per file/run, without
+concurrent builds:
+
+| workload/comparison | old ms | final ms | change | final same-executable control |
+|---|---:|---:|---:|---:|
+| corpus full | 242.728 | 219.506 | -9.6% | +0.8% |
+| lex-scan full | 5.094 | 4.467 | -12.3% | +0.8% |
+| expr-dense full | 12.366 | 10.933 | -11.6% | -0.4% |
+| stat-dispatch full | 29.736 | 26.965 | -9.3% | -3.3% |
+
+A separate comparison between the saved pre-carrier D3 executable and the final
+revision gave corpus full 220.375 -> 214.564 ms (-2.6%). The corpus control
+above estimates that run's residual noise; it is not an intermediate-build
+control. All old/new Token/AST/diagnostic fingerprints and input metadata agreed.
+
+An independent same-round official Lua comparison measured final capture full
+212.333 ms and official `luaL_loadbuffer` 8.085 ms (26.3x). Official Lua emits
+Proto/bytecode and performs scope analysis; yueshi emits the AST, so this is the
+existing complete-frontend engineering ratio. The 100 ms milestone is not met.
+
+### Final allocation and process memory
+
+Fresh-process corpus measurements against independently built `7b1cefb`
+executables:
+
+| measurement | `7b1cefb` | final | change |
+|---|---:|---:|---:|
+| lex allocated bytes | 43,474,430 | 40,760,723 | -6.2% |
+| lex retained bytes | 6,716,031 | 4,434,744 | -34.0% |
+| parse allocated bytes | 71,048,043 | 65,677,299 | -7.6% |
+| parse allocation calls | 184,962 | 84,472 | -54.3% |
+| parse live peak bytes | 5,658,317 | 5,420,339 | -4.2% |
+| parse retained bytes | 7,011,218 | 4,789,640 | -31.7% |
+| full allocated bytes | 114,912,221 | 106,435,350 | -7.4% |
+| full allocation calls | 232,416 | 131,176 | -43.6% |
+| full live peak bytes | 6,265,811 | 5,798,518 | -7.5% |
+| full retained bytes | 7,011,586 | 5,246,033 | -25.2% |
+| full peak working set bytes | 12,881,920 | 12,206,080 | -5.2% |
+| full peak private bytes | 8,749,056 | 8,126,464 | -7.1% |
+
+The initial arena revision's retained regression is therefore resolved: its
+8,028,742-byte parse and 8,485,135-byte full retained values fell to the final
+4,789,640 and 5,246,033 bytes after carrier removal and slot elimination.
+
+### Retained ownership breakdown
+
+`yueshi_frontend_memory --ownership` produced these reserved-capacity totals for
+the corpus. Source/decoded/Token are zero for parse because its prepared
+TokenStream is external to the measured output. Full includes its shared source
+and decoded arena after the internal TokenStream is destroyed.
+
+| stage | source | decoded | Tokens | AST payload | AST lists | arena overhead | nodes |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| lex | 446,351 | 6,541 | 3,977,064 | 0 | 0 | 0 | 0 |
+| parse | 0 | 0 | 0 | 3,749,240 | 786,724 | 252,984 | 85,753 |
+| full | 446,351 | 6,541 | 0 | 3,749,240 | 786,724 | 252,984 | 85,753 |
+
+Synthetic text accounts for another 323 bytes in parse/full. Arena overhead
+includes the AstArena allocation and outer slab-vector storage; payload includes
+reserved per-type element slabs, and lists include the buffers owned by their
+`std::vector` members. These columns are for ownership attribution and are not
+summed to replace the global-new retained total: control blocks, inline storage,
+allocator details and other small retained objects remain outside some columns.
+The full retained total is 5,246,033 bytes and the parse incremental-output total
+is 4,789,640 bytes, measured by the existing live-allocation sampler.
+
+A separate three-iteration phase snapshot reported no-record lexer recognition
+121.231 ms, parser capture recognition 70.085 ms, AST fold 20.645 ms, AST
+destruction 0.676 ms and capture-state destruction 3.248 ms. These are current
+phase observations, not paired before/after phase percentages. Capture counters
+remain at 657,570 lexer and 593,338 parser rule evaluations, with 341,221 lexer
+and 1,376,108 parser final records; this revision changes representation and
+ownership rather than PEG recognition work.
+
+### Verification
+
+Final MSVC `ALL_BUILD` succeeded and all 34 CTest tests passed. Tree, capture and
+capture+diag-single accepted all corpus, directed, error and recovery inputs;
+fingerprints remain `0x7ad0c3252e7f549c`, `0xfc90a4035ab98d92` and
+`0x2bc55d40a20f6b14`. The new frontend ownership tests cover capacity accounting
+and synthetic text as well as moves, escapes, embedded NUL and compatibility.
+
+The full POSIX evaluator suite was not linked on Windows. A separate MSVC-linked
+smoke used the real evaluator, heap, analyses and frontend, and compiled the
+debug-library translation unit; stdlib installers were stubbed for the
+unavailable POSIX runtime. It passed main-
+chunk global and returned closures, escaped text, loaded nested upvalues, method
+`self`, and weak-owner expiration after GC. `packagelib.cpp` was also compiled
+against the new owner API. Pre-existing MSVC unused-parameter/local warnings in
+evaluator/free-vars/dblib and `getenv` warnings in package code were scoped to
+that temporary check; they are not runtime coverage claims.

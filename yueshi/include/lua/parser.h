@@ -1,19 +1,16 @@
 #pragma once
 
-// yueshi Lua 5.4 parser: token stream → AST.
+// yueshi Lua 5.4 parser: token stream → arena AST document.
 //
 // Architecture: peglib token-level parsing. The grammar (parser_grammar.h, a
-// peglib grammar type) drives a Context<Token> over the token vector
-// produced by Tokenizer::tokenize(), and the rules' actions build the
-// variant AST (ast.h) from the parse.
+// peglib grammar type) drives a Context<StreamToken, ParserUser> over the token
+// vector in a TokenStream. Grammar actions allocate nodes directly in the
+// Parser's AstDocument arena; all names/strings are AstText views into the
+// TextStore shared with the TokenStream.
 //
-// Member-order constraint (HARD, mirrors the Tokenizer): m_tokens is declared
-// BEFORE m_context. Context holds a non-owning SpanSource pointing into the
-// token vector; if m_context were initialized first it would capture the
-// constructor's by-value parameter (destroyed at ctor exit) — a dangling
-// pointer.
-//
-// See parser_grammar.h for the grammar rules and ast.h for the node types.
+// Member-order constraint (HARD): m_stream before m_context. Context holds a
+// non-owning SpanSource into m_stream's token vector and a TextStore pointer;
+// parse() supplies its current AstDocument through ParserUser.
 
 #include <cstddef>
 #include <optional>
@@ -24,7 +21,7 @@
 #include "peglib.h"
 #include "lua/ast.h"
 #include "lua/compile.h"
-#include "lua/lex.h"  // Token, TokenID
+#include "lua/lex.h"  // Token, StreamToken, TokenStream, TokenID, ParserUser
 
 namespace ys
 {
@@ -32,53 +29,40 @@ namespace ys
     {
         class Parser {
         public:
-            // Parse the token stream produced by Tokenizer::tokenize(). The
-            // Parser keeps the token vector alive (m_tokens) for the lifetime
-            // of the Context that indexes into it.
+            // Compatibility: materialize a legacy owned token vector into a
+            // TokenStream (text copied into its decoded arena).
             explicit Parser(std::vector<Token> tokens);
 
-            // Parse and return the root Chunk AST node, or std::nullopt if the
-            // chunk rule did not match at all (a top-level failure). Partial
-            // failures are reported via diagnostics; the returned AST reflects
-            // whatever was recoverable. capture requires the grammar subset
-            // documented by peglib's parse_ast_capture entry.
-            std::optional<AstNode> parse(ParserMode mode = ParserMode::tree);
+            // Preferred: take ownership of a TokenStream returned by
+            // Tokenizer::tokenize_stream(). Its source and arena stay alive
+            // for the parser and error rendering.
+            explicit Parser(TokenStream stream);
 
-            // Drain accumulated diagnostics. Each returned string is one
-            // diagnostic, formatted as:
-            //   "token N (byte <off>): error: ..."
-            // where N is the token index and <off> is the token's source byte
-            // offset (Token::start). The Parser only has tokens, not the
-            // original source text, so it cannot resolve line:col directly —
-            // the caller (e.g. State, which holds the source file) can map
-            // <off> via a peg::SourceMap for a human-readable location.
-            //
-            // Combines peglib's furthest-failure (take_error) and recovery-
-            // point (take_diagnostics) channels. Returns an empty vector if
-            // parse() produced no errors.
+            // Parse and return the owning AstDocument (arena + shared text),
+            // or std::nullopt if the chunk rule did not match all input.
+            std::optional<AstDocument> parse(ParserMode mode = ParserMode::tree);
+
+            // Drain accumulated diagnostics, formatted as:
+            //   "<chunkname>:<line>: <expected...> near '<token>'"
             std::vector<std::string> take_errors();
 
             // Set the chunk name (for error messages) and the original source
-            // text (for resolving token byte-offsets to line numbers and
-            // extracting the "near '<token>'" text). Both default so existing
-            // callers keep working; compile_source sets them.
+            // text (used only by take_errors; the AST document keeps its own
+            // shared TextStore from the token stream).
             void set_chunkname(std::string name) { m_chunkname = std::move(name); }
             void set_source(std::string_view src) { m_source = src; }
+            [[nodiscard]] const TokenStream& token_stream() const noexcept { return m_stream; }
 
         private:
-            // ① FIRST: owns the token storage the Context indexes into.
-            std::vector<Token> m_tokens;
-            // ② SECOND: non-owning SpanSource pointing at m_tokens.
-            peg::Context<Token> m_context;
-            // How far the last parse() consumed (a token index). Used by
-            // take_errors() to suppress normal PEG end-of-stream backtracking
-            // from the furthest-failure channel.
+            static TokenStream make_compat_stream(std::vector<Token> tokens);
+
+            TokenStream m_stream;
+            peg::Context<StreamToken, ParserUser> m_context;
+            // How far the last parse() consumed (a token index).
             std::size_t m_consumed{0};
             // Chunk name for error messages (default "input").
             std::string m_chunkname{"input"};
-            // Original source text (set by compile_source) for line resolution
-            // and the "near '<token>'" suffix. Empty by default (no source
-            // available → take_errors falls back to byte offsets).
+            // Original source text for take_errors fallback rendering.
             std::string_view m_source;
         };
 

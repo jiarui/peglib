@@ -44,30 +44,61 @@ static std::string diagnostic_text(const peg::Diagnostic& d)
 // Parser implementation
 // ---------------------------------------------------------------------------
 
+TokenStream Parser::make_compat_stream(std::vector<Token> tokens)
+{
+    auto store = std::make_shared<TextStore>();
+    std::vector<StreamToken> out;
+    out.reserve(tokens.size());
+    for (const Token& token : tokens) {
+        StreamToken t;
+        t.id = token.id;
+        t.start = static_cast<std::uint32_t>(token.start);
+        t.end = static_cast<std::uint32_t>(token.end);
+        if (token.id == static_cast<StreamToken::TokenIDType>(TokenID::TK_INT)) {
+            t.info.integer = token.integer();
+        } else if (token.id == static_cast<StreamToken::TokenIDType>(TokenID::TK_FLT)) {
+            t.info.floating = token.floating();
+        } else if (token.id == static_cast<StreamToken::TokenIDType>(TokenID::TK_NAME) ||
+                   token.id == static_cast<StreamToken::TokenIDType>(TokenID::TK_STRING)) {
+            t.info.text = store->add_decoded(token.text());
+        }
+        out.push_back(t);
+    }
+    return TokenStream{std::move(store), std::move(out)};
+}
+
 Parser::Parser(std::vector<Token> tokens)
-    : m_tokens(std::move(tokens))
-    , m_context(m_tokens)
+    : m_stream(make_compat_stream(std::move(tokens)))
+    , m_context(m_stream.tokens(), ParserUser{&m_stream.store(), nullptr})
 {
 }
 
-std::optional<AstNode> Parser::parse(ParserMode mode)
+Parser::Parser(TokenStream stream)
+    : m_stream(std::move(stream))
+    , m_context(m_stream.tokens(), ParserUser{&m_stream.store(), nullptr})
 {
-    // The explicit capture mode uses the same grammar and fold, without
-    // materializing the intermediate TreeNodes or memoizing rule results.
+    m_source = m_stream.store().source;
+}
+
+std::optional<AstDocument> Parser::parse(ParserMode mode)
+{
+    AstDocument document{m_stream.shared_store()};
+    m_context.user().doc = &document;
     auto ast = mode == ParserMode::capture
-                   ? parserconv::LuaParser::parse_ast_capture_consuming(parserconv::LuaParser::chunk,
-                                                                       m_context)
+                   ? parserconv::LuaParser::parse_ast_capture(parserconv::LuaParser::chunk,
+                                                               m_context)
                    : parserconv::LuaParser::parse_ast(parserconv::LuaParser::chunk, m_context);
     m_consumed = m_context.mark();
 #ifdef YS_PARSER_DEBUG
     std::cerr << "[parser] parse_ast: ast=" << (ast ? "has_value" : "nullopt")
-              << " consumed=" << m_consumed << " ntokens=" << m_tokens.size() << "\n";
+              << " consumed=" << m_consumed << " ntokens=" << m_stream.size() << "\n";
 #endif
-    if (ast && m_consumed + 1 < m_tokens.size()) {
+    if (!ast || m_consumed + 1 < m_stream.size()) {
         // Did not reach the EOS sentinel: the block did not cover the input.
         return std::nullopt;
     }
-    return ast;
+    document.set_root(*ast);
+    return std::move(document);
 }
 
 std::vector<std::string> Parser::take_errors()
@@ -82,8 +113,8 @@ std::vector<std::string> Parser::take_errors()
     };
     // Render the token text at an index for the "near '<token>'" suffix.
     auto token_text = [this](std::size_t tok_idx) -> std::string {
-        if (tok_idx < m_tokens.size()) {
-            const Token& t = m_tokens[tok_idx];
+        if (tok_idx < m_stream.size()) {
+            const StreamToken& t = m_stream[tok_idx];
             if (!m_source.empty() && t.start < m_source.size()) {
                 std::size_t end = t.end;
                 if (end > m_source.size()) end = m_source.size();
@@ -93,7 +124,7 @@ std::vector<std::string> Parser::take_errors()
         return "<eof>";
     };
     auto emit = [&](std::size_t tok_idx, const std::string& text) {
-        std::size_t byte = (tok_idx < m_tokens.size()) ? m_tokens[tok_idx].start : 0;
+        std::size_t byte = (tok_idx < m_stream.size()) ? m_stream[tok_idx].start : 0;
         return m_chunkname + ":" + std::to_string(line_of(byte)) + ": " +
                text + " near '" + token_text(tok_idx) + "'";
     };

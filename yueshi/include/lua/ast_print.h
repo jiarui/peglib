@@ -1,6 +1,6 @@
 #pragma once
 
-// ASTPrinter: render an AstNode tree as an indented S-expression, for
+// ASTPrinter: render an AstDocument/AstNode arena tree as an indented S-expression, for
 // debugging and test assertions.
 //
 // Output format (one node per line, 2-space indent per level):
@@ -40,6 +40,12 @@ namespace ys
                 Printer p{os, map, 0};
                 p.emit(root);
                 return os.str();
+            }
+
+            static std::string to_sexp(const AstDocument& doc,
+                                       const peg::SourceMap* map = nullptr)
+            {
+                return to_sexp(doc.root(), map);
             }
 
         private:
@@ -325,9 +331,8 @@ namespace ys
                 {
                     os << "(Chunk\n";
                     ++depth;
-                    // Chunk holds a Block by value (not a Box); print it
-                    // directly without wrapping in a temporary AstNode (which
-                    // would copy the move-only Block).
+                    // Chunk embeds its Block directly rather than linking a
+                    // separate node, so print that value directly.
                     one(x.body);
                     --depth;
                     indent(); os << ')';
@@ -450,8 +455,7 @@ namespace ys
                 {
                     os << "(LocalFunction " << x.name << '\n';
                     ++depth;
-                    // x.body is a FuncBody by value; print directly (it is
-                    // move-only, so cannot be wrapped in a temp AstNode).
+                    // FuncBody is embedded in LocalFunction; print it directly.
                     funcbody(x.body, "(body");
                     indent(); os << ")\n";
                     --depth;

@@ -123,7 +123,7 @@ namespace ys
                         // nups: the free-variable count from analysis, +1 for
                         // _ENV if the body references globals (Lua 5.4 always
                         // makes _ENV the first upvalue of a Lua function).
-                        const UpvalueInfo* ui = ev.upvalue_info(funcval.as_closure()->body);
+                        const UpvalueInfo* ui = ev.upvalue_info(funcval.as_closure());
                         long long nups = ui ? static_cast<long long>(ui->names.size()) : 0;
                         if (!ui || ui->references_global) ++nups;
                         set("nups", LuaValue::integer(nups));
@@ -305,7 +305,7 @@ namespace ys
                 for (const auto& p : fb.params) {
                     if (p.kind == Param::Kind::Name) {
                         if (++n == static_cast<std::size_t>(idx))
-                            return {LuaValue::str(ev.heap().make_string(p.name)),
+                            return {LuaValue::str(ev.heap().make_string(p.name.str())),
                                     LuaValue::nil()};
                     }
                 }
@@ -423,7 +423,7 @@ namespace ys
             if (!args[0].is_closure())
                 return {LuaValue::nil()};   // C function: no named upvalues
             Closure* clo = args[0].as_closure();
-            const UpvalueInfo* ui = ev.upvalue_info(clo->body);
+            const UpvalueInfo* ui = ev.upvalue_info(clo);
             long long idx = args[1].as_int();
             const std::string* name = upvalue_name(clo, ui, idx);
             if (!name) return {LuaValue::nil()};
@@ -443,7 +443,7 @@ namespace ys
             if (!args[0].is_closure())
                 return {LuaValue::nil()};
             Closure* clo = args[0].as_closure();
-            const UpvalueInfo* ui = ev.upvalue_info(clo->body);
+            const UpvalueInfo* ui = ev.upvalue_info(clo);
             long long idx = args[1].as_int();
             LuaValue value = args[2];
             const std::string* name = upvalue_name(clo, ui, idx);
@@ -477,7 +477,7 @@ namespace ys
                 return {LuaValue::userdata(ud)};
             }
             Closure* clo = args[0].as_closure();
-            const UpvalueInfo* ui = ev.upvalue_info(clo->body);
+            const UpvalueInfo* ui = ev.upvalue_info(clo);
             if (!upvalue_name(clo, ui, idx)) return {LuaValue::nil()};
             ev.materialize_upvalues(clo);
             UpValCell* uv = clo->upvalues[static_cast<std::size_t>(idx - 1)];
@@ -507,8 +507,8 @@ namespace ys
             long long n1 = args[1].as_int();
             Closure* clo2 = args[2].as_closure();
             long long n2 = args[3].as_int();
-            const UpvalueInfo* ui1 = ev.upvalue_info(clo1->body);
-            const UpvalueInfo* ui2 = ev.upvalue_info(clo2->body);
+            const UpvalueInfo* ui1 = ev.upvalue_info(clo1);
+            const UpvalueInfo* ui2 = ev.upvalue_info(clo2);
             if (!upvalue_name(clo1, ui1, n1) || !upvalue_name(clo2, ui2, n2))
                 throw LuaError("invalid upvalue index", 0);
             ev.materialize_upvalues(clo1);

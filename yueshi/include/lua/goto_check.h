@@ -29,5 +29,10 @@ namespace ys
         // original source text (for byte-offset → line-number conversion in
         // error messages). Throws LuaError on the first violation found.
         void check_goto_scopes(const AstNode& root, std::string_view source);
+
+        inline void check_goto_scopes(const AstDocument& doc, std::string_view source)
+        {
+            check_goto_scopes(doc.root(), source);
+        }
     } // namespace lua
 } // namespace ys

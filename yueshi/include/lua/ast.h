@@ -1,58 +1,134 @@
 #pragma once
 
-// Lua 5.4 AST node types.
+// Lua 5.4 arena AST.
 //
-// AstNode is a logical std::variant and is the NodeType of the parser's
-// Grammar<Token, AstNode>: semantic actions return an AstNode by value. Nil
-// is the first alternative so the variant is default-constructible. Large
-// alternatives use Boxed<T> storage; index(), holds/get and visit_ast expose
-// the original logical alternative types and order.
+// The parser builds nodes directly into an AstDocument's node arena. An
+// AstNode is a 16-byte variant of stable, non-owning payload pointers; a Box is
+// the same handle and supports the historical `*box` / `box->` spelling. Child
+// links and list elements never own heap pointers.
 //
-// Every node carries a source byte range [start, end) (matching Token) so
-// diagnostics and ASTPrinter can point at any node.
+// All textual fields are AstText: a TextRef into the TextStore shared with the
+// TokenStream plus the store pointer used to resolve it. Names, unescaped
+// string literals and long-bracket strings therefore remain zero-copy slices
+// of the source; escaped strings reference the decoded-text arena. No AST node
+// owns or allocates a std::string.
 //
-// Because child nodes are held through Box (a unique_ptr wrapper), AstNode is
-// move-only — copies would duplicate ownership. Actions move values out of
-// the parse tree; peglib does not reuse a node's value after its action runs.
+// AstDocument owns the TextStore and the node arena. A handle is only valid
+// while its owning AstDocument (or an AstText's TextStore) is alive. Every
+// node carries its source byte range [start, end).
 
 #include <cstddef>
+#include <cstdint>
+#include <vector>
+#include <tuple>
 #include <memory>
 #include <optional>
+#include <ostream>
 #include <string>
+#include <string_view>
 #include <type_traits>
 #include <utility>
 #include <variant>
 #include <vector>
 
+#include "lua/text.h"
+
 namespace ys
 {
     namespace lua
     {
-        // Box<AstNode>: a recursive wrapper. std::variant cannot contain
-        // itself by value (it is incomplete while its alternatives are being
-        // defined), so child nodes are held through Box — a unique_ptr with
-        // value semantics. Leaf nodes (literals, names) allocate zero Boxes;
-        // only interior nodes allocate one Box per child edge.
-        struct AstNode;  // defined below; Box references it.
-        struct Nil;      // first alternative
+        namespace detail
+        {
+            struct AstArena;
+        } // namespace detail
 
-        using Node = AstNode;
+        using AstArena = detail::AstArena;
 
-        struct Box {
-            std::unique_ptr<AstNode> p;
-            Box() = default;
-            Box(std::unique_ptr<AstNode> x) : p(std::move(x)) {}
-            Box(AstNode x);  // defined after AstNode
-            Box(const Box&) = delete;
-            Box& operator=(const Box&) = delete;
-            Box(Box&&) noexcept = default;
-            Box& operator=(Box&&) noexcept = default;
-            AstNode& operator*() { return *p; }
-            const AstNode& operator*() const { return *p; }
-            AstNode* operator->() { return p.get(); }
-            const AstNode* operator->() const { return p.get(); }
-            explicit operator bool() const noexcept { return static_cast<bool>(p); }
+        // A view over a string stored in the document's TextStore.
+        struct AstText {
+            const TextStore* store{nullptr};
+            TextRef ref{};
+
+            [[nodiscard]] std::string_view view() const noexcept
+            {
+                return store ? store->resolve(ref) : std::string_view{};
+            }
+            [[nodiscard]] std::string str() const
+            {
+                return std::string{view()};
+            }
+            [[nodiscard]] bool empty() const noexcept { return ref.length == 0; }
+            [[nodiscard]] std::size_t size() const noexcept { return ref.length; }
+
+            operator std::string_view() const noexcept { return view(); }
+
+            friend bool operator==(AstText a, std::string_view b) noexcept
+            {
+                return a.view() == b;
+            }
+            friend bool operator==(std::string_view a, AstText b) noexcept
+            {
+                return a == b.view();
+            }
+            friend bool operator!=(AstText a, std::string_view b) noexcept
+            {
+                return !(a == b);
+            }
+            friend bool operator!=(std::string_view a, AstText b) noexcept
+            {
+                return !(a == b);
+            }
         };
+
+        inline std::ostream& operator<<(std::ostream& os, AstText text)
+        {
+            const auto sv = text.view();
+            os.write(sv.data(), static_cast<std::streamsize>(sv.size()));
+            return os;
+        }
+
+        struct Nil; struct Skip;
+        struct True; struct False; struct IntLit; struct FltLit; struct StrLit; struct Vararg;
+        struct Name; struct BinOp; struct UnOp; struct Paren; struct Index; struct Field;
+        struct Call; struct MethodCall; struct TableCtor; struct FieldEntry;
+        struct FuncBody; struct FuncDef; struct Block; struct Chunk;
+        struct Assign; struct CallStat; struct Do; struct While; struct Repeat; struct If;
+        struct NumericFor; struct GenericFor; struct LocalDecl; struct LocalFunction;
+        struct FuncStat; struct FuncName; struct Goto; struct Label; struct Break; struct Return;
+
+        using AstNodeVariant = std::variant<
+            Nil*, Skip*, True*, False*, IntLit*, FltLit*, StrLit*, Vararg*,
+            Name*, BinOp*, UnOp*, Paren*, Index*, Field*, Call*, MethodCall*,
+            TableCtor*, FieldEntry*, FuncBody*, FuncDef*, Block*, Chunk*,
+            Assign*, CallStat*, Do*, While*, Repeat*, If*, NumericFor*, GenericFor*,
+            LocalDecl*, LocalFunction*, FuncStat*, FuncName*, Goto*, Label*, Break*, Return*
+        >;
+
+        // Handles used for both AstNode and Box. `Box` is retained as a
+        // spelling for child slots; `*box` is the identity and `box->` is the
+        // handle itself.
+        struct AstNode {
+            AstNodeVariant v{};
+
+            [[nodiscard]] bool valid() const noexcept
+            {
+                return !v.valueless_by_exception() &&
+                       std::visit([](const auto* p) { return p != nullptr; }, v);
+            }
+            [[nodiscard]] explicit operator bool() const noexcept { return valid(); }
+            [[nodiscard]] std::size_t index() const noexcept { return v.index(); }
+
+            AstNode& operator*() noexcept { return *this; }
+            const AstNode& operator*() const noexcept { return *this; }
+            AstNode* operator->() noexcept { return this; }
+            const AstNode* operator->() const noexcept { return this; }
+
+            [[nodiscard]] std::size_t start() const noexcept;
+            [[nodiscard]] std::size_t end() const noexcept;
+        };
+
+        using Box = AstNode;
+
         enum class BinOpKind : unsigned char {
             // arithmetic
             Add, Sub, Mul, Div, FloorDiv, Mod, Pow,    // + - * / // % ^
@@ -74,24 +150,16 @@ namespace ys
         enum class Attrib : unsigned char { None, Const, Close, Invalid };
 
         // -------------------------------------------------------------------
-        // Node definitions. Each is an aggregate; start/end are the source
-        // span. A default-constructed node has start==end==0.
-        //
-        // Convention: members that are sub-expressions use `Box` (a
-        // value-semantics unique_ptr<AstNode>, see above); lists use
-        // std::vector<Box>; names use std::string. Box is necessary because a
-        // std::variant cannot contain itself by value.
+        // Arena node payload structs. Every alternative has start/end fields;
+        // child edges are AstNode handles and text fields are AstText views.
         // -------------------------------------------------------------------
 
-        // First alternative — must be default-constructible (peglib requires
-        // NodeType default-constructible, and std::variant default-constructs
-        // the first alternative). Represents both Lua `nil` and "no value"
-        // (e.g. a transparent rule result that parents skip).
+        // First alternative — must be default-constructible. Represents both
+        // Lua `nil` and "no value".
         struct Nil { std::size_t start{0}, end{0}; };
 
         // Transparent result for rules whose match should not appear in the
-        // AST (operator/keyword tokens consumed for structure only). Parents
-        // skip children whose value holds Skip.
+        // AST.
         struct Skip { std::size_t start{0}, end{0}; };
 
         // --- Literals ---
@@ -99,308 +167,480 @@ namespace ys
         struct False  { std::size_t start{0}, end{0}; };
         struct IntLit { long long value{0}; std::size_t start{0}, end{0}; };
         struct FltLit { double value{0.0}; std::size_t start{0}, end{0}; };
-        struct StrLit { std::string value; std::size_t start{0}, end{0}; };
+        struct StrLit { AstText value; std::size_t start{0}, end{0}; };
         struct Vararg { std::size_t start{0}, end{0}; };
 
         // --- Primary expressions ---
-        // A bare identifier reference. (§9: var ::= Name | ...)
-        struct Name { std::string name; std::size_t start{0}, end{0}; };
+        struct Name { AstText name; std::size_t start{0}, end{0}; };
 
-        // Binary operator. (§9: exp binop exp)
         struct BinOp {
             BinOpKind op{};
-            Box lhs{};
-            Box rhs{};
+            AstNode lhs{};
+            AstNode rhs{};
             std::size_t start{0}, end{0};
         };
 
-        // Unary prefix operator. (§9: unop exp)
         struct UnOp {
             UnOpKind op{};
-            Box operand{};
+            AstNode operand{};
             std::size_t start{0}, end{0};
         };
 
-        // A parenthesized expression. PRESERVED in the AST (not collapsed)
-        // because (f()) truncates multires while f() does not (§3.4.12); the
-        // later adjustment pass needs to see the parens.
-        struct Paren { Box exp{}; std::size_t start{0}, end{0}; };
+        struct Paren { AstNode exp{}; std::size_t start{0}, end{0}; };
 
-        // Index access: prefixexp '[' exp ']'. (§9: var ::= prefixexp '[' exp ']')
-        struct Index { Box obj{}; Box key{}; std::size_t start{0}, end{0}; };
+        struct Index { AstNode obj{}; AstNode key{}; std::size_t start{0}, end{0}; };
 
-        // Field access: prefixexp '.' Name. (§9: var ::= prefixexp '.' Name)
-        struct Field { Box obj{}; std::string name; std::size_t start{0}, end{0}; };
+        struct Field { AstNode obj{}; AstText name; std::size_t start{0}, end{0}; };
 
-        // Function call: prefixexp args. (§9: functioncall)
-        struct Call { Box func{}; std::vector<Box> args; std::size_t start{0}, end{0}; };
+        struct Call {
+            AstNode func{};
+            std::vector<AstNode> args;
+            std::size_t start{0}, end{0};
+        };
 
-        // Method call: prefixexp ':' Name args. (§9: functioncall)
         struct MethodCall {
-            Box obj{}; std::string method; std::vector<Box> args;
+            AstNode obj{};
+            AstText method;
+            std::vector<AstNode> args;
             std::size_t start{0}, end{0};
         };
 
-        // Table constructor field (§9: field). Three forms:
-        //   - Positional: just an exp (keys 1, 2, 3 ... assigned later).
-        //   - [exp] = exp: computed key.
-        //   - Name = exp:  named key.
         struct FieldEntry {
             enum class Kind : unsigned char { Positional, Bracketed, Named };
             Kind kind{Kind::Positional};
-            Box key{};        // Bracketed only; empty otherwise
-            Box value{};      // always present
-            std::string name;  // Named only
+            AstNode key{};
+            AstNode value{};
+            AstText name;
             std::size_t start{0}, end{0};
         };
 
-        // Table constructor: '{' [fieldlist] '}'. (§9: tableconstructor)
         struct TableCtor {
             std::vector<FieldEntry> fields;
             std::size_t start{0}, end{0};
         };
 
-        // Function parameter: a Name or Vararg. (§9: parlist)
         struct Param {
             enum class Kind : unsigned char { Name, Vararg };
             Kind kind{Kind::Name};
-            std::string name;  // Name only
+            AstText name;
             std::size_t start{0}, end{0};
         };
 
-        // Function body: '(' [parlist] ')' block end. (§9: funcbody)
-        // A function definition is `function funcbody` (§9: functiondef); we
-        // wrap the body so FuncDef/FuncStat/LocalFunction can all share it.
-        struct Block;  // forward (used in FuncBody)
         struct FuncBody {
             std::vector<Param> params;
-            Box body{};       // holds a Block
+            AstNode body{};  // holds a Block
             std::size_t start{0}, end{0};
         };
 
-        // function funcbody — the function expression. (§9: functiondef)
         struct FuncDef { FuncBody body; std::size_t start{0}, end{0}; };
 
         // --- Statements ---
-        // A block: {stat} [retstat]. (§9: block)
         struct Block {
-            std::vector<Box> stmts;
+            std::vector<AstNode> stmts;
             std::size_t start{0}, end{0};
         };
 
-        // chunk ::= block. (§9: chunk) Root of every parse.
         struct Chunk { Block body; std::size_t start{0}, end{0}; };
 
-        // varlist '=' explist. (§9: stat)
         struct Assign {
-            std::vector<Box> targets;  // lvalues (var forms)
-            std::vector<Box> values;
+            std::vector<AstNode> targets;
+            std::vector<AstNode> values;
             std::size_t start{0}, end{0};
         };
 
-        // A function call used as a statement. (§9: stat ::= functioncall)
-        struct CallStat { Box call{}; std::size_t start{0}, end{0}; };
+        struct CallStat { AstNode call{}; std::size_t start{0}, end{0}; };
+        struct Do { AstNode body{}; std::size_t start{0}, end{0}; };
 
-        // do block end. (§9: stat)
-        struct Do { Box body{}; std::size_t start{0}, end{0}; };
+        struct While {
+            AstNode cond{};
+            AstNode body{};
+            std::size_t start{0}, end{0};
+        };
 
-        // while exp do block end. (§9: stat)
-        struct While { Box cond{}; Box body{}; std::size_t start{0}, end{0}; };
+        struct Repeat {
+            AstNode body{};
+            AstNode cond{};
+            std::size_t start{0}, end{0};
+        };
 
-        // repeat block until exp. (§9: stat)
-        struct Repeat { Box body{}; Box cond{}; std::size_t start{0}, end{0}; };
-
-        // if exp then block {elseif exp then block} [else block] end. (§9: stat)
-        // branches: (condition, body) pairs; else_body is the optional else.
         struct If {
-            std::vector<std::pair<Box, Box>> branches;
-            std::optional<Box> else_body;
+            std::vector<std::pair<AstNode, AstNode>> branches;
+            std::optional<AstNode> else_body;
             std::size_t start{0}, end{0};
         };
 
-        // for Name '=' exp ',' exp [',' exp] do block end. (§9: stat)
         struct NumericFor {
-            std::string var;
-            Box init{};
-            Box limit{};
-            std::optional<Box> step;
-            Box body{};
+            AstText var;
+            AstNode init{};
+            AstNode limit{};
+            std::optional<AstNode> step;
+            AstNode body{};
             std::size_t start{0}, end{0};
         };
 
-        // for namelist in explist do block end. (§9: stat)
         struct GenericFor {
-            std::vector<std::string> names;
-            std::vector<Box> exprs;
-            Box body{};
+            std::vector<AstText> names;
+            std::vector<AstNode> exprs;
+            AstNode body{};
             std::size_t start{0}, end{0};
         };
 
-        // local attnamelist ['=' explist]. (§9: stat)
         struct LocalDecl {
-            std::vector<std::string> names;
+            std::vector<AstText> names;
             std::vector<Attrib> attribs;
-            std::optional<std::vector<Box>> values;
-            // The original spellings of any invalid attributes (for error
-            // messages). Parallel to attribs; empty for valid/absent attrs.
-            std::vector<std::string> invalid_attr_names;
+            std::optional<std::vector<AstNode>> values;
+            std::vector<AstText> invalid_attr_names;
             std::size_t start{0}, end{0};
         };
 
-        // local function Name funcbody. (§9: stat)
-        // NOTE: Lua desugars this to `local f; f = function() body end` (so the
-        // body can reference f recursively). The parser emits LocalFunction;
-        // the lowering pass performs the two-step desugar. We do NOT desugar
-        // in the parser.
         struct LocalFunction {
-            std::string name;
+            AstText name;
             FuncBody body;
             std::size_t start{0}, end{0};
         };
 
-        // The funcname of a function-definition statement: Name {'.' Name} [':' Name].
-        // (§9: funcname) fields are dotted path; method (optional) is the :Name.
         struct FuncName {
-            std::vector<std::string> fields;  // fields[0] is the base Name
-            std::optional<std::string> method;
+            std::vector<AstText> fields;
+            std::optional<AstText> method;
             std::size_t start{0}, end{0};
         };
 
-        // function funcname funcbody. (§9: stat)
         struct FuncStat {
             FuncName name;
             FuncBody body;
             std::size_t start{0}, end{0};
         };
 
-        // goto Name. (§9: stat)
-        struct Goto { std::string label; std::size_t start{0}, end{0}; };
-
-        // '::' Name '::'. (§9: label)
-        struct Label { std::string name; std::size_t start{0}, end{0}; };
-
-        // break. (§9: stat)
+        struct Goto { AstText label; std::size_t start{0}, end{0}; };
+        struct Label { AstText name; std::size_t start{0}, end{0}; };
         struct Break { std::size_t start{0}, end{0}; };
 
-        // return [explist] [';']. (§9: retstat)
         struct Return {
-            std::optional<std::vector<Box>> values;
+            std::optional<std::vector<AstNode>> values;
             std::size_t start{0}, end{0};
         };
 
-        template<typename T>
-        struct Boxed {
-            std::unique_ptr<T> p;
-
-            template<typename U>
-            explicit Boxed(U&& value) : p(std::make_unique<T>(std::forward<U>(value))) {}
-            Boxed(const Boxed&) = delete;
-            Boxed& operator=(const Boxed&) = delete;
-            Boxed(Boxed&&) noexcept = default;
-            Boxed& operator=(Boxed&&) noexcept = default;
-            T& value() { return *p; }
-            const T& value() const { return *p; }
+        struct AstMemoryUsage {
+            std::size_t source_bytes{0};
+            std::size_t decoded_bytes{0};
+            std::size_t synthetic_bytes{0};
+            std::size_t payload_bytes{0};
+            std::size_t list_bytes{0};
+            std::size_t overhead_bytes{0};
+            std::size_t nodes{0};
         };
 
-        template<typename T>
-        inline constexpr bool is_boxed_v = false;
-        template<typename T>
-        inline constexpr bool is_boxed_v<Boxed<T>> = true;
+        namespace detail
+        {
+            // Stable-address slab store. Unlike std::deque (which allocates a
+            // block per element for types larger than 8 bytes on MSVC), each
+            // slab reserves a fixed batch and never reallocates while filling;
+            // outer vector growth only moves the inner vector headers, keeping
+            // element addresses stable. Empty stores allocate nothing.
+            template<class T>
+            class ChunkedStore {
+            public:
+                static constexpr std::size_t block_capacity =
+                    sizeof(T) >= 512 ? 1
+                                     : (512 / sizeof(T) >= 4 ? 512 / sizeof(T) : 4);
 
-        inline constexpr std::size_t ast_inline_limit = 72;
+                template<class... Args>
+                T& emplace_back(Args&&... args)
+                {
+                    if (m_blocks.empty() || m_blocks.back().size() == block_capacity) {
+                        m_blocks.emplace_back();
+                        m_blocks.back().reserve(block_capacity);
+                    }
+                    m_blocks.back().emplace_back(std::forward<Args>(args)...);
+                    ++m_size;
+                    return m_blocks.back().back();
+                }
 
-        template<typename T, bool Indirect = (sizeof(T) > ast_inline_limit)>
-        struct AstStorage;
-        template<typename T>
-        struct AstStorage<T, false> {
-            using type = T;
-            template<typename U>
-            static decltype(auto) wrap(U&& value) { return std::forward<U>(value); }
-        };
-        template<typename T>
-        struct AstStorage<T, true> {
-            using type = Boxed<T>;
-            template<typename U>
-            static Boxed<T> wrap(U&& value) { return Boxed<T>{std::forward<U>(value)}; }
-        };
-        template<typename... T>
-        using AstVariant = std::variant<typename AstStorage<T>::type...>;
+                [[nodiscard]] T& operator[](std::size_t i) noexcept
+                {
+                    return m_blocks[i / block_capacity][i % block_capacity];
+                }
+                [[nodiscard]] const T& operator[](std::size_t i) const noexcept
+                {
+                    return m_blocks[i / block_capacity][i % block_capacity];
+                }
+                [[nodiscard]] std::size_t size() const noexcept { return m_size; }
+                [[nodiscard]] std::size_t payload_bytes() const noexcept
+                {
+                    std::size_t bytes = 0;
+                    for (const auto& block : m_blocks)
+                        bytes += block.capacity() * sizeof(T);
+                    return bytes;
+                }
+                [[nodiscard]] std::size_t overhead_bytes() const noexcept
+                {
+                    return m_blocks.capacity() * sizeof(std::vector<T>);
+                }
+                template<class F>
+                void for_each(F&& fn) const
+                {
+                    for (const auto& block : m_blocks)
+                        for (const auto& value : block) fn(value);
+                }
 
-        // The variant. Nil is first (default-constructible) so it is the
-        // variant's default state.
-        struct AstNode {
-            AstVariant<
-                Nil, Skip,
-                True, False, IntLit, FltLit, StrLit, Vararg,
-                Name, BinOp, UnOp, Paren, Index, Field, Call, MethodCall,
-                TableCtor, FieldEntry, FuncBody, FuncDef,
-                Block, Chunk, Assign, CallStat, Do, While, Repeat,
-                If, NumericFor, GenericFor, LocalDecl, LocalFunction,
-                FuncStat, FuncName, Goto, Label, Break, Return
-            > v;
+            private:
+                std::vector<std::vector<T>> m_blocks;
+                std::size_t m_size{0};
+            };
 
-            AstNode() = default;
-            // Move-only: alternatives hold Box (unique_ptr), so copies are
-            // ill-formed. Actions move values out of the parse tree.
-            AstNode(const AstNode&) = delete;
-            AstNode& operator=(const AstNode&) = delete;
-            AstNode(AstNode&&) noexcept = default;
-            AstNode& operator=(AstNode&&) noexcept = default;
+            struct AstArena {
+                using Stores = std::tuple<
+                    ChunkedStore<Nil>, ChunkedStore<Skip>,
+                    ChunkedStore<True>, ChunkedStore<False>, ChunkedStore<IntLit>,
+                    ChunkedStore<FltLit>, ChunkedStore<StrLit>, ChunkedStore<Vararg>,
+                    ChunkedStore<Name>, ChunkedStore<BinOp>, ChunkedStore<UnOp>,
+                    ChunkedStore<Paren>, ChunkedStore<Index>, ChunkedStore<Field>,
+                    ChunkedStore<Call>, ChunkedStore<MethodCall>,
+                    ChunkedStore<TableCtor>, ChunkedStore<FieldEntry>,
+                    ChunkedStore<FuncBody>, ChunkedStore<FuncDef>,
+                    ChunkedStore<Block>, ChunkedStore<Chunk>, ChunkedStore<Assign>,
+                    ChunkedStore<CallStat>, ChunkedStore<Do>, ChunkedStore<While>,
+                    ChunkedStore<Repeat>, ChunkedStore<If>, ChunkedStore<NumericFor>,
+                    ChunkedStore<GenericFor>, ChunkedStore<LocalDecl>,
+                    ChunkedStore<LocalFunction>, ChunkedStore<FuncStat>,
+                    ChunkedStore<FuncName>, ChunkedStore<Goto>, ChunkedStore<Label>,
+                    ChunkedStore<Break>, ChunkedStore<Return>
+                >;
 
-            // Converting constructor for a single alternative. Excludes
-            // AstNode itself so it does not shadow the move constructor.
-            template<typename T>
-                requires (!std::is_same_v<std::remove_cvref_t<T>, AstNode>)
-            AstNode(T&& x)
-                : v(AstStorage<std::remove_cvref_t<T>>::wrap(std::forward<T>(x))) {}
+                Stores stores;
+                std::size_t size{0};
 
-            // Source span accessors. Every alternative has start/end members.
-            std::size_t start() const
+                template<class T, class... Args>
+                AstNode add(Args&&... args)
+                {
+                    auto& store = std::get<ChunkedStore<T>>(stores);
+                    T& value = store.emplace_back(std::forward<Args>(args)...);
+                    ++size;
+                    return AstNode{AstNodeVariant{&value}};
+                }
+            };
+
+            template<class T>
+            std::size_t vector_bytes(const std::vector<T>& values) noexcept
             {
-                return std::visit([](const auto& x) -> std::size_t {
-                    using Stored = std::remove_cvref_t<decltype(x)>;
-                    if constexpr (is_boxed_v<Stored>) return x.value().start;
-                    else return x.start;
-                }, v);
-            }
-            std::size_t end() const
-            {
-                return std::visit([](const auto& x) -> std::size_t {
-                    using Stored = std::remove_cvref_t<decltype(x)>;
-                    if constexpr (is_boxed_v<Stored>) return x.value().end;
-                    else return x.end;
-                }, v);
+                return values.capacity() * sizeof(T);
             }
 
-            std::size_t index() const noexcept { return v.index(); }
+            template<class T>
+            std::size_t ast_list_bytes(const T&) noexcept { return 0; }
+            inline std::size_t ast_list_bytes(const Call& x) noexcept
+            {
+                return vector_bytes(x.args);
+            }
+            inline std::size_t ast_list_bytes(const MethodCall& x) noexcept
+            {
+                return vector_bytes(x.args);
+            }
+            inline std::size_t ast_list_bytes(const TableCtor& x) noexcept
+            {
+                return vector_bytes(x.fields);
+            }
+            inline std::size_t ast_list_bytes(const FuncBody& x) noexcept
+            {
+                return vector_bytes(x.params);
+            }
+            inline std::size_t ast_list_bytes(const FuncDef& x) noexcept
+            {
+                return ast_list_bytes(x.body);
+            }
+            inline std::size_t ast_list_bytes(const Block& x) noexcept
+            {
+                return vector_bytes(x.stmts);
+            }
+            inline std::size_t ast_list_bytes(const Chunk& x) noexcept
+            {
+                return vector_bytes(x.body.stmts);
+            }
+            inline std::size_t ast_list_bytes(const Assign& x) noexcept
+            {
+                return vector_bytes(x.targets) + vector_bytes(x.values);
+            }
+            inline std::size_t ast_list_bytes(const If& x) noexcept
+            {
+                return vector_bytes(x.branches);
+            }
+            inline std::size_t ast_list_bytes(const GenericFor& x) noexcept
+            {
+                return vector_bytes(x.names) + vector_bytes(x.exprs);
+            }
+            inline std::size_t ast_list_bytes(const LocalDecl& x) noexcept
+            {
+                return vector_bytes(x.names) + vector_bytes(x.attribs) +
+                       (x.values ? vector_bytes(*x.values) : 0) +
+                       vector_bytes(x.invalid_attr_names);
+            }
+            inline std::size_t ast_list_bytes(const LocalFunction& x) noexcept
+            {
+                return ast_list_bytes(x.body);
+            }
+            inline std::size_t ast_list_bytes(const FuncStat& x) noexcept
+            {
+                return vector_bytes(x.name.fields) + ast_list_bytes(x.body);
+            }
+            inline std::size_t ast_list_bytes(const FuncName& x) noexcept
+            {
+                return vector_bytes(x.fields);
+            }
+            inline std::size_t ast_list_bytes(const Return& x) noexcept
+            {
+                return x.values ? vector_bytes(*x.values) : 0;
+            }
+
+            template<class T>
+            void measure_ast_store(const ChunkedStore<T>& store, AstMemoryUsage& usage)
+            {
+                usage.payload_bytes += store.payload_bytes();
+                usage.overhead_bytes += store.overhead_bytes();
+                store.for_each([&](const T& value) {
+                    usage.list_bytes += ast_list_bytes(value);
+                });
+            }
+        } // namespace detail
+
+        class AstDocument
+        {
+        public:
+            AstDocument();
+            explicit AstDocument(std::shared_ptr<TextStore> text);
+
+            AstDocument(const AstDocument&) = delete;
+            AstDocument& operator=(const AstDocument&) = delete;
+            AstDocument(AstDocument&&) noexcept;
+            AstDocument& operator=(AstDocument&&) noexcept;
+            ~AstDocument();
+
+            template<class T, class... Args>
+            AstNode make(Args&&... args)
+            {
+                return m_arena->add<T>(std::forward<Args>(args)...);
+            }
+
+            // Materialize a synthetic identifier into a document-owned
+            // auxiliary store (freed with the document, never mutating the
+            // TokenStream's shared TextStore during parsing).
+            [[nodiscard]] AstText add_text(std::string_view text)
+            {
+                if (!m_synthetic) m_synthetic = std::make_unique<TextStore>();
+                return AstText{m_synthetic.get(), m_synthetic->add_decoded(text)};
+            }
+
+            void set_root(AstNode root) noexcept { m_root = root; }
+            [[nodiscard]] AstNode root() const noexcept { return m_root; }
+            [[nodiscard]] std::size_t node_count() const noexcept
+            {
+                return m_arena ? m_arena->size : 0;
+            }
+            [[nodiscard]] std::size_t index() const noexcept
+            {
+                return m_root.index();
+            }
+            [[nodiscard]] const TextStore& text_store() const noexcept { return *m_text; }
+            [[nodiscard]] TextStore& text_store() noexcept { return *m_text; }
+            [[nodiscard]] std::shared_ptr<TextStore> shared_text_store() const noexcept
+            {
+                return m_text;
+            }
+
+            // On-demand capacity accounting for benchmarks; no hot-path state.
+            [[nodiscard]] AstMemoryUsage memory_usage() const noexcept
+            {
+                AstMemoryUsage usage;
+                if (m_text) {
+                    usage.source_bytes = m_text->source.capacity();
+                    usage.decoded_bytes = m_text->decoded.capacity();
+                }
+                if (m_synthetic) {
+                    usage.synthetic_bytes = sizeof(TextStore) +
+                        m_synthetic->source.capacity() + m_synthetic->decoded.capacity();
+                }
+                if (m_arena) {
+                    usage.nodes = m_arena->size;
+                    usage.overhead_bytes = sizeof(detail::AstArena);
+                    std::apply([&](const auto&... store) {
+                        (detail::measure_ast_store(store, usage), ...);
+                    }, m_arena->stores);
+                }
+                return usage;
+            }
+
+        private:
+            std::shared_ptr<TextStore> m_text;
+            std::unique_ptr<AstArena> m_arena;
+            std::unique_ptr<TextStore> m_synthetic;
+            AstNode m_root;
         };
 
-        // Box(AstNode): heap-allocate and own. Defined here, after AstNode.
-        inline Box::Box(AstNode x)
-            : p(std::make_unique<AstNode>(std::move(x))) {}
+        template<typename T>
+        bool holds(const AstNode& n) noexcept
+        {
+            if (!n) return false;
+            return std::holds_alternative<T*>(n.v);
+        }
 
-        template<typename T> bool holds(const AstNode& n) noexcept {
-            return std::holds_alternative<typename AstStorage<T>::type>(n.v);
+        template<typename T>
+        T& get(AstNode& n)
+        {
+            return *std::get<T*>(n.v);
         }
-        template<typename T> T& get(AstNode& n) {
-            using Stored = typename AstStorage<T>::type;
-            if constexpr (is_boxed_v<Stored>) return std::get<Stored>(n.v).value();
-            else return std::get<Stored>(n.v);
-        }
-        template<typename T> const T& get(const AstNode& n) {
-            using Stored = typename AstStorage<T>::type;
-            if constexpr (is_boxed_v<Stored>) return std::get<Stored>(n.v).value();
-            else return std::get<Stored>(n.v);
+        template<typename T>
+        const T& get(const AstNode& n)
+        {
+            return *std::get<T*>(n.v);
         }
 
         template<typename Visitor>
-        decltype(auto) visit_ast(Visitor&& visitor, const AstNode& n) {
-            return std::visit([&](const auto& stored) -> decltype(auto) {
-                using Stored = std::remove_cvref_t<decltype(stored)>;
-                if constexpr (is_boxed_v<Stored>) return visitor(stored.value());
-                else return visitor(stored);
+        decltype(auto) visit_ast(Visitor&& visitor, const AstNode& n)
+        {
+            return std::visit([&](auto* p) -> decltype(auto) {
+                using T = std::remove_pointer_t<std::remove_cvref_t<decltype(p)>>;
+                return std::forward<Visitor>(visitor)(
+                    *static_cast<const T*>(p));
             }, n.v);
         }
+
+        template<typename Visitor>
+        decltype(auto) visit_ast(Visitor&& visitor, AstNode& n)
+        {
+            return std::visit([&](auto* p) -> decltype(auto) {
+                return std::forward<Visitor>(visitor)(*p);
+            }, n.v);
+        }
+
+        inline std::size_t AstNode::start() const noexcept
+        {
+            if (!*this) return 0;
+            return visit_ast([](const auto& x) -> std::size_t { return x.start; }, *this);
+        }
+
+        inline std::size_t AstNode::end() const noexcept
+        {
+            if (!*this) return 0;
+            return visit_ast([](const auto& x) -> std::size_t { return x.end; }, *this);
+        }
+
+        // -------------------------------------------------------------------
+        // AstDocument inline definitions (need complete AstArena).
+        // -------------------------------------------------------------------
+        inline AstDocument::AstDocument()
+            : AstDocument(std::make_shared<TextStore>())
+        {
+        }
+
+        inline AstDocument::AstDocument(std::shared_ptr<TextStore> text)
+            : m_text{std::move(text)}
+            , m_arena{std::make_unique<AstArena>()}
+        {
+            if (!m_text) m_text = std::make_shared<TextStore>();
+        }
+
+        inline AstDocument::AstDocument(AstDocument&&) noexcept = default;
+        inline AstDocument& AstDocument::operator=(AstDocument&&) noexcept = default;
+        inline AstDocument::~AstDocument() = default;
 
     } // namespace lua
 } // namespace ys

@@ -56,6 +56,13 @@ inline const AstNode* stmt_at(const AstNode& root, std::size_t i) {
 
 // --- literals & atoms ------------------------------------------------------
 
+// --- document-level overloads (AstDocument owns the arena; root is a handle) --
+
+inline const Chunk* chunk_of(const AstDocument& doc) { return chunk_of(doc.root()); }
+inline const Block* block_of(const AstDocument& doc) { return block_of(doc.root()); }
+inline const std::vector<Box>* stmts_of(const AstDocument& doc) { return stmts_of(doc.root()); }
+inline const AstNode* stmt_at(const AstDocument& doc, std::size_t i) { return stmt_at(doc.root(), i); }
+
 inline bool is_nil(const AstNode& n)    { return as<Nil>(n) != nullptr; }
 inline bool is_true(const AstNode& n)   { return as<True>(n) != nullptr; }
 inline bool is_false(const AstNode& n)  { return as<False>(n) != nullptr; }
@@ -120,7 +127,7 @@ inline const AstNode* field_obj(const AstNode& n) {
     if (auto* x = as<Field>(n)) return raw(x->obj);
     return nullptr;
 }
-inline const std::string* field_name(const AstNode& n) {
+inline const AstText* field_name(const AstNode& n) {
     if (auto* x = as<Field>(n)) return &x->name;
     return nullptr;
 }
@@ -140,7 +147,7 @@ inline const AstNode* methodcall_obj(const AstNode& n) {
     if (auto* x = as<MethodCall>(n)) return raw(x->obj);
     return nullptr;
 }
-inline const std::string* methodcall_name(const AstNode& n) {
+inline const AstText* methodcall_name(const AstNode& n) {
     if (auto* x = as<MethodCall>(n)) return &x->method;
     return nullptr;
 }
@@ -159,14 +166,9 @@ inline const std::vector<FieldEntry>* table_fields(const AstNode& n) {
 
 // --- functions -------------------------------------------------------------
 
-// NOTE: there is no funcbody()/funcbody_params()/funcbody_block() accessor
-// here. No AstNode ever holds a bare FuncBody as its variant alternative in a
-// position tests need to navigate: FuncDef / LocalFunction / FuncStat all
-// embed FuncBody as a *direct struct member*, so tests reach its fields via
-// funcdef(...)->body, localfunction(...)->body, funcstat(...)->body. An
-// earlier version of this header defined FuncBody-taking accessors that
-// required converting a move-only struct into an AstNode (ill-formed) and
-// caused hard compile errors at the call sites.
+// FuncDef / LocalFunction / FuncStat embed FuncBody directly, so tests reach
+// its fields via funcdef(...)->body, localfunction(...)->body and
+// funcstat(...)->body.
 
 inline const FuncDef* funcdef(const AstNode& n) { return as<FuncDef>(n); }
 

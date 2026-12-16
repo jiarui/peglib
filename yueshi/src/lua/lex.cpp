@@ -210,76 +210,61 @@ std::string decode_escapes(std::string_view raw, std::size_t start, std::size_t 
 // Token building: what the lexer grammar's actions call (lua/lex_grammar.h).
 // ---------------------------------------------------------------------------
 
-ys::lua::Token ys::lua::lexconv::name_token(std::string_view text, peg::Span sp)
+ys::lua::StreamToken ys::lua::lexconv::name_token(std::string_view text, peg::Span sp)
 {
-    Token t;
+    StreamToken t;
     auto iter = str2tkid.find(text);
     if (iter == str2tkid.end()) {
-        t.id = static_cast<Token::TokenIDType>(TokenID::TK_NAME);
-        t.set_text(text);
+        t.id = static_cast<StreamToken::TokenIDType>(TokenID::TK_NAME);
+        t.info.text = TextRef::source(sp.start, sp.end - sp.start);
     } else {
-        t.id = static_cast<Token::TokenIDType>(iter->second);
+        t.id = static_cast<StreamToken::TokenIDType>(iter->second);
     }
-    t.start = sp.start;
-    t.end = sp.end;
+    t.start = static_cast<std::uint32_t>(sp.start);
+    t.end = static_cast<std::uint32_t>(sp.end);
     return t;
 }
 
-ys::lua::Token ys::lua::lexconv::operator_token(std::string_view text, peg::Span sp)
+ys::lua::StreamToken ys::lua::lexconv::operator_token(std::string_view text, peg::Span sp)
 {
-    Token t;
+    StreamToken t;
     assert(!text.empty() && text.size() <= 3);
     if (text.size() > 1) {
         auto iter = str2tkid.find(text);
         if (iter != str2tkid.end()) {
-            t.id = static_cast<Token::TokenIDType>(iter->second);
+            t.id = static_cast<StreamToken::TokenIDType>(iter->second);
         } else {
             assert(false);
         }
     } else {
         t.id = text[0];
     }
-    t.start = sp.start;
-    t.end = sp.end;
+    t.start = static_cast<std::uint32_t>(sp.start);
+    t.end = static_cast<std::uint32_t>(sp.end);
     return t;
 }
 
-ys::lua::Token ys::lua::lexconv::numeral_token(std::string_view text, peg::Span sp)
+ys::lua::StreamToken ys::lua::lexconv::numeral_token(std::string_view text, peg::Span sp)
 {
-    Token t;
+    StreamToken t;
 
-    // Classify by lexical shape rather than "try int base-10 then fall
-    // back to float": the latter mis-routes every hex literal and every
-    // literal whose mantissa overflows int (Lua re-reads those as float).
     const auto* first = text.data();
     const auto* last = text.data() + text.size();
     const bool is_hex = text.size() >= 2 &&
         text[0] == '0' && (text[1] == 'x' || text[1] == 'X');
     const bool has_dot = text.find('.') != std::string_view::npos;
-    // For hex literals the binary exponent is p/P; for decimal it is
-    // e/E. Only the relevant letter marks a float in each regime.
     const bool has_exp = is_hex
         ? text.find_first_of("pP") != std::string_view::npos
         : text.find_first_of("eE") != std::string_view::npos;
 
     if (is_hex) {
-        // std::from_chars does NOT consume the 0x prefix for integer
-        // parsing (base 16 expects bare hex digits), and while the
-        // chars_format::hex overload does accept it, stripping it
-        // uniformly keeps both paths consistent.
         const auto* hfirst = first + 2;
         if (has_dot || has_exp) {
-            // Hex float: mantissa in hex, p-exponent (power of 2).
             double dval{};
             std::from_chars(hfirst, last, dval, std::chars_format::hex);
-            t.id = static_cast<Token::TokenIDType>(TokenID::TK_FLT);
+            t.id = static_cast<StreamToken::TokenIDType>(TokenID::TK_FLT);
             t.info.floating = dval;
         } else {
-            // Hex integer (no dot, no exponent): Lua 5.4 says these
-            // ALWAYS denote an integer value; on overflow they wrap
-            // around (two's complement), they do NOT become floats.
-            // std::from_chars does NOT wrap on overflow, so parse
-            // manually, accumulating mod 2^64 to match Lua semantics.
             unsigned long long uval = 0;
             for (const char* p = hfirst; p < last; ++p) {
                 char c = *p;
@@ -290,42 +275,47 @@ ys::lua::Token ys::lua::lexconv::numeral_token(std::string_view text, peg::Span 
                 else break;
                 uval = uval * 16 + digit;
             }
-            t.id = static_cast<Token::TokenIDType>(TokenID::TK_INT);
+            t.id = static_cast<StreamToken::TokenIDType>(TokenID::TK_INT);
             t.info.integer = static_cast<long long>(uval);
         }
     } else if (has_dot || has_exp) {
-        // Decimal float.
         double dval{};
         std::from_chars(first, last, dval);
-        t.id = static_cast<Token::TokenIDType>(TokenID::TK_FLT);
+        t.id = static_cast<StreamToken::TokenIDType>(TokenID::TK_FLT);
         t.info.floating = dval;
     } else {
-        // Decimal integer. Lua re-reads an out-of-range integer
-        // literal as a float, so check ec and fall back.
         long long ivalue{};
         auto ret = std::from_chars(first, last, ivalue);
         if (ret.ec == std::errc::result_out_of_range) {
             double dval{};
             std::from_chars(first, last, dval);
-            t.id = static_cast<Token::TokenIDType>(TokenID::TK_FLT);
+            t.id = static_cast<StreamToken::TokenIDType>(TokenID::TK_FLT);
             t.info.floating = dval;
         } else {
-            t.id = static_cast<Token::TokenIDType>(TokenID::TK_INT);
+            t.id = static_cast<StreamToken::TokenIDType>(TokenID::TK_INT);
             t.info.integer = ivalue;
         }
     }
-    t.start = sp.start;
-    t.end = sp.end;
+    t.start = static_cast<std::uint32_t>(sp.start);
+    t.end = static_cast<std::uint32_t>(sp.end);
     return t;
 }
 
-ys::lua::Token ys::lua::lexconv::short_string_token(std::string_view body, peg::Span sp)
+ys::lua::StreamToken ys::lua::lexconv::short_string_token(TextStore& store,
+                                                           std::string_view body,
+                                                           peg::Span sp)
 {
-    Token t;
-    t.id = static_cast<Token::TokenIDType>(TokenID::TK_STRING);
-    t.set_owned_text(decode_escapes(body, sp.start, sp.end));
-    t.start = sp.start;
-    t.end = sp.end;
+    StreamToken t;
+    t.id = static_cast<StreamToken::TokenIDType>(TokenID::TK_STRING);
+    if (body.find('\\') == std::string_view::npos) {
+        // No escapes: the decoded body is exactly the source slice between
+        // the quotes (and may include raw newlines for long strings only).
+        t.info.text = TextRef::source(sp.start + 1, body.size());
+    } else {
+        t.info.text = store.add_decoded(decode_escapes(body, sp.start, sp.end));
+    }
+    t.start = static_cast<std::uint32_t>(sp.start);
+    t.end = static_cast<std::uint32_t>(sp.end);
     return t;
 }
 
@@ -333,29 +323,35 @@ ys::lua::Token ys::lua::lexconv::short_string_token(std::string_view body, peg::
 // Tokenizer implementation
 // ---------------------------------------------------------------------------
 
+namespace
+{
+std::shared_ptr<ys::lua::TextStore> make_text_store(std::string input)
+{
+    if (input.size() >= ys::lua::TextRef::arena_bit) {
+        throw std::length_error("Lua source text exceeds 2 GiB");
+    }
+    auto store = std::make_shared<ys::lua::TextStore>();
+    store->source = std::move(input);
+    return store;
+}
+} // namespace
+
 ys::lua::Tokenizer::Tokenizer(std::string input, LexerMode mode)
-    : m_input(std::move(input))
-    , m_context(m_input)
+    : m_text(make_text_store(std::move(input)))
+    , m_context(m_text->source, m_text.get())
     , m_mode{mode}
 {
 }
 
-std::vector<ys::lua::Token> ys::lua::Tokenizer::tokenize()
+ys::lua::TokenStream ys::lua::Tokenizer::lex_stream()
 {
-    std::vector<Token> out;
+    std::vector<StreamToken> out;
 
-    // Lua 5.4 §3.1: if the first line of a chunk begins with '#', that whole
-    // line is ignored (the Unix shebang / "#!" convention, but the rule is
-    // broader — any '#' as the file's very first character). The grammar is
-    // stateless and cannot express "first line only", so handle it here before
-    // the main scan. No diagnostic, no token — the line is simply consumed.
     if (m_context.input_size() > 0 && m_context.at(0) == '#') {
         std::size_t i = 0;
-        // Stop at any newline byte (\n Unix, \r old-Mac, or the \r of \r\n).
         while (i < m_context.input_size() &&
                m_context.at(i) != '\n' && m_context.at(i) != '\r') ++i;
         if (i < m_context.input_size()) {
-            // Consume the line terminator: CRLF is two bytes, \n or \r one.
             if (m_context.at(i) == '\r' && i + 1 < m_context.input_size() &&
                 m_context.at(i + 1) == '\n') {
                 i += 2;
@@ -366,10 +362,6 @@ std::vector<ys::lua::Token> ys::lua::Tokenizer::tokenize()
         m_context.reset(i);
     }
 
-    // The whole input in one parse: the lexer rule takes as many tokens as
-    // the input holds, and afterwards the Context sits where the lexing
-    // stopped. Memo entries and input pages behind the backtrack floor are
-    // released as the repetition moves forward (docs/DESIGN.md 3.8).
     try {
         auto tokens = m_mode == LexerMode::capture
                           ? lexconv::LuaLexer::parse_ast_capture(m_context)
@@ -378,43 +370,64 @@ std::vector<ys::lua::Token> ys::lua::Tokenizer::tokenize()
             out = std::move(*tokens);
         }
     } catch (const EscapeError& e) {
-        // An escape out of range. An action may throw in peglib (the Context
-        // stays reusable), so the string rule's action does. The tokens
-        // lexed before it are gone with the fold; the sentinel below names
-        // the quote, and take_error() reports this error first.
         m_escape_error = e.what();
         m_escape_off = e.start();
         m_escape_end = e.end();
-        Token err;
+        StreamToken err;
         err.id = -1;
-        err.start = m_escape_off;
-        err.end = m_escape_off + 1;
-        out.push_back(std::move(err));
-        Token eos;
-        eos.id = static_cast<Token::TokenIDType>(TokenID::TK_EOS);
-        eos.start = m_escape_end;
-        eos.end = m_escape_end;
-        out.push_back(std::move(eos));
-        return out;
+        err.start = static_cast<std::uint32_t>(m_escape_off);
+        err.end = static_cast<std::uint32_t>(m_escape_off + 1);
+        out.push_back(err);
+        StreamToken eos;
+        eos.id = static_cast<StreamToken::TokenIDType>(TokenID::TK_EOS);
+        eos.start = static_cast<std::uint32_t>(m_escape_end);
+        eos.end = static_cast<std::uint32_t>(m_escape_end);
+        out.push_back(eos);
+        return TokenStream{m_text, std::move(out)};
     }
 
     if (!m_context.ended()) {
-        // Lexing stopped here: no token starts at this position. peglib has
-        // recorded the furthest failure position + expected set on the
-        // context; take_error() retrieves it. The tokens lexed before it
-        // are returned, then the sentinel.
-        Token err;
+        StreamToken err;
         err.id = -1;
-        err.start = m_context.mark();
-        err.end = m_context.mark();
-        out.push_back(std::move(err));
+        const auto pos = static_cast<std::uint32_t>(m_context.mark());
+        err.start = pos;
+        err.end = pos;
+        out.push_back(err);
     }
-    // Trailing EOS sentinel marks end-of-stream for the parser.
-    Token eos;
-    eos.id = static_cast<Token::TokenIDType>(TokenID::TK_EOS);
-    eos.start = m_context.mark();
-    eos.end = m_context.mark();
-    out.push_back(std::move(eos));
+    StreamToken eos;
+    eos.id = static_cast<StreamToken::TokenIDType>(TokenID::TK_EOS);
+    const auto pos = static_cast<std::uint32_t>(m_context.mark());
+    eos.start = pos;
+    eos.end = pos;
+    out.push_back(eos);
+    return TokenStream{m_text, std::move(out)};
+}
+
+ys::lua::TokenStream ys::lua::Tokenizer::tokenize_stream()
+{
+    return lex_stream();
+}
+
+std::vector<ys::lua::Token> ys::lua::Tokenizer::tokenize()
+{
+    auto stream = lex_stream();
+    std::vector<Token> out;
+    out.reserve(stream.size());
+    for (const auto& st : stream) {
+        Token t;
+        t.id = st.id;
+        t.start = st.start;
+        t.end = st.end;
+        if (st.id == static_cast<StreamToken::TokenIDType>(TokenID::TK_INT)) {
+            t.info.integer = st.info.integer;
+        } else if (st.id == static_cast<StreamToken::TokenIDType>(TokenID::TK_FLT)) {
+            t.info.floating = st.info.floating;
+        } else if (st.id == static_cast<StreamToken::TokenIDType>(TokenID::TK_NAME) ||
+                   st.id == static_cast<StreamToken::TokenIDType>(TokenID::TK_STRING)) {
+            t.set_text(stream.text(st));
+        }
+        out.push_back(std::move(t));
+    }
     return out;
 }
 
@@ -427,41 +440,41 @@ std::optional<std::string> ys::lua::Tokenizer::take_error()
         // reference Lua's lexerror format (literals.lua asserts the message
         // contains "near '<text>'").
         std::size_t line = 1;
-        for (std::size_t i = 0; i < m_escape_off && i < m_input.size(); ++i)
-            if (m_input[i] == '\n') ++line;
+        for (std::size_t i = 0; i < m_escape_off && i < m_text->source.size(); ++i)
+            if (m_text->source[i] == '\n') ++line;
         // The near text: from the opening quote through the string's
         // closing quote, matching reference Lua — through the end of the
         // token, and no further than the end of the line.
-        std::size_t end = m_escape_end > m_input.size() ? m_input.size() : m_escape_end;
+        std::size_t end = m_escape_end > m_text->source.size() ? m_text->source.size() : m_escape_end;
         std::string near_text;
         for (std::size_t i = m_escape_off; i < end; ++i) {
-            if (m_input[i] == '\n') break;
-            near_text += m_input[i];
+            if (m_text->source[i] == '\n') break;
+            near_text += m_text->source[i];
         }
         return m_chunkname + ":" + std::to_string(line) + ": " +
                m_escape_error + " near '" + near_text + "'";
     }
     auto diag = m_context.take_error();
     if (!diag) return std::nullopt;
-    peg::SourceMap map{std::string_view{m_input}};
+    peg::SourceMap map{std::string_view{m_text->source}};
     // peglib omits the near-token suffix; synthesize it from the failure position.
     std::string base = diag->format(map, m_chunkname);
     // Scan backward to the nearest opening quote or long-bracket closer, then
     // extract forward to the next newline or EOF.
     std::size_t pos = diag->position();
-    if (pos > m_input.size()) pos = m_input.size();
+    if (pos > m_text->source.size()) pos = m_text->source.size();
     std::size_t start = pos;
     std::size_t scan_limit = pos > 60 ? pos - 60 : 0;
     while (start > scan_limit) {
-        char ch = m_input[start - 1];
+        char ch = m_text->source[start - 1];
         if (ch == '\n') break;
         --start;
         if (ch == '\'' || ch == '"' || ch == ']') break;
     }
     std::string near_text;
-    for (std::size_t i = start; i < m_input.size() && i < start + 20; ++i) {
-        if (m_input[i] == '\n') break;
-        near_text += m_input[i];
+    for (std::size_t i = start; i < m_text->source.size() && i < start + 20; ++i) {
+        if (m_text->source[i] == '\n') break;
+        near_text += m_text->source[i];
     }
     // Reference Lua reports "<eof>" when a string simply runs out of input
     // (e.g. 'alo). But if the string contains a MALFORMED escape at the end
@@ -503,7 +516,7 @@ std::optional<std::string> ys::lua::Tokenizer::take_error()
             }
         }
     }
-    if (near_text.empty() || (!has_malformed_escape && pos >= m_input.size())) {
+    if (near_text.empty() || (!has_malformed_escape && pos >= m_text->source.size())) {
         // Unfinished string at EOF with no malformed escape → "<eof>".
         // But only if the string truly runs to EOF (pos == input size).
         if (!has_malformed_escape) near_text = "<eof>";

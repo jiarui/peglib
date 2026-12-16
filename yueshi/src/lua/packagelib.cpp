@@ -147,8 +147,9 @@ namespace ys
             // Goto scope check.
             check_goto_scopes(*pr.ast, source);
             // Synthesize FuncBody from Chunk.
-            const FuncBody* fb = ev.retain_chunk_ast(std::move(*pr.ast));
-            return ev.heap().make_closure(fb, nullptr, env_table, true);
+            auto owner = ev.retain_chunk_ast(std::move(*pr.ast));
+            return ev.heap().make_closure(owner->entry, nullptr, env_table,
+                                          true, owner);
         }
 
         // -------------------------------------------------------------------

@@ -138,9 +138,14 @@ namespace
 {
 using Clock = std::chrono::steady_clock;
 using namespace peglib_bench::frontend;
+using ys::lua::AstDocument;
 using ys::lua::AstNode;
+using ys::lua::ParserUser;
+using ys::lua::StreamToken;
+using ys::lua::TextStore;
 using ys::lua::Token;
 using ys::lua::TokenID;
+using ys::lua::TokenStream;
 
 class Fingerprint
 {
@@ -177,24 +182,24 @@ private:
     std::uint64_t m_hash{14695981039346656037ULL};
 };
 
-std::string token_fingerprint(const std::vector<Token>& tokens)
+std::string token_fingerprint(const TokenStream& tokens)
 {
     Fingerprint hash;
     for (const auto& token : tokens) {
         hash.number(static_cast<std::uint64_t>(token.id));
         hash.number(token.start);
         hash.number(token.end);
-        if (token.id == static_cast<Token::TokenIDType>(TokenID::TK_INT)) {
+        if (token.id == static_cast<StreamToken::TokenIDType>(TokenID::TK_INT)) {
             hash.number(1);
             hash.number(static_cast<std::uint64_t>(token.integer()));
-        } else if (token.id == static_cast<Token::TokenIDType>(TokenID::TK_FLT)) {
+        } else if (token.id == static_cast<StreamToken::TokenIDType>(TokenID::TK_FLT)) {
             static_assert(sizeof(double) == sizeof(std::uint64_t));
             hash.number(2);
             hash.number(std::bit_cast<std::uint64_t>(token.floating()));
-        } else if (token.id == static_cast<Token::TokenIDType>(TokenID::TK_NAME) ||
-                   token.id == static_cast<Token::TokenIDType>(TokenID::TK_STRING)) {
+        } else if (token.id == static_cast<StreamToken::TokenIDType>(TokenID::TK_NAME) ||
+                   token.id == static_cast<StreamToken::TokenIDType>(TokenID::TK_STRING)) {
             hash.number(3);
-            hash.text(token.text());
+            hash.text(tokens.text(token));
         } else {
             hash.number(1);
             hash.number(0);
@@ -203,7 +208,7 @@ std::string token_fingerprint(const std::vector<Token>& tokens)
     return hash.str();
 }
 
-std::string ast_fingerprint(const AstNode& ast)
+std::string ast_fingerprint(const AstDocument& ast)
 {
     Fingerprint hash;
     hash.text(ys::lua::ASTPrinter::to_sexp(ast));
@@ -233,7 +238,7 @@ public:
 struct LexResult
 {
     Observation observation;
-    std::vector<Token> tokens;
+    TokenStream tokens;
     std::string fingerprint;
 };
 
@@ -241,10 +246,11 @@ LexResult lex_once(const Workload& workload, bool canonicalize, bool capture = f
 {
     BenchTokenizer tokenizer{workload.source,
                              capture ? ys::lua::LexerMode::capture : ys::lua::LexerMode::tree};
-    auto tokens = tokenizer.tokenize();
+    auto tokens = tokenizer.tokenize_stream();
     const bool valid =
-        !tokens.empty() && tokens.back().id == static_cast<Token::TokenIDType>(TokenID::TK_EOS) &&
-        std::none_of(tokens.begin(), std::prev(tokens.end()), [](const Token& token) {
+        !tokens.empty() &&
+        tokens.back().id == static_cast<StreamToken::TokenIDType>(TokenID::TK_EOS) &&
+        std::none_of(tokens.begin(), std::prev(tokens.end()), [](const StreamToken& token) {
             return token.id == -1;
         });
     LexResult result{{valid, tokenizer.stats(), tokens.size()}, std::move(tokens), {}};
@@ -259,26 +265,32 @@ struct ParseResult
     std::string fingerprint;
 };
 
-ParseResult parse_once(const std::vector<Token>& tokens,
+ParseResult parse_once(const TokenStream& tokens,
                        bool canonicalize,
                        bool capture = false,
                        bool diag_single = false)
 {
+    AstDocument doc{tokens.shared_store()};
+    ParserUser user{&tokens.store(), &doc};
     const auto run = [&](auto& context) {
         auto ast = capture ? ys::lua::parserconv::LuaParser::parse_ast_capture(context)
                            : ys::lua::parserconv::LuaParser::parse_ast(context);
         const bool valid = ast && context.mark() + 1 == tokens.size();
+        if (ast)
+            doc.set_root(*ast);
         ParseResult result{
             {valid, {context.node_count(), context.memo_count()}, ast ? ast->index() : 0}, {}};
         if (canonicalize && ast)
-            result.fingerprint = ast_fingerprint(*ast);
+            result.fingerprint = ast_fingerprint(doc);
         return result;
     };
     if (diag_single) {
-        peg::Context<Token, void, peg::diag_single> context{tokens};
+        peg::Context<StreamToken, ParserUser, peg::diag_single> context{
+            tokens.tokens(), user};
         return run(context);
     }
-    peg::Context<Token> context{tokens};
+    peg::Context<StreamToken, ParserUser> context{
+        tokens.tokens(), user};
     return run(context);
 }
 
@@ -317,7 +329,7 @@ struct Reference
     std::size_t tokens{0};
     std::size_t auxiliary{0};
     std::string fingerprint;
-    std::vector<Token> prepared;
+    TokenStream prepared;
 };
 
 Reference prepare(const Workload& workload, bool capture = false, bool diag_single = false)
@@ -727,33 +739,87 @@ AllocationSnapshot finish_allocations()
 #endif
 }
 
-using MemoryPass = std::pair<Observation, std::size_t>;
+struct OwnershipUsage
+{
+    std::size_t source_bytes{0};
+    std::size_t decoded_bytes{0};
+    std::size_t token_bytes{0};
+    std::size_t synthetic_bytes{0};
+    std::size_t payload_bytes{0};
+    std::size_t list_bytes{0};
+    std::size_t overhead_bytes{0};
+    std::size_t nodes{0};
+
+    void add(const OwnershipUsage& other)
+    {
+        source_bytes += other.source_bytes;
+        decoded_bytes += other.decoded_bytes;
+        token_bytes += other.token_bytes;
+        synthetic_bytes += other.synthetic_bytes;
+        payload_bytes += other.payload_bytes;
+        list_bytes += other.list_bytes;
+        overhead_bytes += other.overhead_bytes;
+        nodes += other.nodes;
+    }
+};
+
+struct MemoryPass
+{
+    Observation first;
+    std::size_t second;
+    OwnershipUsage ownership{};
+};
+
+OwnershipUsage stream_ownership(const TokenStream& tokens)
+{
+    return {tokens.store().source.capacity(), tokens.store().decoded.capacity(),
+            tokens.tokens().capacity() * sizeof(StreamToken)};
+}
+
+OwnershipUsage document_ownership(const AstDocument& document, bool include_shared_text)
+{
+    const auto usage = document.memory_usage();
+    return {include_shared_text ? usage.source_bytes : 0,
+            include_shared_text ? usage.decoded_bytes : 0,
+            0,
+            usage.synthetic_bytes,
+            usage.payload_bytes,
+            usage.list_bytes,
+            usage.overhead_bytes,
+            usage.nodes};
+}
 
 MemoryPass memory_lex(const Workload& workload, bool capture)
 {
     auto result = lex_once(workload, false, capture);
-    return {result.observation, current_live_bytes()};
+    return {result.observation, current_live_bytes(), stream_ownership(result.tokens)};
 }
 
-MemoryPass memory_parse(const std::vector<Token>& tokens, bool capture, bool diag_single)
+MemoryPass memory_parse(const TokenStream& tokens, bool capture, bool diag_single)
 {
+    AstDocument doc{tokens.shared_store()};
+    ParserUser user{&tokens.store(), &doc};
     std::optional<AstNode> ast;
     Observation observation;
     const auto parse = [&](auto& context) {
         ast = capture ? ys::lua::parserconv::LuaParser::parse_ast_capture(context)
                       : ys::lua::parserconv::LuaParser::parse_ast(context);
+        if (ast)
+            doc.set_root(*ast);
         observation = {ast && context.mark() + 1 == tokens.size(),
                        {context.node_count(), context.memo_count()},
                        ast ? ast->index() : 0};
     };
     if (diag_single) {
-        peg::Context<Token, void, peg::diag_single> context{tokens};
+        peg::Context<StreamToken, ParserUser, peg::diag_single> context{
+            tokens.tokens(), user};
         parse(context);
     } else {
-        peg::Context<Token> context{tokens};
+        peg::Context<StreamToken, ParserUser> context{
+            tokens.tokens(), user};
         parse(context);
     }
-    return {observation, current_live_bytes()};
+    return {observation, current_live_bytes(), document_ownership(doc, false)};
 }
 
 MemoryPass memory_full(const Workload& workload, bool capture)
@@ -765,7 +831,8 @@ MemoryPass memory_full(const Workload& workload, bool capture)
                                               : !result.ast && !result.errors.empty(),
                             {},
                             result.ast ? result.ast->index() : result.errors.size()};
-    return {observation, current_live_bytes()};
+    return {observation, current_live_bytes(),
+            result.ast ? document_ownership(*result.ast, true) : OwnershipUsage{}};
 }
 
 MemoryPass memory_recovery(std::string_view input)
@@ -791,6 +858,7 @@ struct MemoryRow
     std::size_t live_peak{0};
     std::size_t retained{0};
     ProcessMemory process{};
+    OwnershipUsage ownership{};
 };
 
 template<typename Prepare, typename Run>
@@ -813,6 +881,7 @@ void accumulate_memory(MemoryRow& row,
         ++row.files;
         row.bytes += workload.source.size();
         row.retained += measured.second;
+        row.ownership.add(measured.ownership);
     }
     const auto allocation = finish_allocations();
     row.allocated += allocation.allocated;
@@ -901,6 +970,20 @@ void print(const MemoryRow& row)
               << '\t' << row.process.peak_private << "\t1\n";
 }
 
+void print_ownership(const MemoryRow& row)
+{
+    const auto& o = row.ownership;
+    std::cout << "suite\tstage\tworkload\tfiles\tbytes\tsource_capacity_bytes"
+                 "\tdecoded_capacity_bytes\ttoken_capacity_bytes\tsynthetic_capacity_bytes"
+                 "\tast_payload_capacity_bytes\tast_list_capacity_bytes"
+                 "\tast_overhead_bytes\tast_nodes\tretained_bytes\tok\n"
+              << row.suite << '\t' << row.stage << '\t' << row.workload << '\t'
+              << row.files << '\t' << row.bytes << '\t' << o.source_bytes << '\t'
+              << o.decoded_bytes << '\t' << o.token_bytes << '\t' << o.synthetic_bytes << '\t'
+              << o.payload_bytes << '\t' << o.list_bytes << '\t' << o.overhead_bytes << '\t'
+              << o.nodes << '\t' << row.retained << "\t1\n";
+}
+
 std::vector<Workload> memory_workloads(const std::string& suite)
 {
     require(suite == "corpus" || suite == "micro" || suite == "all", "unknown --suite: " + suite);
@@ -944,7 +1027,7 @@ void memory_usage()
     std::cout << "usage: yueshi_frontend_memory --list [all|corpus|micro]\n"
                  "       yueshi_frontend_memory --stage lex|parse|full|recover\n"
                  "                                [--suite all|corpus|micro] [--workload NAME]\n"
-                 "                                [--capture] [--diag-single]\n";
+                 "                                [--capture] [--diag-single] [--ownership]\n";
 }
 #endif
 
@@ -962,12 +1045,15 @@ int memory_main(int argc, char** argv)
     bool list = false;
     bool capture = false;
     bool diag_single = false;
+    bool ownership = false;
     for (int i = 1; i < argc; ++i) {
         const std::string_view arg{argv[i]};
         if (arg == "--capture") {
             capture = true;
         } else if (arg == "--diag-single") {
             diag_single = true;
+        } else if (arg == "--ownership") {
+            ownership = true;
         } else if (arg == "--list") {
             list = true;
         } else if (arg == "--suite" && i + 1 < argc) {
@@ -985,15 +1071,24 @@ int memory_main(int argc, char** argv)
             return 2;
         }
     }
+#if !defined(YUESHI_FRONTEND_ALLOCATION_TRACKING)
+    require(!ownership, "--ownership requires yueshi_frontend_memory");
+#endif
     if (list) {
-        require(stage.empty() && workload.empty(), "--list cannot be combined with a measurement");
+        require(stage.empty() && workload.empty() && !ownership,
+                "--list cannot be combined with a measurement");
         list_memory(suite);
     } else {
         require(!stage.empty(), "--stage is required");
-        std::cout << "suite\tstage\tworkload\tfiles\tbytes\tallocated_bytes\tallocations"
-                     "\tlive_peak_bytes\tretained_bytes\tpeak_working_set_bytes"
-                     "\tpeak_private_bytes\tok\n";
-        print(run_memory(suite, stage, workload, capture, diag_single));
+        auto row = run_memory(suite, stage, workload, capture, diag_single);
+        if (ownership) {
+            print_ownership(row);
+        } else {
+            std::cout << "suite\tstage\tworkload\tfiles\tbytes\tallocated_bytes\tallocations"
+                         "\tlive_peak_bytes\tretained_bytes\tpeak_working_set_bytes"
+                         "\tpeak_private_bytes\tok\n";
+            print(row);
+        }
     }
     return 0;
 #endif

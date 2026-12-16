@@ -130,9 +130,10 @@ namespace ys
         }
 
         Closure* Heap::make_closure(const FuncBody* body, Environment* env,
-                                    Table* env_table, bool is_vararg)
+                                    Table* env_table, bool is_vararg,
+                                    std::shared_ptr<ChunkOwner> chunk)
         {
-            auto* o = new Closure(body, env, env_table, is_vararg);
+            auto* o = new Closure(body, env, env_table, is_vararg, std::move(chunk));
             link(o, ObjType::Closure);
             maybe_collect();
             return o;

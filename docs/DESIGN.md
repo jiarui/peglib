@@ -390,21 +390,28 @@ auto tokens = Lex::parse_ast(ctx);          // std::optional<std::vector<Token>>
 
 **yueshi 的实际做法（第 5 阶段）**：`yueshi/include/lua/lex_grammar.h` 和 `parser_grammar.h`。
 
-- 词法器 `PEG_GRAMMAR(LuaLexer, Token)`，13 条规则，`lexer` 是 `+token`，一次解析整个输入。
-  `ws`、`comment`、`linebreak` 不产出 token：void 的规则体没有动作，产出默认构造的 `Token`
-  （id 是 −1），长注释的 matcher 体带一个返回默认 `Token` 的动作；`lexer` 的动作把它们滤掉。
+- 词法器 `PEG_GRAMMAR(LuaLexer, StreamToken)`，13 条规则，`lexer` 是 `+token`，一次解析整个输入。
+  `ws`、`comment`、`linebreak` 不产出 token：void 的规则体没有动作，产出默认构造的 `StreamToken`
+  （id 是 −1），长注释的 matcher 体带一个返回默认 `StreamToken` 的动作；`lexer` 的动作把它们滤掉。
   关键字表、数字的进制转换、转义解码是数据相关的，放在 `lex.cpp` 的几个函数里，动作只调用它们。
+  `tokenize_stream()` 返回拥有源码与解码 arena 的 `TokenStream`；旧 `tokenize()` 保留为物化
+  `std::vector<Token>` 的兼容适配层。
 - 长括号（`[==[ ... ]==]`）是 `matcher`：规则体产出一个跨度，动作多收一个参数（3.5）。
   给规则体用的无参辅助函数是 `static constexpr` 成员**对象**（`newline`），不是函数——函数在
   MSVC 上过不去（第 5 节第 14 条，C3779）。
-- 转义越界：短字符串的动作 `throw`，`tokenize()` 接住后放出哨兵，`take_error()` 照旧报告它。
-  与 v1 的差别：越界之前已经读出的 token 不再返回。
+- 转义越界：短字符串的动作 `throw`，`tokenize_stream()` / `tokenize()` 接住后放出哨兵，
+  `take_error()` 照旧报告它。与 v1 的差别：越界之前已经读出的 token 不再返回。
 - token 语法 `PEG_GRAMMAR(LuaParser, AstNode)`，65 条规则，与 v1 的规则一一对应，顺序不变。
   左结合的运算符用一个小宏 `YS_BIN_LEFT(name, operand, ops, kind)`：展开成
   `RULE(name) { return operand >> *((ops) >> operand); };` 和一个把 `(运算符, 右操作数)` 列表
   从左向右结合的动作。是重复，不是左递归。捕获 `[bstart, bend]` 换成 `c.at(sp.start).start`。
-  `AstNode` 保持逻辑 variant 的 alternative 顺序和索引；超过 72 字节的少数大节点用 `Boxed<T>` 间接存储，
-  其余节点内联。`holds<T>` / `get<T>` / `visit_ast` 解包存储差异，动作和 AST 打印看到的逻辑类型不变。
+  `Parser::parse()` 返回拥有型 `AstDocument`，文档共享 TokenStream 的 `TextStore`，并持有按类型
+  分块的稳定 payload。`AstNode` 是 16 字节 pointer variant，保留逻辑 alternative 顺序和索引；
+  不再有逐子节点 Box 分配或独立 AstSlot。列表和函数辅助对象作为普通 fold 值移动，只有最终
+  AST 节点进入 arena。`holds<T>` / `get<T>` / `visit_ast` 的逻辑类型不变。
+- AST 文本字段是 `AstText`，直接引用源码或解码 arena；文档移动后仍有效。closure 与活动 frame
+  共享包含文档、upvalue 分析、label cache 和源码名的 `ChunkOwner`，最后的 closure 被 GC 后
+  释放整个 chunk；主 chunk 与 load/dofile/package 都遵守这一生命周期。
 - 等价性：官方 Lua 5.4.8 测试集等 38 个文件的 token 流和 AST 与 v1 逐字节相同（238,832 行）；
   81 个出错或边界的片段，39 条诊断的位置和 `near '…'` 都相同。不同的只有 `expected …` 列表的
   措辞（`<terminal>` 变成 `<token>`，几个透明规则有了名字），以及上面那 8 个越界转义。

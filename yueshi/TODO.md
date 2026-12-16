@@ -18,7 +18,10 @@ yueshi is a Lua 5.4 interpreter built on
 - `do` keyword + `Token::operator==` is const (satisfies peglib `PegValue` for token-level parsing)
 - peglib-backed lexer diagnostics (`take_error()` → `file:line:col: error: expected X`)
 - Token source ranges (`start` / `end` byte offsets)
-- Eager `Tokenizer::tokenize()` returning `std::vector<Token>` (with trailing `TK_EOS`)
+- Owning `Tokenizer::tokenize_stream()` with 24-byte `StreamToken`s and shared
+  source/decoded text; `tokenize()` remains a `std::vector<Token>` compatibility adapter
+- Arena `AstDocument` with 16-byte pointer-variant nodes, zero-copy `AstText`,
+  and GC-released `ChunkOwner` lifetime for closures
 - CI: GCC 15, Clang 22, MSVC v145, plus a GCC 15 ASan+UBSan Debug gate
 - Parser: 38-node `std::variant` AST, 14-level precedence ladder, suffix-loop
   `prefixexp` (no left recursion), `ASTPrinter` S-expression output, parser_test 56/56
@@ -50,7 +53,7 @@ yueshi is a Lua 5.4 interpreter built on
 - **M2.2 goto/labels** — `goto Name` / `::Name::` execute at runtime. New
   `Flow::Goto` joins `Break`/`Return`; a third control signal carries the
   label name + source offset through `Control`. `eval_block` is index-driven
-  with a per-Block memoized label cache (`m_labels`, cleared per `run()`):
+  with a per-Block memoized label cache in the shared `ChunkOwner`:
   each block scans its statement list once, last-wins on duplicate labels.
   A goto whose label lives in its own block resumes there (forward or
   backward); otherwise the signal propagates through `Do`/`If`/the four loop
@@ -301,10 +304,10 @@ yueshi is a Lua 5.4 interpreter built on
       - [x] All operators including `//`, `<<`, `>>`, `~`, `...`, `::`
       - [x] Hex floats and exponents (`0xA23p-4`)
       - [x] Unicode escape sequences (`\u{XXXX}`)
-- [~] `TokenStream` API (`peek(n)` / `next()` / `expect(TokenID)`) — **won't-do**;
-      superseded by eager `tokenize()` + peglib `Context<Token>` driving a
-      declarative token-level PEG. A tree-walking evaluator (M2) walks the AST,
-      not tokens, so this hand-written cursor API has no consumer.
+- [~] Hand-written token cursor API (`peek(n)` / `next()` / `expect(TokenID)`) — **won't-do**;
+      superseded by the owning eager `TokenStream` + peglib `Context<StreamToken>`
+      driving a declarative token-level PEG. A tree-walking evaluator (M2) walks
+      the AST, not tokens, so this hand-written cursor API has no consumer.
 - [x] Keyword vs name disambiguation via `cut`
 - [x] Comprehensive lexer test suite — `test/lex_correctness.cpp` holds 22
       named correctness/regression cases, and the official suite is exercised
@@ -372,8 +375,7 @@ yueshi is a Lua 5.4 interpreter built on
 - [x] **M2.2 goto/labels** — `goto Name` / `::Name::` execute at runtime. New
       `Flow::Goto` joins `Break`/`Return`; a third control signal carries the
       label name + source offset through `Control`. `eval_block` is index-
-      driven with a per-Block memoized label cache (`m_labels`, cleared per
-      `run()`): each block scans its statement list once, last-wins on
+      driven with a per-Block memoized label cache in the shared `ChunkOwner`: each block scans its statement list once, last-wins on
       duplicate labels. A goto whose label lives in its own block resumes there
       (forward or backward); otherwise the signal propagates through `Do`/`If`/
       the four loop statements (each got a one-line `if (c.flow==Flow::Goto)

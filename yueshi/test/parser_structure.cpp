@@ -25,8 +25,8 @@ using namespace ys::lua::test_ast;
 
 namespace {
 
-// Lex + parse a snippet; REQUIRE a clean parse and return the Chunk root.
-AstNode parse_ok(std::string_view src)
+// Lex + parse a snippet; REQUIRE a clean parse and return the owning document.
+AstDocument parse_ok(std::string_view src)
 {
     auto toks = Tokenizer{std::string{src}}.tokenize();
     for (std::size_t i = 0; i + 1 < toks.size(); ++i)
@@ -45,7 +45,7 @@ AstNode parse_ok(std::string_view src)
 // returned a bare pointer INTO a root owned by the helper's local, a dangling
 // pointer that caused use-after-free (garbage .size(), SIGSEGV).
 struct NodeRef {
-    AstNode root;                // keeps the whole tree alive
+    AstDocument root;            // keeps the arena + TextStore alive
     const AstNode* node;         // the node of interest within `root`
     const AstNode& operator*() const { return *node; }
 };
@@ -541,7 +541,9 @@ TEST_CASE("parser: for loops")
     {
         auto s = one_stat("for k, v in pairs(t) do end");
         REQUIRE(genfor(*s) != nullptr);
-        REQUIRE(genfor(*s)->names == std::vector<std::string>{"k", "v"});
+        REQUIRE(genfor(*s)->names.size() == 2);
+        REQUIRE(genfor(*s)->names[0] == "k");
+        REQUIRE(genfor(*s)->names[1] == "v");
         REQUIRE(genfor(*s)->exprs.size() == 1);
         // the single expr is a Call(pairs, [t])
         auto* e = raw(genfor(*s)->exprs[0]);
@@ -556,7 +558,8 @@ TEST_CASE("parser: local declarations")
     {
         auto s = one_stat("local x = 1");
         REQUIRE(localdecl(*s) != nullptr);
-        REQUIRE(localdecl(*s)->names == std::vector<std::string>{"x"});
+        REQUIRE(localdecl(*s)->names.size() == 1);
+        REQUIRE(localdecl(*s)->names[0] == "x");
         REQUIRE(localdecl(*s)->attribs.size() == 1);
         REQUIRE(localdecl(*s)->attribs[0] == Attrib::None);
         REQUIRE(localdecl(*s)->values.has_value());
@@ -565,7 +568,9 @@ TEST_CASE("parser: local declarations")
     SUBCASE("local x, y = 1, 2")
     {
         auto s = one_stat("local x, y = 1, 2");
-        REQUIRE(localdecl(*s)->names == std::vector<std::string>{"x", "y"});
+        REQUIRE(localdecl(*s)->names.size() == 2);
+        REQUIRE(localdecl(*s)->names[0] == "x");
+        REQUIRE(localdecl(*s)->names[1] == "y");
         REQUIRE(localdecl(*s)->values->size() == 2);
     }
     SUBCASE("local x — no values")
@@ -600,8 +605,10 @@ TEST_CASE("parser: function statements")
     {
         auto s = one_stat("function a.b.c:d() end");
         REQUIRE(funcstat(*s) != nullptr);
-        REQUIRE(funcstat(*s)->name.fields ==
-                std::vector<std::string>{"a", "b", "c"});
+        REQUIRE(funcstat(*s)->name.fields.size() == 3);
+        REQUIRE(funcstat(*s)->name.fields[0] == "a");
+        REQUIRE(funcstat(*s)->name.fields[1] == "b");
+        REQUIRE(funcstat(*s)->name.fields[2] == "c");
         REQUIRE(funcstat(*s)->name.method.has_value());
         REQUIRE(*funcstat(*s)->name.method == "d");
     }
@@ -609,7 +616,9 @@ TEST_CASE("parser: function statements")
     {
         auto s = one_stat("function t.f() end");
         REQUIRE(funcstat(*s) != nullptr);
-        REQUIRE(funcstat(*s)->name.fields == std::vector<std::string>{"t", "f"});
+        REQUIRE(funcstat(*s)->name.fields.size() == 2);
+        REQUIRE(funcstat(*s)->name.fields[0] == "t");
+        REQUIRE(funcstat(*s)->name.fields[1] == "f");
         REQUIRE(!funcstat(*s)->name.method.has_value());
     }
 }

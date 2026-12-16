@@ -140,14 +140,14 @@ namespace ys
                     // R3: duplicate visible label.
                     if (find_label(cs, lbl.name))
                         throw LuaError(
-                            "label '" + lbl.name + "' already defined",
+                            "label '" + lbl.name.str() + "' already defined",
                             lbl.start);
                     // End-of-block exemption: a label that is the last
                     // non-void statement gets nactvar = enclosing scope.
                     // Repeat body labels NEVER get the exemption.
                     bool at_end = !is_repeat_body && is_last_nonvoid(blk, i);
                     LabelDesc ld;
-                    ld.name    = lbl.name;
+                    ld.name    = lbl.name.str();
                     ld.nactvar = at_end ? base_nactvar : cs.nactvar;
                     ld.off     = lbl.start;
                     cs.labels.push_back(ld);
@@ -161,14 +161,14 @@ namespace ys
                     if (target) {
                         // Backward jump: resolve immediately.
                         GotoDesc gd;
-                        gd.label  = g.label;
+                        gd.label  = g.label.str();
                         gd.nactvar = cs.nactvar;
                         gd.off     = g.start;
                         check_jump_scope(cs, gd, *target);
                     } else {
                         // Forward jump: defer.
                         GotoDesc gd;
-                        gd.label  = g.label;
+                        gd.label  = g.label.str();
                         gd.nactvar = cs.nactvar;
                         gd.off     = g.start;
                         cs.pending.push_back(gd);
@@ -192,7 +192,7 @@ namespace ys
                     if constexpr (std::is_same_v<T, LocalDecl>) {
                         // Reject unknown attributes (Lua 5.4 §3.3.7).
                         for (const auto& bad : x.invalid_attr_names)
-                            throw LuaError("unknown attribute '" + bad + "'",
+                            throw LuaError("unknown attribute '" + bad.str() + "'",
                                            x.start);
                         // Walk values for nested functions BEFORE pushing locals
                         // (the new locals are NOT in scope for their own init).
@@ -201,7 +201,7 @@ namespace ys
                                 if (v) walk_expr(*v, cs);
                         // Push locals.
                         for (std::size_t i = 0; i < x.names.size(); ++i) {
-                            cs.local_names.push_back(x.names[i]);
+                            cs.local_names.push_back(x.names[i].str());
                             bool is_const = (i < x.attribs.size() &&
                                              x.attribs[i] == Attrib::Const);
                             cs.const_flags.push_back(is_const);
@@ -211,7 +211,7 @@ namespace ys
                     else if constexpr (std::is_same_v<T, LocalFunction>) {
                         // local function f() ... end — f is in scope for its
                         // own body (Lua desugars to: local f; f = function...
-                        cs.local_names.push_back(x.name);
+                        cs.local_names.push_back(x.name.str());
                         cs.const_flags.push_back(false);
                         cs.nactvar++;
                         check_function(x.body, cs);
@@ -251,7 +251,7 @@ namespace ys
                         if (x.limit) walk_expr(*x.limit, cs);
                         if (x.step && *x.step) walk_expr(**x.step, cs);
                         // Loop variable is a new local for the body.
-                        cs.local_names.push_back(x.var);
+                        cs.local_names.push_back(x.var.str());
                         cs.const_flags.push_back(false);
                         cs.nactvar++;
                         ++cs.loop_depth;
@@ -263,7 +263,7 @@ namespace ys
                         for (const auto& e : x.exprs)
                             if (e) walk_expr(*e, cs);
                         for (const auto& name : x.names) {
-                            cs.local_names.push_back(name);
+                            cs.local_names.push_back(name.str());
                             cs.const_flags.push_back(false);
                             cs.nactvar++;
                         }
@@ -289,13 +289,14 @@ namespace ys
                     else if constexpr (std::is_same_v<T, Assign>) {
                         // Check for assignment to a <const> local (compile error).
                         for (const auto& t : x.targets) {
-                            if (t.p && holds<Name>(*t)) {
-                                const std::string& nm = get<Name>(*t).name;
+                            if (t && holds<Name>(*t)) {
+                                const AstText nm = get<Name>(*t).name;
                                 for (std::size_t i = 0; i < cs.nactvar; ++i) {
-                                    if (cs.local_names[i] == nm && cs.const_flags[i])
+                                    if (cs.local_names[i] == nm.view() &&
+                                        cs.const_flags[i])
                                         throw LuaError(
                                             "attempt to assign to const variable '" +
-                                            nm + "'", (*t).start());
+                                            nm.str() + "'", (*t).start());
                                 }
                             }
                             if (t) walk_expr(*t, cs);
@@ -360,7 +361,7 @@ namespace ys
             // Parameters are active locals from function entry (not const).
             for (const auto& p : fb.params) {
                 if (p.kind == Param::Kind::Name) {
-                    cs.local_names.push_back(p.name);
+                    cs.local_names.push_back(p.name.str());
                     cs.const_flags.push_back(false);
                     cs.nactvar++;
                 }

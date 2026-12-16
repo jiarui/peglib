@@ -101,6 +101,35 @@ peglib_add_test(peglib_test
 
 peglib_add_test(peglib_commit_test commit_test.cpp)
 
+# Cross-platform frontend tests for the owning TokenStream, compact
+# StreamToken text references, AST fold/move semantics, and compatibility
+# adapters. Only lexer/parser/compile TUs are needed (no POSIX evaluator).
+peglib_add_test(peglib_yueshi_frontend_test
+    yueshi_frontend_test.cpp
+    ../yueshi/src/lua/lex.cpp
+    ../yueshi/src/lua/parser.cpp
+    ../yueshi/src/lua/compile.cpp)
+target_include_directories(peglib_yueshi_frontend_test PRIVATE
+    ${PROJECT_SOURCE_DIR}/yueshi/include)
+
+# Existing yueshi lexer/parser unit tests (the subset that needs no POSIX
+# evaluator) also build on Windows, exercising the legacy tokenize()/Parser
+# compatibility adapters over the new TokenStream implementation.
+peglib_add_test(peglib_yueshi_compat_test
+    ../yueshi/test/test.cpp
+    ../yueshi/test/lex_correctness.cpp
+    ../yueshi/test/parser_test.cpp
+    ../yueshi/test/parser_structure.cpp
+    ../yueshi/test/parser_corpus.cpp
+    ../yueshi/src/lua/lex.cpp
+    ../yueshi/src/lua/parser.cpp
+    ../yueshi/src/lua/compile.cpp)
+target_include_directories(peglib_yueshi_compat_test PRIVATE
+    ${PROJECT_SOURCE_DIR}/yueshi/include
+    ${PROJECT_SOURCE_DIR}/yueshi/test)
+target_compile_definitions(peglib_yueshi_compat_test PRIVATE
+    YUESHI_CORPUS_DIR="${PROJECT_SOURCE_DIR}/yueshi/test/corpus/lua-5.4.8-tests")
+
 # ---------------------------------------------------------------------------
 # The examples, each in an executable of its own: a JSON DOM through typed
 # actions (with a skipper), and a Lua lexer plus a subset of Lua's grammar.

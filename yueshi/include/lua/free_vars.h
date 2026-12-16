@@ -32,9 +32,15 @@ namespace ys
         };
 
         // Analyze an AST root, computing upvalue info for every FuncBody within.
-        // The returned map is keyed by the FuncBody's address (stable for the
-        // AST's lifetime). Call once after parse; look up via closure->body.
+        // The returned map is keyed by stable FuncBody addresses and is retained
+        // by the chunk's shared ChunkOwner.
         std::unordered_map<const FuncBody*, UpvalueInfo>
         analyze_free_vars(const AstNode& root);
+
+        inline std::unordered_map<const FuncBody*, UpvalueInfo>
+        analyze_free_vars(const AstDocument& doc)
+        {
+            return analyze_free_vars(doc.root());
+        }
     }
 }

@@ -18,7 +18,12 @@
 namespace
 {
 using Clock = std::chrono::steady_clock;
+using ys::lua::AstDocument;
 using ys::lua::AstNode;
+using ys::lua::ParserUser;
+using ys::lua::StreamToken;
+using ys::lua::TokenStream;
+using ys::lua::TextStore;
 using ys::lua::Token;
 using ys::lua::TokenID;
 using ys::lua::lexconv::LuaLexer;
@@ -47,7 +52,7 @@ double elapsed(Clock::time_point start)
 
 struct Prepared
 {
-    std::vector<Token> tokens;
+    TokenStream tokens;
     std::size_t raw_tokens{0};
     std::size_t root{0};
 };
@@ -74,14 +79,16 @@ std::size_t initial_position(std::string_view source)
 Prepared prepare(const Workload& workload)
 {
     ys::lua::Tokenizer tokenizer{workload.source};
-    auto tokens = tokenizer.tokenize();
+    auto tokens = tokenizer.tokenize_stream();
     require(tokens.size() > 1 &&
-                tokens.back().id == static_cast<Token::TokenIDType>(TokenID::TK_EOS),
+                tokens.back().id == static_cast<StreamToken::TokenIDType>(TokenID::TK_EOS),
             workload.name + ": lexical preparation failed");
     for (std::size_t i = 0; i + 1 < tokens.size(); ++i) {
         require(tokens[i].id != -1, workload.name + ": lexical preparation failed");
     }
-    peg::Context<Token> context{tokens};
+    AstDocument doc{tokens.shared_store()};
+    peg::Context<StreamToken, ParserUser> context{
+        tokens.tokens(), ParserUser{&tokens.store(), &doc}};
     auto ast = LuaParser::parse_ast_capture(context);
     require(ast && context.mark() + 1 == tokens.size(),
             workload.name + ": parser preparation failed");
@@ -91,11 +98,13 @@ Prepared prepare(const Workload& workload)
 
 void lex_capture(const Workload& workload, Phases& phases)
 {
-    using Input = peg::detail::CaptureRecognitionContext<peg::Context<char>>;
+    TextStore store;
+    store.source = workload.source;
+    using Input = peg::detail::CaptureRecognitionContext<peg::Context<char, TextStore*>>;
     auto start = Clock::now();
-    std::optional<Input> input{std::in_place, workload.source};
+    std::optional<Input> input{std::in_place, store.source, &store};
     std::optional<peg::detail::CaptureContext<Input>> capture{std::in_place, *input};
-    input->reset(initial_position(workload.source));
+    input->reset(initial_position(store.source));
     const auto result = peg::detail::run_capture<LuaLexer, LuaLexer::lexer_tag>(*capture);
     phases.lex_capture += elapsed(start);
     require(result.success && input->ended(), workload.name + ": capture lexing failed");
@@ -108,13 +117,15 @@ void lex_capture(const Workload& workload, Phases& phases)
 void lex_tree(const Workload& workload, const Prepared& expected, Phases& phases)
 {
     auto start = Clock::now();
-    std::optional<peg::Context<char>> input{std::in_place, workload.source};
-    input->reset(initial_position(workload.source));
+    TextStore store;
+    store.source = workload.source;
+    std::optional<peg::Context<char, TextStore*>> input{std::in_place, store.source, &store};
+    input->reset(initial_position(store.source));
     const auto result = peg::detail::run_rule<LuaLexer, LuaLexer::lexer_tag>(*input);
     phases.lex_tree += elapsed(start);
     require(result.success && input->ended(), workload.name + ": tree lexing failed");
     start = Clock::now();
-    std::optional<std::vector<Token>> tokens{std::in_place,
+    std::optional<std::vector<StreamToken>> tokens{std::in_place,
         peg::detail::fold_rule<LuaLexer, LuaLexer::lexer_tag>(*input, *result.node)};
     phases.lex_fold += elapsed(start);
     require(tokens->size() == expected.raw_tokens, workload.name + ": token fold changed output");
@@ -134,9 +145,12 @@ void parse_capture(const Workload& workload,
 #endif
 )
 {
-    using Input = peg::Context<Token>;
+    std::optional<AstDocument> doc;
+    doc.emplace(expected.tokens.shared_store());
+    using Input = peg::Context<StreamToken, ParserUser>;
     auto start = Clock::now();
-    std::optional<Input> input{std::in_place, expected.tokens};
+    std::optional<Input> input{std::in_place, expected.tokens.tokens(),
+                               ParserUser{&expected.tokens.store(), &*doc}};
 #if defined(PEGLIB_CAPTURE_STATS)
     std::optional<peg::detail::CaptureContext<Input>> capture{std::in_place, *input, statistics};
 #else
@@ -152,13 +166,12 @@ void parse_capture(const Workload& workload,
     }
 #endif
     start = Clock::now();
-    std::optional<AstNode> ast{std::in_place,
-        peg::detail::fold_rule<LuaParser, LuaParser::chunk_tag>(
-            *input, capture->log.view(result.capture))};
+    const AstNode ast = peg::detail::fold_rule<LuaParser, LuaParser::chunk_tag>(
+        *input, capture->log.view(result.capture));
     phases.ast_fold += elapsed(start);
-    require(ast->index() == expected.root, workload.name + ": AST fold changed the root");
+    require(ast.index() == expected.root, workload.name + ": AST fold changed the root");
     start = Clock::now();
-    ast.reset();
+    doc.reset();
     phases.ast_destroy += elapsed(start);
     start = Clock::now();
     capture.reset();
@@ -263,11 +276,13 @@ peg::detail::CaptureStats parser_stats(const Prepared& expected)
 
 peg::detail::CaptureStats lexer_stats(const Workload& workload)
 {
-    using Input = peg::Context<char>;
+    TextStore store;
+    store.source = workload.source;
+    using Input = peg::Context<char, TextStore*>;
     peg::detail::CaptureStats stats;
-    Input input{workload.source};
+    Input input{store.source, &store};
     peg::detail::CaptureContext<Input> capture{input, &stats};
-    input.reset(initial_position(workload.source));
+    input.reset(initial_position(store.source));
     const auto result = peg::detail::run_capture<LuaLexer, LuaLexer::lexer_tag>(capture);
     require(result.success && input.ended(), workload.name + ": capture lexing failed");
     return capture.log.statistics(result.capture);
@@ -357,9 +372,11 @@ try {
         }
     }
     if (sizes) {
-        std::cout << "token_bytes\tast_node_bytes\tbox_bytes\tcapture_record_bytes\n"
+        std::cout << "token_bytes\tast_node_bytes\tbox_bytes\tcapture_record_bytes"
+                     "\tstream_token_bytes\tast_text_bytes\n"
                   << sizeof(Token) << '\t' << sizeof(AstNode) << '\t' << sizeof(ys::lua::Box)
-                  << '\t' << sizeof(peg::detail::CaptureRecord) << '\n';
+                  << '\t' << sizeof(peg::detail::CaptureRecord) << '\t'
+                  << sizeof(StreamToken) << '\t' << sizeof(ys::lua::AstText) << '\n';
         return 0;
     }
     require(suite == "corpus" || suite == "micro", "unknown --suite: " + suite);

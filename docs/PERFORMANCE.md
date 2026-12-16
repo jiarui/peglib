@@ -55,8 +55,8 @@ baseline 已经显示其量级：33 个 Lua 文件的一次词法和语法识别
 corpus full 为 301.593 ms；另一组同轮对照中 capture 为 297.899 ms、官方 `luaL_loadbuffer`
 为 8.931 ms（33.4x）。这两个绝对时间属于不同运行，不与下面的 quick 阶段数据拼接。
 
-最新一次 quick 分解为：无记录词法识别 132.749 ms、parser capture 识别 84.697 ms、AST fold
-44.949 ms、AST 析构 2.458 ms、capture 状态析构 4.500 ms。它们说明：
+D3 最终一轮三次迭代分解为：无记录词法识别 121.231 ms、parser capture 识别 70.085 ms、AST fold
+20.645 ms、AST 析构 0.676 ms、capture 状态析构 3.248 ms。它们说明：
 
 - 即使 parser capture 识别成本完全消失，按 300 ms full 账面估算也仍远高于 100 ms；
 - 词法识别若进入 25–35 ms 区间可释放约 100 ms，但仍需同时降低 Token fold、parser 和 AST fold；
@@ -68,16 +68,17 @@ corpus full 为 301.593 ms；另一组同轮对照中 capture 为 297.899 ms、�
 100 ms。AST 与 Proto 输出不同，严格同输出下界仍需另建参照，但上述账面对本前端自身的阶段优先级
 有效。
 
-内存也已从早期 capture full 的 934.9 MB 累计分配、3,804,078 次分配调用降至当前基线的
-119.1 MB、232,416 次；AST retained 为 7.0 MB。独立 lex 仍占约 47.4 MB 累计分配，Token 字符串
-和输出所有权仍是主要对象。早期“词法占 full 分配约 90%”的结论不能沿用到当前表示。
+内存也已从早期 capture full 的 934.9 MB 累计分配、3,804,078 次分配调用降至 D3 最终基线的
+106.4 MB、131,176 次；full retained 为 5.246 MB（含自有源码），pre-lexed parse retained 为
+4.790 MB（共享输入不计入新增输出）。独立 lex 累计分配为 40.8 MB。capture 日志与 AST 节点/
+列表布局仍是主要对象。早期“词法占 full 分配约 90%”的结论不能沿用到当前表示。
 
 ### 2.2 需要单独核算的执行与输出成本
 
 - **普通 capture 仍有完整规则协议。** 非 LR 规则已不扫描活动链，但仍建立含 working/history 的
   LRFrame，执行 quiet/cut/诊断协议；规则、sequence、alternation 和 repetition 仍按值与结构需要建立
   记录。`CaptureRecord` 当前为 40 字节，fold 沿兄弟链重新遍历。最新一次 corpus 插桩中 parser 最终
-  保留 1,376,108 条、回滚 370,743 条记录，因此后续重点已从失败分支回滚转向成功路径的记录和 fold。
+  保留 1,376,108 条、回滚 43,715 条记录，因此后续重点已从失败分支回滚转向成功路径的记录和 fold。
 - **确定性计划已落地，但表达式循环尚未专用化。** Lua `stat` 的 FIRST 与多个赋值/调用分支的公共
   prefixexp 已进入 capture 计划，parser 规则求值由 2,394,933 降至 593,338，约 5.6 次/token。
   固定优先级链仍逐层执行 `operand >> *((ops) >> operand)`。下一步先做保持原 capture/fold 形状的
@@ -87,15 +88,13 @@ corpus full 为 301.593 ms；另一组同轮对照中 capture 为 297.899 ms、�
   也不含可能推进 floor 的无界 repetition 时省略，matcher 和无法分析的边界必须保守处理。这是因为外层
   选择/谓词自身还会回退位置，内部 repetition 的 `iteration_matched()` 不能越过该回退点释放输入/memo。
   repetition 自身的作用域也保留；capture 无完成规则 memo 不能推出分页输入不需要该协议。
-- **输入引用与输出复制要分开。** `Context<Token>::current()` / `at()` 返回 const 引用，`tok_is`
-  只检查 id 时不复制 Token。普通 `tok_t::fold()` 仍复制，显式 consuming 入口移动；`fold_value_at`
-  让动作直接从 const/右值引用投影负载，不再先复制整个 Token。Lua capture 完整编译已把名字和字符串
-  转移进 AST，AST 仍拥有独立字符串。紧凑 Token、源码借用和 AST 字符串所有权是不同实验；AST 若直接
-  引用源码，返回对象必须同时持有源码或明确延长其生命周期。
-- **输出对象不是零成本。** 大 alternative 的选择性间接存储已使 AstNode 从 152 降至 80 字节，corpus
-  retained 从 12.2 降至 7.0 MB；子节点仍通过 Box 独立堆分配。最新一次 quick 分解中 AST fold 为
-  44.949 ms、析构为 2.458 ms，因此 arena/index AST 的主要预期收益是减少 fold 临时对象、分配和缓存
-  访问，不是单凭 O(1) 析构获得数量级提速。
+- **输入引用与输出复制要分开。** 通用 `tok_is` 只检查 id，普通 fold 复制当前 Token；显式 consuming
+  入口仍可移动输入值。当前 Lua 使用 24 字节 `StreamToken` 和 `Context<StreamToken, ParserUser>`，AST
+  文本为 `AstText` 视图；返回的 `AstDocument` 持有共享 `TextStore`，因此源码引用的生命周期完整。
+- **输出对象不是零成本。** 早期选择性间接存储使 AstNode 从 152 降至 80 字节、retained 从 12.2 降至
+  7.0 MB；D3 最终改为 16 字节 pointer-variant 节点，无独立 Box 分配、无 AstSlot，列表和函数辅助
+  carrier 直接作为 fold 值移动。最新分解中 AST fold 为 20.645 ms、析构为 0.676 ms。arena/index AST
+  的收益来自减少 fold 临时对象、分配和缓存访问，不是单凭析构获得数量级提速。
 - **Token 的首个紧凑表示保留 64 位源位置。** MSVC x64 对象从 64 降为 40 字节，数值与文本共用
   16 字节负载，15 字节以内文本内联，更长文本持有独立字符串。它没有采用“所有文本都改堆指针”的
   32 字节方案，因为那会为原本享受小字符串优化的每个名字增加分配。名字直接从源文本填充；已解码或
@@ -107,8 +106,7 @@ corpus full 为 301.593 ms；另一组同轮对照中 capture 为 297.899 ms、�
   任意动作可能有副作用，当前契约要求回溯分支不执行 ACT。只有显式 pure-action 能力或延迟语义事件，
   才能在融合识别和输出时保持这一约束。
 
-用于跨阶段账面的上一轮独立七轮 paired corpus full 为 301.593 ms；同轮官方对照为 297.899 / 8.931 ms（33.4x）。
-一次 quick 分解中无记录词法识别 132.749 ms、parser capture 识别 84.697 ms、AST fold 44.949 ms。
+D3 最终同轮官方对照为 212.333 / 8.085 ms（26.3x）；2.1 的三次迭代分解给出当前阶段成本。
 这些绝对时间来自不同测量区，不能拼成一次 full，但足以确定两条并行主线：词法扫描与 Token 表示，
 以及 parser 的确定性循环与稀疏输出协议。100 ms 目标需要两条主线共同推进。
 
@@ -258,6 +256,21 @@ Token 的显示仍可能调用用户的 `to_display`，分页输入还受页面�
 绝对零成本。未使用的 `failures_quiet()` 观察接口已清理；`m_quiet` 本身仍参与失败记录与 memo
 回放，不能随该接口一起删除。此前只把集合改为链表或小数组的实验不再作为主线。
 
+下一步优先实验**显式 `diag_none` 与 yueshi 失败重算**，目标是删除成功路径的整段诊断传输，而非仅把
+集合缩成一项：
+
+- `diag_none` 是单独的能力级别，不承诺 `expected()` / `take_error()` 内容。capture 的
+  `record_failure`、FIRST 跳过后的 `First::fail`、摘要 merge/absorb/replay 和相应帧状态通过类型策略
+  编译移除；cut、位置回溯和识别控制流保持原样。full/single 入口及默认行为不变。
+- yueshi 的词法或语法识别失败、或语法结果未消费到 EOS 时，用 fresh Context 和 `diag_full` 做第二次
+  纯识别，维持现有完整错误集合和错误指纹。第一次成功后才 fold AST，第二次不执行 ACT；EscapeError 等
+  动作异常仍按原路径处理。
+- 成功输入只支付一次无摘要识别。失败输入会增加一次识别，单独报告其时间和诊断；这是显式的吞吐/
+  错误延迟取舍。普通库入口不自动重试，因为任意 matcher/predicate 可能有调用次数约束。yueshi 当前
+  matcher 只读输入，可由前端自行声明可重试。
+- 该实验若保留，成功 AST、Token 和消费位置不变，失败诊断也由 full 重算保持一致；它不改变 recovery
+  诊断，capture 尚未支持的 skipper/recovery 边界不变。
+
 ### 4.5 自动利用确定性和优先级结构
 
 对可证明等价的正规子集生成带 PEG 优先级的自动机，保留有序选择和重复语义；复杂 matcher、
@@ -272,7 +285,38 @@ Lua 或其他用户重写文法。只有静态证明充分时才省略通用协�
 `AstNode` 从 152 降至 80 字节，corpus retained 降低 42.6%； directed 时间大体持平，但
 expr-dense 有 1.9% 成本。后续布局改动仍以 fold/析构 paired 时间及 retained/进程内存共同验收。
 
-## 5. 内存测量与正确性验收
+## 5. Benchmark、内存测量与正确性验收
+
+### 5.1 当前标准 benchmark 协议
+
+性能保留决定使用独立构建的旧/新 `yueshi_frontend_bench`，在相同 MSVC Release、相同机器和输入下做
+AB/BA 平衡对照。`--quick` 只用于指纹与失败路径 smoke check，不用于判断小幅度收益。当前主对照为：
+
+```sh
+FRONTEND_BENCH_ARGS="--capture --full-only --suite corpus --iterations 20" \
+    sh test/perf/frontend_paired.sh <old>/yueshi_frontend_bench.exe \
+                                    <new>/yueshi_frontend_bench.exe 8
+```
+
+- corpus 是 Lua 5.4.8 的 33 个根级文件、446,121 字节；`full` 包括词法、Token、语法、AST、诊断和析构。
+  修改词法或 parser 时另报 `lex` / `parse`，但不以独立阶段替代 full 验收。
+- 每个定向负载 `lex-scan`、`expr-dense`、`stat-dispatch` 使用 `--suite micro --workload NAME
+  --full-only --iterations 20`，同样运行 8 轮 AB/BA。需要逐文件数据时加 `--per-file`。
+- 每轮每个文件先 warmup，再计时 20 次；每次使用新 Context，并检查成功、消费位置和输出计数。文件读取、
+  指纹格式化和参考输出在计时区外。suite 时间是逐文件均值的和，不是拼接成一个大文件。
+- 8 轮使两个二进制各有 4 次先手/后手。另跑同二进制 8 轮对照估计残余噪声；差异处于该范围时记为
+  “未证实”，不按收益宣传。历史上的 7 轮/3 次 ABAB 数字保留为历史记录，不与新协议混成一次测量。
+- 计时构建不启用 allocation/capture 插桩，测量期间不并行构建或运行其他 CPU 重负载。不同机器状态、
+  编译器和编译选项的绝对时间不拼接；quick 与 paired 的绝对时间也不拼接。
+- `yueshi_frontend_phases` 和 `yueshi_frontend_stats` 分别提供识别/fold/析构分解及规则、分支、rewind、
+  capture 计数。计数用于解释成本，不能替代时间验收。
+
+每次交付先通过 `ALL_BUILD`、完整 CTest，以及 tree、capture、capture+diag-single 的 corpus/micro/error/
+recovery 指纹。正确性包括消费位置、full/single 期望、动作最终路径执行和预期失败，而不只比较 AST 根节点。
+官方 Lua 对照使用 `FRONTEND_BENCH_REFERENCE=1` 和 full-only；它输出 Proto/字节码，本项目输出 AST，所以仅作
+完整前端工程目标，不作为同输出下界。
+
+### 5.2 独立内存采样
 
 `yueshi_frontend_memory` 和未插桩的 `yueshi_frontend_rss` 分别统计分配请求与 Windows 进程峰值。
 每个阶段/负载使用独立进程；AST S-expression 和指纹只在吞吐/正确性程序中生成，避免调试字符串
@@ -295,8 +339,8 @@ expr-dense 有 1.9% 成本。后续布局改动仍以 fold/析构 paired 时间�
 
 ## 6. 分阶段实施
 
-以下顺序在官方 Lua 对照后重新标定。前面的 capture、LR 和诊断原型仍是后续工作的基础，但不再把
-“普通轻量帧完成后才评估 FIRST”作为串行主线。
+A–C 已完成第一轮实验，D 是当前执行顺序，E 保留长期能力迁移。前面的 capture、LR 和诊断原型仍是
+后续工作的基础；局部轻量帧、FIRST 和标量循环的结果由 full 时间及内存共同判断。
 
 ### A. 分解不可压缩成本与算法计数
 
@@ -350,14 +394,70 @@ winner、repetition 范围/计数和必要规则边界，fold 由静态计划驱
 默认拥有完整父子链节点，复杂 LR 保留共享子树图。不能假设 ACT 纯净而提前执行；若需要语义值随识别
 构造，必须增加显式 pure-action 能力或继续使用可回滚的延迟事件。
 
-AST arena/index 输出主要依据 fold、分配次数、retained 和缓存行为验收，不以析构单独决策。先提供
-拥有节点、列表和字符串存储的 AstDocument/NodeId 实验，再决定公开输出 API 迁移。选择性 memo 只保留
-给真实存在重复求值且需要渐进保证的规则。
+AST arena/index 输出主要依据 fold、分配次数、retained 和缓存行为验收，不以析构单独决策。当前
+`AstDocument` 持有 TextStore 和按类型分块的稳定 payload，`AstNode` 直接保存 pointer variant，不再需要
+独立 AstSlot。AST 列表仍使用 `std::vector`；`memory_usage()` 按需分解文本、payload、列表容量与 arena
+开销。选择性 memo 只保留给真实存在重复求值且需要渐进保证的规则。
 
 每个阶段使用相同 Token/AST/诊断指纹验收。先把 corpus full 降到 100 ms 内，再冲击 25–30 ms；
 严格同输出比较仍另建同 Token、同 AST 的手写参照。
 
-### D. 默认策略、完整能力、AOT 与 SIMD
+### D. 下一阶段执行顺序
+
+第一轮 Token/扫描实验给出了明确的成本边界：删除约 23 万次 lexer rewind 没有产生可见 full 收益；
+消费 fold 只移除 965 次 AST 文本分配，新增的长文本 Token 对象分配又抵消了总调用次数的下降；parser
+仍保留 1,376,108 条最终记录。与此同时，lexer 每次
+corpus 仍有 657,570 次规则求值和 2,563,599 次 alternation 失败，约每 Token 6.2 次规则求值、24 次分支
+失败。后续按以下顺序处理，不再扩大局部叶子预检或微调 Token 内联布局。
+
+#### D1. 无诊断成功路径，失败时重算 full
+
+先补 `record_failure`、摘要 merge/absorb/replay 的独立插桩，确认分支失败对应的实际诊断调用量；随后
+实现 4.4 的 capture `diag_none`，先在独立入口验证，再由 yueshi 组合“成功快路径、失败 full 重算”。
+
+验收要求：
+
+- full/single 原入口、cut/Abort、LR、quiet 和 matcher 成功路径调用语义不变；
+- 有效输入的 Token/AST/消费位置一致，错误输入的 full 诊断经第二次识别保持一致；
+- ACT 至多执行一次，诊断重算不重复动作，动作异常和 EscapeError 不重复；
+- 使用 5.1 的 8 轮 AB/BA、20 次迭代及同二进制噪声对照，同时报告错误输入的额外成本。
+
+若无摘要路径仍没有稳定 full 收益，则不提升为 yueshi 默认，继续 D2；该结果将否定“诊断传输是当前
+首要瓶颈”的假设，而不是用更多局部诊断微调延续实验。
+
+#### D2. 稀疏语义 capture，减少最终图和 fold 遍历
+
+把识别结构转换为静态计划驱动的语义事件：值叶子记录源范围，带 ACT 的规则保留必要边界，alternation
+保存 winner，repetition 保存连续子范围和计数。void sequence、透明规则和纯控制包装不再默认形成完整
+父子链节点；fold 使用前进游标读取连续事件。复杂 LR 继续使用现有共享 seed 图和回滚协议。
+
+这一阶段的首要指标是最终事件数/Token、parser capture 识别时间和 AST fold 时间，其次才是单条记录字节数。
+动作仍在最终接受路径执行，full/single 诊断、列表形状、move-only 值、cut 和异常清理必须对照。不能以
+减少记录为名改变 AST 或重放回溯分支动作。
+
+#### D3. 统一 TokenStream 与 AstDocument 的文本所有权
+
+短期可清理 `parser_grammar.h` 中 `Name -> 字段/goto/函数名/局部变量` 的二次字符串复制。结构性方案为：
+
+```text
+TokenStream { source, tokens, decoded_text_arena }
+Token      { id, source_span, integer/floating/text_id }
+AstDocument{ text_owner, nodes, root }
+TextRef    { offset, length } 或 StringId
+```
+
+名字和无转义文本直接引用源码，只有需要解码的内容进入连续 arena；AST 传递 TextRef/StringId，避免每个
+名字和每次 AST 变换复制字符串。独立 `tokenize()` 返回拥有源码的 TokenStream，现有 vector<Token> 接口可
+保留为物化适配层。返回 AstDocument 才能维持当前 AST 的所有权契约，裸 string_view 不得指向已销毁的
+Tokenizer。验收覆盖空字节、长文本、转义、移动后的所有权和独立 tokenize 生命周期。
+
+#### D4. 在简化后的计划上做 token 级分派
+
+诊断快路径和稀疏输出明确后，再评估首元素 switch、literal/trie、关键字长度分派和正规 token 计划。任意
+`pred(lambda)` 仍不能自动推导字符类别；可通过谓词类型的外部 trait/工厂标注提供分类，保持 RULE/ACT
+不变，未标注谓词保守回退。AOT 与 SIMD 只展开这些已验证计划，暂不单独作为收益来源。
+
+### E. 默认策略、完整能力、AOT 与 SIMD
 
 在语义覆盖和收益稳定后决定哪些场景可以默认使用快速计划，并逐项覆盖 recovery、skipper、流式输入
 与公开树物化。未覆盖组合保留兼容入口，默认行为迁移与实验入口分开处理。AOT 推荐路线仍是：
@@ -435,7 +535,7 @@ AOT 用于展开已经验证的规则计划，不直接实现机器码后端。�
 - 大 AST alternative 的选择性间接存储使 MSVC x64 `AstNode` 152 → 80 字节。corpus full
   retained 12,209,578 → 7,011,218 字节（-42.6%），实时高水位 -22.3%，工作集/私有提交
   -11.8%/-18.8%；累计分配 -22.5%，分配次数基本持平。20 次迭代的 directed 对照中
-  stat-dispatch -0.1%、expr-dense +1.9%。输出 fold 在最新 quick 分解中仍为 44.949 ms，
+  stat-dispatch -0.1%、expr-dense +1.9%。输出 fold 在该阶段的 quick 分解中仍为 44.949 ms，
   因而消费式 fold、列表/字符串存储和更紧凑 AST 仍是后续重点。同一轮官方 Lua 对照为
   corpus 33.4x、expr-dense 23.8x、stat-dispatch 43.8x；完整前端尚未进入 100 ms。
 - 二元 repetition 后缀 FIRST 与有界 cut 作用域省略已通过完整/full/single 对照。parser rewind
@@ -447,4 +547,29 @@ AOT 用于展开已经验证的规则计划，不直接实现机器码后端。�
 - 消费式 fold、紧凑 Token 与标量扫描循环已实现并完成双模式语义验收。`Token` 64 → 40 字节，lex retained
   -37.0%，full 实时高水位 -5.2%；消费 API 只在成功识别后移动，普通入口保持输入。AB/BA 平衡测量未发现
   扫描循环的显著时间收益，最终 corpus full +2.8%，因此本阶段记为内存收益伴随时间成本，不记为端到端提速。
-  下一阶段优先处理词法规则/分支分派、诊断传输和稀疏语义输出，同时保留内存口径。
+- D3 的第一步 TokenStream 文本所有权已落地：`Tokenizer::tokenize_stream()` 返回拥有源码与解码 arena 的
+  `TokenStream`，24 字节可平凡拷贝的 `StreamToken` 只保存 span/数值/`TextRef`；名字、无转义短串和长括号
+  字符串零拷贝引用源码，仅转义内容写入 arena。parser 通过 `Context<StreamToken, TokenText>` 解析文本，
+  每个 AST 字符串只物化一次，瞬态 `Name` 负载移入字段/参数/局部变量等消费节点。旧 `tokenize()` 与
+  `Parser(vector<Token>)` 保留为物化兼容适配层。8 轮 AB/BA、20 次迭代 corpus full 为 242.031 →
+  236.507 ms（-2.3%），directed micro -3.1% 至 -4.9%，同二进制对照 -0.8%；lex 累计分配 -6.2%、
+  retained -34.0%、full 累计分配 -2.8%、实时高水位 -3.7%。该步完成时 AST 仍拥有最终字符串；
+  完整的 `AstDocument`/`TextRef` AST 与节点 arena 由下一阶段完成，随后按 D1/D2/D4 推进。
+- D3 最终 AST 与运行时所有权已落地：`Parser::parse()` / `compile_source()` 返回拥有型 `AstDocument`，
+  文档共享 `TextStore` 并拥有按类型分块的稳定 payload。16 字节 `AstNode`/`Box` 直接保存 pointer variant，
+  不再有 AstSlot 或逐子节点 Box 分配；`AstText` 为 16 字节视图，AST 文本不再拥有 `std::string`。
+  列表、`FuncBody`、`FuncName`、`LocalDecl` 辅助值和 `FieldEntry` 在 fold 中移动，不进入 AST arena；
+  `Parser` 每次 parse 只创建一个文档。closure 与活动 frame 共享 `ChunkOwner`，其中包含文档、upvalue
+  分析、label cache 和源码名；主 chunk、嵌套函数、load/dofile/package 使用同一协议，最后的 closure
+  被 GC 后释放 owner。跨 run、run 返回值逃逸和 GC 弱引用测试已覆盖。
+- 最终 8 轮 AB/BA、20 次迭代对照中，corpus full 相对 `7b1cefb` 为 242.728 → 219.506 ms（-9.6%），
+  同二进制控制 +0.8%；carrier/slot 中间版到最终版为 220.375 → 214.564 ms（-2.6%）。directed
+  lex-scan/expr-dense/stat-dispatch 相对基线分别为 -12.3%/-11.6%/-9.3%，对应同二进制控制为
+  +0.8%/-0.4%/-3.3%。另一同轮官方 Lua 对照为 212.333 / 8.085 ms（26.3x），仍是不同输出的工程参照。
+- 相对 `7b1cefb`，full 累计分配 114,912,221 → 106,435,350 字节（-7.4%），调用 232,416 →
+  131,176（-43.6%），实时高水位 -7.5%，工作集/私有提交峰值 -5.2%/-7.1%。parse retained
+  7,011,218 → 4,789,640 字节（-31.7%），full retained 7,011,586 → 5,246,033（-25.2%，含自有
+  源码）。`memory_usage()` 的 corpus 分解为节点 payload 3,749,240、列表 786,724、arena 开销
+  252,984、synthetic 323 字节，共 85,753 个节点；full 另有源码 446,351 和解码 6,541 字节。
+  pre-lexed parse 的外部共享源码不计入新增 retained，容量分解不与全局 new 的总数逐项强行求和。
+  识别计数与 capture 记录数未变，100 ms 目标仍未达到，后续继续既定 D1/D2/D4。

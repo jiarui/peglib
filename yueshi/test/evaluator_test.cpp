@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <fstream>
 #include <limits>
+#include <memory>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -26,8 +27,8 @@ using namespace ys::lua;
 namespace {
 
 // The standard lex+parse pipeline, shared with the parser tests. On success
-// returns the root Chunk; on failure, fails the test with a message.
-AstNode parse_ok(std::string_view src)
+// returns the owning AstDocument; on failure, fails the test with a message.
+AstDocument parse_ok(std::string_view src)
 {
     auto toks = Tokenizer{std::string{src}}.tokenize();
     for (std::size_t i = 0; i + 1 < toks.size(); ++i)
@@ -5252,4 +5253,39 @@ TEST_CASE("evaluator: next() erase-during-iteration (M4.10)")
         "return n");
     REQUIRE(r.size() >= 1);
     CHECK(as_int(r[0]) == 3);  // all 3 keys visited despite erasure
+}
+
+
+TEST_CASE("evaluator: main and loaded chunk closures retain their AST owners")
+{
+    EvalRig g;
+    CHECK(as_int(g.run_scalar(
+        "offset = 1; function f(x) return x + offset end; return 0")) == 0);
+    CHECK(as_int(g.run_scalar("return f(41)")) == 42);
+
+    auto escaped = g.run("return function(x) return x + 2, 'a\\nb' end");
+    REQUIRE(escaped.size() == 1);
+    REQUIRE(escaped[0].is_closure());
+    auto results = g.ev->call_value(escaped[0], {LuaValue::integer(40)}, 0);
+    REQUIRE(results.size() == 2);
+    CHECK(as_int(results[0]) == 42);
+    CHECK(as_str(results[1]) == "a\nb");
+
+    CHECK(as_int(g.run_scalar(
+        "local f = load('return function(x) return function(y) return x + y end end')(); "
+        "_G.loaded = f(40); return 0")) == 0);
+    CHECK(as_int(g.run_scalar("return loaded(21)")) == 42);
+}
+
+TEST_CASE("evaluator: chunk owner is released with an unreachable closure")
+{
+    EvalRig g;
+    auto values = g.run("return function() return 42 end");
+    REQUIRE(values.size() == 1);
+    REQUIRE(values[0].is_closure());
+    std::weak_ptr<ChunkOwner> owner = values[0].as_closure()->chunk;
+    REQUIRE(owner.lock() != nullptr);
+    values.clear();
+    g.ev->gc_force();
+    CHECK(owner.expired());
 }

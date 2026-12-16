@@ -16,9 +16,9 @@
 using namespace ys::lua;
 
 namespace {
-// Lex + parse a source snippet. Returns the root AstNode (Chunk), or asserts
-// failure when expect_ok is false.
-AstNode parse_ok(std::string_view src)
+// Lex + parse a source snippet. Returns the owning AstDocument (root Chunk),
+// or asserts failure when expect_ok is false.
+AstDocument parse_ok(std::string_view src)
 {
     auto toks = Tokenizer{std::string{src}}.tokenize();
     // No lex error sentinel may precede EOS.
@@ -43,7 +43,7 @@ void parse_fails(std::string_view src)
     CHECK_MESSAGE(failed, "expected parse to FAIL, but it succeeded");
 }
 
-std::string sexp(const AstNode& n) { return ASTPrinter::to_sexp(n); }
+std::string sexp(const AstDocument& doc) { return ASTPrinter::to_sexp(doc); }
 } // namespace
 
 // ---------------------------------------------------------------------------
@@ -59,7 +59,7 @@ TEST_CASE("parser: bare number is not a valid statement")
 TEST_CASE("parser: return integer")
 {
     auto ast = parse_ok("return 42");
-    CHECK(holds<Chunk>(ast));
+    CHECK(holds<Chunk>(ast.root()));
     auto sex = sexp(ast);
     CHECK_MESSAGE(sex.find("(IntLit 42)") != std::string::npos, sex);
     CHECK_MESSAGE(sex.find("(Return") != std::string::npos, sex);
@@ -330,7 +330,7 @@ end
 print(fact(10))
 )";
     auto ast = parse_ok(src);
-    CHECK(holds<Chunk>(ast));
+    CHECK(holds<Chunk>(ast.root()));
 }
 
 // ---------------------------------------------------------------------------

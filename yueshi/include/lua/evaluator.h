@@ -2,19 +2,13 @@
 
 // yueshi tree-walking evaluator: AstNode -> LuaValue.
 //
-// The evaluator is the bridge between the move-only AST (parser output) and the
-// GC'd runtime value model (value.h/heap.h). It walks the tree, allocating
-// objects on the Heap and binding names in Environments. Control flow uses a
-// plain Control struct (no exceptions for break/return); runtime *errors* throw
-// LuaError, caught at the top level.
-//
-// Ownership: the Evaluator does not own the AST or the Heap — it borrows both
-// for the duration of run(). The Heap is owned by the State; the AST root is
-// moved into run() by value (the caller yields ownership for the run).
+// The evaluator bridges the arena AST and the GC'd runtime value model. Every
+// Lua closure shares a ChunkOwner containing its AstDocument, free-variable
+// analysis, label caches and source name. Active frames share the same owner;
+// sweeping the last closure releases the complete chunk.
 
 #include <cstddef>
 #include <iosfwd>
-#include <list>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -71,6 +65,22 @@ namespace ys
             std::size_t off{0};     // Goto's source offset (for diagnostics)
         };
 
+        struct LabelCache {
+            std::unordered_map<std::string, std::size_t> m;
+            bool built{false};
+        };
+
+        struct ChunkOwner {
+            ChunkOwner(AstDocument d, std::string chunk_name)
+                : document(std::move(d)), name(std::move(chunk_name)) {}
+
+            AstDocument document;
+            std::string name;
+            const FuncBody* entry{nullptr};
+            std::unordered_map<const FuncBody*, UpvalueInfo> free_variables;
+            std::unordered_map<const Block*, LabelCache> labels;
+        };
+
         class Evaluator {
         public:
             // Borrows the Heap (allocations) and the output stream (for print).
@@ -80,7 +90,7 @@ namespace ys
             // Execute a chunk (the AST root). The main chunk is a vararg
             // function whose `...` is empty. Returns the chunk's
             // return values (empty if it fell off the end).
-            ValueVec run(AstNode root);
+            ValueVec run(AstDocument doc);
 
             // Output sink accessors (for tests that inject a stringstream).
             std::ostream& out() noexcept { return *m_out; }
@@ -165,13 +175,10 @@ namespace ys
             // __index = string-lib-table so ("hi"):upper() works.
             Table*& string_metatable() noexcept { return m_string_mt; }
 
-            // Retain an AST root so closures created by load() can safely
-            // reference its FuncBody nodes. The AST is not GC'd (Closure::body
-            // is a raw pointer), so it must live for the Evaluator's lifetime.
-            // Returns a stable const FuncBody* into the retained tree.
-            const FuncBody* retain_chunk_ast(AstNode chunk_root,
-                                             std::string source_text = "",
-                                             std::string source_name = "");
+            // Create the shared owner for a load()/dofile()/package chunk.
+            // entry points to its synthesized, vararg FuncBody.
+            std::shared_ptr<ChunkOwner>
+            retain_chunk_ast(AstDocument chunk_doc, std::string source_name = "");
 
             // --- coroutine support ---
             // The currently-running coroutine (nullptr = main thread). Set by
@@ -196,6 +203,7 @@ namespace ys
             // Builtins are NOT pushed (they run in C++); level 1 from a debug
             // builtin = the Lua function that called it.
             struct FrameInfo {
+                std::shared_ptr<ChunkOwner> chunk; // keeps the executing AST alive
                 LuaValue     func;        // the closure (or nil for the main chunk)
                 Environment* env;         // the frame's local scope
                 std::size_t  cur_off{0};  // source offset of the current statement
@@ -223,10 +231,12 @@ namespace ys
             // variable names + whether globals are referenced. Returns nullptr
             // if the FuncBody has no recorded info (shouldn't happen for any
             // closure actually in flight).
-            const UpvalueInfo* upvalue_info(const FuncBody* fb) const noexcept
+            const UpvalueInfo* upvalue_info(const Closure* closure) const noexcept
             {
-                auto it = m_upvalue_info.find(fb);
-                return it == m_upvalue_info.end() ? nullptr : &it->second;
+                if (!closure || !closure->chunk) return nullptr;
+                const auto& values = closure->chunk->free_variables;
+                auto it = values.find(closure->body);
+                return it == values.end() ? nullptr : &it->second;
             }
             // Eagerly build a closure's upvalue cell vector. Called at closure
             // BIRTH (not lazily on first debug access) so each cell resolves
@@ -332,47 +342,14 @@ namespace ys
             // builtin = the Lua function that called it. cur_off is updated as
             // eval_stat walks each statement, for currentline.
             std::vector<FrameInfo> m_frames;
-            // The current chunk's source name (for debug.getinfo source/
-            // short_src). Set by run()/load()/dofile().
-            // single name shared by all closures (the common case: one source
-            // per run); load()-created closures could override per-frame later.
+            // Default source name for the next main run. Each ChunkOwner keeps
+            // its own name so closures from earlier runs retain their origin.
             std::string m_source{"?"};
             // The current chunk's source text (for debug.getinfo currentline —
             // byte offsets are mapped to line numbers by counting newlines).
             // Retained for the Evaluator's lifetime so debug can resolve lines
             // at any point. Set by State before run(); load()/dofile() update it.
             std::string m_source_text;
-            // Per-block label cache: maps a Block* to {name -> index in
-            // stmts}. Built lazily on first eval_block entry, then preserved for
-            // the run so re-entered loop/function bodies don't rescan. Cleared
-            // at the top of run() so successive chunks can't observe stale
-            // pointers (a freed AST would dangle). Last-wins on duplicate labels
-            // (matches the runtime-only v1 stance; Lua rejects at compile time).
-            struct LabelCache {
-                std::unordered_map<std::string, std::size_t> m;
-                bool built{false};
-            };
-            std::unordered_map<const Block*, LabelCache> m_labels;
-
-            // AST roots from load()/dofile(). These are kept alive because
-            // Closure::body is a raw pointer (not GC'd). Each entry is a
-            // synthesized FuncBody wrapping the parsed chunk's Block.
-            std::vector<AstNode> m_loaded_chunks;
-            // Per-chunk source info: maps a loaded chunk's FuncBody
-            // to its source text + name (stored in m_chunk_sources for stable
-            // addresses). Used to resolve runtime error line numbers + source
-            // names in load()'d chunks (the global m_source/m_source_text is the
-            // outer chunk's, not the loaded chunk's).
-            struct ChunkSource {
-                std::string text;
-                std::string name;
-            };
-            std::unordered_map<const FuncBody*, const ChunkSource*> m_chunk_source;
-            std::list<ChunkSource> m_chunk_sources;  // stable-address store
-            // analyze_free_vars, and for load()-created chunks in
-            // retain_chunk_ast. Used by debug.getinfo/getupvalue/setupvalue.
-            std::unordered_map<const FuncBody*, UpvalueInfo> m_upvalue_info;
-
             // Statement/expression evaluation (defined in evaluator.cpp).
             Control  eval_block(const Block&, Environment*);
             // Evaluate a Box that holds a Block (the common body-shape: the
@@ -381,6 +358,8 @@ namespace ys
             { return body ? eval_block(get<Block>(*body), env) : Control{}; }
             Control  eval_block_box(const std::optional<Box>& body, Environment* env)
             { return body ? eval_block_box(*body, env) : Control{}; }
+            Closure* make_closure(const FuncBody* body, Environment* env,
+                                  Table* env_table, bool is_vararg);
             Control  eval_stat(const AstNode&, Environment*);
             ValueVec eval_expr(const AstNode&, Environment*);          // multires
             LuaValue eval_scalar(const AstNode&, Environment*);        // one value

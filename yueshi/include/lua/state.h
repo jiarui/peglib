@@ -9,7 +9,7 @@
 #include <string>
 #include <vector>
 
-#include "lua/ast.h"      // AstNode
+#include "lua/ast.h"      // AstDocument
 #include "lua/evaluator.h"
 #include "lua/heap.h"
 #include "lua/value.h"
@@ -45,10 +45,10 @@ namespace ys
             std::ostream* m_out;
             Evaluator m_eval;
 
-            // Tokenize + parse a source string; on success returns the AST
-            // root, on failure returns std::nullopt and fills `errors`.
-            std::optional<AstNode> parse_string(const std::string& source,
-                                                std::vector<std::string>& errors);
+            // Tokenize + parse a source string; on success returns the owning
+            // AST document, on failure returns std::nullopt and fills `errors`.
+            std::optional<AstDocument> parse_string(const std::string& source,
+                                                    std::vector<std::string>& errors);
         };
     } // namespace lua
 } // namespace ys
