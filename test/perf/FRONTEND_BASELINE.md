@@ -1161,3 +1161,145 @@ chunk global and returned closures, escaped text, loaded nested upvalues, method
 against the new owner API. Pre-existing MSVC unused-parameter/local warnings in
 evaluator/free-vars/dblib and `getenv` warnings in package code were scoped to
 that temporary check; they are not runtime coverage claims.
+
+
+## Static choice plans, nullable FIRST and classified matchers on 2026-12-18
+
+The capture executor now decides an alternation from one static plan. A rule
+body that is a choice of at least four branches whose deciding elements are all
+characters, or all token ids below 512, gets a choice table: for every element
+the first branch that may match and how many may (`direct`, `group`,
+`no_match`, `generic`). FIRST is computed through known nullable prefixes, and
+a nullable rule passed on the way to a deciding element no longer records a
+failure of its own. Predicates and matchers can declare a symbol class
+(`peg::predicate_class`, `peg::matcher_class`); the Lua lexer's name, line-break
+and string-body predicates and its long-bracket matcher carry one. A cut, a
+`commit` / `attempt` region, an unclassified matcher, recovery or left recursion
+on the way to a deciding element keeps the branch on the ordered path. No Lua
+`RULE` or `ACT` changed.
+
+### Timing
+
+Both sides are independent MSVC Release builds from the recorded commits
+(`bbfe93e` and this change). Every process was pinned to logical processor 0 at
+high priority; eight AB/BA rounds of 20 timed iterations, medians, `--capture`.
+The same-binary control of each set ran in the same session.
+
+| workload | base ms | new ms | change | control |
+|---|---:|---:|---:|---:|
+| corpus `lex` | 160.261 | 127.767 | -20.3% | -0.5% |
+| corpus `parse` | 105.513 | 103.030 | -2.4% | -1.6% |
+| corpus `full` | 271.462 | 237.473 | -12.5% | -0.2% |
+| micro `lex-scan` | 5.761 | 5.292 | -8.1% | -0.2% |
+| micro `expr-dense` | 13.727 | 12.308 | -10.3% | +0.3% |
+| micro `stat-dispatch` | 33.876 | 30.075 | -11.2% | +0.1% |
+| micro `error-syntax` | 1.113 | 1.018 | -8.5% | -3.2% |
+| micro `error-lex` | 0.075 | 0.085 | +14.0% | +0.7% |
+
+Under `diag_full` the parse stage is within its control, so it is unproven
+either way. With `--diag-single` on the standalone parse stage (the option does
+not reach `lex` or `full` yet) the same comparison is `lex` -20.6%, `parse`
+91.381 → 86.061 ms (-5.8%), `full` -13.6%. `error-lex` differs by 10 µs on a
+75 µs input, so it is at the resolution of that workload: earlier and later runs
+of the same pair measured +0.6% and -3.7%.
+
+The build from the final source state was compared once more, in a faster
+machine state (absolute times are lower and not compared across sessions):
+corpus `lex` -20.3%, `parse` -1.7%, `full` -13.3%; micro `lex-scan` -10.8%,
+`expr-dense` -13.3%, `stat-dispatch` -12.7%, `error-syntax` -10.3%,
+`error-lex` -3.7%, total -11.6%.
+
+### Counters
+
+`yueshi_frontend_stats --stats-only --suite corpus`, one corpus pass:
+
+| counter | base | new | change |
+|---|---:|---:|---:|
+| lexer rule evaluations | 657,570 | 346,466 | -47.3% |
+| lexer alternative failures | 2,563,599 | 1,893,483 | -26.1% |
+| lexer rewind operations | 1,217,283 | 85,374 | -93.0% |
+| lexer final records | 341,221 | 341,221 | 0 |
+| parser rule evaluations | 593,338 | 587,308 | -1.0% |
+| parser alternative failures | 604,250 | 599,024 | -0.9% |
+| parser rewind operations | 135,589 | 123,931 | -8.6% |
+| parser final records | 1,376,108 | 1,376,108 | 0 |
+
+The choice outcomes explain where the lexer gain comes from. `token` is
+`direct` for 157,375 of its 165,744 decisions (94.9%), `group` for 5,570 and
+`generic` for 2,766; before its long-bracket matcher carried a class it was
+`direct` for none, `group` for 96,530 and `generic` for 69,214. `ops` is
+`direct` for 38,845, `group` for 8,846 and `generic` for 4,262. In the parser
+only `stat` (direct 849, group 9,710, no match 2,222, generic 739) and
+`simple_exp` (direct 30,157, no match 751, generic 613) have tables; most
+`stat` statements begin with a name or `(`, which three branches share, so the
+table saves the probes of the thirteen branches before that group and nothing
+of the group itself. The ordered path still makes 662,561 FIRST probes in the
+lexer and 374,340 in the parser and skips 545,135 and 436,997 rule branches.
+
+### Allocation and process memory
+
+Independent processes per stage, corpus, `--capture`, through
+`frontend_memory.ps1`:
+
+| measurement | base | new | change |
+|---|---:|---:|---:|
+| lex allocated bytes | 40,760,723 | 40,848,483 | +0.2% |
+| lex allocation calls | 46,770 | 46,765 | 0 |
+| lex live peak bytes | 2,005,242 | 2,007,178 | +0.1% |
+| lex retained bytes | 4,434,744 | 4,434,744 | 0 |
+| parse allocated bytes | 65,677,299 | 66,951,070 | +1.9% |
+| parse allocation calls | 84,472 | 86,871 | +2.8% |
+| parse live peak bytes | 5,420,339 | 5,444,411 | +0.4% |
+| parse retained bytes | 4,789,640 | 4,789,640 | 0 |
+| full allocated bytes | 106,435,350 | 107,796,881 | +1.3% |
+| full allocation calls | 131,176 | 133,570 | +1.8% |
+| full live peak bytes | 5,798,518 | 5,822,590 | +0.4% |
+| full retained bytes | 5,246,033 | 5,246,033 | 0 |
+| full peak working set | 12,623,872 | 12,648,448 | +0.2% |
+| full peak private bytes | 8,265,728 | 8,114,176 | -1.8% |
+
+The output is unchanged, so the retained bytes are. The parser's extra
+allocations are the expectation records of the branches that nullable-prefix
+FIRST can now skip.
+
+### What the parser regression of the first plan was
+
+Commit `ae75db1` ran every rule body through a `static const CaptureRulePlan`
+whose constructor is not `constexpr`. The object was therefore dynamically
+initialized, and every rule evaluation went through the thread-safe
+initialization guard. Three builds of that commit isolated it, each against
+`bbfe93e` in one session: with the choice tables disabled the parse stage was
+still +6.0%; with nullable-prefix FIRST disabled as well, +5.4%; with the
+original `static const Body` restored for the rules without a table, +2.7%,
+which is the parse stage's noise in that session. Rules without a table now
+use the original form, and a table whose body is a constant expression is
+built at compile time into a constant-initialized object. The `Probe = false`
+instantiation of every branch of a planned alternation was removed as well: the
+chosen branch is probed once more on the ordered path, against a second copy
+of each branch's code.
+
+`ae75db1`'s commit message reports a 5.3% corpus `full` regression. The
+baseline binary of that comparison
+(`build-perf-msvc/baseline-d4a/yueshi_frontend_bench.exe`) is byte-identical to
+the `static-first-sparse-wip` build, which rewrites the lexer grammar; against
+`bbfe93e`, `ae75db1` was -7.1%.
+
+Compiling `yueshi/src/lua/parser.cpp` takes about four and a half minutes under
+`/O2` in every variant (`bbfe93e` 263 s, `ae75db1` 216 s, this change 260 s);
+the new analysis adds nothing measurable.
+
+### Verification
+
+`ALL_BUILD` without warnings, 34/34 CTest, and 263 doctest cases with 39,995
+assertions in `peglib_test`. The `tree`, `capture` and `--capture
+--diag-single` digests are those of `bbfe93e` on the corpus, the micro suite
+with both error workloads and the recovery workload, 117 rows each with the
+output check set. New cases cover a nullable rule on a skipped left edge, the
+call counts of a classified predicate and matcher, cut, `commit`, `attempt`,
+an unclassified matcher and left recursion on a left edge, the entries of
+constant-expression choice tables for characters and token ids, and the
+`StaticInfo` and `OutputPlan` classification. One of the full CTest runs of the
+final build, started right after `ALL_BUILD`, failed `peglib_as_subproject`; it
+passed alone and in the next full run. That test configures and builds a
+throw-away subproject and does not run the executor, and its output of the
+failed run was not kept.

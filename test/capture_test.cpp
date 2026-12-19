@@ -5,6 +5,7 @@
 #include <ranges>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -279,6 +280,439 @@ TEST_CASE("capture: Token choice plans use each bound rule's terminal values")
     check_both(CaptureTokenChoice::high, {{401}});
     check_both(CaptureTokenChoice::high, {{304}});
 }
+
+// A nullable rule on the left edge of a branch. When the element is not the
+// branch's first, the rule succeeds with nothing consumed: it records the
+// failures inside it and no failure of its own, exactly as the tree executor
+// does when it runs it.
+struct PEG_GRAMMAR(CaptureNullableRule, void)
+{
+    RULE(name) { return alpha >> *alpha; };
+    RULE(words) { return *name; };
+    RULE(lines) { return +words; };
+    RULE(choice) { return (name >> ch(',')) | words; };
+    RULE(head) { return words >> ch(';'); };
+    RULE(many) { return lines >> ch(';'); };
+    RULE(either) { return choice >> ch(';'); };
+    RULE(root) { return head | ch('/'); };
+    RULE(roots) { return many | ch('/'); };
+    RULE(eithers) { return either | ch('/'); };
+    PEG_START(root);
+};
+
+// One rule through the tree executor and through the capture executor with its
+// records: result, consumption and diagnostics.
+template<class G, class Tag, class Diag>
+void check_capture_like_tree(peg::rule_ref<Tag> rule, const std::string& input)
+{
+    peg::Context<char, void, Diag> ordinary{input};
+    peg::Context<char, void, Diag> capture_input{input};
+    peg::detail::CaptureContext capture{capture_input};
+    const bool expected = G::parse(rule, ordinary);
+    const auto actual = peg::detail::run_capture<G, Tag>(capture);
+    CHECK(actual.success == expected);
+    CHECK(capture_input.mark() == ordinary.mark());
+    const auto reference = ordinary.take_error();
+    const auto error = capture_input.take_error();
+    REQUIRE(reference.has_value() == error.has_value());
+    if (reference) {
+        CHECK(error->position() == reference->position());
+        CHECK(std::ranges::equal(error->expected(), reference->expected()));
+    }
+}
+
+template<class G, class Tag>
+void check_capture_like_tree_both(peg::rule_ref<Tag> rule, const std::string& input)
+{
+    check_capture_like_tree<G, Tag, peg::diag_full>(rule, input);
+    check_capture_like_tree<G, Tag, peg::diag_single>(rule, input);
+}
+
+using VoidRuleContext = peg::Context<char, void, peg::diag_full>;
+using NullableWords =
+    peg::detail::bound_rule<CaptureNullableRule, CaptureNullableRule::words_tag, true>;
+using NullableHead =
+    peg::detail::bound_rule<CaptureNullableRule, CaptureNullableRule::head_tag, true>;
+static_assert(peg::detail::StaticInfo<NullableWords>::first_known);
+static_assert(peg::detail::StaticInfo<NullableWords>::nullable ==
+              peg::detail::CaptureNullability::yes);
+static_assert(!peg::detail::StaticInfo<NullableWords>::dispatchable);
+static_assert(peg::detail::StaticInfo<NullableHead>::nullable ==
+              peg::detail::CaptureNullability::no);
+static_assert(peg::detail::StaticInfo<NullableHead>::dispatchable);
+static_assert(peg::detail::StaticInfo<NullableHead>::effects == peg::detail::CaptureEffect::none);
+// A void body and no action: the rule boundary is kept for diagnostics alone.
+static_assert(peg::detail::OutputPlan<NullableWords, VoidRuleContext>::kind ==
+              peg::detail::CaptureOutput::rule);
+static_assert(peg::detail::OutputPlan<NullableWords, VoidRuleContext>::minimal);
+static_assert(!peg::detail::OutputPlan<NullableWords, VoidRuleContext>::produces_node);
+
+TEST_CASE("capture: a nullable rule on a skipped left edge records no failure of its own")
+{
+    for (const std::string input : {std::string{"#"}, std::string{"/"}, std::string{"a;"},
+                                    std::string{"ab;"}}) {
+        check_capture_like_tree_both<CaptureNullableRule>(CaptureNullableRule::root, input);
+        check_capture_like_tree_both<CaptureNullableRule>(CaptureNullableRule::roots, input);
+    }
+    for (const std::string input : {std::string{"#"}, std::string{"/"}, std::string{";"},
+                                    std::string{"a,;"}, std::string{"ab,;"}, std::string{"a"}}) {
+        check_capture_like_tree_both<CaptureNullableRule>(CaptureNullableRule::eithers, input);
+    }
+    {
+        // The nullable rules were not recorded as having failed.
+        const std::string input{"#"};
+        peg::Context<char, void, peg::diag_full> capture_input{input};
+        peg::detail::CaptureContext capture{capture_input};
+        CHECK_FALSE(peg::detail::run_capture<CaptureNullableRule, CaptureNullableRule::roots_tag>(
+                        capture)
+                        .success);
+        const auto error = capture_input.take_error();
+        REQUIRE(error.has_value());
+        CHECK_FALSE(error->expected().empty());
+        for (const auto& item : error->expected()) {
+            CHECK(std::string_view{item.text} != "words");
+            CHECK(std::string_view{item.text} != "lines");
+        }
+    }
+}
+
+// A predicate or matcher with a class: a branch that starts with it is
+// skipped, and the function is not called, on any element outside the class.
+// The class accepts exactly what the function accepts.
+struct is_x_fn
+{
+    static constexpr bool classified = true;
+    static constexpr bool contains(char c) noexcept { return c == 'x'; }
+
+    inline static int calls = 0;
+
+    bool operator()(char c) const
+    {
+        ++calls;
+        return contains(c);
+    }
+};
+
+// No class: the ordered path calls the function to find out.
+struct count_x_fn
+{
+    inline static int calls = 0;
+
+    bool operator()(char c) const
+    {
+        ++calls;
+        return c == 'x';
+    }
+};
+
+// [ ... ]: consumes at least two elements, so it never matches empty.
+struct bracket_fn
+{
+    static constexpr bool classified = true;
+    static constexpr bool zero_width = false;
+    static constexpr bool contains(char c) noexcept { return c == '['; }
+
+    inline static int calls = 0;
+
+    template<class Ctx>
+    std::optional<peg::Span> operator()(Ctx& c, peg::Span) const
+    {
+        ++calls;
+        const std::size_t start = c.mark();
+        if (start >= c.input_size() || c.at(start) != '[') {
+            return std::nullopt;
+        }
+        std::size_t i = start;
+        while (i < c.input_size() && c.at(i) != ']') {
+            ++i;
+        }
+        if (i >= c.input_size()) {
+            return std::nullopt;
+        }
+        return peg::Span{start, i + 1};
+    }
+};
+
+// Matches empty on any element: nullable, whatever the element is.
+struct always_fn
+{
+    static constexpr bool classified = true;
+    static constexpr bool zero_width = true;
+    static constexpr bool contains(char) noexcept { return true; }
+
+    inline static int calls = 0;
+
+    template<class Ctx>
+    std::optional<peg::Span> operator()(Ctx& c, peg::Span) const
+    {
+        ++calls;
+        return peg::Span{c.mark(), c.mark()};
+    }
+};
+
+struct PEG_GRAMMAR(CaptureClassified, void)
+{
+    static constexpr auto x_only() { return pred(is_x_fn{}); }
+    static constexpr auto counted_x() { return pred(count_x_fn{}); }
+    static constexpr auto bracket = matcher(bracket_fn{});
+    static constexpr auto always = matcher(always_fn{});
+    static constexpr auto unknown =
+        matcher([](auto&, peg::Span) -> std::optional<peg::Span> { return std::nullopt; });
+    RULE(xroot) { return (x_only() >> ch('1')) | ch('/'); };
+    RULE(lroot) { return (counted_x() >> ch('1')) | ch('/'); };
+    RULE(bracketed) { return bracket >> ch('!'); };
+    ACT(bracketed) = [](auto&, peg::Span, peg::Span) {};
+    RULE(mroot) { return bracketed | ch('/'); };
+    RULE(emptied) { return always >> ch(';'); };
+    ACT(emptied) = [](auto&, peg::Span, peg::Span) {};
+    RULE(eroot) { return emptied | ch('/'); };
+    RULE(unmatched) { return unknown >> ch('!'); };
+    ACT(unmatched) = [](auto&, peg::Span, peg::Span) {};
+    RULE(uroot) { return unmatched | ch('/'); };
+    PEG_START(xroot);
+};
+
+// One rule of CaptureClassified through the capture executor.
+template<class Tag>
+bool capture_recognizes(auto& input)
+{
+    peg::detail::CaptureContext capture{input};
+    return peg::detail::run_capture<CaptureClassified, Tag>(capture).success;
+}
+
+static_assert(peg::predicate_class<is_x_fn, char>::known);
+static_assert(peg::predicate_class<is_x_fn, char>::contains('x'));
+static_assert(!peg::predicate_class<is_x_fn, char>::contains('y'));
+static_assert(!peg::predicate_class<count_x_fn, char>::known);
+static_assert(peg::matcher_class<bracket_fn, char>::known);
+static_assert(!peg::matcher_class<bracket_fn, char>::zero_width);
+static_assert(peg::matcher_class<always_fn, char>::zero_width);
+static_assert(peg::detail::StaticInfo<peg::pred_t<is_x_fn>>::dispatchable);
+static_assert(peg::detail::StaticInfo<peg::pred_t<count_x_fn>>::nullable ==
+              peg::detail::CaptureNullability::unknown);
+static_assert(!peg::detail::StaticInfo<peg::pred_t<count_x_fn>>::dispatchable);
+static_assert(peg::detail::StaticInfo<peg::matcher_t<bracket_fn>>::dispatchable);
+// A matcher that may match empty is nullable on every element.
+static_assert(peg::detail::StaticInfo<peg::matcher_t<always_fn>>::may_be_nullable);
+static_assert(!peg::detail::StaticInfo<peg::matcher_t<always_fn>>::dispatchable);
+
+TEST_CASE("capture: a classified predicate or matcher is not called outside its class")
+{
+    {
+        is_x_fn::calls = 0;
+        const std::string input{"/"};
+        peg::Context<char> capture_input{input};
+        CHECK(capture_recognizes<CaptureClassified::xroot_tag>(capture_input));
+        CHECK(capture_input.mark() == 1);
+        CHECK(is_x_fn::calls == 0);
+    }
+    {
+        // Without a class the predicate is called to find out.
+        count_x_fn::calls = 0;
+        const std::string input{"/"};
+        peg::Context<char> capture_input{input};
+        CHECK(capture_recognizes<CaptureClassified::lroot_tag>(capture_input));
+        CHECK(count_x_fn::calls == 1);
+    }
+    {
+        bracket_fn::calls = 0;
+        const std::string input{"/"};
+        peg::Context<char> capture_input{input};
+        CHECK(capture_recognizes<CaptureClassified::mroot_tag>(capture_input));
+        CHECK(bracket_fn::calls == 0);
+    }
+    {
+        bracket_fn::calls = 0;
+        const std::string input{"[ab]!"};
+        peg::Context<char> capture_input{input};
+        CHECK(capture_recognizes<CaptureClassified::mroot_tag>(capture_input));
+        CHECK(capture_input.mark() == input.size());
+        CHECK(bracket_fn::calls == 1);
+    }
+    {
+        // A matcher that may match empty is run whatever the element is.
+        always_fn::calls = 0;
+        const std::string input{"/"};
+        peg::Context<char> capture_input{input};
+        CHECK(capture_recognizes<CaptureClassified::eroot_tag>(capture_input));
+        CHECK(always_fn::calls == 1);
+    }
+    for (const std::string input : {std::string{"/"}, std::string{"x1"}, std::string{"y1"},
+                                    std::string{"x/"}}) {
+        check_capture_like_tree_both<CaptureClassified>(CaptureClassified::xroot, input);
+        check_capture_like_tree_both<CaptureClassified>(CaptureClassified::lroot, input);
+    }
+    for (const std::string input : {std::string{"/"}, std::string{"[a]!"}, std::string{"[a"},
+                                    std::string{"]"}, std::string{"!"}}) {
+        check_capture_like_tree_both<CaptureClassified>(CaptureClassified::mroot, input);
+        check_capture_like_tree_both<CaptureClassified>(CaptureClassified::uroot, input);
+    }
+    for (const std::string input : {std::string{"/"}, std::string{";"}, std::string{"x;"}}) {
+        check_capture_like_tree_both<CaptureClassified>(CaptureClassified::eroot, input);
+    }
+}
+
+// What may happen on the way to a branch's deciding element: a cut, a commit
+// or attempt region, a matcher without a class, a rule that may left-recurse.
+// None of it is skipped or put in a table; the branch runs.
+struct PEG_GRAMMAR(CaptureEffects, void)
+{
+    static constexpr auto unknown_matcher =
+        matcher([](auto&, peg::Span) -> std::optional<peg::Span> { return std::nullopt; });
+    RULE(guard) { return commit(cut >> ch('b')); };
+    RULE(head) { return guard >> ch('c'); };
+    RULE(root) { return head | ch('/'); };
+    // The cut is after the deciding element: not on the left edge.
+    RULE(after) { return ch('a') >> commit(cut >> alpha); };
+    RULE(later) { return after | ch('/'); };
+    RULE(unmatched) { return unknown_matcher >> ch('!'); };
+    ACT(unmatched) = [](auto&, peg::Span, peg::Span) {};
+    RULE(unknown) { return unmatched | ch('/'); };
+    RULE(tries) { return attempt(commit(cut >> ch('b'))); };
+    RULE(tried) { return tries >> ch('c'); };
+    RULE(attempted) { return tried | ch('/') | ch('x') | ch('y'); };
+    RULE(lr) { return (lr >> ch('+') >> ch('n')) | ch('n'); };
+    RULE(lroot) { return (lr >> ch('!')) | ch('/') | ch('x') | ch('y'); };
+    PEG_START(root);
+};
+
+template<class Tag>
+using EffectOf = peg::detail::StaticInfo<peg::detail::bound_rule<CaptureEffects, Tag, true>>;
+static_assert(EffectOf<CaptureEffects::guard_tag>::effects == peg::detail::CaptureEffect::cut);
+static_assert(EffectOf<CaptureEffects::head_tag>::effects == peg::detail::CaptureEffect::cut);
+static_assert(!EffectOf<CaptureEffects::head_tag>::dispatchable);
+static_assert(EffectOf<CaptureEffects::after_tag>::effects == peg::detail::CaptureEffect::none);
+static_assert(EffectOf<CaptureEffects::after_tag>::dispatchable);
+static_assert(EffectOf<CaptureEffects::unmatched_tag>::effects ==
+              peg::detail::CaptureEffect::matcher);
+static_assert(EffectOf<CaptureEffects::tries_tag>::effects == peg::detail::CaptureEffect::cut);
+static_assert(EffectOf<CaptureEffects::tried_tag>::effects == peg::detail::CaptureEffect::cut);
+static_assert(EffectOf<CaptureEffects::lr_tag>::effects ==
+              peg::detail::CaptureEffect::left_recursion);
+static_assert(!EffectOf<CaptureEffects::lr_tag>::dispatchable);
+using EffectsContext = peg::Context<char, void, peg::diag_full>;
+template<class Tag>
+using EffectRule = peg::detail::bound_rule<CaptureEffects, Tag, true>;
+static_assert(peg::detail::OutputPlan<EffectRule<CaptureEffects::lr_tag>, EffectsContext>::kind ==
+              peg::detail::CaptureOutput::shared_graph);
+// head has no action and a void body: a boundary kept for diagnostics alone.
+static_assert(peg::detail::OutputPlan<EffectRule<CaptureEffects::head_tag>, EffectsContext>::
+                  kind == peg::detail::CaptureOutput::rule);
+static_assert(
+    peg::detail::OutputPlan<EffectRule<CaptureEffects::head_tag>, EffectsContext>::minimal);
+static_assert(peg::detail::OutputPlan<EffectRule<CaptureEffects::unmatched_tag>,
+                                       EffectsContext>::kind == peg::detail::CaptureOutput::rule);
+static_assert(
+    !peg::detail::OutputPlan<EffectRule<CaptureEffects::unmatched_tag>, EffectsContext>::minimal);
+// attempted has a table, and every element of it says: the ordered path from
+// the first branch, which begins with an attempt.
+using AttemptedBody = peg::detail::bind_t<
+    CaptureEffects,
+    decltype(CaptureEffects::attempted_tag::body<CaptureEffects>()),
+    true>;
+static_assert(peg::detail::capture_choice_supported<AttemptedBody, EffectsContext>());
+constexpr peg::detail::CaptureChoicePlan<AttemptedBody, EffectsContext> attempted_plan{
+    peg::detail::capture_body_value<CaptureEffects, CaptureEffects::attempted_tag, true>(),
+    "attempted"};
+static_assert(attempted_plan.entry('x').first == 0);
+static_assert(attempted_plan.entry('x').result == peg::detail::CaptureChoiceResult::generic);
+
+TEST_CASE("capture: cut, commit, unknown matchers and left recursion on a left edge are run, "
+          "not skipped")
+{
+    for (const std::string input : {std::string{"/"}, std::string{"bc"}, std::string{"c"},
+                                    std::string{"b"}, std::string{"bx"}}) {
+        check_capture_like_tree_both<CaptureEffects>(CaptureEffects::root, input);
+    }
+    for (const std::string input : {std::string{"/"}, std::string{"ab"}, std::string{"a"},
+                                    std::string{"ac"}}) {
+        check_capture_like_tree_both<CaptureEffects>(CaptureEffects::later, input);
+    }
+    for (const std::string input : {std::string{"/"}, std::string{"!"}, std::string{"x!"}}) {
+        check_capture_like_tree_both<CaptureEffects>(CaptureEffects::unknown, input);
+    }
+    for (const std::string input : {std::string{"/"}, std::string{"bc"}, std::string{"x"},
+                                    std::string{"b"}, std::string{"bx"}}) {
+        check_capture_like_tree_both<CaptureEffects>(CaptureEffects::attempted, input);
+    }
+    for (const std::string input : {std::string{"n!"}, std::string{"n+n!"}, std::string{"/"},
+                                    std::string{"x"}, std::string{"n"}, std::string{"n+"}}) {
+        check_capture_like_tree_both<CaptureEffects>(CaptureEffects::lroot, input);
+    }
+}
+
+TEST_CASE("capture: a cut that is armed on the way to the deciding element aborts")
+{
+    // On '/' the first branch of root is not skipped: guard runs, its cut is
+    // armed, and the failure after it is an Abort that reaches the caller.
+    const std::string input{"/"};
+    peg::Context<char, void, peg::diag_full> capture_input{input};
+    peg::detail::CaptureContext capture{capture_input};
+    const auto result =
+        peg::detail::run_capture<CaptureEffects, CaptureEffects::root_tag>(capture);
+    CHECK(result.success == false);
+    CHECK(result.aborted == true);
+}
+
+// The choice tables are constant expressions.
+using CaptureCharContext = peg::Context<char>;
+constexpr peg::detail::CaptureChoicePlan<CaptureDenseRootBody, CaptureCharContext>
+    dense_root_plan{
+        peg::detail::capture_body_value<CaptureDenseChoice, CaptureDenseChoice::root_tag, true>(),
+        "root"};
+static_assert(
+    peg::detail::capture_constexpr_body_v<CaptureDenseChoice, CaptureDenseChoice::root_tag, true>);
+static_assert(peg::detail::capture_constexpr_plan_v<CaptureDenseChoice,
+                                                    CaptureDenseChoice::root_tag,
+                                                    true,
+                                                    CaptureCharContext,
+                                                    CaptureDenseRootBody>);
+// 'a' begins both "ab!" and "a?": a group, in the grammar's order.
+static_assert(dense_root_plan.entry('a').first == 0);
+static_assert(dense_root_plan.entry('a').result == peg::detail::CaptureChoiceResult::group);
+static_assert(dense_root_plan.entry('b').first == 2);
+static_assert(dense_root_plan.entry('b').result == peg::detail::CaptureChoiceResult::direct);
+static_assert(dense_root_plan.entry('d').result == peg::detail::CaptureChoiceResult::direct);
+static_assert(dense_root_plan.entry('x').result == peg::detail::CaptureChoiceResult::no_match);
+static_assert(dense_root_plan.element_kind == peg::detail::CaptureKeyKind::character);
+static_assert(dense_root_plan.size == 256);
+
+using CaptureTokenContext = peg::Context<CaptureChoiceToken>;
+constexpr peg::detail::CaptureChoicePlan<CaptureTokenRootBody, CaptureTokenContext>
+    token_root_plan{
+        peg::detail::capture_body_value<CaptureTokenChoice, CaptureTokenChoice::root_tag, true>(),
+        "root"};
+// 256 begins both "256 1 10" and "256 11"; 1 is nobody's first token.
+static_assert(token_root_plan.entry(256).first == 0);
+static_assert(token_root_plan.entry(256).result == peg::detail::CaptureChoiceResult::group);
+static_assert(token_root_plan.entry(300).first == 2);
+static_assert(token_root_plan.entry(300).result == peg::detail::CaptureChoiceResult::direct);
+static_assert(token_root_plan.entry(1).result == peg::detail::CaptureChoiceResult::no_match);
+static_assert(token_root_plan.entry(999).result == peg::detail::CaptureChoiceResult::no_match);
+static_assert(token_root_plan.element_kind == peg::detail::CaptureKeyKind::token_id);
+
+// What the output is made of. CaptureShapes yields values: a choice of them
+// is a choice, a repeated value a repetition, a value leaf a leaf, and a rule
+// without an action over a value forwards the value.
+using ShapesNumber = peg::detail::bound_rule<CaptureShapes, CaptureShapes::number_tag, true>;
+using ShapesBranch = peg::detail::bound_rule<CaptureShapes, CaptureShapes::branch_tag, true>;
+using ShapesSpanBody =
+    peg::detail::bind_t<CaptureShapes, decltype(CaptureShapes::span_tag::body<CaptureShapes>()),
+                        true>;
+static_assert(peg::detail::OutputPlan<CaptureDenseRootBody, CaptureCharContext>::kind ==
+              peg::detail::CaptureOutput::choice);
+static_assert(peg::detail::OutputPlan<ShapesSpanBody, CaptureCharContext>::kind ==
+              peg::detail::CaptureOutput::leaf);
+static_assert(peg::detail::OutputPlan<ShapesBranch, CaptureCharContext>::kind ==
+              peg::detail::CaptureOutput::none);
+static_assert(peg::detail::OutputPlan<ShapesNumber, CaptureCharContext>::kind ==
+              peg::detail::CaptureOutput::rule);
+static_assert(peg::detail::OutputPlan<peg::star<true, ShapesNumber>, CaptureCharContext>::kind ==
+              peg::detail::CaptureOutput::repetition);
+static_assert(peg::detail::OutputPlan<ShapesNumber, CaptureCharContext>::produces_node);
+static_assert(
+    peg::detail::OutputPlan<peg::seq<true, ShapesNumber, ShapesNumber>, CaptureCharContext>::kind ==
+    peg::detail::CaptureOutput::none);
 
 TEST_CASE("capture: built-in value leaves, bounded repetition and predicates")
 {

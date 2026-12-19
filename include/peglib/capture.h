@@ -20,18 +20,67 @@
 #endif
 #include <string_view>
 #include <stdexcept>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
 namespace peg
 {
 
-// Optional static classification for a user predicate used by capture plans.
-// The classification must accept exactly the same elements as the predicate.
-template<class F>
+// Optional static classification for a user predicate (pred) or matcher
+// (matcher). A functor that provides it declares
+//
+//     static constexpr bool classified = true;
+//     static constexpr bool contains(CharT c);
+//
+// and a matcher also
+//
+//     static constexpr bool zero_width = ...;
+//
+// contains must accept every element the functor accepts, and the functor
+// must have no side effects: a branch whose first element is outside the
+// class is skipped without calling the functor. zero_width says whether a
+// matcher may succeed without consuming input; such a matcher is nullable and
+// never excluded. Without these members the class is unknown and the generic
+// ordered path runs. CharT is the Context's value_type.
+template<class F, class CharT, class = void>
 struct predicate_class
 {
     static constexpr bool known = false;
+};
+
+template<class F, class CharT>
+struct predicate_class<F, CharT,
+                       std::void_t<decltype(F::classified),
+                                   decltype(F::contains(std::declval<CharT>()))>>
+{
+    static constexpr bool known = F::classified;
+
+    static constexpr bool contains(CharT c) noexcept(noexcept(F::contains(c)))
+    {
+        return F::contains(c);
+    }
+};
+
+template<class F, class CharT, class = void>
+struct matcher_class
+{
+    static constexpr bool known = false;
+};
+
+template<class F, class CharT>
+struct matcher_class<F, CharT,
+                     std::void_t<decltype(F::classified),
+                                 decltype(F::contains(std::declval<CharT>())),
+                                 decltype(F::zero_width)>>
+{
+    static constexpr bool known = F::classified;
+    static constexpr bool zero_width = F::zero_width;
+
+    static constexpr bool contains(CharT c) noexcept(noexcept(F::contains(c)))
+    {
+        return F::contains(c);
+    }
 };
 
 } // namespace peg
@@ -97,6 +146,9 @@ struct CaptureStats
     std::size_t choice_no_match = 0;
     std::size_t choice_generic = 0;
     std::size_t choice_skipped = 0;
+    // FIRST probes and skipped rule branches on the ordered path.
+    std::size_t first_probes = 0;
+    std::size_t first_skipped_rules = 0;
     std::size_t rewind_operations = 0;
     std::size_t lr_attempts = 0;
     std::size_t accepted_growth_rounds = 0;
@@ -131,6 +183,8 @@ enum class CaptureCounter
     choice_no_match,
     choice_generic,
     choice_skipped,
+    first_probe,
+    first_skipped_rule,
     rewind_operation,
     lr_attempt,
     growth_round,
@@ -354,6 +408,12 @@ public:
             break;
         case CaptureCounter::choice_skipped:
             ++m_stats->choice_skipped;
+            break;
+        case CaptureCounter::first_probe:
+            ++m_stats->first_probes;
+            break;
+        case CaptureCounter::first_skipped_rule:
+            ++m_stats->first_skipped_rules;
             break;
         case CaptureCounter::rewind_operation:
             ++m_stats->rewind_operations;
@@ -812,8 +872,31 @@ inline constexpr bool capture_builtin_pred_v<blank_fn> = true;
 template<>
 inline constexpr bool capture_builtin_pred_v<punct_fn> = true;
 
+// A functor that declares F::classified has a class; whether that class is
+// given for a Context's element type is asked of the trait for that type.
+template<class F, class = void>
+inline constexpr bool capture_pred_classified_v = false;
 template<class F>
-inline constexpr bool capture_first_pred_v = capture_builtin_pred_v<F> || predicate_class<F>::known;
+inline constexpr bool capture_pred_classified_v<F, std::void_t<decltype(F::classified)>> =
+    F::classified;
+
+template<class F>
+inline constexpr bool capture_first_pred_v = capture_builtin_pred_v<F> ||
+                                             capture_pred_classified_v<F>;
+
+template<class F, class = void>
+inline constexpr bool capture_matcher_classified_v = false;
+template<class F>
+inline constexpr bool capture_matcher_classified_v<
+    F,
+    std::void_t<decltype(F::classified), decltype(F::zero_width)>> = F::classified;
+
+// A matcher without a zero_width declaration may match empty.
+template<class F, class = void>
+inline constexpr bool capture_matcher_zero_width_v = true;
+template<class F>
+inline constexpr bool capture_matcher_zero_width_v<F, std::void_t<decltype(F::zero_width)>> =
+    F::zero_width;
 
 template<class Ctx, class F>
 CaptureResult capture_expr(CaptureContext<Ctx>& ctx, const pred_t<F>& e)
@@ -848,6 +931,70 @@ inline constexpr bool capture_plain_leaf_v<eol_t> = true;
 template<>
 inline constexpr bool capture_plain_leaf_v<eps_t> = true;
 
+// What a bound expression contributes to the output, by the event it needs:
+// nothing, a leaf's range, a rule boundary, a choice with its winner, a
+// repetition with its count, or a shared subgraph. A sequence has no event
+// of its own: its value is its children's, in order. produces_node is what
+// the capture records go by today, whether the expression yields a value.
+enum class CaptureOutput : unsigned char
+{
+    none,
+    leaf,
+    rule,
+    choice,
+    repetition,
+    shared_graph
+};
+
+template<bool ProducesNode, CaptureOutput Kind, bool Minimal = false>
+struct capture_output_plan
+{
+    static constexpr bool produces_node = ProducesNode;
+    static constexpr CaptureOutput kind = Kind;
+    // A rule boundary kept for diagnostics alone: a void body and no action.
+    static constexpr bool minimal = Minimal;
+};
+
+template<class E, class Ctx>
+struct OutputPlan
+    : capture_output_plan<E::template produces_node<Ctx>,
+                          E::template produces_node<Ctx> ? CaptureOutput::leaf : CaptureOutput::none>
+{};
+template<bool Skip, class... A, class Ctx>
+struct OutputPlan<seq<Skip, A...>, Ctx>
+    : capture_output_plan<seq<Skip, A...>::template produces_node<Ctx>, CaptureOutput::none>
+{};
+template<class... A, class Ctx>
+struct OutputPlan<alt<A...>, Ctx>
+    : capture_output_plan<alt<A...>::template produces_node<Ctx>,
+                          alt<A...>::template produces_node<Ctx> ? CaptureOutput::choice
+                                                                : CaptureOutput::none>
+{};
+template<bool Skip, class A, class Ctx>
+struct OutputPlan<star<Skip, A>, Ctx>
+    : capture_output_plan<star<Skip, A>::template produces_node<Ctx>,
+                          star<Skip, A>::template produces_node<Ctx> ? CaptureOutput::repetition
+                                                                    : CaptureOutput::none>
+{};
+template<bool Skip, class A, class Ctx>
+struct OutputPlan<plus<Skip, A>, Ctx>
+    : capture_output_plan<plus<Skip, A>::template produces_node<Ctx>,
+                          plus<Skip, A>::template produces_node<Ctx> ? CaptureOutput::repetition
+                                                                     : CaptureOutput::none>
+{};
+template<bool Skip, class A, class Ctx>
+struct OutputPlan<times<Skip, A>, Ctx>
+    : capture_output_plan<times<Skip, A>::template produces_node<Ctx>,
+                          times<Skip, A>::template produces_node<Ctx> ? CaptureOutput::repetition
+                                                                      : CaptureOutput::none>
+{};
+template<bool Skip, class A, class Ctx>
+struct OutputPlan<opt<Skip, A>, Ctx>
+    : capture_output_plan<opt<Skip, A>::template produces_node<Ctx>,
+                          opt<Skip, A>::template produces_node<Ctx> ? CaptureOutput::repetition
+                                                                   : CaptureOutput::none>
+{};
+
 template<class Ctx, class E>
 CaptureResult capture_expr(CaptureContext<Ctx>& ctx, const E& e)
 {
@@ -856,7 +1003,7 @@ CaptureResult capture_expr(CaptureContext<Ctx>& ctx, const E& e)
             throw CapturePrefixUnsupported{};
         }
     }
-    static_assert(!E::template produces_node<Ctx>,
+    static_assert(!OutputPlan<E, Ctx>::produces_node,
                   "peglib: this value leaf has no capture adapter");
     auto result = e.parse(*ctx.input);
     return {result.success, no_capture, result.aborted};
@@ -1200,6 +1347,27 @@ template<class G, class Tag, bool Skip, class Body>
 inline constexpr bool capture_may_left_recurse_v =
     capture_left_reentry<G, Tag, Body, typelist<Tag>>::value;
 
+// A rule that may left-recurse is a shared subgraph. Otherwise a rule with
+// an action is a rule boundary; one without an action forwards its body when
+// the body has a value, and keeps a boundary for diagnostics alone when it
+// does not.
+template<class G, class Tag, bool Skip, class Ctx>
+struct OutputPlan<bound_rule<G, Tag, Skip>, Ctx>
+    : capture_output_plan<
+          bound_rule<G, Tag, Skip>::template produces_node<Ctx>,
+          capture_may_left_recurse_v<G,
+                                     Tag,
+                                     Skip,
+                                     bind_t<G, decltype(Tag::template body<G>()), Skip>>
+              ? CaptureOutput::shared_graph
+              : (Tag::template has_action<G>() ||
+                 !bind_t<G, decltype(Tag::template body<G>()), Skip>::template produces_node<Ctx>)
+                  ? CaptureOutput::rule
+                  : CaptureOutput::none,
+          !Tag::template has_action<G>() &&
+              !bind_t<G, decltype(Tag::template body<G>()), Skip>::template produces_node<Ctx>>
+{};
+
 template<class E, class Seen>
 struct capture_lr_local : std::bool_constant<capture_lr_leaf_v<E>>
 {};
@@ -1315,7 +1483,7 @@ CaptureResult finish_capture_rule(CaptureContext<Ctx>& ctx, std::size_t start, C
             ctx.log.add_flags(capture, node_has_recovery);
         }
         using Body = bind_t<G, decltype(Tag::template body<G>()), Skip>;
-        if constexpr (Body::template produces_node<Ctx>) {
+        if constexpr (OutputPlan<Body, Ctx>::produces_node) {
             ctx.log.add_child(capture, result.capture);
         } else if (ctx.log.has_recovery(result.capture)) {
             ctx.log.add_child(capture, result.capture);
@@ -1330,7 +1498,7 @@ CaptureResult finish_simple_capture_rule(CaptureContext<Ctx>& ctx,
                                          CaptureResult result)
 {
     using Body = bind_t<G, decltype(Tag::template body<G>()), Skip>;
-    if constexpr (!Tag::template has_action<G>() && Body::template produces_node<Ctx>) {
+    if constexpr (!Tag::template has_action<G>() && OutputPlan<Body, Ctx>::produces_node) {
         if (result.capture != no_capture && !ctx.log.has_recovery(result.capture)) {
             return result;
         }
@@ -1365,7 +1533,7 @@ CaptureResult capture_loop_rule(CaptureContext<Ctx>& ctx)
 template<class Body, std::size_t Winner, class Ctx>
 CaptureResult capture_loop_winner(CaptureContext<Ctx>& ctx, std::size_t start, CaptureResult result)
 {
-    if constexpr (Body::template produces_node<Ctx>) {
+    if constexpr (OutputPlan<Body, Ctx>::produces_node) {
         const auto parent = ctx.log.open(start);
         ctx.log.set_winner(parent, Winner);
         ctx.log.finish(parent, ctx.input->mark());
@@ -1673,7 +1841,7 @@ CaptureResult capture_seq(CaptureContext<Ctx>& ctx,
             return {false, no_capture, result.aborted};
         }
         if (result.capture != no_capture) {
-            if constexpr (E::template produces_node<Ctx>) {
+            if constexpr (OutputPlan<E, Ctx>::produces_node) {
                 ctx.log.add_child(parent, result.capture);
             }
             if (ctx.log.has_recovery(result.capture)) {
@@ -1695,7 +1863,7 @@ CaptureResult capture_expr(CaptureContext<Ctx>& ctx, const seq<Skip, A...>& e)
     const std::size_t start = ctx.input->mark();
     const auto log_mark = ctx.log.mark();
     std::uint32_t parent = no_capture;
-    if constexpr (seq<Skip, A...>::template produces_node<Ctx>) {
+    if constexpr (OutputPlan<seq<Skip, A...>, Ctx>::produces_node) {
         parent = ctx.log.open(start);
     }
     auto result = capture_seq(ctx, e, start, parent);
@@ -1724,6 +1892,7 @@ struct CaptureKeyProbe;
 template<class Key>
 struct CaptureKeyProbe<Key, CaptureKeyKind::character>
 {
+    using value_type = Key;
     Key key;
 
     constexpr bool ended() const noexcept { return false; }
@@ -1739,6 +1908,7 @@ struct CaptureKeyToken
 template<class Key>
 struct CaptureKeyProbe<Key, CaptureKeyKind::token_id>
 {
+    using value_type = CaptureKeyToken<Key>;
     Key key;
 
     constexpr bool ended() const noexcept { return false; }
@@ -1842,17 +2012,21 @@ struct capture_first<pred_t<F>, Seen>
 {
     static constexpr bool known = capture_first_pred_v<F>;
     static constexpr bool nullable = false;
+    // The class is over elements of the Context's value_type; a plan for
+    // characters or token ids asks for that type when it probes.
     static constexpr CaptureKeyKind key_kind = CaptureKeyKind::character;
 
     template<class Ctx>
     static constexpr bool matches(Ctx& ctx, const pred_t<F>& e)
     {
-        if constexpr (capture_builtin_pred_v<F>) {
-            return !ctx.ended() && e.f(ctx.current());
-        } else if constexpr (predicate_class<F>::known) {
-            return !ctx.ended() && predicate_class<F>::contains(ctx.current());
+        if (ctx.ended()) {
+            return false;
+        }
+        if constexpr (capture_builtin_pred_v<F> ||
+                      !predicate_class<F, typename Ctx::value_type>::known) {
+            return e.f(ctx.current());
         } else {
-            return !ctx.ended() && e.f(ctx.current());
+            return predicate_class<F, typename Ctx::value_type>::contains(ctx.current());
         }
     }
     template<class Ctx>
@@ -1863,6 +2037,37 @@ struct capture_first<pred_t<F>, Seen>
         } else {
             record_name(ctx, "terminal");
         }
+    }
+};
+
+// A classified matcher is excluded on its first element like a leaf. A
+// matcher that may match empty, or whose class is unknown, is nullable here:
+// it can succeed whatever the element is, so nothing may skip it.
+template<class F, class Seen>
+struct capture_first<matcher_t<F>, Seen>
+{
+    static constexpr bool known =
+        capture_matcher_classified_v<F> && !capture_matcher_zero_width_v<F>;
+    static constexpr bool nullable = !known;
+    static constexpr CaptureKeyKind key_kind = CaptureKeyKind::character;
+
+    template<class Ctx>
+    static constexpr bool matches(Ctx& ctx, const matcher_t<F>&)
+    {
+        if (ctx.ended()) {
+            return false;
+        }
+        if constexpr (capture_matcher_classified_v<F>) {
+            return matcher_class<F, typename Ctx::value_type>::contains(ctx.current());
+        } else {
+            return false;
+        }
+    }
+    template<class Ctx>
+    static void fail(Ctx&, const matcher_t<F>&)
+    {
+        // A rejected matcher records no expectation of its own; the rule
+        // around it records its failure.
     }
 };
 
@@ -1966,6 +2171,48 @@ struct capture_first<tok_t<E>, Seen>
     }
 };
 
+// A rule's bound body. For a grammar whose expressions are literal types the
+// body is a constant expression, and then it is one constant-initialized
+// object that compile-time plans and the hot paths both refer to. Otherwise
+// it is an ordinary function-local static.
+template<class G, class Tag, bool Skip>
+constexpr auto capture_body_value()
+{
+    return bind_expr<G, Skip>(Tag::template body<G>());
+}
+
+template<class G, class Tag, bool Skip, class = void>
+inline constexpr bool capture_constexpr_body_v = false;
+template<class G, class Tag, bool Skip>
+inline constexpr bool capture_constexpr_body_v<
+    G,
+    Tag,
+    Skip,
+    std::void_t<std::integral_constant<int, (capture_body_value<G, Tag, Skip>(), 0)>>> = true;
+
+template<class G, class Tag, bool Skip>
+struct CaptureBodyValue
+{
+    static constexpr auto value = capture_body_value<G, Tag, Skip>();
+};
+
+template<class G, class Tag, bool Skip>
+const auto& capture_body_dynamic()
+{
+    static const auto body = capture_body_value<G, Tag, Skip>();
+    return body;
+}
+
+template<class G, class Tag, bool Skip>
+constexpr const auto& capture_body()
+{
+    if constexpr (capture_constexpr_body_v<G, Tag, Skip>) {
+        return CaptureBodyValue<G, Tag, Skip>::value;
+    } else {
+        return capture_body_dynamic<G, Tag, Skip>();
+    }
+}
+
 template<class G, class Tag, bool Skip, class Seen, bool Recursive>
 struct capture_first_rule
 {
@@ -1978,15 +2225,18 @@ struct capture_first_rule
     template<class Ctx>
     static constexpr bool matches(Ctx& ctx, const bound_rule<G, Tag, Skip>&)
     {
-        static const Body body = bind_expr<G, Skip>(Tag::template body<G>());
-        return First::matches(ctx, body);
+        return First::matches(ctx, capture_body<G, Tag, Skip>());
     }
     template<class Ctx>
     static void fail(Ctx& ctx, const bound_rule<G, Tag, Skip>&)
     {
-        static const Body body = bind_expr<G, Skip>(Tag::template body<G>());
-        First::fail(ctx, body);
-        record_capture_input_failure<G, Tag, Skip>(ctx, ctx.mark());
+        First::fail(ctx, capture_body<G, Tag, Skip>());
+        if constexpr (!First::nullable) {
+            // A body that can match empty takes that path here and the rule
+            // succeeds with nothing consumed; only a non-nullable body fails
+            // and makes the rule record its own failure.
+            record_capture_input_failure<G, Tag, Skip>(ctx, ctx.mark());
+        }
     }
 };
 
@@ -2053,7 +2303,21 @@ struct capture_first<alt<A...>, Seen>
     template<class Ctx, std::size_t... I>
     static void fail_impl(Ctx& ctx, const alt<A...>& e, std::index_sequence<I...>)
     {
-        (capture_first<A, Seen>::fail(ctx, get<I>(e.kids)), ...);
+        // An ordered choice evaluated on an element outside its FIRST runs
+        // every branch up to the first one that can match empty; that branch
+        // succeeds with nothing consumed and the rest never run.
+        bool stopped = false;
+        const auto branch = [&](const auto& value) {
+            if (stopped) {
+                return;
+            }
+            using Branch = std::remove_cvref_t<decltype(value)>;
+            capture_first<Branch, Seen>::fail(ctx, value);
+            if constexpr (capture_first<Branch, Seen>::nullable) {
+                stopped = true;
+            }
+        };
+        (branch(get<I>(e.kids)), ...);
     }
     template<class Ctx>
     static void fail(Ctx& ctx, const alt<A...>& e)
@@ -2231,6 +2495,268 @@ struct capture_repetition_first<seq<Skip, Ops, Operand>>
     }
 };
 
+enum class CaptureNullability : unsigned char
+{
+    no,
+    yes,
+    unknown
+};
+
+// What evaluating an expression may do before its first terminal consumes
+// input. A branch is skipped or table-dispatched on its first element only
+// when nothing of the kind can happen on the way to that element.
+enum class CaptureEffect : unsigned
+{
+    none = 0,
+    cut = 1,            // a cut, or a commit or attempt region is entered
+    matcher = 2,        // a matcher whose class is unknown is called
+    recovery = 4,       // a rule with an error recovery
+    left_recursion = 8, // a rule that may left-recurse
+    unknown = 16        // an expression this analysis does not know
+};
+
+constexpr CaptureEffect operator|(CaptureEffect a, CaptureEffect b) noexcept
+{
+    return static_cast<CaptureEffect>(static_cast<unsigned>(a) | static_cast<unsigned>(b));
+}
+
+// The effects on an expression's left edge: those of its first element, and
+// of the next one for as long as the elements before it can match empty.
+template<class E, class Seen = typelist<>>
+struct capture_left_effects : std::integral_constant<CaptureEffect, CaptureEffect::unknown>
+{};
+template<class F, class Seen>
+struct capture_left_effects<pred_t<F>, Seen>
+    : std::integral_constant<CaptureEffect, CaptureEffect::none>
+{};
+template<class Seen>
+struct capture_left_effects<any_t, Seen>
+    : std::integral_constant<CaptureEffect, CaptureEffect::none>
+{};
+template<class Seen>
+struct capture_left_effects<eof_t, Seen>
+    : std::integral_constant<CaptureEffect, CaptureEffect::none>
+{};
+template<class Seen>
+struct capture_left_effects<eol_t, Seen>
+    : std::integral_constant<CaptureEffect, CaptureEffect::none>
+{};
+template<class V, class Seen>
+struct capture_left_effects<ch<V>, Seen>
+    : std::integral_constant<CaptureEffect, CaptureEffect::none>
+{};
+template<class V, class Seen>
+struct capture_left_effects<rng_t<V>, Seen>
+    : std::integral_constant<CaptureEffect, CaptureEffect::none>
+{};
+template<std::size_t N, class Seen>
+struct capture_left_effects<set_t<N>, Seen>
+    : std::integral_constant<CaptureEffect, CaptureEffect::none>
+{};
+template<std::size_t N, class Seen>
+struct capture_left_effects<lit_t<N>, Seen>
+    : std::integral_constant<CaptureEffect, CaptureEffect::none>
+{};
+template<class T, class V, class Seen>
+struct capture_left_effects<tok_is<T, V>, Seen>
+    : std::integral_constant<CaptureEffect, CaptureEffect::none>
+{};
+template<std::size_t N, class Seen>
+struct capture_left_effects<tok_lit_t<N>, Seen>
+    : std::integral_constant<CaptureEffect, CaptureEffect::none>
+{};
+template<class E, class Seen>
+struct capture_left_effects<tok_t<E>, Seen> : capture_left_effects<E, Seen>
+{};
+template<class Seen>
+struct capture_left_effects<eps_t, Seen>
+    : std::integral_constant<CaptureEffect, CaptureEffect::none>
+{};
+// A classified matcher is called only on elements in its class and has no
+// side effects; one without a class is an unknown call.
+template<class F, class Seen>
+struct capture_left_effects<matcher_t<F>, Seen>
+    : std::integral_constant<CaptureEffect,
+                              capture_matcher_classified_v<F> ? CaptureEffect::none
+                                                             : CaptureEffect::matcher>
+{
+};
+template<class Seen>
+struct capture_left_effects<cut_t, Seen>
+    : std::integral_constant<CaptureEffect, CaptureEffect::cut>
+{};
+template<class A, class Seen>
+struct capture_left_effects<commit<A>, Seen>
+{
+    static constexpr CaptureEffect value =
+        CaptureEffect::cut | capture_left_effects<A, Seen>::value;
+};
+template<class A, class Seen>
+struct capture_left_effects<attempt<A>, Seen>
+{
+    static constexpr CaptureEffect value =
+        CaptureEffect::cut | capture_left_effects<A, Seen>::value;
+};
+template<class A, class Seen>
+struct capture_left_effects<lexeme<A>, Seen> : capture_left_effects<A, Seen>
+{};
+template<bool Through, class A, bool Skip, class Seen, class... Rest>
+struct capture_seq_left_effects;
+// The first element decides: what follows is not on the left edge.
+template<class A, bool Skip, class Seen, class... Rest>
+struct capture_seq_left_effects<false, A, Skip, Seen, Rest...> : capture_left_effects<A, Seen>
+{};
+// The first element can match empty, so the rest of the sequence is on the
+// left edge too.
+template<class A, bool Skip, class Seen, class... Rest>
+struct capture_seq_left_effects<true, A, Skip, Seen, Rest...>
+{
+    static constexpr CaptureEffect value =
+        capture_left_effects<A, Seen>::value | capture_left_effects<seq<Skip, Rest...>, Seen>::value;
+};
+template<bool Skip, class A, class... Rest, class Seen>
+struct capture_left_effects<seq<Skip, A, Rest...>, Seen>
+    : capture_seq_left_effects<sizeof...(Rest) != 0 && capture_first<A, Seen>::nullable,
+                               A,
+                               Skip,
+                               Seen,
+                               Rest...>
+{};
+template<class... A, class Seen>
+struct capture_left_effects<alt<A...>, Seen>
+{
+    static constexpr CaptureEffect value =
+        (CaptureEffect::none | ... | capture_left_effects<A, Seen>::value);
+};
+template<bool Skip, class A, class Seen>
+struct capture_left_effects<star<Skip, A>, Seen> : capture_left_effects<A, Seen>
+{};
+template<bool Skip, class A, class Seen>
+struct capture_left_effects<plus<Skip, A>, Seen> : capture_left_effects<A, Seen>
+{};
+template<bool Skip, class A, class Seen>
+struct capture_left_effects<times<Skip, A>, Seen> : capture_left_effects<A, Seen>
+{};
+template<bool Skip, class A, class Seen>
+struct capture_left_effects<opt<Skip, A>, Seen> : capture_left_effects<A, Seen>
+{};
+template<class A, class Seen>
+struct capture_left_effects<not_<A>, Seen> : capture_left_effects<A, Seen>
+{};
+template<class A, class Seen>
+struct capture_left_effects<and_<A>, Seen> : capture_left_effects<A, Seen>
+{};
+// The rules seen on the path to a rule's left edge, and whether this one is
+// among them: a rule on the path cannot be looked through again.
+template<class Tag, class Seen>
+inline constexpr bool capture_tag_on_path_v = false;
+template<class Tag, class... Seen>
+inline constexpr bool capture_tag_on_path_v<Tag, typelist<Seen...>> =
+    (std::is_same_v<Tag, Seen> || ...);
+template<class Seen, class Tag>
+struct capture_path_push;
+template<class... Seen, class Tag>
+struct capture_path_push<typelist<Seen...>, Tag>
+{
+    using type = typelist<Seen..., Tag>;
+};
+template<class Seen, class Tag>
+using capture_path_push_t = typename capture_path_push<Seen, Tag>::type;
+
+template<class G, class Tag, bool Skip, class Path>
+struct capture_rule_left_body;
+template<class G, class Tag, bool Skip, class Path, bool OnPath = capture_tag_on_path_v<Tag, Path>>
+struct capture_rule_left_through;
+template<class G, class Tag, bool Skip, class Path>
+struct capture_rule_left_through<G, Tag, Skip, Path, true>
+    : std::integral_constant<CaptureEffect, CaptureEffect::unknown>
+{};
+template<class G, class Tag, bool Skip, class Path>
+struct capture_rule_left_through<G, Tag, Skip, Path, false>
+    : capture_rule_left_body<G, Tag, Skip, capture_path_push_t<Path, Tag>>
+{};
+template<class G, class Tag, bool Skip, class Path>
+struct capture_rule_left_body
+    : capture_left_effects<bind_t<G, decltype(Tag::template body<G>()), Skip>, Path>
+{};
+template<class G, class Tag, bool Skip, class Path, bool Recursive>
+struct capture_rule_left_recursive;
+// A rule with a recovery has that effect; one that may left-recurse is not
+// looked through; otherwise its body's left edge is the rule's.
+template<class G,
+         class Tag,
+         bool Skip,
+         class Path,
+         bool Recover = Tag::template has_recover<G>()>
+struct capture_rule_left_effects;
+template<class G, class Tag, bool Skip, class Path>
+struct capture_rule_left_effects<G, Tag, Skip, Path, true>
+    : std::integral_constant<CaptureEffect, CaptureEffect::recovery>
+{};
+template<class G, class Tag, bool Skip, class Path>
+struct capture_rule_left_effects<G, Tag, Skip, Path, false>
+    : capture_rule_left_recursive<
+          G,
+          Tag,
+          Skip,
+          Path,
+          capture_may_left_recurse_v<G,
+                                     Tag,
+                                     Skip,
+                                     bind_t<G, decltype(Tag::template body<G>()), Skip>>>
+{};
+template<class G, class Tag, bool Skip, class Path, bool Recursive>
+struct capture_rule_left_recursive;
+template<class G, class Tag, bool Skip, class Path>
+struct capture_rule_left_recursive<G, Tag, Skip, Path, true>
+    : std::integral_constant<CaptureEffect, CaptureEffect::left_recursion>
+{};
+template<class G, class Tag, bool Skip, class Path>
+struct capture_rule_left_recursive<G, Tag, Skip, Path, false>
+    : capture_rule_left_through<G, Tag, Skip, Path>
+{};
+template<class G, class Tag, bool Skip, class Path>
+struct capture_left_effects<bound_rule<G, Tag, Skip>, Path> : capture_rule_left_effects<G, Tag, Skip, Path>
+{};
+
+// StaticInfo<E>: what is known about a bound expression before anything
+// runs: what its first element can be, whether it can match nothing, and
+// what it may do before its first terminal. FIRST, nullable and effects are
+// read together here, and nowhere else.
+template<class E, class Seen = typelist<>>
+struct StaticInfo
+{
+    using First = capture_first<E, Seen>;
+
+    static constexpr bool first_known = First::known;
+    static constexpr CaptureKeyKind key_kind = First::key_kind;
+    static constexpr CaptureNullability nullable =
+        First::known ? (First::nullable ? CaptureNullability::yes : CaptureNullability::no)
+                     : CaptureNullability::unknown;
+    static constexpr bool may_be_nullable = First::nullable || !First::known;
+    static constexpr CaptureEffect effects = capture_left_effects<E, Seen>::value;
+
+    // The first element decides: it is known, cannot match nothing, and
+    // nothing observable happens on the way to it. Such a branch is skipped
+    // when the element is outside FIRST, or found by a choice table.
+    static constexpr bool dispatchable =
+        First::known && !First::nullable && effects == CaptureEffect::none;
+
+    template<class Ctx>
+    static constexpr bool matches(Ctx& ctx, const E& e)
+    {
+        return First::matches(ctx, e);
+    }
+
+    // What the expression records when it is evaluated on an element outside
+    // its FIRST: every failure up to the first empty success.
+    template<class Ctx>
+    static void fail(Ctx& ctx, const E& e)
+    {
+        First::fail(ctx, e);
+    }
+};
+
 template<class Body, class Ctx>
 class CaptureChoicePlan;
 
@@ -2244,14 +2770,9 @@ struct capture_alt_key_types<>
 template<class Head, class... Rest>
 struct capture_alt_key_types<Head, Rest...>
 {
-    using First = capture_first<Head>;
-    static constexpr CaptureKeyKind current = [] {
-        if constexpr (First::known && !First::nullable) {
-            return First::key_kind;
-        } else {
-            return CaptureKeyKind::unknown;
-        }
-    }();
+    using Info = StaticInfo<Head>;
+    static constexpr CaptureKeyKind current =
+        Info::dispatchable ? Info::key_kind : CaptureKeyKind::unknown;
     static constexpr CaptureKeyKind value =
         capture_common_key(current, capture_alt_key_types<Rest...>::value);
 };
@@ -2264,6 +2785,8 @@ struct capture_alt_key<alt<A...>>
     static constexpr CaptureKeyKind value = capture_alt_key_types<A...>::value;
 };
 
+// A choice table needs a body that is a choice of at least four branches
+// whose deciding elements are all characters or all token ids.
 template<class Body, class Ctx>
 consteval bool capture_choice_supported()
 {
@@ -2297,12 +2820,12 @@ struct CaptureChoiceKey<Ctx, CaptureKeyKind::character>
 {
     using type = typename Ctx::value_type;
 
-    static type current(const Ctx& ctx) { return ctx.current(); }
-    static std::int64_t number(type value)
+    static constexpr type current(const Ctx& ctx) { return ctx.current(); }
+    static constexpr std::int64_t number(type value)
     {
         return static_cast<unsigned char>(value);
     }
-    static type from_number(std::int64_t value) { return static_cast<type>(value); }
+    static constexpr type from_number(std::int64_t value) { return static_cast<type>(value); }
 };
 
 template<class Ctx>
@@ -2310,8 +2833,8 @@ struct CaptureChoiceKey<Ctx, CaptureKeyKind::token_id>
 {
     using type = std::remove_cv_t<decltype(std::declval<const typename Ctx::value_type&>().id)>;
 
-    static type current(const Ctx& ctx) { return ctx.current().id; }
-    static std::int64_t number(type value)
+    static constexpr type current(const Ctx& ctx) { return ctx.current().id; }
+    static constexpr std::int64_t number(type value)
     {
         if constexpr (std::is_enum_v<type>) {
             return static_cast<std::int64_t>(
@@ -2320,11 +2843,11 @@ struct CaptureChoiceKey<Ctx, CaptureKeyKind::token_id>
             return static_cast<std::int64_t>(value);
         }
     }
-    static type from_number(std::int64_t value) { return static_cast<type>(value); }
+    static constexpr type from_number(std::int64_t value) { return static_cast<type>(value); }
 };
 
 template<class V>
-std::int64_t capture_choice_number(const V& value)
+constexpr std::int64_t capture_choice_number(const V& value)
 {
     if constexpr (std::is_enum_v<V>) {
         return static_cast<std::int64_t>(static_cast<std::underlying_type_t<V>>(value));
@@ -2333,16 +2856,19 @@ std::int64_t capture_choice_number(const V& value)
     }
 }
 
+// The token ids on an expression's left edge: through a choice, and through
+// a sequence up to its first element that cannot match empty. Anything that
+// is not a token comparison makes the bounds unusable.
 template<class E>
-bool capture_first_token_bounds(const E&, std::int64_t&, std::int64_t&)
+constexpr bool capture_first_token_bounds(const E&, std::int64_t&, std::int64_t&)
 {
     return false;
 }
 
 template<class T, class V>
-bool capture_first_token_bounds(const tok_is<T, V>& e,
-                                std::int64_t& lowest,
-                                std::int64_t& highest)
+constexpr bool capture_first_token_bounds(const tok_is<T, V>& e,
+                                          std::int64_t& lowest,
+                                          std::int64_t& highest)
 {
     const auto value = capture_choice_number(e.v);
     lowest = std::min(lowest, value);
@@ -2351,36 +2877,46 @@ bool capture_first_token_bounds(const tok_is<T, V>& e,
 }
 
 template<class E>
-bool capture_first_token_bounds(const tok_t<E>& e, std::int64_t& lowest, std::int64_t& highest)
+constexpr bool capture_first_token_bounds(const tok_t<E>& e,
+                                          std::int64_t& lowest,
+                                          std::int64_t& highest)
 {
     return capture_first_token_bounds(e.inner, lowest, highest);
 }
 
 template<class... A>
-bool capture_first_token_bounds(const alt<A...>&, std::int64_t&, std::int64_t&);
+constexpr bool capture_first_token_bounds(const alt<A...>& e,
+                                          std::int64_t& lowest,
+                                          std::int64_t& highest);
 template<bool Skip, class... A>
-bool capture_first_token_bounds(const seq<Skip, A...>&, std::int64_t&, std::int64_t&);
+constexpr bool capture_first_token_bounds(const seq<Skip, A...>& e,
+                                          std::int64_t& lowest,
+                                          std::int64_t& highest);
 template<bool Skip, class A>
-bool capture_first_token_bounds(const plus<Skip, A>&, std::int64_t&, std::int64_t&);
+constexpr bool capture_first_token_bounds(const plus<Skip, A>& e,
+                                          std::int64_t& lowest,
+                                          std::int64_t& highest);
 template<bool Skip, class A>
-bool capture_first_token_bounds(const star<Skip, A>&, std::int64_t&, std::int64_t&);
+constexpr bool capture_first_token_bounds(const star<Skip, A>& e,
+                                          std::int64_t& lowest,
+                                          std::int64_t& highest);
 template<bool Skip, class A>
-bool capture_first_token_bounds(const opt<Skip, A>&, std::int64_t&, std::int64_t&);
+constexpr bool capture_first_token_bounds(const opt<Skip, A>& e,
+                                          std::int64_t& lowest,
+                                          std::int64_t& highest);
 
 template<class G, class Tag, bool Skip>
-bool capture_first_token_bounds(const bound_rule<G, Tag, Skip>&,
-                                std::int64_t& lowest,
-                                std::int64_t& highest)
+constexpr bool capture_first_token_bounds(const bound_rule<G, Tag, Skip>&,
+                                          std::int64_t& lowest,
+                                          std::int64_t& highest)
 {
-    using Body = bind_t<G, decltype(Tag::template body<G>()), Skip>;
-    static const Body body = bind_expr<G, Skip>(Tag::template body<G>());
-    return capture_first_token_bounds(body, lowest, highest);
+    return capture_first_token_bounds(capture_body<G, Tag, Skip>(), lowest, highest);
 }
 
 template<class... A>
-bool capture_first_token_bounds(const alt<A...>& e,
-                                std::int64_t& lowest,
-                                std::int64_t& highest)
+constexpr bool capture_first_token_bounds(const alt<A...>& e,
+                                          std::int64_t& lowest,
+                                          std::int64_t& highest)
 {
     return e.map_children([&](const auto&... child) {
         return (capture_first_token_bounds(child, lowest, highest) && ...);
@@ -2388,9 +2924,9 @@ bool capture_first_token_bounds(const alt<A...>& e,
 }
 
 template<std::size_t I, bool Skip, class... A>
-bool capture_first_token_bounds_seq(const seq<Skip, A...>& e,
-                                    std::int64_t& lowest,
-                                    std::int64_t& highest)
+constexpr bool capture_first_token_bounds_seq(const seq<Skip, A...>& e,
+                                              std::int64_t& lowest,
+                                              std::int64_t& highest)
 {
     if constexpr (I == sizeof...(A)) {
         return true;
@@ -2408,48 +2944,54 @@ bool capture_first_token_bounds_seq(const seq<Skip, A...>& e,
 }
 
 template<bool Skip, class... A>
-bool capture_first_token_bounds(const seq<Skip, A...>& e,
-                                std::int64_t& lowest,
-                                std::int64_t& highest)
+constexpr bool capture_first_token_bounds(const seq<Skip, A...>& e,
+                                          std::int64_t& lowest,
+                                          std::int64_t& highest)
 {
     return capture_first_token_bounds_seq<0>(e, lowest, highest);
 }
 
 template<bool Skip, class A>
-bool capture_first_token_bounds(const plus<Skip, A>& e,
-                                std::int64_t& lowest,
-                                std::int64_t& highest)
+constexpr bool capture_first_token_bounds(const plus<Skip, A>& e,
+                                          std::int64_t& lowest,
+                                          std::int64_t& highest)
 {
     return capture_first_token_bounds(e.kid, lowest, highest);
 }
 template<bool Skip, class A>
-bool capture_first_token_bounds(const star<Skip, A>& e,
-                                std::int64_t& lowest,
-                                std::int64_t& highest)
+constexpr bool capture_first_token_bounds(const star<Skip, A>& e,
+                                          std::int64_t& lowest,
+                                          std::int64_t& highest)
 {
     return capture_first_token_bounds(e.kid, lowest, highest);
 }
 template<bool Skip, class A>
-bool capture_first_token_bounds(const opt<Skip, A>& e,
-                                std::int64_t& lowest,
-                                std::int64_t& highest)
+constexpr bool capture_first_token_bounds(const opt<Skip, A>& e,
+                                          std::int64_t& lowest,
+                                          std::int64_t& highest)
 {
     return capture_first_token_bounds(e.kid, lowest, highest);
 }
 
+// The choice table of one alternation. For every element it says which is
+// the first branch that may match it and how many may: one (direct), several
+// (group), none (no_match), or that the decision is not static from some
+// branch on (generic). Where the body is a constant expression the table is
+// built at compile time and the plan is a constant-initialized object.
 template<class... A, class Ctx>
 class CaptureChoicePlan<alt<A...>, Ctx>
 {
     using Alt = alt<A...>;
     static constexpr CaptureKeyKind kind = capture_alt_key_types<A...>::value;
+    // Every byte for characters; token ids must stay under the same size.
     static constexpr std::size_t table_size = kind == CaptureKeyKind::character ? 256 : 512;
     using KeyTraits = CaptureChoiceKey<Ctx, kind>;
     using Key = typename KeyTraits::type;
 
 public:
-    explicit CaptureChoicePlan(const Alt& e, std::string_view name) : m_name{name}
+    constexpr explicit CaptureChoicePlan(const Alt& e, std::string_view name) : m_name{name}
     {
-        m_outside = classify<false>(e, {});
+        m_outside = classify<false>(e, Key{});
         m_table.fill(m_outside);
         if constexpr (kind == CaptureKeyKind::character) {
             m_last_key = 255;
@@ -2463,15 +3005,16 @@ public:
             bool valid = true;
             e.map_children([&]<class... E>(const E&... branch) {
                 const auto add = [&]<class B>(const B& value) {
-                    using First = capture_first<B>;
-                    if constexpr (First::known && !First::nullable &&
-                                  First::key_kind == CaptureKeyKind::token_id) {
+                    using Info = StaticInfo<B>;
+                    if constexpr (Info::dispatchable &&
+                                  Info::key_kind == CaptureKeyKind::token_id) {
                         valid = capture_first_token_bounds(value, lowest, highest) && valid;
                     }
                 };
                 (add(branch), ...);
             });
-            if (!valid || lowest > highest || lowest < 0 || highest >= static_cast<std::int64_t>(table_size)) {
+            if (!valid || lowest > highest || lowest < 0 ||
+                highest >= static_cast<std::int64_t>(table_size)) {
                 m_usable = false;
                 m_outside = {0, CaptureChoiceResult::generic};
                 return;
@@ -2487,6 +3030,22 @@ public:
 
     std::string_view name() const noexcept { return m_name; }
 
+    static constexpr CaptureKeyKind element_kind = kind;
+    static constexpr std::size_t size = table_size;
+
+    // The decision for one element, table bounds included.
+    constexpr CaptureChoiceEntry entry(Key key) const
+    {
+        if (!m_usable) {
+            return {0, CaptureChoiceResult::generic};
+        }
+        const auto value = KeyTraits::number(key);
+        if (value < m_first_key || value > m_last_key) {
+            return m_outside;
+        }
+        return m_table[static_cast<std::size_t>(value - m_first_key)];
+    }
+
     CaptureChoiceEntry choose(const Ctx& ctx) const
     {
         if (!m_usable) {
@@ -2495,16 +3054,15 @@ public:
         if (ctx.ended()) {
             return m_outside;
         }
-        const auto value = KeyTraits::number(KeyTraits::current(ctx));
-        if (value < m_first_key || value > m_last_key) {
-            return m_outside;
-        }
-        return m_table[static_cast<std::size_t>(value - m_first_key)];
+        return entry(KeyTraits::current(ctx));
     }
 
 private:
+    // The branches up to the first that cannot be decided on its first
+    // element: that one ends the static decision with whatever candidates
+    // were found before it.
     template<bool Match, std::size_t... I>
-    static CaptureChoiceEntry classify(const Alt& e, Key key, std::index_sequence<I...>)
+    static constexpr CaptureChoiceEntry classify(const Alt& e, Key key, std::index_sequence<I...>)
     {
         CaptureChoiceEntry out;
         std::uint32_t candidates = 0;
@@ -2515,10 +3073,10 @@ private:
                 return;
             }
             using Branch = std::remove_cvref_t<decltype(value)>;
-            using First = capture_first<Branch>;
-            if constexpr (First::known && !First::nullable && First::key_kind == kind) {
+            using Info = StaticInfo<Branch>;
+            if constexpr (Info::dispatchable && Info::key_kind == kind) {
                 if constexpr (Match) {
-                    if (First::matches(probe, value)) {
+                    if (Info::matches(probe, value)) {
                         if (out.first == no_capture) {
                             out.first = static_cast<std::uint32_t>(index);
                         }
@@ -2546,7 +3104,7 @@ private:
     }
 
     template<bool Match>
-    static CaptureChoiceEntry classify(const Alt& e, Key key)
+    static constexpr CaptureChoiceEntry classify(const Alt& e, Key key)
     {
         return classify<Match>(e, key, std::index_sequence_for<A...>{});
     }
@@ -2674,12 +3232,12 @@ CaptureResult capture_factored_rule(CaptureContext<Ctx>& ctx,
             result = prefix;
         } else {
             std::uint32_t parent = no_capture;
-            if constexpr (Body::template produces_node<Ctx>) {
+            if constexpr (OutputPlan<Body, Ctx>::produces_node) {
                 parent = ctx.log.open(start);
             }
             result = capture_seq<1>(ctx, body, start, parent);
             if (result.success && parent != no_capture) {
-                if constexpr (Prefix::template produces_node<Ctx>) {
+                if constexpr (OutputPlan<Prefix, Ctx>::produces_node) {
                     ctx.log.prepend_child(parent, prefix.capture);
                 }
                 ctx.log.finish(parent, input.mark());
@@ -2716,7 +3274,7 @@ CaptureResult capture_factored_rule_for(CaptureContext<Ctx>& ctx,
     return capture_factored_rule<G, Tag, Skip, Prefix>(ctx, start, prefix_end, prefix);
 }
 
-template<std::size_t I = 0, bool Factor = true, bool Probe = true, class... A, class Ctx>
+template<std::size_t I = 0, bool Factor = true, class... A, class Ctx>
 CaptureResult capture_alt(CaptureContext<Ctx>& ctx, const alt<A...>& e, std::size_t start);
 
 template<std::size_t I, class... A, class Ctx>
@@ -2725,7 +3283,7 @@ CaptureResult capture_alt_success(CaptureContext<Ctx>& ctx,
                                   std::size_t start,
                                   CaptureResult result)
 {
-    if constexpr (alt<A...>::template produces_node<Ctx>) {
+    if constexpr (OutputPlan<alt<A...>, Ctx>::produces_node) {
         const auto parent = ctx.log.open(start);
         ctx.log.set_winner(parent, I);
         ctx.log.finish(parent, ctx.input->mark());
@@ -2805,27 +3363,35 @@ CaptureResult capture_factored_alt(CaptureContext<Ctx>& ctx,
         ctx, e, start, prefix_end, prefix, group_mark, prefix_mark);
 }
 
-template<std::size_t I, bool Factor, bool Probe, class... A, class Ctx>
+// One branch after another. A branch whose deciding element is known and is
+// not the current one records what it would record on failure and is not run.
+template<std::size_t I, bool Factor, class... A, class Ctx>
 CaptureResult capture_alt(CaptureContext<Ctx>& ctx, const alt<A...>& e, std::size_t start)
 {
     if constexpr (I == sizeof...(A)) {
         return {};
     } else {
         using Branch = child_type_t<I, child_list<A...>>;
-        using First = capture_first<Branch>;
-        if constexpr (Probe && First::known && !First::nullable) {
-            if (!First::matches(*ctx.input, get<I>(e.kids))) {
+        using Info = StaticInfo<Branch>;
+        if constexpr (Info::dispatchable) {
+#if defined(PEGLIB_CAPTURE_STATS)
+            ctx.log.note(CaptureCounter::first_probe);
+#endif
+            if (!Info::matches(*ctx.input, get<I>(e.kids))) {
 #if defined(PEGLIB_CAPTURE_STATS)
                 ctx.log.note(CaptureCounter::alternative_failure);
+                if constexpr (is_bound_rule_v<Branch>) {
+                    ctx.log.note(CaptureCounter::first_skipped_rule);
+                }
 #endif
-                First::fail(*ctx.input, get<I>(e.kids));
+                Info::fail(*ctx.input, get<I>(e.kids));
                 return capture_alt<I + 1>(ctx, e, start);
             }
         }
         using PrefixPlan = capture_prefix_plan<I, A...>;
         if constexpr (Factor && PrefixPlan::enabled) {
             using Prefix = typename PrefixPlan::Prefix;
-            if constexpr (Prefix::template produces_node<Ctx>) {
+            if constexpr (OutputPlan<Prefix, Ctx>::produces_node) {
                 return capture_factored_alt<I, Prefix, PrefixPlan::count>(ctx, e, start);
             }
         }
@@ -2849,6 +3415,8 @@ CaptureResult capture_alt(CaptureContext<Ctx>& ctx, const alt<A...>& e, std::siz
     }
 }
 
+// The branches a choice table skipped: each records what it would record on
+// failure, in order, so the diagnostics are those of the ordered path.
 template<std::size_t I, class... A, class Ctx>
 void capture_alt_skipped_before(CaptureContext<Ctx>& ctx, const alt<A...>& e, std::size_t first)
 {
@@ -2857,51 +3425,42 @@ void capture_alt_skipped_before(CaptureContext<Ctx>& ctx, const alt<A...>& e, st
             return;
         }
         using Branch = child_type_t<I, child_list<A...>>;
-        using First = capture_first<Branch>;
-        if constexpr (First::known && !First::nullable &&
-                      First::key_kind != CaptureKeyKind::unknown &&
-                      First::key_kind != CaptureKeyKind::mixed) {
-            First::fail(*ctx.input, get<I>(e.kids));
+        using Info = StaticInfo<Branch>;
+        if constexpr (Info::dispatchable) {
+            Info::fail(*ctx.input, get<I>(e.kids));
 #if defined(PEGLIB_CAPTURE_STATS)
             ctx.log.note(CaptureCounter::alternative_failure);
             ctx.log.note(CaptureCounter::choice_skipped);
+            if constexpr (is_bound_rule_v<Branch>) {
+                ctx.log.note(CaptureCounter::first_skipped_rule);
+            }
 #endif
         }
         capture_alt_skipped_before<I + 1>(ctx, e, first);
     }
 }
 
-template<std::size_t I, class... A, class Ctx>
-CaptureResult capture_alt_run_one(CaptureContext<Ctx>& ctx,
-                                  const alt<A...>& e,
-                                  std::size_t start,
-                                  bool generic)
-{
-    if (generic) {
-        return capture_alt<I>(ctx, e, start);
-    }
-    return capture_alt<I, true, false>(ctx, e, start);
-}
-
 #define PEGLIB_DETAIL_CAPTURE_CHOICE_CASE(I)                                                        \
     case I:                                                                                         \
         if constexpr (I < sizeof...(A)) {                                                          \
-            return capture_alt_run_one<I>(                                                          \
-                ctx, e, start, choice.result == CaptureChoiceResult::generic);                       \
+            return capture_alt<I>(ctx, e, start);                                                   \
         } else {                                                                                    \
             assert(false);                                                                          \
             return {};                                                                              \
         }
 
+// Continue the ordered path at the branch the table named. The branch's own
+// element is looked at again there: that is one comparison, against a second
+// instantiation of every branch.
 template<class... A, class Ctx, std::size_t... I>
 CaptureResult capture_alt_run(CaptureContext<Ctx>& ctx,
                               const alt<A...>& e,
                               std::size_t start,
-                              CaptureChoiceEntry choice,
+                              std::uint32_t first,
                               std::index_sequence<I...>)
 {
     if constexpr (sizeof...(A) <= 32) {
-        switch (choice.first) {
+        switch (first) {
             PEGLIB_DETAIL_CAPTURE_CHOICE_CASE(0)
             PEGLIB_DETAIL_CAPTURE_CHOICE_CASE(1)
             PEGLIB_DETAIL_CAPTURE_CHOICE_CASE(2)
@@ -2940,22 +3499,20 @@ CaptureResult capture_alt_run(CaptureContext<Ctx>& ctx,
         assert(false);
         return {};
     } else {
-        using Runner = CaptureResult (*)(
-            CaptureContext<Ctx>&, const alt<A...>&, std::size_t, bool);
+        using Runner = CaptureResult (*)(CaptureContext<Ctx>&, const alt<A...>&, std::size_t);
         static constexpr Runner runners[] = {
-            [](CaptureContext<Ctx>& c,
-               const alt<A...>& value,
-               std::size_t position,
-               bool generic) {
-                return capture_alt_run_one<I>(c, value, position, generic);
+            [](CaptureContext<Ctx>& c, const alt<A...>& value, std::size_t position) {
+                return capture_alt<I>(c, value, position);
             }...};
-        return runners[choice.first](
-            ctx, e, start, choice.result == CaptureChoiceResult::generic);
+        return runners[first](ctx, e, start);
     }
 }
 
 #undef PEGLIB_DETAIL_CAPTURE_CHOICE_CASE
 
+// The choice of one alternation, decided by its table. The branches before
+// the first candidate are skipped; from there the ordered path runs with its
+// fallbacks and diagnostics, so the winner and the records are the same.
 template<class... A, class Ctx>
 CaptureResult capture_expr(CaptureContext<Ctx>& ctx,
                            const alt<A...>& e,
@@ -2964,6 +3521,7 @@ CaptureResult capture_expr(CaptureContext<Ctx>& ctx,
     const CaptureCutScope<alt<A...>, Ctx> cut_scope{*ctx.input, Ctx::Scope::alt};
     const auto start = ctx.input->mark();
     auto choice = plan.choose(*ctx.input);
+    // Nothing is skipped when the first candidate is the first branch.
     if (choice.first == 0 && choice.result != CaptureChoiceResult::no_match) {
         choice.result = CaptureChoiceResult::generic;
     }
@@ -2992,8 +3550,7 @@ CaptureResult capture_expr(CaptureContext<Ctx>& ctx,
     if (choice.first == 0) {
         return capture_alt(ctx, e, start);
     }
-    return capture_alt_run(
-        ctx, e, start, choice, std::index_sequence_for<A...>{});
+    return capture_alt_run(ctx, e, start, choice.first, std::index_sequence_for<A...>{});
 }
 
 template<class... A, class Ctx>
@@ -3011,25 +3568,16 @@ template<class G,
          bool UseChoice = capture_choice_supported<Body, Ctx>()>
 class CaptureRulePlan;
 
-template<class G, class Tag, bool Skip, class Ctx, class Body>
-class CaptureRulePlan<G, Tag, Skip, Ctx, Body, false>
-{
-public:
-    CaptureRulePlan() : body{bind_expr<G, Skip>(Tag::template body<G>())} {}
-
-    CaptureResult run(CaptureContext<Ctx>& ctx) const { return capture_expr(ctx, body); }
-
-private:
-    Body body;
-};
-
+// The plan of a rule whose body is a choice table: the bound body and the
+// table over it.
 template<class G, class Tag, bool Skip, class Ctx, class Body>
 class CaptureRulePlan<G, Tag, Skip, Ctx, Body, true>
 {
 public:
-    CaptureRulePlan()
+    constexpr CaptureRulePlan()
         : body{bind_expr<G, Skip>(Tag::template body<G>())}, choice{body, Tag::name}
-    {}
+    {
+    }
 
     CaptureResult run(CaptureContext<Ctx>& ctx) const { return capture_expr(ctx, body, choice); }
 
@@ -3038,12 +3586,39 @@ private:
     CaptureChoicePlan<Body, Ctx> choice;
 };
 
+// A plan whose body is a constant expression is built at compile time; one
+// whose grammar has expressions that are not literal types is initialized on
+// first use.
+template<class G, class Tag, bool Skip, class Ctx, class Body, class = void>
+inline constexpr bool capture_constexpr_plan_v = false;
+template<class G, class Tag, bool Skip, class Ctx, class Body>
+inline constexpr bool capture_constexpr_plan_v<
+    G,
+    Tag,
+    Skip,
+    Ctx,
+    Body,
+    std::void_t<std::integral_constant<int, (CaptureRulePlan<G, Tag, Skip, Ctx, Body, true>{}, 0)>>>
+    = true;
+
 template<class G, class Tag, bool Skip, class Ctx>
 CaptureResult capture_planned_rule_body(CaptureContext<Ctx>& ctx)
 {
-    static const CaptureRulePlan<G, Tag, Skip, Ctx> plan;
-    return plan.run(ctx);
+    using Body = bind_t<G, decltype(Tag::template body<G>()), Skip>;
+    if constexpr (capture_choice_supported<Body, Ctx>()) {
+        if constexpr (capture_constexpr_plan_v<G, Tag, Skip, Ctx, Body>) {
+            static constexpr CaptureRulePlan<G, Tag, Skip, Ctx, Body, true> plan{};
+            return plan.run(ctx);
+        } else {
+            static const CaptureRulePlan<G, Tag, Skip, Ctx, Body, true> plan{};
+            return plan.run(ctx);
+        }
+    } else {
+        static const Body body = bind_expr<G, Skip>(Tag::template body<G>());
+        return capture_expr(ctx, body);
+    }
 }
+
 
 template<bool Skip, class Ctx, class E, class Child>
 CaptureResult capture_repeat(CaptureContext<Ctx>& ctx,
@@ -3181,7 +3756,7 @@ CaptureResult capture_scalar_repeat(CaptureContext<Ctx>& ctx, const A& e, std::s
 template<bool Skip, class A, class Ctx>
 CaptureResult capture_expr(CaptureContext<Ctx>& ctx, const star<Skip, A>& e)
 {
-    if constexpr (capture_scalar_leaf_v<A> && !star<Skip, A>::template produces_node<Ctx>) {
+    if constexpr (capture_scalar_leaf_v<A> && !OutputPlan<star<Skip, A>, Ctx>::produces_node) {
         return capture_scalar_repeat(ctx, e.kid, 0);
     } else {
         return capture_repeat<Skip>(
@@ -3190,14 +3765,14 @@ CaptureResult capture_expr(CaptureContext<Ctx>& ctx, const star<Skip, A>& e)
             [&](CaptureContext<Ctx>& c) { return capture_expr(c, e.kid); },
             0,
             -1,
-            star<Skip, A>::template produces_node<Ctx>);
+            OutputPlan<star<Skip, A>, Ctx>::produces_node);
     }
 }
 
 template<bool Skip, class A, class Ctx>
 CaptureResult capture_expr(CaptureContext<Ctx>& ctx, const plus<Skip, A>& e)
 {
-    if constexpr (capture_scalar_leaf_v<A> && !plus<Skip, A>::template produces_node<Ctx>) {
+    if constexpr (capture_scalar_leaf_v<A> && !OutputPlan<plus<Skip, A>, Ctx>::produces_node) {
         return capture_scalar_repeat(ctx, e.kid, 1);
     } else {
         return capture_repeat<Skip>(
@@ -3206,7 +3781,7 @@ CaptureResult capture_expr(CaptureContext<Ctx>& ctx, const plus<Skip, A>& e)
             [&](CaptureContext<Ctx>& c) { return capture_expr(c, e.kid); },
             1,
             -1,
-            plus<Skip, A>::template produces_node<Ctx>);
+            OutputPlan<plus<Skip, A>, Ctx>::produces_node);
     }
 }
 
@@ -3219,7 +3794,7 @@ CaptureResult capture_expr(CaptureContext<Ctx>& ctx, const times<Skip, A>& e)
         [&](CaptureContext<Ctx>& c) { return capture_expr(c, e.kid); },
         e.n,
         static_cast<std::int64_t>(e.n),
-        times<Skip, A>::template produces_node<Ctx>);
+        OutputPlan<times<Skip, A>, Ctx>::produces_node);
 }
 
 template<bool Skip, class A, class Ctx>
@@ -3231,7 +3806,7 @@ CaptureResult capture_expr(CaptureContext<Ctx>& ctx, const opt<Skip, A>& e)
         [&](CaptureContext<Ctx>& c) { return capture_expr(c, e.kid); },
         0,
         1,
-        opt<Skip, A>::template produces_node<Ctx>);
+        OutputPlan<opt<Skip, A>, Ctx>::produces_node);
 }
 
 template<class E, class Ctx, class Child>

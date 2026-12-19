@@ -248,6 +248,8 @@ void add_stats(peg::detail::CaptureStats& into, const peg::detail::CaptureStats&
     into.choice_no_match += from.choice_no_match;
     into.choice_generic += from.choice_generic;
     into.choice_skipped += from.choice_skipped;
+    into.first_probes += from.first_probes;
+    into.first_skipped_rules += from.first_skipped_rules;
     into.rewind_operations += from.rewind_operations;
     into.lr_attempts += from.lr_attempts;
     into.accepted_growth_rounds += from.accepted_growth_rounds;
@@ -309,6 +311,7 @@ void print_stats(std::string_view suite, std::string_view stage, std::size_t fil
               << stats.repetition_failures << '\t' << stats.choice_direct << '\t'
               << stats.choice_groups << '\t' << stats.choice_no_match << '\t'
               << stats.choice_generic << '\t' << stats.choice_skipped << '\t'
+              << stats.first_probes << '\t' << stats.first_skipped_rules << '\t'
               << stats.rewind_operations << '\t'
               << stats.lr_attempts << '\t' << stats.accepted_growth_rounds << '\t'
               << stats.seed_hits << '\t' << stats.record_count << '\t' << stats.reachable_records
@@ -421,7 +424,8 @@ try {
                          "\tloop_rule_frames"
                          "\tlr_head_frames\talternative_failures\trepetition_failures"
                          "\tchoice_direct\tchoice_groups\tchoice_no_match\tchoice_generic"
-                         "\tchoice_skipped\trewind_operations\tlr_attempts\tgrowth_rounds"
+                         "\tchoice_skipped\tfirst_probes\tfirst_skipped_rules"
+                         "\trewind_operations\tlr_attempts\tgrowth_rounds"
                          "\tseed_hits\trecords\treachable\trewound\tundo\treserved_bytes"
                          "\tstorage_allocations\tstorage_allocated_bytes\tstorage_peak_bytes"
                          "\tshared_roots\tok\n";

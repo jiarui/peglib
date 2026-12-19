@@ -549,8 +549,19 @@ tuple/vector/optional 形状和 move-only 值与 `parse_ast` 一致。fold 的 `
 - 普通规则没有 ACT、body 产生值且没有恢复标记时，规则 capture 不再包一层节点，直接转发 body capture；
   fold 复用左递归 seed 已有的“节点就是 body”分支，动作、值类型和源范围不变。
 - alternation 对能精确判断首元素且不能空匹配的分支先做 FIRST 分派。首元素不匹配的分支不建立规则帧或
-  capture，但按原求值顺序补记首位置的期望和规则名；首元素相同则仍按原顺序执行并回退。nullable、未知
-  matcher/谓词和无法分析的递归回退通用路径，full/single 的诊断形状保持一致。
+  capture，但按原求值顺序补记首位置的期望和规则名；首元素相同则仍按原顺序执行并回退。FIRST 穿过已知
+  的 nullable 前缀；被穿过的 nullable 规则按零宽成功处理，只补记它内部的失败，不补记规则自身的失败。
+  未知谓词、nullable 分支和无法分析的递归回退通用路径，full/single 的诊断形状保持一致。
+- 分派的决定读自同一份静态信息：首元素、能否空匹配，以及到达首元素之前可能发生的 cut、`commit` /
+  `attempt`、未分类 matcher、recovery 和左递归。左边缘上有这些效应的分支一律执行，不跳过也不查表。
+- 谓词和 matcher 可以用 additive trait 声明符号类：functor 提供 `static constexpr bool classified`
+  和 `contains(CharT)`，CharT 是 Context 的 value_type；matcher 另需 `zero_width`，说明它能否不消费
+  输入就成功。类必须覆盖函数接受的全部元素，函数没有副作用；首元素不在类内的分支被跳过时不调用该
+  函数。能匹配空的 matcher 视为 nullable，任何元素都不排除它。未声明的 lambda 始终走通用路径。
+- 规则体是至少四分支、决定元素同为字符或同为有界 TokenID 的 alternation 时，编译一张选择表。每个元素
+  得到四种结果之一：唯一候选、共享首元素的候选组、全部排除，或从某分支起无法静态决定。查表跳过候选
+  之前的分支并补记它们的期望，其后仍走原顺序路径，所以 winner、回退和诊断与通用路径一致。文法表达式
+  都是字面类型时，表在编译期生成，计划是常量初始化的对象；否则在首次使用时初始化。
 - repetition 只对 `ops >> operand` 形式的二元 sequence 后缀启用 FIRST 入口预检，避免在 `*stat` 等
   大型递归规则上重复实例化全图分析。首部分已知且非 nullable、但当前输入不可能开始下一轮时，按原顺序
   补记期望并结束，不再建立随后必定回滚的一轮 sequence/alternation 记录；预检通过后仍执行原表达式，

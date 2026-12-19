@@ -6,6 +6,43 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed — static choice plans in the capture executor
+
+- **Alternations of at least four branches whose deciding elements are all
+  characters, or all token ids below 512, get a compile-time choice table.**
+  Each element resolves to one branch (direct), to the first of several that
+  share it (group), to none (no match), or to the ordered path from the first
+  branch that cannot be decided statically (generic). The branches before the
+  candidate record what they would record on failure, in order, and the chosen
+  branch runs on the ordered path with its fallbacks, so the winner, the
+  records and the diagnostics are those of the generic path. Where the rule
+  body is a constant expression the table is built at compile time and the
+  plan is a constant-initialized object; no rule acquires a guard.
+- **FIRST is computed through known nullable prefixes.** A nullable rule that
+  is passed on the way to a deciding element succeeds with nothing consumed, so
+  a skipped branch records the failures inside it and no failure of the rule
+  itself; an ordered choice records every branch up to its first nullable one.
+  Earlier builds recorded the nullable rule as failed, which made the capture
+  executor's `diag_full` expectation set differ from the tree executor's.
+- **The decision to skip or table a branch is made from one static plan.** The
+  first element must be known, the expression must not match empty, and
+  nothing observable may happen before the first element: a cut, a `commit` or
+  `attempt` region, a matcher without a class, a recovery rule or a rule that
+  may left-recurse all make the branch run.
+- **`peg::predicate_class<F, CharT>` and `peg::matcher_class<F, CharT>` are
+  additive traits that give a predicate or matcher a symbol class.** A functor
+  opts in with `static constexpr bool classified` and
+  `contains(CharT)`; a matcher also declares `zero_width`. The class must
+  cover every element the functor accepts, and the functor must have no side
+  effects: a branch whose first element is outside the class is skipped
+  without calling it. A matcher that may match empty is nullable and is never
+  excluded. Unclassified lambdas keep the generic ordered path.
+- **The Lua lexer's predicates and the long-bracket matcher declare their
+  classes; no `RULE` or `ACT` changed.** On the Lua corpus the `token` rule is
+  direct for 95% of its decisions, and the lexer evaluates 47% fewer rules.
+- **`yueshi_frontend_stats` counts the choice outcomes per rule and the FIRST
+  probes and skipped rule branches of the ordered path.**
+
 ### Added — compile-time diagnostic policies
 
 - **`Context<CharT, UserData, diag_single>` retains the furthest failure and

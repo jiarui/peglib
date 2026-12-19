@@ -89,8 +89,11 @@ namespace ys
                 return t;
             }
 
+            // A predicate with a class: peglib skips a branch that starts
+            // with it on any character outside the class without calling it.
             struct not_linebreak_fn
             {
+                static constexpr bool classified = true;
                 static constexpr bool contains(char c)
                 {
                     return c != '\n' && c != '\r';
@@ -99,6 +102,7 @@ namespace ys
             };
             struct name_start_fn
             {
+                static constexpr bool classified = true;
                 static constexpr bool contains(char c)
                 {
                     const auto u = static_cast<unsigned char>(c);
@@ -108,6 +112,7 @@ namespace ys
             };
             struct name_cont_fn
             {
+                static constexpr bool classified = true;
                 static constexpr bool contains(char c)
                 {
                     const auto u = static_cast<unsigned char>(c);
@@ -189,6 +194,7 @@ namespace ys
                 template<char Q>
                 struct body_char
                 {
+                    static constexpr bool classified = true;
                     static constexpr bool contains(char c)
                     {
                         return c != Q && c != '\n' && c != '\r';
@@ -212,47 +218,59 @@ namespace ys
                 // of the opening bracket, the number of '=' between the two
                 // brackets, decides where the string ends, which no PEG can
                 // express. It reads the input and reports the span consumed.
-                static constexpr auto long_bracket = [](auto& c,
-                                                        peg::Span) -> std::optional<peg::Span> {
-                    const std::size_t pos = c.mark();
-                    if (pos + 2 > c.input_size() || c.at(pos) != '[')
-                        return std::nullopt;
-                    std::size_t level = 0;
-                    std::size_t i = pos + 1;
-                    while (i < c.input_size() && c.at(i) == '=') {
-                        ++level;
+                // Its class is '[' and it never matches empty, so a branch
+                // that starts with it is skipped on any other character
+                // without calling it.
+                struct long_bracket_fn
+                {
+                    static constexpr bool classified = true;
+                    static constexpr bool zero_width = false;
+                    static constexpr bool contains(char c) noexcept { return c == '['; }
+
+                    template<class Ctx>
+                    std::optional<peg::Span> operator()(Ctx& c, peg::Span) const
+                    {
+                        const std::size_t pos = c.mark();
+                        if (pos + 2 > c.input_size() || c.at(pos) != '[')
+                            return std::nullopt;
+                        std::size_t level = 0;
+                        std::size_t i = pos + 1;
+                        while (i < c.input_size() && c.at(i) == '=') {
+                            ++level;
+                            ++i;
+                        }
+                        if (i >= c.input_size() || c.at(i) != '[')
+                            return std::nullopt;
                         ++i;
-                    }
-                    if (i >= c.input_size() || c.at(i) != '[')
-                        return std::nullopt;
-                    ++i;
-                    // A line break right after the opening bracket is skipped.
-                    if (i < c.input_size()) {
-                        if (c.at(i) == '\r') {
-                            ++i;
-                            if (i < c.input_size() && c.at(i) == '\n')
+                        // A line break right after the opening bracket is skipped.
+                        if (i < c.input_size()) {
+                            if (c.at(i) == '\r') {
                                 ++i;
-                        } else if (c.at(i) == '\n') {
-                            ++i;
-                        }
-                    }
-                    std::size_t scan = i;
-                    while (scan + level + 2 <= c.input_size()) {
-                        if (c.at(scan) == ']' && c.at(scan + level + 1) == ']') {
-                            bool ok = true;
-                            for (std::size_t j = 0; j < level; ++j) {
-                                if (c.at(scan + 1 + j) != '=') {
-                                    ok = false;
-                                    break;
-                                }
+                                if (i < c.input_size() && c.at(i) == '\n')
+                                    ++i;
+                            } else if (c.at(i) == '\n') {
+                                ++i;
                             }
-                            if (ok)
-                                return peg::Span{pos, scan + level + 2};
                         }
-                        ++scan;
+                        std::size_t scan = i;
+                        while (scan + level + 2 <= c.input_size()) {
+                            if (c.at(scan) == ']' && c.at(scan + level + 1) == ']') {
+                                bool ok = true;
+                                for (std::size_t j = 0; j < level; ++j) {
+                                    if (c.at(scan + 1 + j) != '=') {
+                                        ok = false;
+                                        break;
+                                    }
+                                }
+                                if (ok)
+                                    return peg::Span{pos, scan + level + 2};
+                            }
+                            ++scan;
+                        }
+                        return std::nullopt;
                     }
-                    return std::nullopt;
                 };
+                static constexpr long_bracket_fn long_bracket{};
                 // The matcher's span is the rule's: the whole bracket.
                 RULE(string_long) { return matcher(long_bracket); };
                 ACT(string_long) = [](auto& c, peg::Span, peg::Span whole) -> StreamToken {
@@ -311,43 +329,3 @@ namespace ys
         } // namespace lexconv
     } // namespace lua
 } // namespace ys
-
-template<>
-struct peg::predicate_class<ys::lua::lexconv::not_linebreak_fn>
-{
-    static constexpr bool known = true;
-    static constexpr bool contains(char c)
-    {
-        return ys::lua::lexconv::not_linebreak_fn::contains(c);
-    }
-};
-
-template<>
-struct peg::predicate_class<ys::lua::lexconv::name_start_fn>
-{
-    static constexpr bool known = true;
-    static constexpr bool contains(char c)
-    {
-        return ys::lua::lexconv::name_start_fn::contains(c);
-    }
-};
-
-template<>
-struct peg::predicate_class<ys::lua::lexconv::name_cont_fn>
-{
-    static constexpr bool known = true;
-    static constexpr bool contains(char c)
-    {
-        return ys::lua::lexconv::name_cont_fn::contains(c);
-    }
-};
-
-template<char Q>
-struct peg::predicate_class<ys::lua::lexconv::LuaLexer::body_char<Q>>
-{
-    static constexpr bool known = true;
-    static constexpr bool contains(char c)
-    {
-        return ys::lua::lexconv::LuaLexer::body_char<Q>::contains(c);
-    }
-};
