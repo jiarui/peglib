@@ -10,7 +10,8 @@
 `compile_source` 的吞吐，同时降低临时内存和返回对象的内存。以产生相同输出的手写实现为参照，
 争取在适合确定性执行的文法上达到同一性能级别。
 
-- 主线不要求修改现有 `RULE`、`ACT`、`PEG_START` 等文法定义；API 可以扩展。
+- 主线不修改现有 `RULE`、`ACT`、`PEG_START` 等文法定义，API 可以扩展；收益来自执行引擎，不来自
+  改写文法。
 - 不依赖手工左因子化、表达式优先级改写、分支重排或插入 cut 获得主线收益。这些可以作为
   对照实验，以估计自动变换的上限。
 - 保持 PEG 有序选择、回溯、左递归、cut、skipper、恢复和动作语义。诊断分层必须显式说明；
@@ -21,10 +22,17 @@
   不能为了维持旧计数而保留无效工作。
 - 后续优化和性能对照先在 MSVC Release 上进行。历史 GCC 数字不与新口径混用。
 
-“与手写实现同一级别”需要分别测量纯识别、同 Token 词法、同 AST 语法解析和完整编译。
-Lua 5.4.8 官方 `luaL_loadbuffer` 已作为完整前端的工程目标：它包含作用域处理与字节码生成，
-本前端则返回 AST，所以两者比较完整入口的相对量级，不把时间比当作同 AST 的严格下界。
-需要严格同输出结论时，仍应另建同 Token、同 AST 的手写参照。
+“与手写实现同一级别”采用两层参照，并分别测量纯识别、同 Token 词法、同 AST 语法解析和完整编译：
+
+1. **严格手写参照**：另建产生相同 Token、`AstDocument` 和消费结果的 handwritten Lua 前端，默认诊断
+   同为“错误位置 + found + 一个期望”。只有这一层用于声称同输出下达到手写性能级别；它尚未实现。
+2. **官方工程参照**：Lua 5.4.8 官方 `luaL_loadbuffer` 包含作用域处理与字节码生成，本前端返回 AST。
+   两者用于观察完整前端的相对量级，不把时间比当作同 AST 的严格下界。
+
+手写对照的主配置是 `capture + diag_single`。官方 Lua 也不构造完整 PEG 期望集合，因此手写参照不需要
+为了“公平”额外实现 `diag_full`；但必须有正常的位置和错误信息，不能用无诊断解析器充当前端。
+`diag_full` 保留为文法开发、兼容回归和独立成本测量。这里选择性能配置，不改变当前公开 API 的
+full 默认；默认迁移另行验收。
 
 ## 2. 当前执行模型及问题
 
@@ -64,9 +72,9 @@ D3 最终一轮三次迭代分解为：无记录词法识别 121.231 ms、parser
 - 100 ms 里程碑要求词法扫描、Token 表示、确定性 parser 和输出协议共同改进，不能靠单一规则帧或
   FIRST 微调达到。
 
-若把“同一级别”暂定为不超过官方约 3x，完整前端需要进入约 26–30 ms；第一工程里程碑仍为
-100 ms。AST 与 Proto 输出不同，严格同输出下界仍需另建参照，但上述账面对本前端自身的阶段优先级
-有效。
+官方参照保留两个刻度：第一工程里程碑 100 ms，冲刺区间 25–30 ms（约为官方的 3x）。按两层口径，
+“不超过约 3x 即同一级别”的判据属于尚未建立的严格手写参照；官方 Lua 输出 Proto 而非 AST，这里的
+时间比只用于观察量级和排定本前端自身的阶段优先级。
 
 内存也已从早期 capture full 的 934.9 MB 累计分配、3,804,078 次分配调用降至 D3 最终基线的
 106.4 MB、131,176 次；full retained 为 5.246 MB（含自有源码），pre-lexed parse retained 为
@@ -81,9 +89,9 @@ D3 最终一轮三次迭代分解为：无记录词法识别 121.231 ms、parser
   保留 1,376,108 条、回滚 43,715 条记录，因此后续重点已从失败分支回滚转向成功路径的记录和 fold。
 - **确定性计划已落地，但表达式循环尚未专用化。** Lua `stat` 的 FIRST 与多个赋值/调用分支的公共
   prefixexp 已进入 capture 计划，parser 规则求值由 2,394,933 降至 593,338，约 5.6 次/token。
-  固定优先级链仍逐层执行 `operand >> *((ops) >> operand)`。下一步先做保持原 capture/fold 形状的
-  循环入口 FIRST 与操作符循环，再评估跨层 precedence climbing；后者必须另行证明结合性、动作顺序
-  和诊断等价。
+  固定优先级链仍逐层执行 `operand >> *((ops) >> operand)`。共用静态计划和 D4a 的字符/Token 分派已经
+  落地，下一步是 D2；保持原 capture/fold 形状的操作符循环与跨层 precedence climbing 排在 D4b，后者
+  必须另行证明结合性、动作顺序和诊断等价。
 - **无 cut 不等于所有 Context 状态都可删除。** alternation/predicate 的作用域只在子树静态不含 cut、
   也不含可能推进 floor 的无界 repetition 时省略，matcher 和无法分析的边界必须保守处理。这是因为外层
   选择/谓词自身还会回退位置，内部 repetition 的 `iteration_matched()` 不能越过该回退点释放输入/memo。
@@ -191,6 +199,39 @@ capture 并分别执行原后缀，胜出后重建原分支的序列链接。共
 后者只展开一层规则引用，嵌套规则与 matcher 保守保留，避免完整规则图在多个表达式入口重复实例化。
 上述计划仍是实验入口的一部分，必须由 Token/AST/full/single 指纹和 paired 时间共同验收。
 
+D4a 把分散的 FIRST、nullable 和能力判断收敛为共用的静态计划，供 D4 的分派和 D2 的输出共同使用：
+
+```cpp
+StaticInfo<E> {
+    first;       // 精确符号、字符类别、EOF、未知
+    nullable;    // true / false / unknown
+    effects;     // cut、matcher、recovery、LR、未知叶子
+}
+
+OutputPlan<E, Ctx> {
+    // None / Leaf / Rule / Choice / Repetition / SharedGraph
+}
+```
+
+- 分析基于绑定后的表达式类型，继续复用 RULE 生成的静态 Tag。
+- FIRST 能穿过已知的 nullable 前缀；递归或未知叶子使对应部分变成 unknown。被穿过的 nullable 规则在
+  真实路径上是零宽成功，补记期望时不能把它当作失败规则记录规则名。
+- 所有计划通过模板实例化缓存，不建立运行期文法对象。首版沿用当前的递归屏障，不在同一阶段引入
+  全图不动点计算，控制 MSVC 实例化成本。
+- OutputPlan 依赖 Ctx，因为是否产生值由 `expr_result_t<Ctx, E>` 决定。
+- 现有 `plus`、`star`、`opt` 的 FIRST 结论只增不减：某类重复一旦变为 unknown，原来被跳过的分支会
+  重新进入规则求值。
+
+任意谓词通过 additive trait 提供分类：
+
+```cpp
+template<class F, class CharT, class = void>
+struct predicate_class; // 默认 unknown
+```
+
+trait 提供 constexpr contains(symbol)，CharT 取自 Context 的 value_type。yueshi 可标注 name_start、
+name_cont、not_linebreak 和 body_char<Q>；未标注 lambda 始终回退。
+
 ### 4.3 选择性 memo，而不是全局开关
 
 先统计每个规则的首次求值、有效命中、重复工作、条目存活时间和输出引用，再决定 memo 策略。
@@ -207,8 +248,9 @@ LR 所需条目必须保留。纯识别、公开树和 AST 对节点身份与 ma
 `diag_single`（至多一个期望）与 `diag_full`（当前完整集合）是合理的方向。Context 的策略模板
 配合 `if constexpr` 才能同时删除热路径代码和状态，文法及 `parse` / `parse_ast` 入口不变；
 `VerboseContext` 可以提供完整的开发期诊断。`expected()` / `take_error()` 的公开形状保持
-`ExpectedSet`，single 模式只改变集合中的项数。实验期先保留 full 默认值，双模式测试和迁移说明
-齐备后再决定是否切换 single 默认值。
+`ExpectedSet`，single 模式只改变集合中的项数。手写前端主基准固定使用 single，full 只作显式开发和
+专项测量；当前公开 API 仍保留 full 默认值，双模式测试、完整编译 benchmark 入口和迁移说明齐备后，
+再单独决定是否切换 single 默认值。
 
 但代码核对否定了“单期望就可以删除整套诊断传输”的推论：
 
@@ -256,8 +298,8 @@ Token 的显示仍可能调用用户的 `to_display`，分页输入还受页面�
 绝对零成本。未使用的 `failures_quiet()` 观察接口已清理；`m_quiet` 本身仍参与失败记录与 memo
 回放，不能随该接口一起删除。此前只把集合改为链表或小数组的实验不再作为主线。
 
-下一步优先实验**显式 `diag_none` 与 yueshi 失败重算**，目标是删除成功路径的整段诊断传输，而非仅把
-集合缩成一项：
+**显式 `diag_none` 与 yueshi 失败重算**保留为 D1 候选，目标是删除成功路径的整段诊断传输，而非仅把
+集合缩成一项。当前阶段先完成 D2/D4，不让 D1 阻塞主线：
 
 - `diag_none` 是单独的能力级别，不承诺 `expected()` / `take_error()` 内容。capture 的
   `record_failure`、FIRST 跳过后的 `First::fail`、摘要 merge/absorb/replay 和相应帧状态通过类型策略
@@ -280,48 +322,212 @@ cut 或恢复进入通用路径。数字、名字、空白、运算符和字符�
 评估 precedence-climbing；对公共前缀只解析一次再选择后续分支。这些变换由现有文法类型获得，不要求
 Lua 或其他用户重写文法。只有静态证明充分时才省略通用协议；动作仍按原最终路径执行。
 
+确定性分派统一编译为 ChoicePlan：每个 alternation 一次 lookahead，得到四种结果之一。
+
+```text
+Unique(branch)       只有一个分支可能匹配
+Group(first, last)   多个分支共享首符号，保持原顺序执行
+NoMatch              所有分支均被排除
+Generic(index)       从第一个无法静态排除的分支进入通用路径
+```
+
+后端按输入类型选择：字符和有界整数 TokenID 用编译期 dense table；宽字符或稀疏 ID 用范围判断或
+精确值决策树；无法建立紧凑表的类型退回现有 `First::matches()` 链。“首字符 switch”只是其中一种
+后端，字符与 Token 共用的是决策计划本身。
+
+语义约束：
+
+- 跳过前面的分支时，按原顺序调用其 `First::fail()`，保留 full/single 诊断。
+- Group 内仍允许前一分支消费后失败并尝试下一分支。
+- 唯一候选后续失败时，继续处理原诊断尾部；不能直接把整个 alternation 判为失败。
+- nullable、未知谓词或决定性终端之前的 cut/matcher 是回退屏障。
+- literal trie 保留文法顺序；只有文法本身表达最长优先时才采用最长匹配。
+- ACT 不在分派或试探期间执行。
+
+首版仍调用现有 capture_alt_success，所以 CaptureRecord、winner 和 fold 形状完全不变，可以独立测量
+识别收益。先做两个垂直切片：词法 token/ops（字符表、名称谓词 trait、重叠候选组和 literal 前缀）与
+语法 stat（TokenID 表，以及 local、for、Name/( 三类有序候选组）。两者都接入现有 RULE，不改变
+token 的分支顺序，也不把 trivia 移出 token。
+
 输出布局的首个保留改动只改变存储，不改变逻辑 AST：超过 72 字节的少数 alternative 使用
 `Boxed<T>`，其余保持内联，`index()` 与 `holds/get/visit_ast` 的逻辑类型不变。MSVC x64 的
 `AstNode` 从 152 降至 80 字节，corpus retained 降低 42.6%； directed 时间大体持平，但
 expr-dense 有 1.9% 成本。后续布局改动仍以 fold/析构 paired 时间及 retained/进程内存共同验收。
 
+### 4.6 范围式稀疏语义事件
+
+4.1 的记录仍是“每个表达式一条”的父子链。D2 把识别结构改为静态计划驱动的语义事件：值叶子记录源
+范围，带 ACT 的规则保留必要边界，alternation 保存 winner，repetition 保存连续子范围和计数；void
+sequence、透明规则和纯控制包装不再默认形成完整父子链节点。
+
+首个能力边界按 start 的可达规则图选择执行器：不含复杂 LR 的区域使用稀疏事件；含复杂 LR 的规则
+保留现有共享 seed 图和回滚协议。首版不引入事件流与 LR 图之间的双向适配，确认收益后再评估 GraphRef
+事件。
+
+```cpp
+struct EventRange {
+    std::uint32_t begin;
+    std::uint32_t end;
+};
+
+struct SemanticEvent {
+    std::size_t source_start;
+    std::size_t source_end;
+    std::uint32_t kind;
+    std::uint32_t flags;
+    std::uint32_t subtree_end;
+    std::uint32_t auxiliary; // winner 或 repetition count
+};
+```
+
+这是逻辑布局，首版重点是减少事件数量；位置仍使用 size_t，不提前做 32 位源位置压缩。
+
+| 表达式 | 保留内容 |
+|---|---|
+| void 叶子、sequence、predicate、cut | 无事件 |
+| 值叶子、matcher | 源范围 |
+| 带 ACT 的规则 | 规则边界、主体范围 |
+| void body 的默认值规则 | 最小规则事件 |
+| 透明规则 | 直接转发主体范围 |
+| alternation | winner、胜出分支范围 |
+| repetition / optional | 数量、子事件范围 |
+
+识别结果改为携带范围：
+
+```cpp
+struct EventResult {
+    bool success;
+    bool aborted;
+    EventRange events;
+};
+```
+
+规则、alternation 和 repetition 先写 header，再执行主体，成功时补丁式写回 subtree_end/winner/count；
+失败时恢复到 append mark。普通回溯只需减少事件数量，不需要 sibling undo。现有公共前缀计划也能
+自然适配：prefix 事件保留在日志中，失败只回滚 suffix，胜出后 prefix 与 suffix 已经连续排列，不再
+需要 prepend_child。
+
+### 4.7 游标 fold
+
+现有 fold.h 假设规则体位于 children[0]，repetition 的每轮已有独立 child。稀疏化后增加静态事件 fold：
+`fold_event<E>(ctx, cursor, end) -> expr_result_t<Ctx, E>`。
+
+- sequence：按静态子类型依次 fold 非 void 子项，构造原来的值、tuple。
+- alternation：读取 winner，直接实例化对应分支的 fold。
+- repetition：读取 count，循环 fold 子表达式并 reserve 原大小的 vector。
+- optional：读取 0/1，构造 nullopt 或值。
+- 透明规则：直接 fold body。
+- ACT 规则：先 fold body，再以规则 span 调用 ACT，保持 post-order。
+- commit / attempt：透明转发。
+- 值叶子：构造轻量 leaf view，复用现有 E::fold。
+
+每次 fold 后检查游标恰好到达对应范围末尾，用于捕获识别计划与 fold 计划不一致的问题。
+
+ACT 仍只在最终接受路径执行；move-only 值、动作异常和消费式输入保持现有语义。fold 仍执行一次最终
+语义遍历，但只访问紧凑、前向排列的有效事件，不再追逐完整父子图。
+
 ## 5. Benchmark、内存测量与正确性验收
 
-### 5.1 当前标准 benchmark 协议
+### 5.1 手写前端导向的标准 benchmark 协议
+
+先固定功能口径，再比较时间。主交付配置为 **capture + `diag_single`**：成功时产生完整 Token/AST，
+失败时报告位置、found 和一个期望。`diag_full` 是另一项显式配置，不与普通手写 Lua 前端争夺主指标。
+这不改变当前库和 yueshi 的 full 默认值。
+
+#### 对照分层与通过条件
+
+| 对照 | 相同内容 | 用途与目标 |
+|---|---|---|
+| 同 Token、同 `AstDocument` 的手写 Lua 前端 | 输入所有权、Token/AST、消费位置、single 级错误、返回对象销毁 | 严格性能判据；先进入 10x，再以不超过约 3x 作为“同一级别”目标 |
+| 官方 Lua 5.4.8 `luaL_loadbuffer` | 相同源文件、成功/语法错误分类、state 与结果销毁 | 不同输出的完整前端工程参照；保留本机 100 ms 里程碑和 25–30 ms 冲刺目标 |
+| 本库旧版/新版 | 同一诊断策略、文法、输入和输出指纹 | 每个优化的保留/回退决定 |
+| `diag_full` 旧版/新版 | 完整期望集合及其现有语义 | 文法调试功能的兼容和专项成本，不与官方 Lua 计算“同一级别”比值 |
+
+严格手写参照尚未建立，因此当前官方比值不能替代严格结论。建立后，手写参照必须复用本项目的
+Token/AstDocument 定义和语义指纹，不做字节码生成或执行；source 所有权、fresh Context/state、结果销毁和
+错误格式化的计时边界要与被测 `compile_source` 一致。任何省略诊断或返回更弱输出的版本单列，不进入主比值。
+
+#### 指纹与模式元数据
+
+输出检查拆成两份：
+
+- **语义指纹**：Token id/负载/span、AST、成功或失败类别和消费位置。tree/capture、full/single 及严格手写
+  参照必须一致。
+- **诊断指纹**：full 对 full 精确比较完整集合；single 对 single 使用独立固定基线，不要求文本等于 full。
+  官方 Lua 只要求选定错误用例的成功/失败类别、非空消息及明确约定的位置/found，不要求 PEG 期望集合文本。
+
+每行结果必须带 executor、diagnostic policy、suite/workload 和输出类型，禁止把 full 与 single 当成同一指纹
+配置。当前 harness 的 `--diag-single` **只覆盖 standalone parse**，lex/full/error 仍走 full，且组合指纹把 AST
+和错误文本混在一起；因此必须先扩展词法和完整编译入口、拆分上述指纹，才能把新口径用于保留决定。现有
+`FRONTEND_BENCH_REFERENCE=1` 允许不同输出类型，但不能用来掩盖同 AST 前端之间的语义差异。
+
+#### 时间测量
 
 性能保留决定使用独立构建的旧/新 `yueshi_frontend_bench`，在相同 MSVC Release、相同机器和输入下做
-AB/BA 平衡对照。`--quick` 只用于指纹与失败路径 smoke check，不用于判断小幅度收益。当前主对照为：
+AB/BA 平衡对照。`--quick` 只用于指纹与失败路径 smoke check，不用于判断小幅度收益。诊断入口扩展后的
+主命令为：
 
 ```sh
-FRONTEND_BENCH_ARGS="--capture --full-only --suite corpus --iterations 20" \
+FRONTEND_BENCH_ARGS="--capture --diag-single --full-only --suite corpus --iterations 20" \
     sh test/perf/frontend_paired.sh <old>/yueshi_frontend_bench.exe \
                                     <new>/yueshi_frontend_bench.exe 8
 ```
 
-- corpus 是 Lua 5.4.8 的 33 个根级文件、446,121 字节；`full` 包括词法、Token、语法、AST、诊断和析构。
-  修改词法或 parser 时另报 `lex` / `parse`，但不以独立阶段替代 full 验收。
+官方对照在相同轮次中让 A 使用上述 single 配置、B 使用官方可执行文件，并设置
+`FRONTEND_BENCH_REFERENCE=1`。严格手写参照可用同一脚本，但必须关闭 reference 模式并直接比较语义指纹。
+在入口扩展前，原有无 `--diag-single` 命令只作为 full 的过渡兼容测量，不能冒充手写主对照。
+
+- corpus 是 Lua 5.4.8 的 33 个根级文件、446,121 字节；`full` 包括词法、Token、语法、AST、所选诊断和析构。
+  修改词法或 parser 时另报同策略的 `lex` / `parse`，但不以独立阶段替代 full 验收。
 - 每个定向负载 `lex-scan`、`expr-dense`、`stat-dispatch` 使用 `--suite micro --workload NAME
   --full-only --iterations 20`，同样运行 8 轮 AB/BA。需要逐文件数据时加 `--per-file`。
+- 错误路径不混入成功 corpus 的比值。`error-syntax`、`error-lex` 分别报告，并增加缺失 `end`、意外 Token、
+  非法字符、未完成字符串/转义、未闭合长括号和经过回溯后的失败样例。现有 `error-lex` 只有未结束的短
+  字符串，非法字符一类的词法诊断文本不在指纹里。微秒级输入使用固定内层 batch 或足够迭代，让每轮计时
+  远离计时器分辨率；每次仍创建 fresh Context/state，不把一次调用重复复用为“fresh”。
 - 每轮每个文件先 warmup，再计时 20 次；每次使用新 Context，并检查成功、消费位置和输出计数。文件读取、
   指纹格式化和参考输出在计时区外。suite 时间是逐文件均值的和，不是拼接成一个大文件。
 - 8 轮使两个二进制各有 4 次先手/后手。另跑同二进制 8 轮对照估计残余噪声；差异处于该范围时记为
   “未证实”，不按收益宣传。历史上的 7 轮/3 次 ABAB 数字保留为历史记录，不与新协议混成一次测量。
 - 计时构建不启用 allocation/capture 插桩，测量期间不并行构建或运行其他 CPU 重负载。不同机器状态、
   编译器和编译选项的绝对时间不拼接；quick 与 paired 的绝对时间也不拼接。
+- 进程固定在同一逻辑处理器并以高优先级运行。本机是 P/E 混合架构，不固定核时同一二进制的 corpus full
+  会在约 243–345 ms 之间漂移，中途的核迁移还会污染 AB/BA 中位数；`frontend_paired.sh` 本身不设置
+  亲和性。绝对时间还随机器状态整体漂移，只比较同一轮内的相对值。
+- 对照双方都从记录了提交号的源码构建，复制保存的旧二进制不能充当基线。`build-perf-msvc/baseline-d4a`
+  里的 bench 实际是 static-first 构建，曾让一次对照得出与相对 main 相反的结论。
 - `yueshi_frontend_phases` 和 `yueshi_frontend_stats` 分别提供识别/fold/析构分解及规则、分支、rewind、
   capture 计数。计数用于解释成本，不能替代时间验收。
 
+#### 阶段指标与决策门槛
+
+实施前先补覆盖率并固定基线：增加 direct/group/no-match/generic 分派计数，以及实际 FIRST 探测、被跳过
+规则帧和各类语义事件的数量；固定当前 full/single 指纹和诊断样例。
+
+- D4a 同时报告 corpus lex/full 和 stat-dispatch。
+- D2 同时报告 corpus parse/full、capture 识别、AST fold 和事件数/Token。
+- 内存独立采样分配调用、实时高水位、事件日志峰值、进程峰值和 AST retained。
+
+继续条件：
+
+- D4 覆盖率提高但时间不变：检查诊断补记和表访问成本，不立即扩大表规模。
+- D2 事件数下降但 full 不变：停止进一步压缩单条事件，转向确定性 parser 循环。
+- 两项都有效后，再评估 D1 删除诊断传输，以及 LR 图的局部 sparse 适配。
+
 每次交付先通过 `ALL_BUILD`、完整 CTest，以及 tree、capture、capture+diag-single 的 corpus/micro/error/
-recovery 指纹。正确性包括消费位置、full/single 期望、动作最终路径执行和预期失败，而不只比较 AST 根节点。
-官方 Lua 对照使用 `FRONTEND_BENCH_REFERENCE=1` 和 full-only；它输出 Proto/字节码，本项目输出 AST，所以仅作
-完整前端工程目标，不作为同输出下界。
+recovery 语义和各自诊断指纹。正确性包括消费位置、full/single 期望、动作最终路径执行和预期失败，而不只
+比较 AST 根节点；测试覆盖重叠前缀、nullable、未知谓词、cut/Abort、matcher 回退、动作异常和 LR 回退。
+full 的时间与内存仍单独记录；若某优化用 full 成本换取 single 收益，必须同时给出两组同轮数据，不能只
+报告有利的一组。
 
 ### 5.2 独立内存采样
 
 `yueshi_frontend_memory` 和未插桩的 `yueshi_frontend_rss` 分别统计分配请求与 Windows 进程峰值。
 每个阶段/负载使用独立进程；AST S-expression 和指纹只在吞吐/正确性程序中生成，避免调试字符串
-污染峰值。官方 Lua 对照另用 `lua_Alloc` 统计 C 核心分配，并在独立未插桩程序中查询同一 Windows
-进程峰值；它的 retained 包含 Lua state/Proto，不与 AST retained 直接判等。方法见
+污染峰值。内存主对照同样使用 single，且词法、完整编译和错误路径都要应用该策略；full 另行采样。
+严格手写同 AST 参照可以直接比较累计分配、分配调用、实时高水位、retained 和进程峰值。官方 Lua
+对照另用 `lua_Alloc` 统计 C 核心分配，并在独立未插桩程序中查询同一 Windows 进程峰值；它的 retained
+包含 Lua state/Proto，不与 AST retained 直接判等，分配器覆盖范围也与全局 `new` 不同。方法见
 [前端 baseline](../test/perf/FRONTEND_BASELINE.md)。
 
 通用 `peglib_bench` 需要加入同口径内存覆盖，至少包括 JSON、算术回溯、LR、memo 重用和诊断负载。
@@ -410,7 +616,25 @@ AST arena/index 输出主要依据 fold、分配次数、retained 和缓存行�
 corpus 仍有 657,570 次规则求值和 2,563,599 次 alternation 失败，约每 Token 6.2 次规则求值、24 次分支
 失败。后续按以下顺序处理，不再扩大局部叶子预检或微调 Token 内联布局。
 
-#### D1. 无诊断成功路径，失败时重算 full
+本阶段定义为“确定性识别 + 稀疏语义输出”。D3 已落地（见第 7 节），D1 暂缓，执行顺序为：
+
+```text
+共用静态分析
+  → D4a：字符/Token 分派垂直切片
+  → D2：非 LR 区域的稀疏事件与游标 fold
+  → D4b：literal/trie、正规扫描和静态 lexicon
+```
+
+本阶段继续保持单遍识别和现有 full/single 诊断契约。Lua 的词法和语法 RULE、ACT 保持原样：trivia 规则、
+`token` 的分支顺序和 `+token` 循环都不为性能改写，它们的成本由引擎的确定性分派和稀疏事件消除。手工
+改写文法只作为对照实验，用来估计自动计划的上限。动手前先按 5.1 补齐分派计数、FIRST 探测、被跳过
+规则帧和语义事件数量，并固定 full/single 指纹与诊断样例。
+
+以下各节按编号排列，不代表执行顺序。
+
+#### D1. 无诊断成功路径，失败时重算 full（暂缓）
+
+D4a 与 D2 都满足 5.1 的继续条件后再评估，不阻塞主线。
 
 先补 `record_failure`、摘要 merge/absorb/replay 的独立插桩，确认分支失败对应的实际诊断调用量；随后
 实现 4.4 的 capture `diag_none`，先在独立入口验证，再由 yueshi 组合“成功快路径、失败 full 重算”。
@@ -422,22 +646,28 @@ corpus 仍有 657,570 次规则求值和 2,563,599 次 alternation 失败，约�
 - ACT 至多执行一次，诊断重算不重复动作，动作异常和 EscapeError 不重复；
 - 使用 5.1 的 8 轮 AB/BA、20 次迭代及同二进制噪声对照，同时报告错误输入的额外成本。
 
-若无摘要路径仍没有稳定 full 收益，则不提升为 yueshi 默认，继续 D2；该结果将否定“诊断传输是当前
-首要瓶颈”的假设，而不是用更多局部诊断微调延续实验。
+若无摘要路径仍没有稳定 full 收益，则不提升为 yueshi 默认；该结果将否定“诊断传输是当前首要瓶颈”的
+假设，而不是用更多局部诊断微调延续实验。
 
 #### D2. 稀疏语义 capture，减少最终图和 fold 遍历
 
-把识别结构转换为静态计划驱动的语义事件：值叶子记录源范围，带 ACT 的规则保留必要边界，alternation
-保存 winner，repetition 保存连续子范围和计数。void sequence、透明规则和纯控制包装不再默认形成完整
-父子链节点；fold 使用前进游标读取连续事件。复杂 LR 继续使用现有共享 seed 图和回滚协议。
+把识别结构转换为 4.6 的静态计划驱动语义事件：值叶子记录源范围，带 ACT 的规则保留必要边界，
+alternation 保存 winner，repetition 保存连续子范围和计数。void sequence、透明规则和纯控制包装不再
+默认形成完整父子链节点；fold 换成 4.7 的前进游标读取连续事件。
+
+首个能力边界按 start 的可达规则图选择执行器：不含复杂 LR 的区域使用稀疏事件，含复杂 LR 的规则继续
+使用现有共享 seed 图和回滚协议；首版不做事件流与 LR 图的双向适配。先在小型非 LR 文法验证事件范围、
+空 repetition、optional、透明规则和动作顺序，再分别接入 yueshi lexer 与 parser 的现有 RULE。LR、
+skipper、recovery 保持现有能力边界。
 
 这一阶段的首要指标是最终事件数/Token、parser capture 识别时间和 AST fold 时间，其次才是单条记录字节数。
 动作仍在最终接受路径执行，full/single 诊断、列表形状、move-only 值、cut 和异常清理必须对照。不能以
 减少记录为名改变 AST 或重放回溯分支动作。
 
-#### D3. 统一 TokenStream 与 AstDocument 的文本所有权
+#### D3. 统一 TokenStream 与 AstDocument 的文本所有权（已落地）
 
-短期可清理 `parser_grammar.h` 中 `Name -> 字段/goto/函数名/局部变量` 的二次字符串复制。结构性方案为：
+`Name -> 字段/goto/函数名/局部变量` 的二次字符串复制已消除：AST 文本是共享 `TextStore` 上的视图，
+不再拥有 `std::string`。结构为：
 
 ```text
 TokenStream { source, tokens, decoded_text_arena }
@@ -447,15 +677,24 @@ TextRef    { offset, length } 或 StringId
 ```
 
 名字和无转义文本直接引用源码，只有需要解码的内容进入连续 arena；AST 传递 TextRef/StringId，避免每个
-名字和每次 AST 变换复制字符串。独立 `tokenize()` 返回拥有源码的 TokenStream，现有 vector<Token> 接口可
-保留为物化适配层。返回 AstDocument 才能维持当前 AST 的所有权契约，裸 string_view 不得指向已销毁的
-Tokenizer。验收覆盖空字节、长文本、转义、移动后的所有权和独立 tokenize 生命周期。
+名字和每次 AST 变换复制字符串。`tokenize_stream()` 返回拥有源码的 TokenStream，旧 `tokenize()` 与
+`Parser(vector<Token>)` 保留为物化兼容适配层。返回 AstDocument 才能维持当前 AST 的所有权契约，裸
+string_view 不得指向已销毁的 Tokenizer。验收覆盖空字节、长文本、转义、移动后的所有权和独立 tokenize
+生命周期。实测见第 7 节。
 
-#### D4. 在简化后的计划上做 token 级分派
+#### D4. 确定性分派
 
-诊断快路径和稀疏输出明确后，再评估首元素 switch、literal/trie、关键字长度分派和正规 token 计划。任意
-`pred(lambda)` 仍不能自动推导字符类别；可通过谓词类型的外部 trait/工厂标注提供分类，保持 RULE/ACT
-不变，未标注谓词保守回退。AOT 与 SIMD 只展开这些已验证计划，暂不单独作为收益来源。
+D4 分两步：D4a 在 D2 之前，D4b 在 D2 之后。
+
+D4a 落实 4.2 的共用静态计划和 4.5 的 ChoicePlan：实现 StaticInfo、谓词分类 trait、四种决策结果与有界
+表后端，接入现有 token、ops、stat RULE。首版保持现有 capture 输出，独立验收；corpus lex/full 与
+stat-dispatch 同时报告，并带 tree 对 capture 的 full/single 诊断对照。D4a 已实现并合入 main，
+实测见第 7 节。
+
+D4b 扩展 literal/trie、关键字长度分派、操作符循环和可标注谓词的正规扫描，并将 `name_token()` /
+`operator_token()` 的 std::map 查找迁到静态 lexicon；最后这项是语义转换优化，单独测量。任意
+`pred(lambda)` 仍不能自动推导字符类别；分类只来自谓词类型的 additive trait，未标注谓词保守回退，
+RULE/ACT 不变。AOT 与 SIMD 只展开这些已验证计划，暂不单独作为收益来源。
 
 ### E. 默认策略、完整能力、AOT 与 SIMD
 
@@ -572,4 +811,34 @@ AOT 用于展开已经验证的规则计划，不直接实现机器码后端。�
   源码）。`memory_usage()` 的 corpus 分解为节点 payload 3,749,240、列表 786,724、arena 开销
   252,984、synthetic 323 字节，共 85,753 个节点；full 另有源码 446,351 和解码 6,541 字节。
   pre-lexed parse 的外部共享源码不计入新增 retained，容量分解不与全局 new 的总数逐项强行求和。
-  识别计数与 capture 记录数未变，100 ms 目标仍未达到，后续继续既定 D1/D2/D4。
+  识别计数与 capture 记录数未变，100 ms 目标仍未达到，后续按 D 的顺序推进：共用静态计划 → D4a → D2
+  → D4b，D1 暂缓。
+- `perf/static-first-sparse-wip`（2d877d5）未保留。它在引擎里加入 nullable 前缀 FIRST、谓词/matcher
+  分类 trait 和连续指针标量扫描，同时用新 `discard` 组合子把 Lua 词法的 trivia 改写为内联循环，并迁移
+  静态 lexicon。固定逻辑处理器 0 的 8 轮 AB/BA、20 次迭代 capture 对照（同二进制对照 lex -0.2%、
+  parse +0.1%、full 0.0%）中，完整分支的 corpus full 为 -11.4%（lex -17.5%、parse -1.4%），micro
+  合计 -8.9%。只保留引擎、还原词法 RULE 后，corpus lex +6.5%、parse -2.0%、full +3.1%，micro
+  合计 +4.2%（expr-dense +4.6%、stat-dispatch +5.1%）：收益全部来自改写文法，而本阶段不改 RULE，
+  所以整体不采纳。计数给出了原因：`capture_first<plus>` 被删后 `ws = +set(...)` 不再被 FIRST 跳过，
+  词法规则求值 657,570 → 778,176、repetition 失败 241,444 → 478,697；parser 侧 alternation 失败
+  604,250 → 339,371、rewind 135,589 → 25,797、规则求值 -4.1%，最终记录不变，时间只在单轮波动
+  范围内，而名字/运算符密集的 micro 变慢，对应 full 诊断下被跳过分支的期望补记和集合合并。另有三个
+  缺陷：被穿过的 nullable 规则在跳过路径被补记规则名，capture 的 full 期望集合比 tree 多一项；非法
+  字符和未闭合长括号的词法错误文本因规则删除而改变，现有 `error-lex` 指纹没有覆盖；连续扫描、静态
+  lexicon 与 nullable FIRST 混在一次改动里，没有各自的独立测量。可沿用 4.2 的两条约束：FIRST 结论
+  只增不减，穿过 nullable 规则时不记录规则名。
+- D4a（提交 823fe8b）不改 RULE，只给谓词和长括号 matcher 标注符号类。固定核 8 轮 AB/BA 对照相对
+  bbfe93e（同二进制对照 lex -0.5%、parse -1.6%、
+  full -0.2%）为 corpus full -12.5%（lex -20.3%、parse -2.4%），standalone parse 在 single 下 -5.8%，
+  micro 合计 -10.4%（stat-dispatch -11.2%、expr-dense -10.3%、lex-scan -8.1%）。词法规则求值
+  657,570 → 346,466（-47.3%）、rewind -93.0%，`token` 的决策 94.9% 为 direct；parser 规则求值 -1.0%、
+  rewind -8.6%，两侧最终记录不变。full 累计分配 +1.3%、分配调用 +1.8%、实时高水位 +0.4%，retained
+  不变。收益全部来自引擎：改写词法 RULE 的 static-first 是 -11.4%。
+- D4a 过程中确认了三件事。ae75db1 把每个规则体放进一个非 constexpr 构造的 `static const
+  CaptureRulePlan`，动态初始化的护栏落在每次规则求值上，这是它 parser 回退的来源；现在无表的规则
+  保持 main 的原样，有表的规则在文法是常量表达式时编译期建表、常量初始化。它提交说明里的“回退 5.3%”
+  来自以 static-first 构建充当基线。被穿过的 nullable 规则补记规则名的缺陷已修：ordered choice 只
+  补记到首个 nullable 分支；左边缘上的 cut、commit/attempt、未分类 matcher、recovery 和左递归显式
+  成为回退屏障。parser 仍只有 `stat` 和 `simple_exp` 建表，`stat` 的多数语句以 Name 或 `(` 开头、三个
+  分支共享，查表只省掉之前 13 个分支的探测；parser 时间持平属于 5.1 的“覆盖率提高但时间不变”，按
+  继续条件转向 D2。
