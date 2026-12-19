@@ -33,6 +33,11 @@ build-bench/test/Release/yueshi_frontend_stats.exe --rule-stats --suite corpus
 # A measurement run, then an alternating comparison of two builds:
 build-bench/test/yueshi_frontend_bench
 sh test/perf/frontend_paired.sh <old>/yueshi_frontend_bench <new>/yueshi_frontend_bench
+
+# The pinned comparison of two builds in one run: fingerprints, A/B with
+# same-binary controls, phases, stats and memory, every process on one logical
+# processor, each burst started only when the machine has settled:
+powershell -File test/perf/frontend_pinned.ps1 -Base <old>/Release -New <new>/Release -Out <results> -Memory
 ```
 
 The default is three timed iterations per file. `--quick` uses one; `--iterations N`
@@ -246,17 +251,24 @@ format changes these fingerprints and requires a new fingerprint baseline.
 
 `yueshi_frontend_phases` uses the real Lua grammar but times recognition, fold,
 returned-value destruction and parser-state destruction separately. Recognition
-with the capture executor is timed four times per stage: with records kept and
-with compile-time record storage disabled (`CaptureRecognitionContext`), under
-the full policy and under the single one. `lex_capture` and `parse_capture` are
-what `LexerMode::capture` and `ParserMode::capture` run; a capture column minus
-its no-record column is what writing the records costs, and the full column
+with the capture executor is timed for both of its logs, each with output kept
+and with storage compiled out, under the full policy and under the single one.
+`lex_capture` and `parse_capture` are the linked graph the executor kept before
+sparse events; `lex_events` and `parse_events` are the semantic events it
+records for a rule that reaches no left recursion, which the frontend's rules
+do, so those are what `LexerMode::capture` and `ParserMode::capture` run. The
+event columns come after the graph's, so the first sixteen keep their meaning.
+`lex_events_norecord_single` and `parse_events_norecord_single` are the events
+executor's no-storage control under the single policy. An events column minus
+its no-record column is what writing the events costs; a capture column minus
+the events column is what the linked graph cost over them; the full column
 minus the single column is what the complete expectation set costs over one
 expectation. `lex_tree` and `lex_fold` share one tree parse; `ast_fold` follows
-the storing parse under the full policy. The lexer phases apply Tokenizer's
-leading-`#` line handling. Every iteration checks success, consumption, Token
-count and AST root kind; the full Token/AST and diagnostic fingerprint gate
-remains `yueshi_frontend_bench`.
+the storing graph parse under the full policy and `ast_event_fold` the storing
+events parse. The lexer phases apply Tokenizer's leading-`#` line handling.
+Every iteration checks success, consumption, Token count and AST root kind;
+the full Token/AST and diagnostic fingerprint gate remains
+`yueshi_frontend_bench`.
 
 `yueshi_frontend_stats --stats-only` is a separate `PEGLIB_CAPTURE_STATS` build.
 It reports one fresh lex and parser run per file, including rule evaluations,
@@ -264,14 +276,18 @@ active-chain visits/depth, simple and generic rule frames, failed alternatives
 and repetitions, rewind operations, final/reachable/rewound records and capture
 storage. The reachable records are also counted by what they stand for: a rule
 with a value, a value leaf, an alternation with its winner, a repetition or
-sequence, and a boundary kept for diagnostics alone (a void rule). `tokens` and
-`ast_nodes` are the outputs those records stand for, so `records_*` over `tokens`
-is the events-per-Token baseline of a sparse event log. Statistics builds mark a
-value leaf's record, which otherwise has no tag and no winner to tell it from an
-empty repetition; the timing builds never do. Counts are summed over files; max
-depth and storage live peak are maxima. The lexer statistics retain captures,
-matching `LexerMode::capture`. Neither instrumented executable is used for
-ordinary throughput numbers.
+sequence, and a boundary kept for diagnostics alone (a void rule). Statistics
+builds mark a value leaf's record, which otherwise has no tag and no winner to
+tell it from an empty repetition; the timing builds never do. The same row also
+runs the sparse executor, whose columns come after the graph's: `events_written`
+counts every event, backtracked ones included, `events_rewound` those backtracking
+removed, and `events` those left, by kind (`events_rule`, `events_leaf`,
+`events_choice`, `events_repetition`), with their storage. `tokens` and
+`ast_nodes` are the outputs both stand for, so records and events over `tokens`
+are the two logs' events-per-Token. Counts are summed over files; max depth and
+storage live peak are maxima. The lexer statistics retain captures, matching
+`LexerMode::capture`. Neither instrumented executable is used for ordinary
+throughput numbers.
 
 ## Official Lua target baseline on 2026-12-14
 
@@ -1502,3 +1518,180 @@ two policies and, in reference mode, against `yueshi_official_bench`; its
 comparison rules were checked on synthetic rows as well. The repository's files
 are not formatted with its own `.clang-format` (clang-format 22 reflows
 unrelated lines), so the new code follows the surrounding layout by hand.
+
+## Sparse semantic events on 2026-12-19
+
+The capture executor now records semantic events for a rule that reaches no
+left recursion (`docs/DESIGN.md` 4.3.2, `docs/PERFORMANCE.md` 4.6 and 4.7).
+Every rule of the Lua lexer and parser does, so `LexerMode::capture` and
+`ParserMode::capture` run the sparse log. A rule with an action, an alternation
+with a value and a repetition over a value keep one event each; sequences,
+transparent rules and rules whose void body yields a default value record
+nothing; backtracking truncates the log. The baseline is `6531089`, whose engine
+is that of `823fe8b`; both sides are MSVC Release builds of the recorded
+sources. No Lua `RULE` or `ACT` changed.
+
+**How it was measured.** `test/perf/frontend_pinned.ps1`, in one run on an
+otherwise idle machine, 20:40 to 20:53: every process on logical processor 0 at
+high priority; each burst started only when two calibration runs of the baseline
+bench agreed to within 5%, and followed by a third. The calibrations stayed
+within 32.2 to 34.3 ms for `lex`, 70.2 to 76.3 for `parse` and 103.5 to 109.8 for
+`full` throughout, and the same-binary controls are within 1.4% in every workload
+but the quarter-millisecond recovery one. An earlier attempt the same afternoon,
+with other applications active, was discarded: the baseline's `full` moved
+between 106 and 168 ms, the tree executor, which this change does not touch,
+between 392 and 567 ms, and a set taken right after a 25-minute build read 30%
+high in its untouched columns. That is what the calibration gate is for.
+
+| calibration: baseline bench, single, capture, corpus | lex | parse | full |
+|---|---:|---:|---:|
+| before A/B, single | 33.853, 33.229 | 73.407, 72.448 | 108.620, 107.559 |
+| after it; before control, single | 32.422; 32.584, 32.634 | 70.836; 71.114, 71.028 | 104.703; 104.650, 105.817 |
+| after it; before A/B, full | 32.452; 33.134, 32.215 | 70.765; 71.070, 71.252 | 104.308; 103.730, 103.453 |
+| after it; before control, full | 32.453; 32.325, 32.377 | 70.755; 70.515, 70.839 | 104.805; 104.477, 104.655 |
+| after it; before phases | 32.381; 32.295, 32.174 | 70.982; 70.208, 70.487 | 104.632; 104.170, 103.981 |
+| after phases | 34.268 | 76.260 | 109.811 |
+| before memory; after memory | 32.924, 32.586; 32.652 | 72.236, 71.614; 71.994 | 106.352, 105.350; 106.178 |
+
+### Events by kind
+
+`yueshi_frontend_stats --stats-only`, one pass, capture:
+
+| | corpus lex | corpus parse | micro lex | micro parse |
+|---|---:|---:|---:|---:|
+| Tokens / AST nodes | 106,737 | 106,737 / 85,753 | 23,746 | 23,746 / 20,776 |
+| rule evaluations | 346,466 | 587,308 | 84,686 | 111,838 |
+| records: the linked graph | 341,221 | 1,376,108 | 82,062 | 269,567 |
+| per Token, per AST node | 3.20 | 12.89, 16.05 | 3.46 | 11.35, 12.97 |
+| events: the sparse log | 280,417 | 958,143 | 65,228 | 188,493 |
+| per Token, per AST node | 2.63 (-17.8%) | 8.98, 11.17 (-30.4%) | 2.75 (-20.5%) | 7.94, 9.07 (-30.2%) |
+| a rule with an action | 106,775 | 453,793 | 23,749 | 86,358 |
+| a value leaf | 244 | 8,983 | 128 | 5,216 |
+| an alternation with its winner | 173,365 | 98,902 | 41,348 | 24,770 |
+| a repetition over a value | 33 | 396,465 | 3 | 72,149 |
+| events written, backtracked ones included | 286,810 | 1,036,342 | 68,108 | 207,249 |
+| events backtracking removed | 6,393 | 78,199 | 2,880 | 18,756 |
+| record storage allocated | 13,843,608 | 55,350,352 | 3,317,024 | 10,831,312 |
+| event storage allocated | 9,134,080 | 30,916,496 | 2,113,160 | 6,075,184 |
+
+The parser's 814,430 repetition and sequence records split into 417,965
+sequences, which are gone, and 396,465 repetitions with a value, which each keep
+one event for their count. Its 453,793 rule events and 98,902 alternation events
+are what those records were. The lexer loses the 58,969 records of the rules
+that yield the default Token (`ws`, `linebreak`, `comment_line`, and the five
+`comment_long` ones); what it writes is one alternation event per Token, for
+`token`'s seven-branch choice, and one per comment for `comment`'s: 173,365 of
+its 280,417 events. Only 7.5% of the parser's events are backtracked: FIRST
+dispatch and the repetition prechecks fail a branch without opening it. The
+counts are the same in the discarded attempt and in the quick run of the script:
+they do not depend on the machine.
+
+### Recognition and fold, one binary
+
+`yueshi_frontend_phases --suite corpus` and `--suite micro`, medians of seven
+pinned runs, ms. The graph columns are the linked capture log, the events
+columns the sparse one; both are in the same binary.
+
+| | lex, graph | lex, events | parse, graph | parse, events | AST fold, graph | AST fold, events |
+|---|---:|---:|---:|---:|---:|---:|
+| corpus, single policy | 27.397 | 24.265 | 52.613 | 34.396 | 24.047 | 12.729 |
+| lex-scan, single policy | 0.849 | 0.712 | 1.141 | 0.684 | 0.467 | 0.252 |
+| expr-dense, single policy | 1.973 | 1.651 | 2.387 | 1.572 | 0.983 | 0.495 |
+| stat-dispatch, single policy | 3.111 | 2.818 | 6.392 | 3.716 | 2.829 | 1.332 |
+| micro, single policy | 5.939 | 5.199 | 9.920 | 5.967 | 4.299 | 2.084 |
+| corpus, full policy | 101.956 | 99.129 | 66.862 | 45.130 | | |
+
+What writing the output costs, corpus, single policy: recognition with storage
+minus the same executor compiled with none, divided by what it wrote.
+
+| | no storage | recognition | writing | per output written |
+|---|---:|---:|---:|---:|
+| lexer, graph | 23.223 | 27.397 | 4.174 | 12.2 ns per record |
+| lexer, events | 22.117 | 24.265 | 2.148 | 7.7 ns per event |
+| parser, graph | 31.392 | 52.613 | 21.221 | 15.4 ns per record |
+| parser, events | 26.057 | 34.396 | 8.339 | 8.7 ns per event |
+
+- **The parser's recognition is 34.6% faster under the single policy and 32.5%
+  under the full one; the lexer's 11.4% and 2.8%.** The AST fold takes 47.1% of
+  the time it did: 12.729 against 24.047 ms for 85,753 nodes.
+- **Writing an event is about half the work of linking a record**: 8.7 against
+  15.4 ns in the parser, 7.7 against 12.2 in the lexer, and there are fewer to
+  write.
+- **The events executor's no-storage control is itself faster than the graph's**,
+  26.057 against 31.392 ms in the parser. They are two instantiations of one
+  executor, and the graph's keeps branches on records that are never there. Of
+  the 18.2 ms between the graph's and the events' parser recognition, 8.3 is
+  writing and 5.3 that difference in the control flow; how the two were compiled
+  is the rest, which the same-binary A/B below does not carry.
+- Destroying the capture state is 2.248 → 2.179 ms in the parser and 0.973 →
+  1.245 in the lexer: within 0.3 ms for a log that is half the size.
+
+### End to end
+
+`yueshi_frontend_bench`, `--capture`, eight AB/BA rounds of 20 timed iterations,
+medians; the control columns are the new binary against itself in the same run.
+
+| workload | single: base | new | change | control | full: base | new | change | control |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| corpus `lex` | 32.628 | 29.097 | -10.8% | -1.4% | 107.496 | 103.848 | -3.4% | 0.2% |
+| corpus `parse` | 71.664 | 43.559 | -39.2% | -1.4% | 84.311 | 55.393 | -34.3% | -0.1% |
+| corpus `full` | 105.751 | 73.799 | -30.2% | -0.4% | 195.692 | 161.785 | -17.3% | -0.3% |
+| micro `lex` | 7.047 | 6.223 | -11.7% | -0.4% | 19.319 | 18.447 | -4.5% | 0.6% |
+| micro `parse` | 12.743 | 7.496 | -41.2% | 0.3% | 15.263 | 9.750 | -36.1% | -0.1% |
+| micro `full` | 20.364 | 14.220 | -30.2% | 0.4% | 35.907 | 29.175 | -18.7% | 0.3% |
+| `core-recovery` | 0.261 | 0.266 | 1.9% | 1.2% | 0.262 | 0.265 | 1.1% | 0.2% |
+
+Under the single policy every round of a side is within 1% of its median on the
+corpus: `full` 105.373 .. 106.890 against 73.330 .. 74.579 ms. Under the full
+policy the micro workloads have one round about a fifth above the rest, on both
+sides alike, which the medians do not carry. The recovery workload does not go
+through capture and is a quarter of a millisecond; its columns are the
+resolution of that workload.
+
+**Corpus `full` under the single policy is 73.8 ms**, from 105.8: the first time
+under the 100 ms of section C of the plan. The official parser took 8.085 ms for
+the same corpus on 2026-12-16, so this is about nine times that, from different
+runs. Under the full policy the change is -17.3%: the lexer's expectation sets
+are four fifths of `lex` there, and its -3.4% is ten times its control.
+
+### Memory
+
+Corpus, `--capture --diag-single`, through `frontend_memory.ps1`, in the same
+run: baseline → new.
+
+| measurement | lex | parse | full |
+|---|---:|---:|---:|
+| allocated bytes | 19,161,988 → 14,443,217 (-24.6%) | 62,940,972 → 38,443,546 (-38.9%) | 82,100,288 → 52,884,091 (-35.6%) |
+| allocation calls | 3,473 → 3,219 (-7.3%) | 72,320 → 70,660 (-2.3%) | 75,727 → 73,813 (-2.5%) |
+| live peak bytes | 1,564,475 → 1,176,286 (-24.8%) | 5,364,724 → 3,180,071 (-40.7%) | 5,742,903 → 3,558,250 (-38.0%) |
+| retained bytes | 4,434,744 → 4,434,744 | 4,789,640 → 4,789,640 | 5,246,033 → 5,246,033 |
+| peak working set bytes | 7,008,256 → 6,598,656 (-5.8%) | 12,619,776 → 12,169,216 (-3.6%) | 12,378,112 → 9,740,288 (-21.3%) |
+| peak private bytes | 3,514,368 → 3,219,456 (-8.4%) | 9,023,488 → 7,909,376 (-12.3%) | 8,073,216 → 5,816,320 (-28.0%) |
+
+Under the full policy, from the discarded attempt (its allocation counts are
+exact and were the same under the single policy): `full` allocated
+107,796,881 → 78,580,684 bytes (-27.1%) in 133,570 → 131,656 calls (-1.4%), with
+a live peak of 5,822,590 → 3,637,937 (-37.5%).
+
+The parser's log is 24.5 MB less to allocate per corpus pass (55.4 → 30.9 MB in
+the statistics build), and the allocation calls fall by exactly the 1,660 blocks
+that is: every other count is the AST's and the Context's. The output is the
+same, so the retained bytes are.
+
+### Verification
+
+`ALL_BUILD` without warnings, 34/34 CTest, 270 doctest cases with 40,870
+assertions in `peglib_test`, 80 cases with 1,780 in `peglib_yueshi_compat_test`
+and 9 with 147 in `peglib_yueshi_frontend_test`. The bench, phases, stats,
+memory and RSS binaries were rebuilt from the final source before this run.
+Compiling `parser.cpp` takes 75 s against 60 s in the baseline tree: the
+reachability walk and the event fold's instantiations.
+
+With `--per-file`, the semantic and the diagnostic fingerprints of all 117 rows
+agree with the baseline in tree, in `--capture` and in `--capture --diag-single`
+(351 comparisons, the script's gate), which covers the Token stream of every
+corpus file through the sparse lexer, the AST through the sparse parser, and the
+two error workloads' wording and place. `capture_events_test.cpp` holds the
+hand-derived event log of a small grammar and passed in a Debug build as well,
+with the cursor's assertions in. MSVC only; there is no GCC or Clang on this
+machine.

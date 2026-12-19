@@ -6,6 +6,44 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added — sparse semantic events for a rule that reaches no left recursion
+
+- **`parse_ast_capture` writes semantic events for a rule from which no
+  left-recursive rule is reachable.** A value leaf records its source range; a
+  rule with an action, its range ahead of its body's events; an alternation with
+  a value, its winner ahead of the winning branch's; `*`, `+`, `n*` and `-e` over
+  a value, the count ahead of the iterations'. Sequences, predicates, `cut`,
+  transparent rules and rules whose void body yields a default value record
+  nothing. Backtracking truncates the log: nothing links one event to another,
+  so there is no sibling link to undo. An event is 32 bytes on MSVC x64, in the
+  same 256-item blocks as the records. `peg::detail::SemanticEvent` and
+  `EventKind` are in `fold.h`; `peg::detail::CaptureContext<Ctx, Sparse>` selects
+  the log.
+- **The fold reads the events with a forward cursor**,
+  `fold_event<E>(ctx, cursor)` and `fold_events<G, Tag>(ctx, log, end)`: the
+  same static types and the same action order, one pass over contiguous events.
+  A debug build asserts that the cursor stops where each event that heads others
+  says it ends.
+- **One executor, two outputs.** The FIRST dispatch, choice tables, cut scopes,
+  diagnostics and shared-prefix plans are one implementation for both logs. The
+  shared-prefix plan writes one rule event ahead of the shared prefix, for
+  whichever factored branch wins, so the factored branches have to agree on
+  having an action; when they do not, it takes the ordered path.
+- **Left recursion keeps the linked graph.**
+  `peg::detail::capture_sparse_v<G, Tag>` walks the rules reachable from the
+  start rule. Recovery and skippers keep their boundary.
+- **`yueshi_frontend_phases` times the events executor next to the graph**
+  (`lex_events*`, `parse_events*`, `ast_event_fold_ms`), in columns after the
+  existing ones. **`yueshi_frontend_stats` counts the events by kind**, and
+  those written and those backtracking removed.
+- **`capture_events_test.cpp`** checks the events a small grammar writes against
+  a hand-derived log (rule, choice, repetition and leaf; an empty repetition;
+  an absent and a present optional; both winners; a failed parse leaving
+  nothing), the fold's values, action order and diagnostics against the tree
+  executor, and that a rule reaching left recursion keeps the linked executor.
+  The existing capture tests run through the events for every grammar without
+  left recursion.
+
 ### Added — a diagnostic policy for every frontend stage, split fingerprints and record kinds
 
 - **`ys::lua::BasicTokenizer<Diag>`, `BasicParser<Diag>` and

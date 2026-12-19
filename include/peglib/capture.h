@@ -1,9 +1,13 @@
 // Experimental capture-based recognition for parse_ast_capture().
-// Captures are lightweight, index-linked records in fixed-size segments.
-// Failed branches rewind records and shared sibling links; the final graph is
-// folded without materializing TreeNodes.
+// Captures are lightweight records in fixed-size segments. The linked log
+// is a parent/child graph: failed branches rewind records and shared sibling
+// links, the final graph is folded without materializing TreeNodes. The
+// sparse log is for a rule that reaches no left recursion: semantic events
+// in the order the fold reads them (fold.h), where backtracking is a
+// truncation.
 #pragma once
 #include "peglib/expr.h"
+#include "peglib/fold.h"
 
 #include <algorithm>
 #include <array>
@@ -175,6 +179,15 @@ struct CaptureStats
     std::size_t records_container = 0;
     std::size_t records_diagnostic_only = 0;
     std::size_t records_shared = 0;
+    // What the sparse log keeps: every event written, those backtracking
+    // removed, and those left, by kind.
+    std::size_t events_written = 0;
+    std::size_t events_rewound = 0;
+    std::size_t events = 0;
+    std::size_t events_rule = 0;
+    std::size_t events_leaf = 0;
+    std::size_t events_choice = 0;
+    std::size_t events_repetition = 0;
     std::size_t storage_allocations = 0;
     std::size_t storage_allocated_bytes = 0;
     std::size_t storage_live_bytes = 0;
@@ -244,139 +257,12 @@ public:
 private:
     CaptureStats* m_stats;
 };
-#endif
 
-template<class Allocator>
-class CaptureSegments
+// The counters the executor notes, kept the same way by both logs.
+class CaptureNotes
 {
 public:
-    explicit CaptureSegments(const Allocator& allocator = Allocator{})
-        : m_allocator{allocator}, m_blocks{BlockAllocator{allocator}}
-    {}
-    CaptureSegments(const CaptureSegments&) = delete;
-    CaptureSegments& operator=(const CaptureSegments&) = delete;
-
-    ~CaptureSegments()
-    {
-        resize(0);
-        for (auto* block : m_blocks) {
-            std::allocator_traits<Allocator>::deallocate(m_allocator, block, block_size);
-        }
-    }
-
-    [[nodiscard]] std::size_t size() const noexcept { return m_size; }
-    [[nodiscard]] std::size_t capacity() const noexcept { return m_blocks.size() * block_size; }
-    [[nodiscard]] CaptureRecord& back() { return (*this)[m_size - 1]; }
-    [[nodiscard]] CaptureRecord& operator[](std::size_t index)
-    {
-        return m_blocks[index / block_size][index % block_size];
-    }
-    [[nodiscard]] const CaptureRecord& operator[](std::size_t index) const
-    {
-        return m_blocks[index / block_size][index % block_size];
-    }
-
-    void resize(std::size_t size)
-    {
-        assert(size <= m_size);
-        while (m_size != size) {
-            --m_size;
-            std::destroy_at(std::addressof((*this)[m_size]));
-        }
-    }
-
-    void emplace_back()
-    {
-        reserve_one();
-        std::construct_at(std::addressof((*this)[m_size]));
-        ++m_size;
-    }
-
-private:
-    static constexpr std::size_t block_size = 256;
-    using BlockAllocator =
-        typename std::allocator_traits<Allocator>::template rebind_alloc<CaptureRecord*>;
-
-    void reserve_one()
-    {
-        if (m_size != capacity()) {
-            return;
-        }
-        auto* block = std::allocator_traits<Allocator>::allocate(m_allocator, block_size);
-        try {
-            m_blocks.push_back(block);
-        } catch (...) {
-            std::allocator_traits<Allocator>::deallocate(m_allocator, block, block_size);
-            throw;
-        }
-    }
-
-    Allocator m_allocator;
-    std::vector<CaptureRecord*, BlockAllocator> m_blocks;
-    std::size_t m_size = 0;
-};
-
-struct CaptureMark
-{
-    std::size_t records;
-    std::size_t undo;
-};
-
-template<bool Store = true>
-class CaptureLog;
-class CaptureView;
-
-class CaptureChildren
-{
-public:
-    class Iterator
-    {
-    public:
-        using iterator_category = std::forward_iterator_tag;
-        using value_type = CaptureView;
-        using difference_type = std::ptrdiff_t;
-        using pointer = void;
-        using reference = CaptureView;
-
-        Iterator() = default;
-        Iterator(const CaptureLog<>& log, std::uint32_t index) : m_log{&log}, m_index{index} {}
-
-        CaptureView operator*() const;
-        Iterator& operator++();
-        Iterator operator++(int)
-        {
-            auto previous = *this;
-            ++*this;
-            return previous;
-        }
-        friend bool operator==(const Iterator&, const Iterator&) noexcept = default;
-
-    private:
-        const CaptureLog<>* m_log = nullptr;
-        std::uint32_t m_index = no_capture;
-    };
-
-    CaptureChildren(const CaptureLog<>& log, std::uint32_t parent) : m_log{&log}, m_parent{parent} {}
-
-    [[nodiscard]] std::size_t size() const;
-    [[nodiscard]] bool empty() const { return size() == 0; }
-    CaptureView operator[](std::size_t index) const;
-    [[nodiscard]] Iterator begin() const;
-    [[nodiscard]] Iterator end() const { return {*m_log, no_capture}; }
-
-private:
-    const CaptureLog<>* m_log;
-    std::uint32_t m_parent;
-};
-
-template<bool Store>
-class CaptureLog
-{
-public:
-#if defined(PEGLIB_CAPTURE_STATS)
-    explicit CaptureLog(CaptureStats* stats = nullptr)
-        : m_stats{stats}, m_undo{UndoAllocator{stats}}, m_records{RecordAllocator{stats}}
-    {}
+    explicit CaptureNotes(CaptureStats* stats) noexcept : m_stats{stats} {}
 
     void note(CaptureCounter counter)
     {
@@ -489,6 +375,168 @@ public:
             break;
         }
     }
+
+    [[nodiscard]] CaptureStats* stats() const noexcept { return m_stats; }
+
+protected:
+    CaptureStats* m_stats;
+};
+
+// What a log takes its counters from: the notes in a statistics build, which
+// the executor calls on the log.
+using CaptureNotesBase = CaptureNotes;
+#else
+struct CaptureNotesBase
+{};
+#endif
+
+// Records in fixed-size blocks: an index stays valid however many are
+// added, and growth never holds two copies of the whole log.
+template<class T, class Allocator = std::allocator<T>>
+class CaptureSegments
+{
+public:
+    explicit CaptureSegments(const Allocator& allocator = Allocator{})
+        : m_allocator{allocator}, m_blocks{BlockAllocator{allocator}}
+    {}
+    CaptureSegments(const CaptureSegments&) = delete;
+    CaptureSegments& operator=(const CaptureSegments&) = delete;
+
+    ~CaptureSegments()
+    {
+        resize(0);
+        for (auto* block : m_blocks) {
+            std::allocator_traits<Allocator>::deallocate(m_allocator, block, block_size);
+        }
+    }
+
+    static constexpr std::size_t block_size = 256;
+
+    [[nodiscard]] std::size_t size() const noexcept { return m_size; }
+    [[nodiscard]] std::size_t capacity() const noexcept { return m_blocks.size() * block_size; }
+    [[nodiscard]] T& back() { return (*this)[m_size - 1]; }
+    [[nodiscard]] T& operator[](std::size_t index)
+    {
+        return m_blocks[index / block_size][index % block_size];
+    }
+    [[nodiscard]] const T& operator[](std::size_t index) const
+    {
+        return m_blocks[index / block_size][index % block_size];
+    }
+    // The block holding the record `index`, for a reader that keeps it. One
+    // past the last record on a block boundary names the last block.
+    [[nodiscard]] const T* block_at(std::size_t index) const
+    {
+        assert(m_size != 0);
+        return m_blocks[std::min(index / block_size, m_blocks.size() - 1)];
+    }
+
+    void resize(std::size_t size)
+    {
+        assert(size <= m_size);
+        while (m_size != size) {
+            --m_size;
+            std::destroy_at(std::addressof((*this)[m_size]));
+        }
+    }
+
+    void emplace_back()
+    {
+        reserve_one();
+        std::construct_at(std::addressof((*this)[m_size]));
+        ++m_size;
+    }
+    // One complete record, as an event is written.
+    void emplace_back(const T& value)
+    {
+        reserve_one();
+        std::construct_at(std::addressof((*this)[m_size]), value);
+        ++m_size;
+    }
+
+private:
+    using BlockAllocator = typename std::allocator_traits<Allocator>::template rebind_alloc<T*>;
+
+    void reserve_one()
+    {
+        if (m_size != capacity()) {
+            return;
+        }
+        auto* block = std::allocator_traits<Allocator>::allocate(m_allocator, block_size);
+        try {
+            m_blocks.push_back(block);
+        } catch (...) {
+            std::allocator_traits<Allocator>::deallocate(m_allocator, block, block_size);
+            throw;
+        }
+    }
+
+    Allocator m_allocator;
+    std::vector<T*, BlockAllocator> m_blocks;
+    std::size_t m_size = 0;
+};
+
+struct CaptureMark
+{
+    std::size_t records;
+    std::size_t undo;
+};
+
+template<bool Store = true>
+class CaptureLog;
+class CaptureView;
+
+class CaptureChildren
+{
+public:
+    class Iterator
+    {
+    public:
+        using iterator_category = std::forward_iterator_tag;
+        using value_type = CaptureView;
+        using difference_type = std::ptrdiff_t;
+        using pointer = void;
+        using reference = CaptureView;
+
+        Iterator() = default;
+        Iterator(const CaptureLog<>& log, std::uint32_t index) : m_log{&log}, m_index{index} {}
+
+        CaptureView operator*() const;
+        Iterator& operator++();
+        Iterator operator++(int)
+        {
+            auto previous = *this;
+            ++*this;
+            return previous;
+        }
+        friend bool operator==(const Iterator&, const Iterator&) noexcept = default;
+
+    private:
+        const CaptureLog<>* m_log = nullptr;
+        std::uint32_t m_index = no_capture;
+    };
+
+    CaptureChildren(const CaptureLog<>& log, std::uint32_t parent) : m_log{&log}, m_parent{parent} {}
+
+    [[nodiscard]] std::size_t size() const;
+    [[nodiscard]] bool empty() const { return size() == 0; }
+    CaptureView operator[](std::size_t index) const;
+    [[nodiscard]] Iterator begin() const;
+    [[nodiscard]] Iterator end() const { return {*m_log, no_capture}; }
+
+private:
+    const CaptureLog<>* m_log;
+    std::uint32_t m_parent;
+};
+
+template<bool Store>
+class CaptureLog : public CaptureNotesBase
+{
+public:
+#if defined(PEGLIB_CAPTURE_STATS)
+    explicit CaptureLog(CaptureStats* stats = nullptr)
+        : CaptureNotesBase{stats}, m_undo{UndoAllocator{stats}}, m_records{RecordAllocator{stats}}
+    {}
 
     [[nodiscard]] CaptureStats statistics(std::uint32_t root) const
     {
@@ -738,11 +786,10 @@ private:
 #if defined(PEGLIB_CAPTURE_STATS)
     using RecordAllocator = CaptureAllocator<CaptureRecord>;
     using UndoAllocator = CaptureAllocator<SiblingUndo>;
-    using Records = CaptureSegments<RecordAllocator>;
-    CaptureStats* m_stats;
+    using Records = CaptureSegments<CaptureRecord, RecordAllocator>;
     std::vector<SiblingUndo, UndoAllocator> m_undo;
 #else
-    using Records = CaptureSegments<std::allocator<CaptureRecord>>;
+    using Records = CaptureSegments<CaptureRecord>;
     std::vector<SiblingUndo> m_undo;
 #endif
     Records m_records;
@@ -826,6 +873,184 @@ inline CaptureChildren::Iterator CaptureChildren::begin() const
     return {*m_log, m_log->first_child(m_parent)};
 }
 
+// The sparse log: the semantic events of a parse, in the order the fold
+// reads them (fold.h). An event that heads others, a rule's, an
+// alternation's or a repetition's, is opened before them and closed once
+// they are written; a leaf is one complete event. Backtracking is a
+// truncation: no event links to another, so there is nothing to undo.
+// Store false keeps the control flow and no event, the control the phases
+// measure against.
+template<bool Store = true>
+class EventLog : public CaptureNotesBase
+{
+#if defined(PEGLIB_CAPTURE_STATS)
+    using EventAllocator = CaptureAllocator<SemanticEvent>;
+    using Segments = CaptureSegments<SemanticEvent, EventAllocator>;
+#else
+    using Segments = CaptureSegments<SemanticEvent>;
+#endif
+
+public:
+#if defined(PEGLIB_CAPTURE_STATS)
+    explicit EventLog(CaptureStats* stats = nullptr)
+        : CaptureNotesBase{stats}, m_events{EventAllocator{stats}}
+    {}
+#else
+    EventLog() = default;
+#endif
+
+    static constexpr std::size_t block_size = Segments::block_size;
+
+    [[nodiscard]] CaptureMark mark() const noexcept { return {m_events.size(), 0}; }
+
+    void rewind(CaptureMark mark)
+    {
+#if defined(PEGLIB_CAPTURE_STATS)
+        if (m_stats != nullptr) {
+            ++m_stats->rewind_operations;
+            m_stats->events_rewound += m_events.size() - mark.records;
+        }
+#else
+        (void)mark;
+#endif
+        m_events.resize(mark.records);
+    }
+
+    // The event that heads others. close() sets where its range and its
+    // events end.
+    [[nodiscard]] std::uint32_t open(EventKind kind, std::size_t start)
+    {
+        note_written();
+        if constexpr (!Store) {
+            (void)kind;
+            (void)start;
+            return no_capture;
+        } else {
+            reserve_one();
+            const auto index = static_cast<std::uint32_t>(m_events.size());
+            m_events.emplace_back(SemanticEvent{start,
+                                                start,
+                                                static_cast<std::uint32_t>(kind),
+                                                0,
+                                                index + 1,
+                                                0});
+            return index;
+        }
+    }
+    void close(std::uint32_t index, std::size_t end)
+    {
+        if constexpr (Store) {
+            auto& event = m_events[index];
+            event.source_end = end;
+            event.subtree_end = static_cast<std::uint32_t>(m_events.size());
+        } else {
+            (void)index;
+            (void)end;
+        }
+    }
+    void set_winner(std::uint32_t index, std::size_t winner)
+    {
+        if constexpr (Store) {
+            if (winner >= combinator_tag) {
+                throw std::length_error{"peglib: too many alternation branches"};
+            }
+            assert(m_events[index].kind == static_cast<std::uint32_t>(EventKind::choice));
+            m_events[index].auxiliary = static_cast<std::uint32_t>(winner);
+        } else {
+            (void)index;
+            (void)winner;
+        }
+    }
+    void set_count(std::uint32_t index, std::size_t count)
+    {
+        if constexpr (Store) {
+            assert(m_events[index].kind == static_cast<std::uint32_t>(EventKind::repetition));
+            m_events[index].auxiliary = static_cast<std::uint32_t>(count);
+        } else {
+            (void)index;
+            (void)count;
+        }
+    }
+    // A value leaf's event, complete. What a parent gets: the index after it.
+    [[nodiscard]] std::uint32_t leaf(std::size_t start, std::size_t end)
+    {
+        note_written();
+        if constexpr (!Store) {
+            (void)start;
+            (void)end;
+            return no_capture;
+        } else {
+            reserve_one();
+            const auto index = static_cast<std::uint32_t>(m_events.size());
+            m_events.emplace_back(SemanticEvent{start,
+                                                end,
+                                                static_cast<std::uint32_t>(EventKind::leaf),
+                                                0,
+                                                index + 1,
+                                                0});
+            return index + 1;
+        }
+    }
+
+    [[nodiscard]] std::size_t size() const noexcept { return m_events.size(); }
+    [[nodiscard]] const SemanticEvent& operator[](std::size_t index) const
+    {
+        return m_events[index];
+    }
+    // The block of storage holding the event `index`: for a fold's cursor.
+    [[nodiscard]] const SemanticEvent* block_at(std::size_t index) const
+    {
+        return m_events.block_at(index);
+    }
+
+#if defined(PEGLIB_CAPTURE_STATS)
+    // The events up to `end`, by kind.
+    [[nodiscard]] CaptureStats statistics(std::uint32_t end) const
+    {
+        auto result = m_stats != nullptr ? *m_stats : CaptureStats{};
+        result.reserved_records = m_events.capacity();
+        result.reserved_bytes = result.reserved_records * sizeof(SemanticEvent);
+        const auto count = std::min<std::size_t>(end, m_events.size());
+        result.events = count;
+        for (std::size_t index = 0; index < count; ++index) {
+            switch (static_cast<EventKind>(m_events[index].kind)) {
+            case EventKind::rule:
+                ++result.events_rule;
+                break;
+            case EventKind::leaf:
+                ++result.events_leaf;
+                break;
+            case EventKind::choice:
+                ++result.events_choice;
+                break;
+            case EventKind::repetition:
+                ++result.events_repetition;
+                break;
+            }
+        }
+        return result;
+    }
+#endif
+
+private:
+    void reserve_one()
+    {
+        if (m_events.size() >= no_capture) {
+            throw std::length_error{"peglib: too many events"};
+        }
+    }
+    void note_written()
+    {
+#if defined(PEGLIB_CAPTURE_STATS)
+        if (m_stats != nullptr) {
+            ++m_stats->events_written;
+        }
+#endif
+    }
+
+    Segments m_events;
+};
+
 struct CapturePrefixUnsupported
 {};
 
@@ -876,7 +1101,13 @@ template<class Ctx>
 inline constexpr bool store_captures_v<Ctx, std::void_t<decltype(Ctx::store_captures)>> =
     Ctx::store_captures;
 
-template<class Ctx>
+// What a capture run keeps besides the input: the log, and the active
+// left-recursive rules. `Sparse` selects the executor's output: the linked
+// graph (CaptureLog), or semantic events in the order the fold reads them
+// (EventLog), which has no seed graph. parse_ast_capture chooses by the rule
+// it starts from (capture_sparse_v): a rule that reaches no left recursion
+// records events, any other keeps the graph.
+template<class Ctx, bool Sparse = false>
 struct CaptureContext
 {
 #if defined(PEGLIB_CAPTURE_STATS)
@@ -886,8 +1117,11 @@ struct CaptureContext
     explicit CaptureContext(Ctx& input_) : input{&input_} {}
 #endif
 
+    using Log = std::conditional_t<Sparse,
+                                   EventLog<store_captures_v<Ctx>>,
+                                   CaptureLog<store_captures_v<Ctx>>>;
     Ctx* input;
-    CaptureLog<store_captures_v<Ctx>> log;
+    Log log;
     CaptureRuleState<Ctx>* rules = nullptr;
     bool prefix_probe = false;
 #if defined(PEGLIB_CAPTURE_STATS)
@@ -942,8 +1176,8 @@ template<class F>
 inline constexpr bool capture_matcher_zero_width_v<F, std::void_t<decltype(F::zero_width)>> =
     F::zero_width;
 
-template<class Ctx, class F>
-CaptureResult capture_expr(CaptureContext<Ctx>& ctx, const pred_t<F>& e)
+template<class Ctx, bool Sparse, class F>
+CaptureResult capture_expr(CaptureContext<Ctx, Sparse>& ctx, const pred_t<F>& e)
 {
     if constexpr (!capture_first_pred_v<F>) {
         if (ctx.prefix_probe) {
@@ -975,11 +1209,13 @@ inline constexpr bool capture_plain_leaf_v<eol_t> = true;
 template<>
 inline constexpr bool capture_plain_leaf_v<eps_t> = true;
 
-// What a bound expression contributes to the output, by the event it needs:
-// nothing, a leaf's range, a rule boundary, a choice with its winner, a
-// repetition with its count, or a shared subgraph. A sequence has no event
-// of its own: its value is its children's, in order. produces_node is what
-// the capture records go by today, whether the expression yields a value.
+// What a bound expression contributes to the output: nothing, a leaf's
+// range, a rule boundary, a choice with its winner, a repetition with its
+// count, or a shared subgraph. A sequence has no event of its own: its value
+// is its children's, in order. The sparse log is these kinds exactly (a
+// minimal rule boundary, a void body without an action, records nothing
+// there); the linked graph goes by produces_node alone, whether the
+// expression yields a value.
 enum class CaptureOutput : unsigned char
 {
     none,
@@ -1039,8 +1275,8 @@ struct OutputPlan<opt<Skip, A>, Ctx>
                                                                    : CaptureOutput::none>
 {};
 
-template<class Ctx, class E>
-CaptureResult capture_expr(CaptureContext<Ctx>& ctx, const E& e)
+template<class Ctx, bool Sparse, class E>
+CaptureResult capture_expr(CaptureContext<Ctx, Sparse>& ctx, const E& e)
 {
     if constexpr (!capture_plain_leaf_v<E>) {
         if (ctx.prefix_probe) {
@@ -1053,34 +1289,46 @@ CaptureResult capture_expr(CaptureContext<Ctx>& ctx, const E& e)
     return {result.success, no_capture, result.aborted};
 }
 
-template<class Ctx, class E>
-CaptureResult capture_expr(CaptureContext<Ctx>& ctx, const tok_t<E>& e)
+// What a value leaf leaves behind, for input it matched from `start` to
+// `end`: its record, or in a sparse log its event. The capture is what a
+// parent links, or nothing to link: the record's index there, in a sparse
+// log the index after the event.
+template<class Ctx, bool Sparse>
+CaptureResult capture_value_leaf(CaptureContext<Ctx, Sparse>& ctx, std::size_t start, std::size_t end)
+{
+    if constexpr (Sparse) {
+        return {true, ctx.log.leaf(start, end)};
+    } else {
+        const auto capture = ctx.log.open_leaf(start);
+        ctx.log.finish(capture, end);
+        return {true, capture};
+    }
+}
+
+template<class Ctx, bool Sparse, class E>
+CaptureResult capture_expr(CaptureContext<Ctx, Sparse>& ctx, const tok_t<E>& e)
 {
     const std::size_t start = ctx.input->mark();
     auto result = capture_expr(ctx, e.inner);
     if (!result.success) {
         return {false, no_capture, result.aborted};
     }
-    const auto capture = ctx.log.open_leaf(start);
-    ctx.log.finish(capture, ctx.input->mark());
-    return {true, capture};
+    return capture_value_leaf(ctx, start, ctx.input->mark());
 }
 
-template<class Ctx, std::size_t N>
-CaptureResult capture_expr(CaptureContext<Ctx>& ctx, const tok_lit_t<N>& e)
+template<class Ctx, bool Sparse, std::size_t N>
+CaptureResult capture_expr(CaptureContext<Ctx, Sparse>& ctx, const tok_lit_t<N>& e)
 {
     const std::size_t start = ctx.input->mark();
     auto result = lit_t<N>{e.text}.parse(*ctx.input);
     if (!result.success) {
         return {false, no_capture, result.aborted};
     }
-    const auto capture = ctx.log.open_leaf(start);
-    ctx.log.finish(capture, ctx.input->mark());
-    return {true, capture};
+    return capture_value_leaf(ctx, start, ctx.input->mark());
 }
 
-template<class Ctx, class F>
-CaptureResult capture_expr(CaptureContext<Ctx>& ctx, const matcher_t<F>& e)
+template<class Ctx, bool Sparse, class F>
+CaptureResult capture_expr(CaptureContext<Ctx, Sparse>& ctx, const matcher_t<F>& e)
 {
     if (ctx.prefix_probe) {
         throw CapturePrefixUnsupported{};
@@ -1091,9 +1339,7 @@ CaptureResult capture_expr(CaptureContext<Ctx>& ctx, const matcher_t<F>& e)
         return {};
     }
     ctx.input->reset(consumed->end);
-    const auto capture = ctx.log.open_leaf(start);
-    ctx.log.finish(capture, consumed->end);
-    return {true, capture};
+    return capture_value_leaf(ctx, start, consumed->end);
 }
 
 template<class E>
@@ -1391,6 +1637,72 @@ template<class G, class Tag, bool Skip, class Body>
 inline constexpr bool capture_may_left_recurse_v =
     capture_left_reentry<G, Tag, Body, typelist<Tag>>::value;
 
+// Whether left recursion is reachable from a rule: the rule may left-recurse
+// itself, or a rule its body references does, at any depth. A rule on the
+// path is not looked through again. This is what decides the executor
+// (capture_sparse_v): the sparse log has no seed graph, so a parse whose
+// start rule reaches a left-recursive rule keeps the linked one. Unlike the
+// left-edge walks above it follows every reference, so its instantiations
+// are one per (expression, path of rules): fine for a grammar the size of a
+// language's front end, and the reason not to run it per rule.
+template<class G, class E, class Seen = typelist<>>
+struct capture_reaches_lr : std::false_type // a leaf references no rule
+{};
+template<class G, class Tag, bool Skip, class... Seen>
+struct capture_reaches_lr<G, bound_rule<G, Tag, Skip>, typelist<Seen...>>
+{
+    using Body = bind_t<G, decltype(Tag::template body<G>()), Skip>;
+    static constexpr bool value = [] {
+        if constexpr ((std::is_same_v<Tag, Seen> || ...)) {
+            return false;
+        } else {
+            return capture_may_left_recurse_v<G, Tag, Skip, Body> ||
+                   capture_reaches_lr<G, Body, typelist<Seen..., Tag>>::value;
+        }
+    }();
+};
+template<class G, bool Skip, class... A, class Seen>
+struct capture_reaches_lr<G, seq<Skip, A...>, Seen>
+    : std::bool_constant<(capture_reaches_lr<G, A, Seen>::value || ...)>
+{};
+template<class G, class... A, class Seen>
+struct capture_reaches_lr<G, alt<A...>, Seen>
+    : std::bool_constant<(capture_reaches_lr<G, A, Seen>::value || ...)>
+{};
+template<class G, bool Skip, class A, class Seen>
+struct capture_reaches_lr<G, star<Skip, A>, Seen> : capture_reaches_lr<G, A, Seen>
+{};
+template<class G, bool Skip, class A, class Seen>
+struct capture_reaches_lr<G, plus<Skip, A>, Seen> : capture_reaches_lr<G, A, Seen>
+{};
+template<class G, bool Skip, class A, class Seen>
+struct capture_reaches_lr<G, opt<Skip, A>, Seen> : capture_reaches_lr<G, A, Seen>
+{};
+template<class G, bool Skip, class A, class Seen>
+struct capture_reaches_lr<G, times<Skip, A>, Seen> : capture_reaches_lr<G, A, Seen>
+{};
+template<class G, class A, class Seen>
+struct capture_reaches_lr<G, not_<A>, Seen> : capture_reaches_lr<G, A, Seen>
+{};
+template<class G, class A, class Seen>
+struct capture_reaches_lr<G, and_<A>, Seen> : capture_reaches_lr<G, A, Seen>
+{};
+template<class G, class A, class Seen>
+struct capture_reaches_lr<G, lexeme<A>, Seen> : capture_reaches_lr<G, A, Seen>
+{};
+template<class G, class A, class Seen>
+struct capture_reaches_lr<G, commit<A>, Seen> : capture_reaches_lr<G, A, Seen>
+{};
+template<class G, class A, class Seen>
+struct capture_reaches_lr<G, attempt<A>, Seen> : capture_reaches_lr<G, A, Seen>
+{};
+
+// Whether parse_ast_capture runs the sparse event executor from a rule: it
+// does unless left recursion is reachable from it.
+template<class G, class Tag, bool Skip = true>
+inline constexpr bool capture_sparse_v =
+    !capture_reaches_lr<G, bound_rule<G, Tag, Skip>>::value;
+
 // A rule that may left-recurse is a shared subgraph. Otherwise a rule with
 // an action is a rule boundary; one without an action forwards its body when
 // the body has a value, and keeps a boundary for diagnostics alone when it
@@ -1505,14 +1817,14 @@ void record_capture_input_failure(Ctx& input, std::size_t start)
                                      ordinary.name().data()});
 }
 
-template<class G, class Tag, bool Skip, class Ctx>
-void record_capture_failure(CaptureContext<Ctx>& ctx, std::size_t start)
+template<class G, class Tag, bool Skip, class Ctx, bool Sparse>
+void record_capture_failure(CaptureContext<Ctx, Sparse>& ctx, std::size_t start)
 {
     record_capture_input_failure<G, Tag, Skip>(*ctx.input, start);
 }
 
-template<class G, class Tag, bool Skip, class Ctx>
-CaptureResult finish_capture_rule(CaptureContext<Ctx>& ctx, std::size_t start, CaptureResult result)
+template<class G, class Tag, bool Skip, class Ctx, bool Sparse>
+CaptureResult finish_capture_rule(CaptureContext<Ctx, Sparse>& ctx, std::size_t start, CaptureResult result)
 {
     auto& input = *ctx.input;
     const auto capture = ctx.log.open(start);
@@ -1536,22 +1848,57 @@ CaptureResult finish_capture_rule(CaptureContext<Ctx>& ctx, std::size_t start, C
     return {true, capture};
 }
 
-template<class G, class Tag, bool Skip, class Ctx>
-CaptureResult finish_simple_capture_rule(CaptureContext<Ctx>& ctx,
+template<class G, class Tag, bool Skip, class Ctx, bool Sparse>
+CaptureResult finish_simple_capture_rule(CaptureContext<Ctx, Sparse>& ctx,
                                          std::size_t start,
                                          CaptureResult result)
 {
-    using Body = bind_t<G, decltype(Tag::template body<G>()), Skip>;
-    if constexpr (!Tag::template has_action<G>() && OutputPlan<Body, Ctx>::produces_node) {
-        if (result.capture != no_capture && !ctx.log.has_recovery(result.capture)) {
-            return result;
+    if constexpr (Sparse) {
+        // The rule's event, when it has one, was opened before its body
+        // (capture_open_rule_event) and closed after it. The capture is the
+        // index after everything the rule wrote.
+        (void)start;
+        return CaptureResult{true, static_cast<std::uint32_t>(ctx.log.size())};
+    } else {
+        using Body = bind_t<G, decltype(Tag::template body<G>()), Skip>;
+        if constexpr (!Tag::template has_action<G>() && OutputPlan<Body, Ctx>::produces_node) {
+            if (result.capture != no_capture && !ctx.log.has_recovery(result.capture)) {
+                return result;
+            }
         }
+        return finish_capture_rule<G, Tag, Skip>(ctx, start, result);
     }
-    return finish_capture_rule<G, Tag, Skip>(ctx, start, result);
 }
 
-template<class G, class Tag, bool Skip, class Ctx>
-CaptureResult capture_loop_rule(CaptureContext<Ctx>& ctx)
+// The event of a rule in a sparse log: one with an action writes its range
+// before its body runs, so that the body's events follow it. A rule without
+// an action writes none, whether it forwards its body's value or, for a
+// void body, yields a default one: neither has anything to say.
+template<class G, class Tag, class Ctx, bool Sparse>
+[[nodiscard]] std::uint32_t capture_open_rule_event(CaptureContext<Ctx, Sparse>& ctx, std::size_t start)
+{
+    if constexpr (Sparse && Tag::template has_action<G>()) {
+        return ctx.log.open(EventKind::rule, start);
+    } else {
+        (void)start;
+        return no_capture;
+    }
+}
+
+template<class Ctx, bool Sparse>
+void capture_close_rule_event(CaptureContext<Ctx, Sparse>& ctx, std::uint32_t event)
+{
+    if constexpr (Sparse) {
+        if (event != no_capture) {
+            ctx.log.close(event, ctx.input->mark());
+        }
+    } else {
+        (void)event;
+    }
+}
+
+template<class G, class Tag, bool Skip, class Ctx, bool Sparse>
+CaptureResult capture_loop_rule(CaptureContext<Ctx, Sparse>& ctx)
 {
     if constexpr (Tag::template has_recover<G>()) {
         throw std::logic_error{"peglib: parse_ast_capture does not support recovery yet"};
@@ -1574,8 +1921,8 @@ CaptureResult capture_loop_rule(CaptureContext<Ctx>& ctx)
     return finish_capture_rule<G, Tag, Skip>(ctx, start, result);
 }
 
-template<class Body, std::size_t Winner, class Ctx>
-CaptureResult capture_loop_winner(CaptureContext<Ctx>& ctx, std::size_t start, CaptureResult result)
+template<class Body, std::size_t Winner, class Ctx, bool Sparse>
+CaptureResult capture_loop_winner(CaptureContext<Ctx, Sparse>& ctx, std::size_t start, CaptureResult result)
 {
     if constexpr (OutputPlan<Body, Ctx>::produces_node) {
         const auto parent = ctx.log.open(start);
@@ -1593,8 +1940,8 @@ CaptureResult capture_loop_winner(CaptureContext<Ctx>& ctx, std::size_t start, C
     }
 }
 
-template<class G, class Tail, bool Skip, class Base, class Ctx>
-CaptureResult capture_loop_body(CaptureContext<Ctx>& ctx,
+template<class G, class Tail, bool Skip, class Base, class Ctx, bool Sparse>
+CaptureResult capture_loop_body(CaptureContext<Ctx, Sparse>& ctx,
                                 const alt<bound_rule<G, Tail, Skip>, Base>& body,
                                 std::size_t start,
                                 bool seed)
@@ -1639,11 +1986,11 @@ CaptureResult capture_loop_body(CaptureContext<Ctx>& ctx,
     return result;
 }
 
-template<class G, class Tag, bool Skip, class Ctx>
-CaptureResult capture_planned_rule_body(CaptureContext<Ctx>& ctx);
+template<class G, class Tag, bool Skip, class Ctx, bool Sparse>
+CaptureResult capture_planned_rule_body(CaptureContext<Ctx, Sparse>& ctx);
 
-template<class G, class Tag, bool Skip, class Ctx>
-CaptureResult capture_simple_rule(CaptureContext<Ctx>& ctx)
+template<class G, class Tag, bool Skip, class Ctx, bool Sparse>
+CaptureResult capture_simple_rule(CaptureContext<Ctx, Sparse>& ctx)
 {
     if constexpr (Tag::template has_recover<G>()) {
         throw std::logic_error{"peglib: parse_ast_capture does not support recovery yet"};
@@ -1655,6 +2002,7 @@ CaptureResult capture_simple_rule(CaptureContext<Ctx>& ctx)
     auto& input = *ctx.input;
     const std::size_t start = input.mark();
     const auto log_mark = ctx.log.mark();
+    const auto event = capture_open_rule_event<G, Tag>(ctx, start);
     const auto& lr_identity = rule_entity<G, Tag, typename CaptureBase<Ctx>::type, Skip>();
     typename Ctx::LRFrame frame{.rule = &lr_identity,
                                 .pos = start,
@@ -1691,12 +2039,17 @@ CaptureResult capture_simple_rule(CaptureContext<Ctx>& ctx)
         ctx.log.rewind(log_mark);
         return result;
     }
+    capture_close_rule_event(ctx, event);
     return finish_simple_capture_rule<G, Tag, Skip>(ctx, start, result);
 }
 
-template<class G, class Tag, bool Skip, class Ctx>
-CaptureResult capture_generic_rule(CaptureContext<Ctx>& ctx)
+template<class G, class Tag, bool Skip, class Ctx, bool Sparse>
+CaptureResult capture_generic_rule(CaptureContext<Ctx, Sparse>& ctx)
 {
+    static_assert(!Sparse,
+                  "peglib: the sparse event executor does not grow left recursion: it needs the "
+                  "linked log's seed graph, which parse_ast_capture keeps for a rule that "
+                  "reaches a left-recursive rule");
     if (ctx.prefix_probe) {
         throw CapturePrefixUnsupported{};
     }
@@ -1843,13 +2196,16 @@ CaptureResult capture_generic_rule(CaptureContext<Ctx>& ctx)
     return finish_capture_rule<G, Tag, Skip>(ctx, start, result);
 }
 
-template<class G, class Tag, bool Skip, class Ctx>
-CaptureResult capture_rule(CaptureContext<Ctx>& ctx)
+template<class G, class Tag, bool Skip, class Ctx, bool Sparse>
+CaptureResult capture_rule(CaptureContext<Ctx, Sparse>& ctx)
 {
     using Body = bind_t<G, decltype(Tag::template body<G>()), Skip>;
     constexpr bool has_loop = capture_lr_plan<G, Tag, Skip, Body>::value;
     CaptureResult result;
-    if constexpr (!has_loop && !capture_may_left_recurse_v<G, Tag, Skip, Body>) {
+    // A sparse log never gets here for a rule that may left-recurse
+    // (capture_sparse_v), so it always takes the simple frame.
+    if constexpr (Sparse ||
+                  (!has_loop && !capture_may_left_recurse_v<G, Tag, Skip, Body>)) {
         result = capture_simple_rule<G, Tag, Skip>(ctx);
     } else {
         result = capture_generic_rule<G, Tag, Skip>(ctx);
@@ -1861,14 +2217,17 @@ CaptureResult capture_rule(CaptureContext<Ctx>& ctx)
     return result;
 }
 
-template<class G, class Tag, bool Skip, class Ctx>
-CaptureResult capture_expr(CaptureContext<Ctx>& ctx, const bound_rule<G, Tag, Skip>&)
+template<class G, class Tag, bool Skip, class Ctx, bool Sparse>
+CaptureResult capture_expr(CaptureContext<Ctx, Sparse>& ctx, const bound_rule<G, Tag, Skip>&)
 {
     return capture_rule<G, Tag, Skip>(ctx);
 }
 
-template<std::size_t I = 0, bool Skip, class... A, class Ctx>
-CaptureResult capture_seq(CaptureContext<Ctx>& ctx,
+// A sequence's children in order. In a linked log the parent takes each one
+// that produced a record; a sequence has no event of its own in a sparse
+// log, where the children's events simply follow one another.
+template<std::size_t I = 0, bool Skip, class... A, class Ctx, bool Sparse>
+CaptureResult capture_seq(CaptureContext<Ctx, Sparse>& ctx,
                           const seq<Skip, A...>& e,
                           std::size_t start,
                           std::uint32_t parent)
@@ -1884,30 +2243,32 @@ CaptureResult capture_seq(CaptureContext<Ctx>& ctx,
         if (!result.success) {
             return {false, no_capture, result.aborted};
         }
-        if (result.capture != no_capture) {
-            if constexpr (OutputPlan<E, Ctx>::produces_node) {
-                ctx.log.add_child(parent, result.capture);
-            }
-            if (ctx.log.has_recovery(result.capture)) {
-                if (parent == no_capture) {
-                    parent = ctx.log.open(start);
-                    ctx.log.add_flags(parent, node_diagnostic_only);
+        if constexpr (!Sparse) {
+            if (result.capture != no_capture) {
+                if constexpr (OutputPlan<E, Ctx>::produces_node) {
+                    ctx.log.add_child(parent, result.capture);
                 }
-                ctx.log.add_child(parent, result.capture);
-                ctx.log.add_flags(parent, node_has_recovery);
+                if (ctx.log.has_recovery(result.capture)) {
+                    if (parent == no_capture) {
+                        parent = ctx.log.open(start);
+                        ctx.log.add_flags(parent, node_diagnostic_only);
+                    }
+                    ctx.log.add_child(parent, result.capture);
+                    ctx.log.add_flags(parent, node_has_recovery);
+                }
             }
         }
         return capture_seq<I + 1>(ctx, e, start, parent);
     }
 }
 
-template<bool Skip, class... A, class Ctx>
-CaptureResult capture_expr(CaptureContext<Ctx>& ctx, const seq<Skip, A...>& e)
+template<bool Skip, class... A, class Ctx, bool Sparse>
+CaptureResult capture_expr(CaptureContext<Ctx, Sparse>& ctx, const seq<Skip, A...>& e)
 {
     const std::size_t start = ctx.input->mark();
     const auto log_mark = ctx.log.mark();
     std::uint32_t parent = no_capture;
-    if constexpr (OutputPlan<seq<Skip, A...>, Ctx>::produces_node) {
+    if constexpr (!Sparse && OutputPlan<seq<Skip, A...>, Ctx>::produces_node) {
         parent = ctx.log.open(start);
     }
     auto result = capture_seq(ctx, e, start, parent);
@@ -1916,8 +2277,10 @@ CaptureResult capture_expr(CaptureContext<Ctx>& ctx, const seq<Skip, A...>& e)
         ctx.log.rewind(log_mark);
         return result;
     }
-    if (parent != no_capture) {
-        ctx.log.finish(parent, ctx.input->mark());
+    if constexpr (!Sparse) {
+        if (parent != no_capture) {
+            ctx.log.finish(parent, ctx.input->mark());
+        }
     }
     return result;
 }
@@ -3221,6 +3584,28 @@ struct capture_prefix_run<Prefix, Head, Tail...>
                                  : 0>
 {};
 
+// How many of the branches I .. I+N-1 of a child list have an action.
+template<class G, class List, std::size_t I, std::size_t N>
+struct capture_factored_actions
+    : std::integral_constant<std::size_t,
+                             capture_factored_actions<G, List, I + 1, N - 1>::value +
+                                 (child_type_t<I, List>::tag::template has_action<G>() ? 1 : 0)>
+{};
+template<class G, class List, std::size_t I>
+struct capture_factored_actions<G, List, I, 0> : std::integral_constant<std::size_t, 0>
+{};
+
+template<class Branch, bool IsRule = capture_branch_prefix<Branch>::value>
+struct capture_branch_grammar
+{
+    using type = void;
+};
+template<class Branch>
+struct capture_branch_grammar<Branch, true>
+{
+    using type = typename Branch::grammar;
+};
+
 template<std::size_t I, class... Branches>
 struct capture_prefix_plan;
 template<class Head, class... Tail>
@@ -3231,16 +3616,27 @@ struct capture_prefix_plan<0, Head, Tail...>
     static constexpr std::size_t count =
         Start::value ? 1 + capture_prefix_run<Prefix, Tail...>::value : 0;
     static constexpr bool enabled = Start::value && count >= 2;
+    // A sparse log opens one rule event before the shared prefix, for
+    // whichever of these branches wins: so they have to agree on whether a
+    // branch has one, and then either all open it or none does.
+    static constexpr std::size_t actions = capture_factored_actions<
+        typename capture_branch_grammar<Head>::type,
+        child_list<Head, Tail...>,
+        0,
+        count>::value;
+    static constexpr bool rule_event = actions != 0;
+    static constexpr bool uniform_events = actions == 0 || actions == count;
 };
 template<std::size_t I, class Head, class... Tail>
 struct capture_prefix_plan<I, Head, Tail...> : capture_prefix_plan<I - 1, Tail...>
 {};
 
-template<class G, class Tag, bool Skip, class Prefix, class Ctx>
-CaptureResult capture_factored_rule(CaptureContext<Ctx>& ctx,
+template<class G, class Tag, bool Skip, class Prefix, class Ctx, bool Sparse>
+CaptureResult capture_factored_rule(CaptureContext<Ctx, Sparse>& ctx,
                                     std::size_t start,
                                     std::size_t prefix_end,
-                                    CaptureResult prefix)
+                                    CaptureResult prefix,
+                                    std::uint32_t event)
 {
     if constexpr (Tag::template has_recover<G>()) {
         throw std::logic_error{"peglib: parse_ast_capture does not support recovery yet"};
@@ -3276,15 +3672,19 @@ CaptureResult capture_factored_rule(CaptureContext<Ctx>& ctx,
             result = prefix;
         } else {
             std::uint32_t parent = no_capture;
-            if constexpr (OutputPlan<Body, Ctx>::produces_node) {
+            if constexpr (!Sparse && OutputPlan<Body, Ctx>::produces_node) {
                 parent = ctx.log.open(start);
             }
+            // In a sparse log the prefix's events are already where the
+            // fold reads them, after the rule's: what is left is the rest.
             result = capture_seq<1>(ctx, body, start, parent);
-            if (result.success && parent != no_capture) {
-                if constexpr (OutputPlan<Prefix, Ctx>::produces_node) {
-                    ctx.log.prepend_child(parent, prefix.capture);
+            if constexpr (!Sparse) {
+                if (result.success && parent != no_capture) {
+                    if constexpr (OutputPlan<Prefix, Ctx>::produces_node) {
+                        ctx.log.prepend_child(parent, prefix.capture);
+                    }
+                    ctx.log.finish(parent, input.mark());
                 }
-                ctx.log.finish(parent, input.mark());
             }
         }
         input.merge_failure(frame.history, frame.working);
@@ -3300,6 +3700,7 @@ CaptureResult capture_factored_rule(CaptureContext<Ctx>& ctx,
         input.absorb(frame.history);
     }
     if (result.success) {
+        capture_close_rule_event(ctx, event);
         result = finish_simple_capture_rule<G, Tag, Skip>(ctx, start, result);
     }
 #if defined(PEGLIB_CAPTURE_STATS)
@@ -3308,26 +3709,43 @@ CaptureResult capture_factored_rule(CaptureContext<Ctx>& ctx,
     return result;
 }
 
-template<class Prefix, class G, class Tag, bool Skip, class Ctx>
-CaptureResult capture_factored_rule_for(CaptureContext<Ctx>& ctx,
+template<class Prefix, class G, class Tag, bool Skip, class Ctx, bool Sparse>
+CaptureResult capture_factored_rule_for(CaptureContext<Ctx, Sparse>& ctx,
                                         const bound_rule<G, Tag, Skip>&,
                                         std::size_t start,
                                         std::size_t prefix_end,
-                                        CaptureResult prefix)
+                                        CaptureResult prefix,
+                                        std::uint32_t event)
 {
-    return capture_factored_rule<G, Tag, Skip, Prefix>(ctx, start, prefix_end, prefix);
+    return capture_factored_rule<G, Tag, Skip, Prefix>(ctx, start, prefix_end, prefix, event);
 }
 
-template<std::size_t I = 0, bool Factor = true, class... A, class Ctx>
-CaptureResult capture_alt(CaptureContext<Ctx>& ctx, const alt<A...>& e, std::size_t start);
+template<std::size_t I = 0, bool Factor = true, class... A, class Ctx, bool Sparse>
+CaptureResult capture_alt(CaptureContext<Ctx, Sparse>& ctx,
+                          const alt<A...>& e,
+                          std::size_t start,
+                          std::uint32_t event);
 
-template<std::size_t I, class... A, class Ctx>
-CaptureResult capture_alt_success(CaptureContext<Ctx>& ctx,
+// The alternation's output once branch I won. A linked log opens the
+// alternation's record here, around the winner's. A sparse log opened its
+// event before the first branch ran (capture_alt_eval): the winner goes on
+// that, and the capture is the index after the winner's events.
+template<std::size_t I, class... A, class Ctx, bool Sparse>
+CaptureResult capture_alt_success(CaptureContext<Ctx, Sparse>& ctx,
                                   const alt<A...>&,
                                   std::size_t start,
-                                  CaptureResult result)
+                                  CaptureResult result,
+                                  std::uint32_t event)
 {
-    if constexpr (OutputPlan<alt<A...>, Ctx>::produces_node) {
+    if constexpr (Sparse) {
+        (void)start;
+        if constexpr (alt<A...>::template produces_node<Ctx>) {
+            ctx.log.set_winner(event, I);
+            return CaptureResult{true, static_cast<std::uint32_t>(ctx.log.size())};
+        } else {
+            return result;
+        }
+    } else if constexpr (OutputPlan<alt<A...>, Ctx>::produces_node) {
         const auto parent = ctx.log.open(start);
         ctx.log.set_winner(parent, I);
         ctx.log.finish(parent, ctx.input->mark());
@@ -3343,24 +3761,26 @@ CaptureResult capture_alt_success(CaptureContext<Ctx>& ctx,
     }
 }
 
-template<std::size_t I, std::size_t End, class Prefix, class... A, class Ctx>
-CaptureResult capture_factored_branches(CaptureContext<Ctx>& ctx,
+template<std::size_t I, std::size_t End, class Prefix, class... A, class Ctx, bool Sparse>
+CaptureResult capture_factored_branches(CaptureContext<Ctx, Sparse>& ctx,
                                         const alt<A...>& e,
                                         std::size_t start,
                                         std::size_t prefix_end,
                                         CaptureResult prefix,
                                         CaptureMark group_mark,
-                                        CaptureMark prefix_mark)
+                                        CaptureMark prefix_mark,
+                                        std::uint32_t event,
+                                        std::uint32_t rule_event)
 {
     if constexpr (I == End) {
         ctx.log.rewind(group_mark);
         ctx.input->reset(start);
-        return capture_alt<End>(ctx, e, start);
+        return capture_alt<End>(ctx, e, start, event);
     } else {
         auto result = capture_factored_rule_for<Prefix>(
-            ctx, get<I>(e.kids), start, prefix_end, prefix);
+            ctx, get<I>(e.kids), start, prefix_end, prefix, rule_event);
         if (result.success) {
-            return capture_alt_success<I>(ctx, e, start, result);
+            return capture_alt_success<I>(ctx, e, start, result, event);
         }
 #if defined(PEGLIB_CAPTURE_STATS)
         ctx.log.note(CaptureCounter::alternative_failure);
@@ -3374,17 +3794,31 @@ CaptureResult capture_factored_branches(CaptureContext<Ctx>& ctx,
             ctx.log.rewind(group_mark);
             return {false, no_capture, true};
         }
-        return capture_factored_branches<I + 1, End, Prefix>(
-            ctx, e, start, prefix_end, prefix, group_mark, prefix_mark);
+        return capture_factored_branches<I + 1, End, Prefix>(ctx,
+                                                             e,
+                                                             start,
+                                                             prefix_end,
+                                                             prefix,
+                                                             group_mark,
+                                                             prefix_mark,
+                                                             event,
+                                                             rule_event);
     }
 }
 
-template<std::size_t I, class Prefix, std::size_t Count, class... A, class Ctx>
-CaptureResult capture_factored_alt(CaptureContext<Ctx>& ctx,
+template<std::size_t I, class Prefix, std::size_t Count, class... A, class Ctx, bool Sparse>
+CaptureResult capture_factored_alt(CaptureContext<Ctx, Sparse>& ctx,
                                    const alt<A...>& e,
-                                   std::size_t start)
+                                   std::size_t start,
+                                   std::uint32_t event)
 {
     const auto group_mark = ctx.log.mark();
+    // The factored rules' event comes first in a sparse log: the shared
+    // prefix's events are written before it is known which of them wins.
+    std::uint32_t rule_event = no_capture;
+    if constexpr (Sparse && capture_prefix_plan<I, A...>::rule_event) {
+        rule_event = ctx.log.open(EventKind::rule, start);
+    }
     CaptureResult prefix;
     bool unsupported = false;
     {
@@ -3399,18 +3833,28 @@ CaptureResult capture_factored_alt(CaptureContext<Ctx>& ctx,
     if (unsupported || !prefix.success) {
         ctx.log.rewind(group_mark);
         ctx.input->reset(start);
-        return capture_alt<I, false>(ctx, e, start);
+        return capture_alt<I, false>(ctx, e, start, event);
     }
     const auto prefix_end = ctx.input->mark();
     const auto prefix_mark = ctx.log.mark();
-    return capture_factored_branches<I, I + Count, Prefix>(
-        ctx, e, start, prefix_end, prefix, group_mark, prefix_mark);
+    return capture_factored_branches<I, I + Count, Prefix>(ctx,
+                                                            e,
+                                                            start,
+                                                            prefix_end,
+                                                            prefix,
+                                                            group_mark,
+                                                            prefix_mark,
+                                                            event,
+                                                            rule_event);
 }
 
 // One branch after another. A branch whose deciding element is known and is
 // not the current one records what it would record on failure and is not run.
-template<std::size_t I, bool Factor, class... A, class Ctx>
-CaptureResult capture_alt(CaptureContext<Ctx>& ctx, const alt<A...>& e, std::size_t start)
+template<std::size_t I, bool Factor, class... A, class Ctx, bool Sparse>
+CaptureResult capture_alt(CaptureContext<Ctx, Sparse>& ctx,
+                          const alt<A...>& e,
+                          std::size_t start,
+                          std::uint32_t event)
 {
     if constexpr (I == sizeof...(A)) {
         return {};
@@ -3429,20 +3873,21 @@ CaptureResult capture_alt(CaptureContext<Ctx>& ctx, const alt<A...>& e, std::siz
                 }
 #endif
                 Info::fail(*ctx.input, get<I>(e.kids));
-                return capture_alt<I + 1>(ctx, e, start);
+                return capture_alt<I + 1>(ctx, e, start, event);
             }
         }
         using PrefixPlan = capture_prefix_plan<I, A...>;
-        if constexpr (Factor && PrefixPlan::enabled) {
+        if constexpr (Factor && PrefixPlan::enabled &&
+                      (!Sparse || PrefixPlan::uniform_events)) {
             using Prefix = typename PrefixPlan::Prefix;
             if constexpr (OutputPlan<Prefix, Ctx>::produces_node) {
-                return capture_factored_alt<I, Prefix, PrefixPlan::count>(ctx, e, start);
+                return capture_factored_alt<I, Prefix, PrefixPlan::count>(ctx, e, start, event);
             }
         }
         const auto log_mark = ctx.log.mark();
         auto result = capture_expr(ctx, get<I>(e.kids));
         if (result.success) {
-            return capture_alt_success<I>(ctx, e, start, result);
+            return capture_alt_success<I>(ctx, e, start, result, event);
         }
 #if defined(PEGLIB_CAPTURE_STATS)
         ctx.log.note(CaptureCounter::alternative_failure);
@@ -3455,14 +3900,14 @@ CaptureResult capture_alt(CaptureContext<Ctx>& ctx, const alt<A...>& e, std::siz
             return {false, no_capture, true};
         }
         ctx.input->reset(start);
-        return capture_alt<I + 1>(ctx, e, start);
+        return capture_alt<I + 1>(ctx, e, start, event);
     }
 }
 
 // The branches a choice table skipped: each records what it would record on
 // failure, in order, so the diagnostics are those of the ordered path.
-template<std::size_t I, class... A, class Ctx>
-void capture_alt_skipped_before(CaptureContext<Ctx>& ctx, const alt<A...>& e, std::size_t first)
+template<std::size_t I, class... A, class Ctx, bool Sparse>
+void capture_alt_skipped_before(CaptureContext<Ctx, Sparse>& ctx, const alt<A...>& e, std::size_t first)
 {
     if constexpr (I < sizeof...(A)) {
         if (I == first) {
@@ -3487,7 +3932,7 @@ void capture_alt_skipped_before(CaptureContext<Ctx>& ctx, const alt<A...>& e, st
 #define PEGLIB_DETAIL_CAPTURE_CHOICE_CASE(I)                                                        \
     case I:                                                                                         \
         if constexpr (I < sizeof...(A)) {                                                          \
-            return capture_alt<I>(ctx, e, start);                                                   \
+            return capture_alt<I>(ctx, e, start, event);                                            \
         } else {                                                                                    \
             assert(false);                                                                          \
             return {};                                                                              \
@@ -3496,11 +3941,12 @@ void capture_alt_skipped_before(CaptureContext<Ctx>& ctx, const alt<A...>& e, st
 // Continue the ordered path at the branch the table named. The branch's own
 // element is looked at again there: that is one comparison, against a second
 // instantiation of every branch.
-template<class... A, class Ctx, std::size_t... I>
-CaptureResult capture_alt_run(CaptureContext<Ctx>& ctx,
+template<class... A, class Ctx, bool Sparse, std::size_t... I>
+CaptureResult capture_alt_run(CaptureContext<Ctx, Sparse>& ctx,
                               const alt<A...>& e,
                               std::size_t start,
                               std::uint32_t first,
+                              std::uint32_t event,
                               std::index_sequence<I...>)
 {
     if constexpr (sizeof...(A) <= 32) {
@@ -3543,22 +3989,55 @@ CaptureResult capture_alt_run(CaptureContext<Ctx>& ctx,
         assert(false);
         return {};
     } else {
-        using Runner = CaptureResult (*)(CaptureContext<Ctx>&, const alt<A...>&, std::size_t);
+        using Runner = CaptureResult (*)(CaptureContext<Ctx, Sparse>&,
+                                         const alt<A...>&,
+                                         std::size_t,
+                                         std::uint32_t);
         static constexpr Runner runners[] = {
-            [](CaptureContext<Ctx>& c, const alt<A...>& value, std::size_t position) {
-                return capture_alt<I>(c, value, position);
+            [](CaptureContext<Ctx, Sparse>& c, const alt<A...>& value, std::size_t position, std::uint32_t event) {
+                return capture_alt<I>(c, value, position, event);
             }...};
-        return runners[first](ctx, e, start);
+        return runners[first](ctx, e, start, event);
     }
 }
 
 #undef PEGLIB_DETAIL_CAPTURE_CHOICE_CASE
 
+// One evaluation of an alternation: its branches in order from `first` on,
+// with the alternation's own output around it. A sparse log writes the
+// alternation's event before the first branch runs, so that the winner's
+// events follow it; when every branch fails the event goes with them. A
+// linked log opens nothing here: its record is opened around the winner.
+template<class... A, class Ctx, bool Sparse>
+CaptureResult capture_alt_eval(CaptureContext<Ctx, Sparse>& ctx,
+                               const alt<A...>& e,
+                               std::size_t start,
+                               std::uint32_t first)
+{
+    const auto log_mark = ctx.log.mark();
+    std::uint32_t event = no_capture;
+    if constexpr (Sparse && alt<A...>::template produces_node<Ctx>) {
+        event = ctx.log.open(EventKind::choice, start);
+    }
+    auto result = first == 0
+                      ? capture_alt(ctx, e, start, event)
+                      : capture_alt_run(ctx, e, start, first, event,
+                                        std::index_sequence_for<A...>{});
+    if constexpr (Sparse) {
+        if (!result.success) {
+            ctx.log.rewind(log_mark);
+        } else if (event != no_capture) {
+            ctx.log.close(event, ctx.input->mark());
+        }
+    }
+    return result;
+}
+
 // The choice of one alternation, decided by its table. The branches before
 // the first candidate are skipped; from there the ordered path runs with its
-// fallbacks and diagnostics, so the winner and the records are the same.
-template<class... A, class Ctx>
-CaptureResult capture_expr(CaptureContext<Ctx>& ctx,
+// fallbacks and diagnostics, so the winner and the events are the same.
+template<class... A, class Ctx, bool Sparse>
+CaptureResult capture_expr(CaptureContext<Ctx, Sparse>& ctx,
                            const alt<A...>& e,
                            const CaptureChoicePlan<alt<A...>, Ctx>& plan)
 {
@@ -3591,17 +4070,14 @@ CaptureResult capture_expr(CaptureContext<Ctx>& ctx,
     if (choice.result == CaptureChoiceResult::no_match) {
         return {};
     }
-    if (choice.first == 0) {
-        return capture_alt(ctx, e, start);
-    }
-    return capture_alt_run(ctx, e, start, choice.first, std::index_sequence_for<A...>{});
+    return capture_alt_eval(ctx, e, start, choice.first);
 }
 
-template<class... A, class Ctx>
-CaptureResult capture_expr(CaptureContext<Ctx>& ctx, const alt<A...>& e)
+template<class... A, class Ctx, bool Sparse>
+CaptureResult capture_expr(CaptureContext<Ctx, Sparse>& ctx, const alt<A...>& e)
 {
     const CaptureCutScope<alt<A...>, Ctx> cut_scope{*ctx.input, Ctx::Scope::alt};
-    return capture_alt(ctx, e, ctx.input->mark());
+    return capture_alt_eval(ctx, e, ctx.input->mark(), 0);
 }
 
 template<class G,
@@ -3623,7 +4099,11 @@ public:
     {
     }
 
-    CaptureResult run(CaptureContext<Ctx>& ctx) const { return capture_expr(ctx, body, choice); }
+    template<bool Sparse>
+    CaptureResult run(CaptureContext<Ctx, Sparse>& ctx) const
+    {
+        return capture_expr(ctx, body, choice);
+    }
 
 private:
     Body body;
@@ -3645,8 +4125,8 @@ inline constexpr bool capture_constexpr_plan_v<
     std::void_t<std::integral_constant<int, (CaptureRulePlan<G, Tag, Skip, Ctx, Body, true>{}, 0)>>>
     = true;
 
-template<class G, class Tag, bool Skip, class Ctx>
-CaptureResult capture_planned_rule_body(CaptureContext<Ctx>& ctx)
+template<class G, class Tag, bool Skip, class Ctx, bool Sparse>
+CaptureResult capture_planned_rule_body(CaptureContext<Ctx, Sparse>& ctx)
 {
     using Body = bind_t<G, decltype(Tag::template body<G>()), Skip>;
     if constexpr (capture_choice_supported<Body, Ctx>()) {
@@ -3664,13 +4144,23 @@ CaptureResult capture_planned_rule_body(CaptureContext<Ctx>& ctx)
 }
 
 
-template<bool Skip, class Ctx, class E, class Child>
-CaptureResult capture_repeat(CaptureContext<Ctx>& ctx,
+// The loop behind * + n* ?. `NodeOut` says whether the repetition has a
+// result: then its record, or its event, is written before the first
+// iteration. A linked log takes each child that produced a record under
+// it; a sparse log sets the count on the event once the loop is over, as
+// the iterations' events already follow it in order. `Skip` says whether
+// the skipper runs between the iterations (the repetition's skip mode).
+//
+// Failure protocol: an ordinary Fail ends an unbounded repetition when its
+// minimum is met, and admits fewer matches for a bounded one. Abort always
+// propagates. An outer armed commit turns a real repetition failure into
+// Abort, but does not turn normal successful termination into one.
+template<bool Skip, bool NodeOut, class Ctx, bool Sparse, class E, class Child>
+CaptureResult capture_repeat(CaptureContext<Ctx, Sparse>& ctx,
                              const E& e,
                              Child&& child,
                              std::size_t min_rep,
-                             std::int64_t max_rep,
-                             bool node_out)
+                             std::int64_t max_rep)
 {
     using Scope = typename Ctx::Scope;
     auto& input = *ctx.input;
@@ -3679,7 +4169,14 @@ CaptureResult capture_repeat(CaptureContext<Ctx>& ctx,
     const ScopeGuard close_scope{[&input] { input.remove_cut(); }};
     const std::size_t initial = input.mark();
     const auto initial_log = ctx.log.mark();
-    std::uint32_t parent = node_out ? ctx.log.open(initial) : no_capture;
+    std::uint32_t parent = no_capture;
+    if constexpr (NodeOut) {
+        if constexpr (Sparse) {
+            parent = ctx.log.open(EventKind::repetition, initial);
+        } else {
+            parent = ctx.log.open(initial);
+        }
+    }
     std::size_t count = 0;
     bool failed = false;
     std::size_t last_success = initial;
@@ -3722,14 +4219,16 @@ CaptureResult capture_repeat(CaptureContext<Ctx>& ctx,
         if (unbounded) {
             input.iteration_matched(last_success);
         }
-        if (result.capture != no_capture) {
-            if (parent == no_capture) {
-                parent = ctx.log.open(initial);
-                ctx.log.add_flags(parent, node_diagnostic_only);
-            }
-            ctx.log.add_child(parent, result.capture);
-            if (ctx.log.has_recovery(result.capture)) {
-                ctx.log.add_flags(parent, node_has_recovery);
+        if constexpr (!Sparse) {
+            if (result.capture != no_capture) {
+                if (parent == no_capture) {
+                    parent = ctx.log.open(initial);
+                    ctx.log.add_flags(parent, node_diagnostic_only);
+                }
+                ctx.log.add_child(parent, result.capture);
+                if (ctx.log.has_recovery(result.capture)) {
+                    ctx.log.add_flags(parent, node_has_recovery);
+                }
             }
         }
         if (input.mark() == before) {
@@ -3744,10 +4243,20 @@ CaptureResult capture_repeat(CaptureContext<Ctx>& ctx,
     if (failed) {
         input.reset(last_success);
     }
-    if (parent != no_capture) {
-        ctx.log.finish(parent, input.mark());
+    if constexpr (Sparse) {
+        if constexpr (NodeOut) {
+            ctx.log.set_count(parent, count);
+            ctx.log.close(parent, input.mark());
+            return CaptureResult{true, static_cast<std::uint32_t>(ctx.log.size())};
+        } else {
+            return {true, no_capture};
+        }
+    } else {
+        if (parent != no_capture) {
+            ctx.log.finish(parent, input.mark());
+        }
+        return {true, parent};
     }
-    return {true, parent};
 }
 
 template<class E>
@@ -3765,8 +4274,8 @@ inline constexpr bool capture_scalar_leaf_v<tok_is<T, V>> = true;
 template<>
 inline constexpr bool capture_scalar_leaf_v<any_t> = true;
 
-template<class A, class Ctx>
-CaptureResult capture_scalar_repeat(CaptureContext<Ctx>& ctx, const A& e, std::size_t min_rep)
+template<class A, class Ctx, bool Sparse>
+CaptureResult capture_scalar_repeat(CaptureContext<Ctx, Sparse>& ctx, const A& e, std::size_t min_rep)
 {
     auto& input = *ctx.input;
     const std::size_t initial = input.mark();
@@ -3797,64 +4306,62 @@ CaptureResult capture_scalar_repeat(CaptureContext<Ctx>& ctx, const A& e, std::s
     return {true, no_capture};
 }
 
-template<bool Skip, class A, class Ctx>
-CaptureResult capture_expr(CaptureContext<Ctx>& ctx, const star<Skip, A>& e)
+template<bool Skip, class A, class Ctx, bool Sparse>
+CaptureResult capture_expr(CaptureContext<Ctx, Sparse>& ctx, const star<Skip, A>& e)
 {
-    if constexpr (capture_scalar_leaf_v<A> && !OutputPlan<star<Skip, A>, Ctx>::produces_node) {
+    constexpr bool node_out = OutputPlan<star<Skip, A>, Ctx>::produces_node;
+    if constexpr (capture_scalar_leaf_v<A> && !node_out) {
         return capture_scalar_repeat(ctx, e.kid, 0);
     } else {
-        return capture_repeat<Skip>(
+        return capture_repeat<Skip, node_out>(
             ctx,
             e.kid,
-            [&](CaptureContext<Ctx>& c) { return capture_expr(c, e.kid); },
+            [&](auto& c) { return capture_expr(c, e.kid); },
             0,
-            -1,
-            OutputPlan<star<Skip, A>, Ctx>::produces_node);
+            -1);
     }
 }
 
-template<bool Skip, class A, class Ctx>
-CaptureResult capture_expr(CaptureContext<Ctx>& ctx, const plus<Skip, A>& e)
+template<bool Skip, class A, class Ctx, bool Sparse>
+CaptureResult capture_expr(CaptureContext<Ctx, Sparse>& ctx, const plus<Skip, A>& e)
 {
-    if constexpr (capture_scalar_leaf_v<A> && !OutputPlan<plus<Skip, A>, Ctx>::produces_node) {
+    constexpr bool node_out = OutputPlan<plus<Skip, A>, Ctx>::produces_node;
+    if constexpr (capture_scalar_leaf_v<A> && !node_out) {
         return capture_scalar_repeat(ctx, e.kid, 1);
     } else {
-        return capture_repeat<Skip>(
+        return capture_repeat<Skip, node_out>(
             ctx,
             e.kid,
-            [&](CaptureContext<Ctx>& c) { return capture_expr(c, e.kid); },
+            [&](auto& c) { return capture_expr(c, e.kid); },
             1,
-            -1,
-            OutputPlan<plus<Skip, A>, Ctx>::produces_node);
+            -1);
     }
 }
 
-template<bool Skip, class A, class Ctx>
-CaptureResult capture_expr(CaptureContext<Ctx>& ctx, const times<Skip, A>& e)
+template<bool Skip, class A, class Ctx, bool Sparse>
+CaptureResult capture_expr(CaptureContext<Ctx, Sparse>& ctx, const times<Skip, A>& e)
 {
-    return capture_repeat<Skip>(
+    return capture_repeat<Skip, OutputPlan<times<Skip, A>, Ctx>::produces_node>(
         ctx,
         e.kid,
-        [&](CaptureContext<Ctx>& c) { return capture_expr(c, e.kid); },
+        [&](auto& c) { return capture_expr(c, e.kid); },
         e.n,
-        static_cast<std::int64_t>(e.n),
-        OutputPlan<times<Skip, A>, Ctx>::produces_node);
+        static_cast<std::int64_t>(e.n));
 }
 
-template<bool Skip, class A, class Ctx>
-CaptureResult capture_expr(CaptureContext<Ctx>& ctx, const opt<Skip, A>& e)
+template<bool Skip, class A, class Ctx, bool Sparse>
+CaptureResult capture_expr(CaptureContext<Ctx, Sparse>& ctx, const opt<Skip, A>& e)
 {
-    return capture_repeat<Skip>(
+    return capture_repeat<Skip, OutputPlan<opt<Skip, A>, Ctx>::produces_node>(
         ctx,
         e.kid,
-        [&](CaptureContext<Ctx>& c) { return capture_expr(c, e.kid); },
+        [&](auto& c) { return capture_expr(c, e.kid); },
         0,
-        1,
-        OutputPlan<opt<Skip, A>, Ctx>::produces_node);
+        1);
 }
 
-template<class E, class Ctx, class Child>
-CaptureResult capture_predicate(CaptureContext<Ctx>& ctx, Child&& child, bool negate)
+template<class E, class Ctx, bool Sparse, class Child>
+CaptureResult capture_predicate(CaptureContext<Ctx, Sparse>& ctx, Child&& child, bool negate)
 {
     auto& input = *ctx.input;
     const CaptureCutScope<E, Ctx> cut_scope{input, Ctx::Scope::pred};
@@ -3880,22 +4387,22 @@ CaptureResult capture_predicate(CaptureContext<Ctx>& ctx, Child&& child, bool ne
     return {result.success, no_capture};
 }
 
-template<class A, class Ctx>
-CaptureResult capture_expr(CaptureContext<Ctx>& ctx, const not_<A>& e)
+template<class A, class Ctx, bool Sparse>
+CaptureResult capture_expr(CaptureContext<Ctx, Sparse>& ctx, const not_<A>& e)
 {
     return capture_predicate<A>(
-        ctx, [&](CaptureContext<Ctx>& c) { return capture_expr(c, e.kid); }, true);
+        ctx, [&](auto& c) { return capture_expr(c, e.kid); }, true);
 }
 
-template<class A, class Ctx>
-CaptureResult capture_expr(CaptureContext<Ctx>& ctx, const and_<A>& e)
+template<class A, class Ctx, bool Sparse>
+CaptureResult capture_expr(CaptureContext<Ctx, Sparse>& ctx, const and_<A>& e)
 {
     return capture_predicate<A>(
-        ctx, [&](CaptureContext<Ctx>& c) { return capture_expr(c, e.kid); }, false);
+        ctx, [&](auto& c) { return capture_expr(c, e.kid); }, false);
 }
 
-template<class A, class Ctx>
-CaptureResult capture_expr(CaptureContext<Ctx>& ctx, const commit<A>& e)
+template<class A, class Ctx, bool Sparse>
+CaptureResult capture_expr(CaptureContext<Ctx, Sparse>& ctx, const commit<A>& e)
 {
     if (ctx.prefix_probe) {
         throw CapturePrefixUnsupported{};
@@ -3909,8 +4416,8 @@ CaptureResult capture_expr(CaptureContext<Ctx>& ctx, const commit<A>& e)
     return result;
 }
 
-template<class A, class Ctx>
-CaptureResult capture_expr(CaptureContext<Ctx>& ctx, const attempt<A>& e)
+template<class A, class Ctx, bool Sparse>
+CaptureResult capture_expr(CaptureContext<Ctx, Sparse>& ctx, const attempt<A>& e)
 {
     const std::size_t start = ctx.input->mark();
     const auto log_mark = ctx.log.mark();
@@ -3925,8 +4432,8 @@ CaptureResult capture_expr(CaptureContext<Ctx>& ctx, const attempt<A>& e)
     return result;
 }
 
-template<class G, class Tag, class Ctx>
-CaptureResult run_capture(CaptureContext<Ctx>& capture)
+template<class G, class Tag, class Ctx, bool Sparse>
+CaptureResult run_capture(CaptureContext<Ctx, Sparse>& capture)
 {
     static_assert(
         !requires { G::_peg_skipper; }, "peglib: parse_ast_capture does not support skippers yet");

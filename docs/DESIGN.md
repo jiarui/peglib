@@ -599,6 +599,41 @@ tuple/vector/optional 形状和 move-only 值与 `parse_ast` 一致。fold 的 `
   记录按种类计数（值规则、值叶子、带 winner 的 alternation、repetition/sequence、仅诊断边界），并用
   `open_leaf` 标记值叶子的记录；非统计构建下 `open_leaf` 就是 `open`。
 
+### 4.3.2 稀疏语义事件
+
+`parse_ast_capture` 按 start 规则在两个 capture 执行器之间选择：从该规则出发、沿全部规则引用可达的
+图里没有可能左递归的规则时，识别写语义事件（`EventLog`）；否则保持上面的链接图（`CaptureLog`）。
+判定是类型级的 `capture_sparse_v<G, Tag>`：从 start 沿规则引用走一遍，路径上的规则不再展开，遇到
+可能左递归的规则即返回“可达”。它随入口实例化一次，不逐规则运行。seed 图是链接日志的，稀疏日志
+没有，两者之间也不做适配；skipper 与 recovery 的边界不变。
+
+事件是 32 字节的 `SemanticEvent`：源范围（两个 `size_t`）、种类、flags、`subtree_end` 和
+`auxiliary`（alternation 的 winner，或 repetition 的计数）。种类四种：
+
+- 值叶子：一条完整事件，只记源范围。
+- 带 ACT 的规则：先写自己的事件，body 的事件紧随其后，成功时回填范围和 `subtree_end`。
+- 产生值的 alternation：先写事件，胜出分支的事件紧随其后，winner 回填。
+- 产生值的 `*` / `+` / `n*` / `-e`：先写事件，各轮事件依次跟随，计数回填。
+
+不写事件的：void 叶子、sequence、谓词、cut，以及没有 ACT 的规则——透明规则转发 body 的值，void
+body 没有 ACT 的规则值是默认构造的，都无事可记。回溯是截断到 mark：事件之间没有链接，没有 undo。
+
+执行器不是另一份。同一组 `capture_*` 函数按 `CaptureContext<Ctx, Sparse>` 的 `Sparse` 用
+`if constexpr` 选择输出，FIRST 分派、选择表、cut 作用域、诊断帧、规则失败记录和前缀共用计划都是
+同一份代码。前缀共用计划在稀疏日志下只有一个附加条件：规则事件必须先于共享前缀写入，而胜出分支
+事先未知，所以被共用的各分支对“是否有 ACT”必须一致；一致时在共享前缀之前写一个规则事件给胜出的
+那个，否则回到原顺序路径。
+
+fold 是 `fold_event<E>(ctx, cursor)`：游标只前进，按静态类型读。sequence 依次 fold 产生值的子项；
+alternation 读 winner，只实例化对应的分支；repetition 读计数；`-e` 读 0 或 1；带 ACT 的规则先读
+事件得到范围，fold body 后以该范围调用动作；透明规则和 `commit` / `attempt` 直接转发；值叶子以
+`EventLeaf{start, end}` 复用叶子的 `fold`。每个带主体的事件 fold 之后断言游标停在该事件的
+`subtree_end`（Debug 断言）：识别计划与 fold 计划不一致时，这是第一道信号。
+
+Release 构建里 `fold_events` 以对规则 fold 的调用作为函数的最后一条语句。MSVC 在 `/O2` 下把只
+throw 的动作内联之后，会把其后任何语句报成 C4702（`/WX` 下是错误），`fold_rule` 的调用点因此一直
+是这种尾部形态。
+
 性能计划及实测见 `docs/PERFORMANCE.md` 和 `test/perf/FRONTEND_BASELINE.md`。Lua 的
 `Parser::parse(ParserMode::capture)`、`Tokenizer(..., LexerMode::capture)` 与
 `compile_source(..., ParserMode::capture)` 使用该实验入口；完整 capture 编译同时覆盖词法与语法，
@@ -933,8 +968,8 @@ include/
     context.h           引擎内核：memo、LR、cut、arena、诊断状态、UserData；RuleEntity
     leaves.h            叶子与运算数协议（PegExpr）
     expr.h              表达式类型、子表达式的存储（child_list）、result_type、produces_node、运算符、规则绑定
-    capture.h           实验的可回滚 capture 识别（4.3.1）
-    fold.h              TreeNode / CaptureView 共用的静态 fold（parse_ast 的值的来源）
+    capture.h           实验的可回滚 capture 识别：链接图与稀疏语义事件两种日志（4.3.1、4.3.2）
+    fold.h              TreeNode / CaptureView 共用的静态 fold，以及读语义事件的游标 fold（parse_ast 与 parse_ast_capture 的值的来源）
     grammar.h           RULE / ACT / PEG_* 宏、叶子的注入、parse / parse_tree / parse_ast / parse_ast_capture / to_dot / parse_string 入口
 test/
   *_test.cpp            库测试，一个可执行文件 peglib_test；support.hpp

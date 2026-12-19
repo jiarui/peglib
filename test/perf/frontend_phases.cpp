@@ -42,11 +42,14 @@ using peglib_bench::frontend::Workload;
 using peglib_bench::frontend::require;
 
 // One workload's phases, in the order they are printed. Recognition with the
-// capture executor is timed with and without record storage, under each
-// diagnostic policy: `lex_capture` and `parse_capture` are what
-// LexerMode::capture and ParserMode::capture run, the no-record columns are the
-// same control flow keeping nothing, and the difference is what writing the
-// records costs.
+// capture executor is timed with and without storage, under each diagnostic
+// policy, for both of its logs: `lex_capture` and `parse_capture` are the
+// linked graph, `lex_events` and `parse_events` the semantic events it keeps
+// for a rule that reaches no left recursion, which the frontend's rules do,
+// so those are what LexerMode::capture and ParserMode::capture run. The
+// no-record columns are the same control flow keeping nothing, and the
+// difference is what writing the output costs. The event columns come after
+// the graph's, so the first sixteen keep their meaning.
 enum Phase
 {
     lex_norecord,
@@ -65,16 +68,32 @@ enum Phase
     ast_fold,
     ast_destroy,
     parse_capture_destroy,
+    lex_events_norecord_single,
+    lex_events,
+    lex_events_single,
+    lex_events_destroy,
+    parse_events_norecord_single,
+    parse_events,
+    parse_events_single,
+    ast_event_fold,
+    parse_events_destroy,
     phase_count
 };
 
 constexpr std::string_view phase_names[phase_count] = {
-    "lex_norecord_ms",         "lex_norecord_single_ms", "lex_capture_ms",
-    "lex_capture_single_ms",   "lex_capture_destroy_ms", "lex_tree_ms",
-    "lex_fold_ms",             "lex_tokens_destroy_ms",  "lex_tree_destroy_ms",
-    "parse_norecord_ms",       "parse_norecord_single_ms", "parse_capture_ms",
-    "parse_capture_single_ms", "ast_fold_ms",            "ast_destroy_ms",
-    "parse_capture_destroy_ms"};
+    "lex_norecord_ms",                 "lex_norecord_single_ms",
+    "lex_capture_ms",                  "lex_capture_single_ms",
+    "lex_capture_destroy_ms",          "lex_tree_ms",
+    "lex_fold_ms",                     "lex_tokens_destroy_ms",
+    "lex_tree_destroy_ms",             "parse_norecord_ms",
+    "parse_norecord_single_ms",        "parse_capture_ms",
+    "parse_capture_single_ms",         "ast_fold_ms",
+    "ast_destroy_ms",                  "parse_capture_destroy_ms",
+    "lex_events_norecord_single_ms",   "lex_events_ms",
+    "lex_events_single_ms",            "lex_events_destroy_ms",
+    "parse_events_norecord_single_ms", "parse_events_ms",
+    "parse_events_single_ms",          "ast_event_fold_ms",
+    "parse_events_destroy_ms"};
 static_assert(std::size(phase_names) == phase_count);
 
 struct Phases
@@ -136,15 +155,16 @@ Prepared prepare(const Workload& workload)
     return {std::move(tokens), raw_tokens, ast->index()};
 }
 
-// The capture executor over `Input`. The input's type decides whether records
-// are kept: CaptureRecognitionContext keeps none.
-template<class Input>
-using Capture = peg::detail::CaptureContext<Input>;
+// The capture executor over `Input`. The input's type decides whether output
+// is kept: CaptureRecognitionContext keeps none. `Sparse` selects the log:
+// false the linked graph, true the semantic events.
+template<class Input, bool Sparse = false>
+using Capture = peg::detail::CaptureContext<Input, Sparse>;
 template<class Ctx>
 using NoRecords = peg::detail::CaptureRecognitionContext<Ctx>;
 
-template<class Input>
-void emplace_capture(std::optional<Capture<Input>>& capture,
+template<class Input, bool Sparse>
+void emplace_capture(std::optional<Capture<Input, Sparse>>& capture,
                      Input& input,
                      peg::detail::CaptureStats* statistics)
 {
@@ -156,9 +176,9 @@ void emplace_capture(std::optional<Capture<Input>>& capture,
 #endif
 }
 
-template<class Input>
+template<class Input, bool Sparse>
 void take_statistics(peg::detail::CaptureStats* statistics,
-                     const Capture<Input>& capture,
+                     const Capture<Input, Sparse>& capture,
                      std::uint32_t root)
 {
 #if defined(PEGLIB_CAPTURE_STATS)
@@ -186,14 +206,14 @@ struct Timed
     double destroy{0};
 };
 
-template<class Input>
+template<class Input, bool Sparse = false>
 Timed lex_recognition(const Workload& workload,
                       TextStore& store,
                       peg::detail::CaptureStats* statistics)
 {
     auto start = Clock::now();
     std::optional<Input> input{std::in_place, store.source, &store};
-    std::optional<Capture<Input>> capture;
+    std::optional<Capture<Input, Sparse>> capture;
     emplace_capture(capture, *input, statistics);
     input->reset(initial_position(store.source));
     const auto result = peg::detail::run_capture<LuaLexer, LuaLexer::lexer_tag>(*capture);
@@ -231,8 +251,9 @@ void lex_tree_phases(const Workload& workload, const Prepared& expected, Phases&
 
 // A recognition run over the prepared Tokens. With Fold set, the AST fold that
 // parse_ast_capture performs follows in the same document, as do its
-// destruction and the document's; they are added to their phases here.
-template<bool Fold, class Input>
+// destruction and the document's; they are added to their phases here: the
+// graph's fold and destroy, or the events' with Sparse.
+template<bool Fold, class Input, bool Sparse = false>
 Timed parse_recognition(const Prepared& expected,
                         Phases& phases,
                         peg::detail::CaptureStats* statistics,
@@ -243,7 +264,7 @@ Timed parse_recognition(const Prepared& expected,
     auto start = Clock::now();
     std::optional<Input> input{std::in_place, expected.tokens.tokens(),
                                ParserUser{&expected.tokens.store(), &*doc}};
-    std::optional<Capture<Input>> capture;
+    std::optional<Capture<Input, Sparse>> capture;
     emplace_capture(capture, *input, statistics);
     const auto result = peg::detail::run_capture<LuaParser, LuaParser::chunk_tag>(*capture);
     const double run = elapsed(start);
@@ -252,9 +273,16 @@ Timed parse_recognition(const Prepared& expected,
     take_statistics(statistics, *capture, result.capture);
     if constexpr (Fold) {
         start = Clock::now();
-        const AstNode ast = peg::detail::fold_rule<LuaParser, LuaParser::chunk_tag>(
-            *input, capture->log.view(result.capture));
-        phases[Phase::ast_fold] += elapsed(start);
+        AstNode ast;
+        if constexpr (Sparse) {
+            ast = peg::detail::fold_events<LuaParser, LuaParser::chunk_tag>(
+                *input, capture->log, result.capture);
+            phases[Phase::ast_event_fold] += elapsed(start);
+        } else {
+            ast = peg::detail::fold_rule<LuaParser, LuaParser::chunk_tag>(
+                *input, capture->log.view(result.capture));
+            phases[Phase::ast_fold] += elapsed(start);
+        }
         require(ast.index() == expected.root, "AST fold changed the root");
         if (ast_nodes != nullptr) {
             *ast_nodes = doc->node_count();
@@ -305,6 +333,25 @@ Phases measure(const Workload& workload, int iterations)
         current[Phase::parse_capture_destroy] = parse_kept.destroy;
         current[Phase::parse_capture_single] =
             parse_recognition<false, ParseSingle>(expected, current, nullptr, nullptr).run;
+        // The same for the events parse_ast_capture records.
+        current[Phase::lex_events_norecord_single] =
+            lex_recognition<NoRecords<LexSingle>, true>(workload, store, nullptr).run;
+        const auto lex_events = lex_recognition<LexFull, true>(workload, store, nullptr);
+        current[Phase::lex_events] = lex_events.run;
+        current[Phase::lex_events_destroy] = lex_events.destroy;
+        current[Phase::lex_events_single] =
+            lex_recognition<LexSingle, true>(workload, store, nullptr).run;
+        current[Phase::parse_events_norecord_single] =
+            parse_recognition<false, NoRecords<ParseSingle>, true>(
+                expected, current, nullptr, nullptr)
+                .run;
+        const auto parse_events =
+            parse_recognition<true, ParseFull, true>(expected, current, nullptr, nullptr);
+        current[Phase::parse_events] = parse_events.run;
+        current[Phase::parse_events_destroy] = parse_events.destroy;
+        current[Phase::parse_events_single] =
+            parse_recognition<false, ParseSingle, true>(expected, current, nullptr, nullptr)
+                .run;
         if (i != 0) {
             for (int phase = 0; phase < phase_count; ++phase) {
                 result.ms[phase] += current.ms[phase] / iterations;
@@ -362,6 +409,13 @@ void add_stats(peg::detail::CaptureStats& into, const peg::detail::CaptureStats&
     into.records_container += from.records_container;
     into.records_diagnostic_only += from.records_diagnostic_only;
     into.records_shared += from.records_shared;
+    into.events_written += from.events_written;
+    into.events_rewound += from.events_rewound;
+    into.events += from.events;
+    into.events_rule += from.events_rule;
+    into.events_leaf += from.events_leaf;
+    into.events_choice += from.events_choice;
+    into.events_repetition += from.events_repetition;
     into.storage_allocations += from.storage_allocations;
     into.storage_allocated_bytes += from.storage_allocated_bytes;
     into.storage_peak_bytes = std::max(into.storage_peak_bytes, from.storage_peak_bytes);
@@ -378,10 +432,12 @@ void add_stats(peg::detail::CaptureStats& into, const peg::detail::CaptureStats&
 }
 
 // One pass over a workload with the statistics kept: the parse also folds its
-// AST, so that the node count is the output the records stand for.
+// AST, so that the node count is the output the records stand for. Both logs
+// are run: the linked graph's records and the sparse events'.
 struct StageStats
 {
     peg::detail::CaptureStats capture;
+    peg::detail::CaptureStats events;
     std::size_t tokens{0};
     std::size_t ast_nodes{0};
 };
@@ -392,6 +448,8 @@ StageStats parser_stats(const Prepared& expected)
     Phases ignored;
     parse_recognition<true, peg::Context<StreamToken, ParserUser>>(
         expected, ignored, &result.capture, &result.ast_nodes);
+    parse_recognition<true, peg::Context<StreamToken, ParserUser>, true>(
+        expected, ignored, &result.events, nullptr);
     result.tokens = expected.raw_tokens;
     return result;
 }
@@ -402,6 +460,7 @@ StageStats lexer_stats(const Workload& workload)
     store.source = workload.source;
     StageStats result;
     lex_recognition<peg::Context<char, TextStore*>>(workload, store, &result.capture);
+    lex_recognition<peg::Context<char, TextStore*>, true>(workload, store, &result.events);
     return result;
 }
 
@@ -428,7 +487,12 @@ void print_stats(std::string_view suite, std::string_view stage, std::size_t fil
               << s.rewound_records << '\t' << s.undo_count << '\t'
               << s.reserved_bytes << '\t' << s.storage_allocations << '\t'
               << s.storage_allocated_bytes << '\t' << s.storage_peak_bytes << '\t'
-              << s.shared_roots << "\t1\n";
+              << s.shared_roots;
+    const auto& e = stats.events;
+    std::cout << '\t' << e.events_written << '\t' << e.events_rewound << '\t' << e.events
+              << '\t' << e.events_rule << '\t' << e.events_leaf << '\t' << e.events_choice
+              << '\t' << e.events_repetition << '\t' << e.storage_allocations << '\t'
+              << e.storage_allocated_bytes << '\t' << e.storage_peak_bytes << "\t1\n";
 }
 
 void print_rule_stats(std::string_view suite, std::string_view stage,
@@ -501,10 +565,11 @@ try {
     }
     if (sizes) {
         std::cout << "token_bytes\tast_node_bytes\tbox_bytes\tcapture_record_bytes"
-                     "\tstream_token_bytes\tast_text_bytes\n"
+                     "\tstream_token_bytes\tast_text_bytes\tsparse_event_bytes\n"
                   << sizeof(Token) << '\t' << sizeof(AstNode) << '\t' << sizeof(ys::lua::Box)
                   << '\t' << sizeof(peg::detail::CaptureRecord) << '\t'
-                  << sizeof(StreamToken) << '\t' << sizeof(ys::lua::AstText) << '\n';
+                  << sizeof(StreamToken) << '\t' << sizeof(ys::lua::AstText) << '\t'
+                  << sizeof(peg::detail::SemanticEvent) << '\n';
         return 0;
     }
     require(suite == "corpus" || suite == "micro", "unknown --suite: " + suite);
@@ -527,6 +592,8 @@ try {
             parse_total.ast_nodes += parse.ast_nodes;
             add_stats(lex_total.capture, lex.capture);
             add_stats(parse_total.capture, parse.capture);
+            add_stats(lex_total.events, lex.events);
+            add_stats(parse_total.events, parse.events);
         }
         if (rule_stats) {
             std::cout << "suite\tstage\trule\tevaluations\tfailures\tchoice_direct"
@@ -546,7 +613,10 @@ try {
                          "\trecords_choice\trecords_container\trecords_diagnostic_only"
                          "\trecords_shared\trewound\tundo\treserved_bytes"
                          "\tstorage_allocations\tstorage_allocated_bytes\tstorage_peak_bytes"
-                         "\tshared_roots\tok\n";
+                         "\tshared_roots\tevents_written\tevents_rewound\tevents"
+                         "\tevents_rule\tevents_leaf\tevents_choice\tevents_repetition"
+                         "\tevents_storage_allocations\tevents_storage_allocated_bytes"
+                         "\tevents_storage_peak_bytes\tok\n";
             print_stats(suite, "lex", workloads.size(), lex_total);
             print_stats(suite, "parse", workloads.size(), parse_total);
         }

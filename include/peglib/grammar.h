@@ -562,6 +562,12 @@ struct grammar
     // Matcher and predicate calls may differ from parse_ast() because there is
     // no memoization. Recognition failure and action exceptions leave the
     // Context with the same error reporting and cleanup guarantees.
+    //
+    // Two capture executors, chosen by the rule the parse starts from. A rule
+    // that reaches no left recursion records semantic events, which the fold
+    // reads in order (detail::capture_sparse_v): sequences, transparent rules
+    // and void expressions record nothing. Any other rule keeps the linked
+    // graph, whose seed graph grows left recursion.
     template<class Tag, class Ctx>
     [[nodiscard]] static std::optional<detail::rule_result<NodeType, Tag>>
     parse_ast_capture(rule_ref<Tag> /*rule*/,
@@ -572,25 +578,48 @@ struct grammar
 #endif
     )
     {
+        if constexpr (detail::capture_sparse_v<Derived, Tag>) {
 #if defined(PEGLIB_CAPTURE_STATS)
-        detail::CaptureContext<Ctx> capture{ctx, stats};
+            detail::CaptureContext<Ctx, true> capture{ctx, stats};
 #else
-        detail::CaptureContext<Ctx> capture{ctx};
+            detail::CaptureContext<Ctx, true> capture{ctx};
 #endif
-        const auto r = detail::run_capture<Derived, Tag>(capture);
+            const auto r = detail::run_capture<Derived, Tag>(capture);
 #if defined(PEGLIB_CAPTURE_STATS)
-        if (stats != nullptr) {
-            *stats = capture.log.statistics(r.capture);
-        }
+            if (stats != nullptr) {
+                *stats = capture.log.statistics(r.capture);
+            }
 #endif
-        if (!r.success) {
-            return std::nullopt;
-        }
-        try {
-            return detail::fold_rule<Derived, Tag>(ctx, capture.log.view(r.capture));
-        } catch (...) {
-            ctx.clear_memo();
-            throw;
+            if (!r.success) {
+                return std::nullopt;
+            }
+            try {
+                return detail::fold_events<Derived, Tag>(ctx, capture.log, r.capture);
+            } catch (...) {
+                ctx.clear_memo();
+                throw;
+            }
+        } else {
+#if defined(PEGLIB_CAPTURE_STATS)
+            detail::CaptureContext<Ctx> capture{ctx, stats};
+#else
+            detail::CaptureContext<Ctx> capture{ctx};
+#endif
+            const auto r = detail::run_capture<Derived, Tag>(capture);
+#if defined(PEGLIB_CAPTURE_STATS)
+            if (stats != nullptr) {
+                *stats = capture.log.statistics(r.capture);
+            }
+#endif
+            if (!r.success) {
+                return std::nullopt;
+            }
+            try {
+                return detail::fold_rule<Derived, Tag>(ctx, capture.log.view(r.capture));
+            } catch (...) {
+                ctx.clear_memo();
+                throw;
+            }
         }
     }
     template<class Ctx>

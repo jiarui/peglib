@@ -82,6 +82,7 @@ endfunction()
 peglib_add_test(peglib_test
     action_test.cpp
     capture_test.cpp
+    capture_events_test.cpp
     char32_test.cpp
     context_test.cpp
     error_test.cpp

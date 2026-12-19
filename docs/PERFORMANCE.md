@@ -83,14 +83,16 @@ D3 最终一轮三次迭代分解为：无记录词法识别 121.231 ms、parser
 
 ### 2.2 需要单独核算的执行与输出成本
 
-- **普通 capture 仍有完整规则协议。** 非 LR 规则已不扫描活动链，但仍建立含 working/history 的
-  LRFrame，执行 quiet/cut/诊断协议；规则、sequence、alternation 和 repetition 仍按值与结构需要建立
-  记录。`CaptureRecord` 当前为 40 字节，fold 沿兄弟链重新遍历。最新一次 corpus 插桩中 parser 最终
-  保留 1,376,108 条、回滚 43,715 条记录，因此后续重点已从失败分支回滚转向成功路径的记录和 fold。
+- **非 LR 文法的 capture 已是稀疏语义事件，含左递归的文法仍是完整记录图。** 非 LR 规则仍建立含 working/history
+  的 LRFrame，执行 quiet/cut/诊断协议，但输出是 4.6 的事件：带 ACT 的规则、带值 alternation、带值 repetition 各
+  一条，sequence、透明规则和 void 体无 ACT 的规则不写。`SemanticEvent` 为 32 字节，fold 用只前进的游标（4.7）。
+  最新一次 corpus 插桩中 parser 最终保留 958,143 条事件（8.98 条/Token，此前是 1,376,108 条记录），回滚
+  78,199 条：453,793 条是带 ACT 的规则事件，396,465 条是带值 repetition 的计数事件，98,902 条是选择，叶子不到
+  一万。可能左递归的规则继续用 40 字节的 `CaptureRecord` 链接图和沿兄弟链的 fold。
 - **确定性计划已落地，但表达式循环尚未专用化。** Lua `stat` 的 FIRST 与多个赋值/调用分支的公共
   prefixexp 已进入 capture 计划，parser 规则求值由 2,394,933 降至 593,338，约 5.6 次/token。
   固定优先级链仍逐层执行 `operand >> *((ops) >> operand)`。共用静态计划和 D4a 的字符/Token 分派已经
-  落地，下一步是 D2；保持原 capture/fold 形状的操作符循环与跨层 precedence climbing 排在 D4b，后者
+  落地，D2 的稀疏事件也已落地，下一步是 D4b；保持原 capture/fold 形状的操作符循环与跨层 precedence climbing 排在 D4b，后者
   必须另行证明结合性、动作顺序和诊断等价。
 - **无 cut 不等于所有 Context 状态都可删除。** alternation/predicate 的作用域只在子树静态不含 cut、
   也不含可能推进 floor 的无界 repetition 时省略，matcher 和无法分析的边界必须保守处理。这是因为外层
@@ -117,6 +119,8 @@ D3 最终一轮三次迭代分解为：无记录词法识别 121.231 ms、parser
 D3 最终同轮官方对照为 212.333 / 8.085 ms（26.3x）；2.1 的三次迭代分解给出当前阶段成本。
 这些绝对时间来自不同测量区，不能拼成一次 full，但足以确定两条并行主线：词法扫描与 Token 表示，
 以及 parser 的确定性循环与稀疏输出协议。100 ms 目标需要两条主线共同推进。
+D2 之后，single 配置的 corpus full 为 73.8 ms（2026-12-19，固定核 8 轮 AB/BA 的中位数，空闲机器，见前端
+baseline），首次低于 100 ms。
 
 ## 3. 目标架构：兼容执行器与 capture 快速执行器
 
@@ -356,72 +360,62 @@ expr-dense 有 1.9% 成本。后续布局改动仍以 fold/析构 paired 时间�
 
 ### 4.6 范围式稀疏语义事件
 
-4.1 的记录仍是“每个表达式一条”的父子链。D2 把识别结构改为静态计划驱动的语义事件：值叶子记录源
-范围，带 ACT 的规则保留必要边界，alternation 保存 winner，repetition 保存连续子范围和计数；void
-sequence、透明规则和纯控制包装不再默认形成完整父子链节点。
+4.1 的记录仍是“每个表达式一条”的父子链。capture 执行器为此有第二种日志：静态计划驱动的语义事件。
+值叶子记录源范围，带 ACT 的规则保留必要边界，alternation 保存 winner，repetition 保存计数；void
+sequence、透明规则和纯控制包装不再形成节点。
 
-首个能力边界按 start 的可达规则图选择执行器：不含复杂 LR 的区域使用稀疏事件；含复杂 LR 的规则
-保留现有共享 seed 图和回滚协议。首版不引入事件流与 LR 图之间的双向适配，确认收益后再评估 GraphRef
-事件。
+首个能力边界按 start 的可达规则图选择执行器，实现为类型级的 `capture_sparse_v<G, Tag>`：从 start
+沿全部规则引用走一遍，路径上的规则不再展开；没有遇到可能左递归的规则才写事件，遇到则整个解析保持
+4.1 的共享 seed 图和回滚协议。它随入口实例化一次，不逐规则运行。没有事件流与 LR 图之间的适配，
+确认收益后再评估 GraphRef 事件。
 
 ```cpp
-struct EventRange {
-    std::uint32_t begin;
-    std::uint32_t end;
-};
-
 struct SemanticEvent {
     std::size_t source_start;
     std::size_t source_end;
-    std::uint32_t kind;
-    std::uint32_t flags;
-    std::uint32_t subtree_end;
-    std::uint32_t auxiliary; // winner 或 repetition count
+    std::uint32_t kind;        // leaf / rule / choice / repetition
+    std::uint32_t flags;       // 0
+    std::uint32_t subtree_end; // 该事件统领的事件之后的下标
+    std::uint32_t auxiliary;   // winner，或 repetition 的计数
 };
 ```
 
-这是逻辑布局，首版重点是减少事件数量；位置仍使用 size_t，不提前做 32 位源位置压缩。
+MSVC x64 下 32 字节。位置仍使用 size_t，不做 32 位源位置压缩；存储与记录一样按 256 项分块。
 
 | 表达式 | 保留内容 |
 |---|---|
 | void 叶子、sequence、predicate、cut | 无事件 |
-| 值叶子、matcher | 源范围 |
-| 带 ACT 的规则 | 规则边界、主体范围 |
-| void body 的默认值规则 | 最小规则事件 |
-| 透明规则 | 直接转发主体范围 |
-| alternation | winner、胜出分支范围 |
-| repetition / optional | 数量、子事件范围 |
+| 值叶子、matcher | 源范围，一条完整事件 |
+| 带 ACT 的规则 | 规则事件先于 body 的事件，成功时回填范围和 `subtree_end` |
+| void body 的默认值规则 | 无事件：值是默认构造的，无事可记（原计划的最小规则事件省去） |
+| 透明规则 | 直接转发 body 的事件 |
+| alternation | 事件先于胜出分支的事件，winner 回填 |
+| repetition / optional | 事件先于各轮的事件，计数回填 |
 
-识别结果改为携带范围：
+失败时恢复到 append mark，没有 sibling undo。现有公共前缀计划只加一个条件：规则事件必须先于共享
+前缀写入，而被共用的各分支事先不知谁胜出，所以它们对“是否有 ACT”必须一致，一致时在共享前缀之前写
+一个规则事件给胜出的那个；否则回到原顺序路径。
 
-```cpp
-struct EventResult {
-    bool success;
-    bool aborted;
-    EventRange events;
-};
-```
-
-规则、alternation 和 repetition 先写 header，再执行主体，成功时补丁式写回 subtree_end/winner/count；
-失败时恢复到 append mark。普通回溯只需减少事件数量，不需要 sibling undo。现有公共前缀计划也能
-自然适配：prefix 事件保留在日志中，失败只回滚 suffix，胜出后 prefix 与 suffix 已经连续排列，不再
-需要 prepend_child。
+执行器不是另一份实现：同一组 `capture_*` 函数按 `CaptureContext<Ctx, Sparse>` 用 `if constexpr`
+选择输出，FIRST、选择表、cut 作用域、诊断和前缀共用计划只有一份代码。
 
 ### 4.7 游标 fold
 
-现有 fold.h 假设规则体位于 children[0]，repetition 的每轮已有独立 child。稀疏化后增加静态事件 fold：
-`fold_event<E>(ctx, cursor, end) -> expr_result_t<Ctx, E>`。
+fold.h 在节点 fold 之外增加静态事件 fold：`fold_event<E>(ctx, cursor) -> expr_result_t<Ctx, E>`。
+游标只前进，持有所在的存储块。
 
 - sequence：按静态子类型依次 fold 非 void 子项，构造原来的值、tuple。
-- alternation：读取 winner，直接实例化对应分支的 fold。
-- repetition：读取 count，循环 fold 子表达式并 reserve 原大小的 vector。
+- alternation：读取 winner，按折半定位，只实例化对应分支的 fold。
+- repetition：读取计数，循环 fold 子表达式并 reserve 原大小的 vector。
 - optional：读取 0/1，构造 nullopt 或值。
-- 透明规则：直接 fold body。
-- ACT 规则：先 fold body，再以规则 span 调用 ACT，保持 post-order。
+- 透明规则：直接 fold body；void body 无 ACT 的规则默认构造，不读事件。
+- ACT 规则：先读事件得到范围，fold body，再以该范围调用 ACT，保持 post-order。
 - commit / attempt：透明转发。
-- 值叶子：构造轻量 leaf view，复用现有 E::fold。
+- 值叶子：以 `EventLeaf{start, end}` 复用现有 `E::fold`。
 
-每次 fold 后检查游标恰好到达对应范围末尾，用于捕获识别计划与 fold 计划不一致的问题。
+每个带主体的事件 fold 之后断言游标停在 `subtree_end`（Debug 断言），用来捕获识别计划与 fold 计划
+不一致。Release 构建里 `fold_events` 以规则 fold 的调用作为函数的最后一条语句：MSVC 在 `/O2` 下把只
+throw 的动作内联之后，会把其后任何语句报成 C4702，`/WX` 下是错误。
 
 ACT 仍只在最终接受路径执行；move-only 值、动作异常和消费式输入保持现有语义。fold 仍执行一次最终
 语义遍历，但只访问紧凑、前向排列的有效事件，不再追逐完整父子图。
@@ -496,6 +490,12 @@ FRONTEND_BENCH_ARGS="--capture --diag-single --full-only --suite corpus --iterat
 - 进程固定在同一逻辑处理器并以高优先级运行。本机是 P/E 混合架构，不固定核时同一二进制的 corpus full
   会在约 243–345 ms 之间漂移，中途的核迁移还会污染 AB/BA 中位数；`frontend_paired.sh` 本身不设置
   亲和性。绝对时间还随机器状态整体漂移，只比较同一轮内的相对值。
+- `test/perf/frontend_pinned.ps1` 把固定核的整组对照做成一次运行：指纹门、A/B 与同二进制对照（single 与
+  full）、phases、stats、内存，结果连同每个样本写进 `-Out` 的 `summary.md`。每段测量只在基线的两次校准运行
+  相差不超过 5% 时开始，前后各再校准一次。这不是形式：2026-12-19 其他应用活跃时，同一基线二进制的 corpus
+  full（single）在一小时内漂移于 106–168 ms，未改动的 tree 执行器在 392–567 ms；刚结束 25 分钟构建之后的
+  那一组测量因此作废。校准值必须和表一起读。当晚在空闲机器上的完整运行里，校准全程保持在
+  32.2–34.3 / 70.2–76.3 / 103.5–109.8 ms，同二进制对照在 ±1.4% 内。
 - 对照双方都从记录了提交号的源码构建，复制保存的旧二进制不能充当基线。`build-perf-msvc/baseline-d4a`
   里的 bench 实际是 static-first 构建，曾让一次对照得出与相对 main 相反的结论。
 - `yueshi_frontend_phases` 和 `yueshi_frontend_stats` 分别提供识别/fold/析构分解及规则、分支、rewind、
@@ -505,28 +505,36 @@ FRONTEND_BENCH_ARGS="--capture --diag-single --full-only --suite corpus --iterat
 
 覆盖率和基线已固定（2026-12-19，`0d1236a` 的引擎，固定核 7 轮中位数，数据见前端 baseline）：
 
-- `yueshi_frontend_stats` 报告分派计数、FIRST 探测、被跳过规则帧和记录种类；`yueshi_frontend_phases` 在一次
-  运行里给出“记录有无 × full/single”四格识别时间。
-- 事件数/Token 基线：corpus 一遍词法 341,221 条记录，3.20 条/Token（值规则 1.55、选择 1.62、容器与叶子
-  0.02；值规则里 0.55 是被 ACT 丢弃的空白/换行/注释 Token）；语法 1,376,108 条，12.89 条/Token、
-  16.05 条/AST 节点（值规则 4.25、容器 7.63、选择 0.93、叶子 0.08）。两个阶段的“仅诊断”记录都是 0。
-- 诊断补记与记录各占多少（capture 识别，corpus）：词法 120.3 ms 中完整期望集合占 89.9 ms（74.7%），写记录
-  占 5.8 ms（4.8%）；语法 76.5 ms 中诊断占 18.7 ms（24.4%），写记录占 25.3 ms（33.1%）；AST fold 27.9 ms。
-  两者可相加。
+- `yueshi_frontend_stats` 报告分派计数、FIRST 探测、被跳过规则帧、记录种类和事件种类；
+  `yueshi_frontend_phases` 在一次运行里给出两种日志各自的“输出有无 × full/single”识别时间和两个 fold。
+- 记录与事件数/Token 基线（corpus 一遍）：链接图里词法 341,221 条记录、3.20 条/Token，语法 1,376,108 条、
+  12.89 条/Token、16.05 条/AST 节点，59% 是 repetition/sequence 容器。D2 之后同一遍写的是事件：词法
+  280,417 条、2.63 条/Token，语法 958,143 条、8.98 条/Token、11.17 条/AST 节点。语法的 417,965 条 sequence
+  记录不再出现，396,465 条带值 repetition 各留一条计数事件（占语法事件的 41%），规则事件 453,793 条和
+  选择事件 98,902 条不变。两个阶段都没有“仅诊断”的记录或事件。
+- 诊断补记与输出各占多少（capture 识别，corpus）：链接图里词法 120.3 ms 中完整期望集合占 89.9 ms（74.7%），
+  写记录占 5.8 ms（4.8%）；语法 76.5 ms 中诊断占 18.7 ms（24.4%），写记录占 25.3 ms（33.1%）；AST fold
+  27.9 ms。两者可相加。换成事件之后（同一二进制，single）：写事件在词法占 2.1 ms、在语法占 8.3 ms，每条约
+  9 ns，记录是 12–15 ns；语法识别 52.6 → 34.4 ms，AST fold 24.0 → 12.7 ms。
 - `diag_none` 的上限（丢弃式探针，同一二进制内比较）：词法识别最多 -80.3%，语法最多 -32.3%。`diag_single`
   已拿到其中 -76.1% 和 -26.3%；剩余约 10 ms（词法 5.2、语法 5.0），约为 single 配置 corpus full 的 9%。
 - single 主配置可以测 lex/full 了：同二进制 capture 下 full → single 为 corpus lex -69.8%、parse -13.7%、
   full 212.5 → 116.3 ms（-45.3%），micro full -42.8%；同二进制对照在 ±3% 内。lex 累计分配 -53.1%、
   分配调用 -92.6%，retained 不变。
+- D2 的端到端（`frontend_pinned.ps1`，空闲机器）：相对 `6531089`，8 轮 AB/BA、20 次迭代，single 配置下
+  corpus lex -10.8%、parse -39.2%、full 105.751 → 73.799 ms（-30.2%），micro full -30.2%；full 策略下
+  lex -3.4%、parse -34.3%、full -17.3%，micro full -18.7%。同二进制对照在 ±1.4% 内，校准全程在
+  104–110 ms。
 
-D2 同时报告 corpus parse/full、capture 识别、AST fold 和事件数/Token；D4b 同时报告 corpus lex/full 和
-stat-dispatch。内存独立采样分配调用、实时高水位、事件日志峰值、进程峰值和 AST retained。
+D4b 同时报告 corpus lex/full 和 stat-dispatch。内存独立采样分配调用、实时高水位、事件日志峰值、进程峰值
+和 AST retained。
 
 继续条件：
 
 - D4 覆盖率提高但时间不变：检查诊断补记和表访问成本，不立即扩大表规模。D4a 已落在这一条上，转向 D2。
-- D2 事件数下降但 full 不变：停止进一步压缩单条事件，转向确定性 parser 循环。语法识别里写记录占
-  33–43%，记录的 59% 是 repetition/sequence 容器，这是 D2 的可用空间；AST fold 另占 27.9 ms。
+- D2 事件数下降且 full 同步下降：已满足（见上）。语法识别里写事件现在占 8.3 ms（24%）；无存储的识别
+  26.1 ms 是最大的一块，所以下一步是 D4b 的确定性循环，而不是继续压缩事件。可以评估的后续压缩有两处：
+  带值 repetition 的计数并入所属规则的事件，以及让 alternation 不必自带 winner 事件。
 - 两项都有效后，再评估 D1 和 LR 图的局部 sparse 适配。按上限，D1 比 single 最多再多约 9% 的 full 时间；
   除非 D2、D4b 之后仍需要这部分，否则保持暂缓。
 
@@ -645,7 +653,7 @@ corpus 仍有 657,570 次规则求值和 2,563,599 次 alternation 失败，约�
 `token` 的分支顺序和 `+token` 循环都不为性能改写，它们的成本由引擎的确定性分派和稀疏事件消除。手工
 改写文法只作为对照实验，用来估计自动计划的上限。5.1 的度量已补齐（2026-12-19）：分派计数、FIRST 探测、
 被跳过规则帧、记录种类、诊断与记录各占的时间、`diag_none` 的上限，以及覆盖 lex/full/错误路径的
-full/single 语义与诊断指纹。
+full/single 语义与诊断指纹。D2 已在此之后落地：非 LR 文法的事件与游标 fold，见 D2 一节。
 
 以下各节按编号排列，不代表执行顺序。
 
@@ -671,22 +679,35 @@ D4b 之后的依据。
 若无摘要路径仍没有稳定 full 收益，则不提升为 yueshi 默认；该结果将否定“诊断传输是当前首要瓶颈”的
 假设，而不是用更多局部诊断微调延续实验。
 
-#### D2. 稀疏语义 capture，减少最终图和 fold 遍历
+#### D2. 稀疏语义 capture，减少最终图和 fold 遍历（已落地）
 
 把识别结构转换为 4.6 的静态计划驱动语义事件：值叶子记录源范围，带 ACT 的规则保留必要边界，
-alternation 保存 winner，repetition 保存连续子范围和计数。void sequence、透明规则和纯控制包装不再
-默认形成完整父子链节点；fold 换成 4.7 的前进游标读取连续事件。
+alternation 保存 winner，repetition 保存计数。void sequence、透明规则和纯控制包装不再默认形成完整父子
+链节点；fold 换成 4.7 的前进游标读取连续事件。
 
-首个能力边界按 start 的可达规则图选择执行器：不含复杂 LR 的区域使用稀疏事件，含复杂 LR 的规则继续
-使用现有共享 seed 图和回滚协议；首版不做事件流与 LR 图的双向适配。先在小型非 LR 文法验证事件范围、
-空 repetition、optional、透明规则和动作顺序，再分别接入 yueshi lexer 与 parser 的现有 RULE。LR、
+首个能力边界按 start 的可达规则图选择执行器：不含左递归的区域使用稀疏事件，含左递归的规则继续使用现有
+共享 seed 图和回滚协议；首版不做事件流与 LR 图的双向适配。先在小型非 LR 文法验证事件范围、空 repetition、
+optional、透明规则和动作顺序（`capture_events_test.cpp`），再接入 yueshi lexer 与 parser 的现有 RULE。LR、
 skipper、recovery 保持现有能力边界。
 
 这一阶段的首要指标是最终事件数/Token、parser capture 识别时间和 AST fold 时间，其次才是单条记录字节数。
-2026-12-19 的基线（5.1）：语法每 Token 12.89 条记录、每 AST 节点 16.05 条，59% 是 repetition/sequence
-容器；single 策略下写记录占语法识别的 43.3%（26.6 ms），AST fold 27.9 ms；词法每 Token 3.20 条，写记录
-只占 5.4 ms。动作仍在最终接受路径执行，full/single 诊断、列表形状、move-only 值、cut 和异常清理必须对照。
-不能以减少记录为名改变 AST 或重放回溯分支动作。
+2026-12-19 落地，相对 `6531089`（数据见 5.1 与前端 baseline）：
+
+- 事件数：语法 12.89 → 8.98 条/Token（11.17 条/AST 节点），词法 3.20 → 2.63 条/Token。语法的 sequence 记录
+  全部消失，带值 repetition 各留一条计数事件（396,465 条，占语法事件的 41%）。
+- 同一二进制内两种日志对照（single）：语法识别 52.6 → 34.4 ms（-34.6%），其中写输出 21.2 → 8.3 ms；
+  AST fold 24.0 → 12.7 ms（-47.1%）；词法识别 27.4 → 24.3 ms（-11.4%）。
+- 端到端（8 轮 AB/BA，空闲机器）：single 配置下 corpus full 105.8 → 73.8 ms（-30.2%），parse -39.2%，
+  lex -10.8%；full 策略下 full -17.3%，parse -34.3%。corpus full 首次低于 100 ms。
+- 内存（corpus，capture，single）：full 累计分配 82,100,288 → 52,884,091 字节（-35.6%），分配调用 -2.5%，
+  实时高水位 -38.0%，retained 不变。
+- 351 个指纹比较（117 行 × tree、capture、capture+single）的语义与诊断全部一致；ALL_BUILD 无警告，CTest 34/34，`peglib_test` 270 个用例、
+  40,870 条断言；`parser.cpp` 的编译时间从 60 s 到 75 s。
+
+与原计划的两处出入：void body 无 ACT 的规则不写“最小规则事件”，它的值是默认构造的，无事可记；执行器不是
+另一份实现，同一组 `capture_*` 函数按 `CaptureContext<Ctx, Sparse>` 选择输出，FIRST、选择表、诊断和前缀
+共用计划在两种日志下是同一份代码。数字来自 `frontend_pinned.ps1` 在空闲机器上的一次完整运行：校准
+全程在 104–110 ms（full），同二进制对照在 ±1.4% 内。
 
 #### D3. 统一 TokenStream 与 AstDocument 的文本所有权（已落地）
 
@@ -876,3 +897,13 @@ AOT 用于展开已经验证的规则计划，不直接实现机器码后端。�
   （-45.3%），对照在 ±3% 内；lex 累计分配 -53.1%、分配调用 -92.6%，retained 不变。由此三件事：词法在
   full 策略下的成本几乎全是期望集合记账，single 配置下它已不是瓶颈；语法的下一步是 D2 的记录与 fold，
   不是诊断；D1 相对 single 的增量上限约为 full 时间的 9%，保持暂缓。
+- D2（2026-12-19）让 capture 对不含可达左递归的规则写语义事件，fold 改为只前进的游标；不改 RULE。同一
+  二进制内两种日志对照（固定核 7 轮中位数，single）：语法识别 52.613 → 34.396 ms（-34.6%），写输出
+  21.221 → 8.339 ms；AST fold 24.047 → 12.729 ms（-47.1%）；词法识别 27.397 → 24.265 ms（-11.4%）。事件数：
+  语法 958,143 条（8.98/Token，11.17/AST 节点），词法 280,417 条（2.63/Token）。相对 `6531089` 的 8 轮
+  AB/BA（`test/perf/frontend_pinned.ps1`，空闲机器，校准全程 104–110 ms，同二进制对照在 ±1.4% 内）：
+  single 配置下 corpus lex -10.8%、parse -39.2%、full 105.751 → 73.799 ms（-30.2%），micro full -30.2%；
+  full 策略下 lex -3.4%、parse -34.3%、full -17.3%，micro full -18.7%。内存（single）：full 累计分配
+  -35.6%，分配调用 -2.5%，实时高水位 -38.0%，retained 不变。当天下午在带负载的机器上，同一基线二进制的
+  corpus full 在 106–168 ms 间漂移，那一组作废，脚本因此按两次校准门控每段测量。语法剩余事件里 41% 是
+  带值 repetition 的计数事件；无存储的语法识别 26.1 ms 是语法识别里最大的一块，下一步是 D4b。
