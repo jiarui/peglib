@@ -227,3 +227,57 @@ TEST_CASE("AST text fields are source slices or decoded-arena TextRefs")
     CHECK(ASTPrinter::to_sexp(saved_root).find("(Name \"x\")") != std::string::npos);
     CHECK(ASTPrinter::to_sexp(moved) == ASTPrinter::to_sexp(saved_root));
 }
+
+TEST_CASE("the single diagnostic policy lexes, parses and fails where the default does")
+{
+    using Single = peg::diag_single;
+    const std::string source =
+        "local x, y = 1, 'a\\nb'\n"
+        "return x + y, [[raw]]";
+
+    // Where an error is reported and which Token it names. The words between
+    // are the policy's own.
+    const auto place = [](const std::string& error) {
+        return std::pair{error.substr(0, error.find("expected ")),
+                         error.substr(error.rfind(" near '"))};
+    };
+
+    // Tokens: the same ids, spans and text.
+    auto full_stream = Tokenizer{source}.tokenize_stream();
+    auto single_stream = BasicTokenizer<Single>{source}.tokenize_stream();
+    REQUIRE(single_stream.size() == full_stream.size());
+    for (std::size_t i = 0; i < full_stream.size(); ++i) {
+        CHECK(single_stream[i].id == full_stream[i].id);
+        CHECK(single_stream[i].start == full_stream[i].start);
+        CHECK(single_stream[i].end == full_stream[i].end);
+        CHECK(single_stream.text(single_stream[i]) == full_stream.text(full_stream[i]));
+    }
+
+    // The AST: the same under either executor.
+    auto reference = compile_source(source, "p", ParserMode::capture);
+    REQUIRE(reference.ast);
+    REQUIRE(reference.errors.empty());
+    const std::string expected = ASTPrinter::to_sexp(*reference.ast);
+    for (const ParserMode mode : {ParserMode::tree, ParserMode::capture}) {
+        auto single = compile_source<Single>(source, "p", mode);
+        REQUIRE(single.ast);
+        REQUIRE(single.errors.empty());
+        CHECK(ASTPrinter::to_sexp(*single.ast) == expected);
+    }
+
+    // A syntax error and a lexical one: no AST, as many errors, each at the
+    // same place and naming the same Token.
+    const std::string broken[] = {"local = 1\n",
+                                  "local before = 1\nlocal text = \"unterminated"};
+    for (const auto& broken_source : broken) {
+        auto full = compile_source(broken_source, "chunk", ParserMode::capture);
+        auto single = compile_source<Single>(broken_source, "chunk", ParserMode::capture);
+        REQUIRE_FALSE(full.ast);
+        REQUIRE_FALSE(single.ast);
+        REQUIRE_FALSE(full.errors.empty());
+        REQUIRE(single.errors.size() == full.errors.size());
+        for (std::size_t i = 0; i < full.errors.size(); ++i) {
+            CHECK(place(single.errors[i]) == place(full.errors[i]));
+        }
+    }
+}

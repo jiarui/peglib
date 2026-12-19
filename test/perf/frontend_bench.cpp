@@ -1,6 +1,8 @@
 // Real Lua frontend throughput, with output checks outside the timed region.
 // Not a CTest: use frontend_paired.sh for alternating before/after runs.
-// --diag-single changes only the standalone parser, not lex/full/recovery.
+// --diag-single selects the single-expectation diagnostic policy for lex,
+// parse, full and the error workloads alike; the recovery workload keeps the
+// compatibility executor. Every row names its executor and policy in `mode`.
 // The existing debug printer is not clean under these two GCC warnings.
 #if defined(__GNUC__)
 #pragma GCC diagnostic push
@@ -228,11 +230,17 @@ struct Observation
     std::size_t auxiliary{0};
 };
 
-class BenchTokenizer : public ys::lua::Tokenizer
+template<class Diag>
+class BenchTokenizer : public ys::lua::BasicTokenizer<Diag>
 {
+    using Base = ys::lua::BasicTokenizer<Diag>;
+
 public:
-    using Tokenizer::Tokenizer;
-    [[nodiscard]] Stats stats() const { return {m_context.node_count(), m_context.memo_count()}; }
+    using Base::Base;
+    [[nodiscard]] Stats stats() const
+    {
+        return {this->m_context.node_count(), this->m_context.memo_count()};
+    }
 };
 
 struct LexResult
@@ -242,10 +250,12 @@ struct LexResult
     std::string fingerprint;
 };
 
-LexResult lex_once(const Workload& workload, bool canonicalize, bool capture = false)
+template<class Diag>
+LexResult lex_with(const Workload& workload, bool canonicalize, bool capture)
 {
-    BenchTokenizer tokenizer{workload.source,
-                             capture ? ys::lua::LexerMode::capture : ys::lua::LexerMode::tree};
+    BenchTokenizer<Diag> tokenizer{workload.source,
+                                   capture ? ys::lua::LexerMode::capture
+                                           : ys::lua::LexerMode::tree};
     auto tokens = tokenizer.tokenize_stream();
     const bool valid =
         !tokens.empty() &&
@@ -257,6 +267,15 @@ LexResult lex_once(const Workload& workload, bool canonicalize, bool capture = f
     if (canonicalize)
         result.fingerprint = token_fingerprint(result.tokens);
     return result;
+}
+
+LexResult lex_once(const Workload& workload,
+                   bool canonicalize,
+                   bool capture = false,
+                   bool diag_single = false)
+{
+    return diag_single ? lex_with<peg::diag_single>(workload, canonicalize, capture)
+                       : lex_with<peg::diag_full>(workload, canonicalize, capture);
 }
 
 struct ParseResult
@@ -294,32 +313,85 @@ ParseResult parse_once(const TokenStream& tokens,
     return run(context);
 }
 
+// An error is "<chunk>:<line>: <message> near '<token>'". Where the failure
+// is and what was found there are semantic; the message between them is the
+// diagnostic. Either part is what the other is missing for.
+void error_parts(std::string_view error, std::string_view chunk, Fingerprint& location)
+{
+    const auto prefix = std::string{chunk} + ":";
+    std::string_view rest = error;
+    if (error.substr(0, prefix.size()) == prefix) {
+        const auto colon = error.find(':', prefix.size());
+        if (colon != std::string_view::npos) {
+            location.text(error.substr(0, colon + 1));
+            rest = error.substr(colon + 1);
+        }
+    }
+    // Not `near`: windows.h, which the memory driver includes, defines it.
+    constexpr std::string_view near_mark = " near '";
+    const auto at = rest.rfind(near_mark);
+    if (at != std::string_view::npos && !rest.empty() && rest.back() == '\'') {
+        location.text(rest.substr(at));
+    } else {
+        location.text("<without a near token>");
+    }
+}
+
+// A failed workload has no AST: its semantic fingerprint is the hash of
+// nothing. Where its errors are is the location and their wording the
+// diagnostic fingerprint. A successful run has neither, which is "-".
 struct FullResult
 {
     Observation observation;
     std::string fingerprint;
+    std::string diagnostic{"-"};
+    std::string location{"-"};
     std::size_t errors{0};
 };
 
-FullResult full_once(const Workload& workload, bool canonicalize, bool capture = false)
+ys::lua::ParseResult compile_once(const Workload& workload, bool capture, bool diag_single)
 {
-    auto result = ys::lua::compile_source(
-        workload.source, workload.name,
-        capture ? ys::lua::ParserMode::capture : ys::lua::ParserMode::tree);
+    const auto mode = capture ? ys::lua::ParserMode::capture : ys::lua::ParserMode::tree;
+    return diag_single ? ys::lua::compile_source<peg::diag_single>(workload.source,
+                                                                   workload.name, mode)
+                       : ys::lua::compile_source(workload.source, workload.name, mode);
+}
+
+FullResult full_with(const Workload& workload, bool canonicalize, bool capture, bool diag_single)
+{
+    auto result = compile_once(workload, capture, diag_single);
     const bool valid = workload.succeeds ? result.ast && result.errors.empty()
                                          : !result.ast && !result.errors.empty();
     FullResult out{{valid, {}, result.ast ? result.ast->index() : result.errors.size()},
                    {},
+                   "-",
+                   "-",
                    result.errors.size()};
     if (canonicalize) {
-        Fingerprint hash;
+        Fingerprint semantic;
         if (result.ast)
-            hash.text(ys::lua::ASTPrinter::to_sexp(*result.ast));
-        for (const auto& error : result.errors)
-            hash.text(error);
-        out.fingerprint = hash.str();
+            semantic.text(ys::lua::ASTPrinter::to_sexp(*result.ast));
+        out.fingerprint = semantic.str();
+        if (!result.errors.empty()) {
+            Fingerprint hash;
+            Fingerprint location;
+            for (const auto& error : result.errors) {
+                hash.text(error);
+                error_parts(error, workload.name, location);
+            }
+            out.diagnostic = hash.str();
+            out.location = location.str();
+        }
     }
     return out;
+}
+
+FullResult full_once(const Workload& workload,
+                     bool canonicalize,
+                     bool capture = false,
+                     bool diag_single = false)
+{
+    return full_with(workload, canonicalize, capture, diag_single);
 }
 
 struct Reference
@@ -328,24 +400,58 @@ struct Reference
     Stats parse;
     std::size_t tokens{0};
     std::size_t auxiliary{0};
+    // The semantic fingerprint of the workload: its Tokens, AST and, for an
+    // error workload, where it failed. Every row of the workload carries it,
+    // whatever stage it timed.
     std::string fingerprint;
+    std::string diagnostic{"-"};
     TokenStream prepared;
 };
+
+// A row's mode: the executor and the diagnostic policy it ran with.
+std::string mode_name(std::string_view executor, std::string_view policy)
+{
+    return std::string{executor} + '/' + std::string{policy};
+}
 
 Reference prepare(const Workload& workload, bool capture = false, bool diag_single = false)
 {
     Reference reference;
+    // The same output under another executor or policy: as many errors, at
+    // the same places, found at the same tokens. The wording is compared only
+    // within one policy.
+    const auto same_output = [&](const FullResult& actual, const FullResult& expected) {
+        return actual.observation.ok && actual.errors == expected.errors &&
+               actual.fingerprint == expected.fingerprint && actual.location == expected.location &&
+               (diag_single || actual.diagnostic == expected.diagnostic);
+    };
     if (!workload.succeeds) {
-        const auto full = full_once(workload, true);
+        // What an error workload outputs is its token stream, with a lexical
+        // error's sentinel in it, the absence of an AST, and where the compile
+        // failed. The wording of the error belongs to the diagnostic
+        // fingerprint, which the single policy is not expected to share. The
+        // reference run is the row's own mode; the tree executor under the full
+        // policy is what another mode is checked against.
+        const auto lex = lex_once(workload, true, capture, diag_single);
+        const auto full = full_once(workload, true, capture, diag_single);
         require(full.observation.ok,
                 workload.name + ": expected a failed compile with a diagnostic");
-        if (capture) {
-            const auto actual = full_once(workload, true, true);
-            require(actual.observation.ok && actual.fingerprint == full.fingerprint,
-                    workload.name + ": capture diagnostics differ");
+        if (capture || diag_single) {
+            const auto plain_lex = lex_once(workload, true);
+            const auto plain = full_once(workload, true);
+            require(plain.observation.ok && same_output(full, plain),
+                    workload.name + ": the failed compile differs");
+            require(lex.fingerprint == plain_lex.fingerprint,
+                    workload.name + ": Tokens differ");
         }
         reference.auxiliary = full.errors;
-        reference.fingerprint = full.fingerprint;
+        Fingerprint hash;
+        hash.text("yueshi-frontend-error-v1");
+        hash.text(workload.name);
+        hash.text(lex.fingerprint);
+        hash.text(full.location);
+        reference.fingerprint = hash.str();
+        reference.diagnostic = full.diagnostic;
         return reference;
     }
 
@@ -357,20 +463,15 @@ Reference prepare(const Workload& workload, bool capture = false, bool diag_sing
     require(full.observation.ok, workload.name + ": compile_source failed");
     require(parse.fingerprint == full.fingerprint,
             workload.name + ": pre-lexed and full ASTs differ");
-    if (capture) {
-        const auto actual_lex = lex_once(workload, true, true);
+    if (capture || diag_single) {
+        const auto actual_lex = lex_once(workload, true, capture, diag_single);
         require(actual_lex.observation.ok && actual_lex.fingerprint == lex.fingerprint,
-                workload.name + ": capture Tokens differ");
-        const auto actual_parse = parse_once(lex.tokens, true, true, diag_single);
+                workload.name + ": Tokens differ");
+        const auto actual_parse = parse_once(lex.tokens, true, capture, diag_single);
         require(actual_parse.observation.ok && actual_parse.fingerprint == parse.fingerprint,
-                workload.name + ": capture AST differs");
-        const auto actual_full = full_once(workload, true, true);
-        require(actual_full.observation.ok && actual_full.fingerprint == full.fingerprint,
-                workload.name + ": capture compile_source differs");
-    } else if (diag_single) {
-        const auto actual_parse = parse_once(lex.tokens, true, false, true);
-        require(actual_parse.observation.ok && actual_parse.fingerprint == parse.fingerprint,
-                workload.name + ": single-diagnostic AST differs");
+                workload.name + ": AST differs");
+        const auto actual_full = full_once(workload, true, capture, diag_single);
+        require(same_output(actual_full, full), workload.name + ": compile_source differs");
     }
 
     reference.lex = lex.observation.stats;
@@ -419,6 +520,8 @@ struct Result
     std::optional<std::size_t> nodes;
     std::optional<std::size_t> memo;
     std::string fingerprint;
+    std::string diagnostic{"-"};
+    std::string mode;
 };
 
 template<typename T>
@@ -441,7 +544,8 @@ void print(const Result& result)
               << result.files << '\t' << result.bytes << '\t' << result.iterations << '\t'
               << std::fixed << std::setprecision(3) << result.milliseconds << '\t' << mib << '\t'
               << count(result.tokens) << '\t' << count(result.nodes) << '\t' << count(result.memo)
-              << '\t' << result.fingerprint << "\t1\n";
+              << '\t' << result.fingerprint << '\t' << result.diagnostic << '\t' << result.mode
+              << "\t1\n";
 }
 
 std::vector<Result> run_valid(const Workload& workload,
@@ -452,6 +556,8 @@ std::vector<Result> run_valid(const Workload& workload,
                               bool full_only)
 {
     const auto reference = prepare(workload, capture, diag_single);
+    const auto mode = mode_name(capture ? "capture" : "tree",
+                                diag_single ? "diag_single" : "diag_full");
     const auto valid_lex = [&](const Observation& observed) {
         return same_stats(observed, capture ? Stats{} : reference.lex) &&
                observed.auxiliary == reference.tokens;
@@ -468,7 +574,7 @@ std::vector<Result> run_valid(const Workload& workload,
         const double lex = measure(
             workload.name + "/lex",
             iterations,
-            [&] { return lex_once(workload, false, capture).observation; },
+            [&] { return lex_once(workload, false, capture, diag_single).observation; },
             valid_lex);
         const double parse = measure(
             workload.name + "/parse",
@@ -486,7 +592,9 @@ std::vector<Result> run_valid(const Workload& workload,
                            reference.tokens,
                            capture ? 0 : reference.lex.nodes,
                            capture ? 0 : reference.lex.memo,
-                           reference.fingerprint});
+                           reference.fingerprint,
+                           reference.diagnostic,
+                           mode});
         results.push_back({suite,
                            "parse",
                            workload.name,
@@ -497,12 +605,14 @@ std::vector<Result> run_valid(const Workload& workload,
                            reference.tokens,
                            parse_stats.nodes,
                            parse_stats.memo,
-                           reference.fingerprint});
+                           reference.fingerprint,
+                           reference.diagnostic,
+                           mode});
     }
     const double full = measure(
         workload.name + "/full",
         iterations,
-        [&] { return full_once(workload, false, capture).observation; },
+        [&] { return full_once(workload, false, capture, diag_single).observation; },
         valid_full);
     results.push_back({suite,
                        "full",
@@ -514,17 +624,23 @@ std::vector<Result> run_valid(const Workload& workload,
                        reference.tokens,
                        std::nullopt,
                        std::nullopt,
-                       reference.fingerprint});
+                       reference.fingerprint,
+                       reference.diagnostic,
+                       mode});
     return results;
 }
 
-Result run_error(const Workload& workload, std::string suite, int iterations, bool capture)
+Result run_error(const Workload& workload,
+                 std::string suite,
+                 int iterations,
+                 bool capture,
+                 bool diag_single)
 {
-    const auto reference = prepare(workload, capture);
+    const auto reference = prepare(workload, capture, diag_single);
     const double seconds = measure(
         workload.name + "/full",
         iterations,
-        [&] { return full_once(workload, false, capture).observation; },
+        [&] { return full_once(workload, false, capture, diag_single).observation; },
         [&](const Observation& observed) { return observed.auxiliary == reference.auxiliary; });
     return {std::move(suite),
             "full",
@@ -536,7 +652,9 @@ Result run_error(const Workload& workload, std::string suite, int iterations, bo
             std::nullopt,
             std::nullopt,
             std::nullopt,
-            reference.fingerprint};
+            reference.fingerprint,
+            reference.diagnostic,
+            mode_name(capture ? "capture" : "tree", diag_single ? "diag_single" : "diag_full")};
 }
 
 void run_suite(const std::vector<Workload>& workloads,
@@ -549,13 +667,20 @@ void run_suite(const std::vector<Workload>& workloads,
 {
     require(!workloads.empty(), "an empty benchmark suite");
     std::map<std::string, Result> totals;
-    Fingerprint hash;
+    Fingerprint semantic;
+    Fingerprint diagnostic;
+    bool any_diagnostic = false;
     for (const auto& workload : workloads) {
         auto results = workload.succeeds
                            ? run_valid(workload, suite, iterations, capture, diag_single, full_only)
-                           : std::vector<Result>{run_error(workload, suite, iterations, capture)};
-        hash.text(workload.name);
-        hash.text(results.front().fingerprint);
+                           : std::vector<Result>{run_error(workload, suite, iterations, capture,
+                                                           diag_single)};
+        semantic.text(workload.name);
+        semantic.text(results.front().fingerprint);
+        diagnostic.text(workload.name);
+        diagnostic.text(results.front().diagnostic);
+        // A suite's diagnostic fingerprint is "-" while no workload of it has one.
+        any_diagnostic = any_diagnostic || results.front().diagnostic != "-";
         for (auto result : results) {
             auto it = totals.find(result.stage);
             if (it == totals.end()) {
@@ -575,6 +700,8 @@ void run_suite(const std::vector<Workload>& workloads,
                          .first;
             }
             auto& total = it->second;
+            total.diagnostic = result.diagnostic;
+            total.mode = result.mode;
             ++total.files;
             total.bytes += result.bytes;
             total.milliseconds += result.milliseconds;
@@ -587,9 +714,12 @@ void run_suite(const std::vector<Workload>& workloads,
             }
         }
     }
+    const auto semantic_suite = semantic.str();
+    const auto diagnostic_suite = diagnostic.str();
     for (const std::string_view stage : {"lex", "parse", "full"}) {
         if (auto it = totals.find(std::string{stage}); it != totals.end()) {
-            it->second.fingerprint = hash.str();
+            it->second.fingerprint = semantic_suite;
+            it->second.diagnostic = any_diagnostic ? diagnostic_suite : "-";
             print(it->second);
         }
     }
@@ -615,6 +745,8 @@ void tree_fingerprint(Fingerprint& hash, const peg::TreeNode* node)
         tree_fingerprint(hash, child);
 }
 
+// The recovery workload's tree is its semantic fingerprint and its recovery
+// diagnostics the diagnostic one.
 FullResult recovery_once(std::string_view input, bool canonicalize)
 {
     peg::Context<char> context{input};
@@ -623,21 +755,26 @@ FullResult recovery_once(std::string_view input, bool canonicalize)
     FullResult result{
         {tree && context.ended(), {context.node_count(), context.memo_count()}, diagnostics.size()},
         {},
+        "-",
+        "-",
         0};
     if (canonicalize) {
-        Fingerprint hash;
-        hash.text("peglib-recovery-v1");
-        hash.number(context.mark());
+        Fingerprint semantic;
+        Fingerprint diagnostic;
+        semantic.text("peglib-recovery-v1");
+        semantic.number(context.mark());
         if (tree)
-            tree_fingerprint(hash, tree);
-        for (const auto& diagnostic : diagnostics) {
-            hash.number(diagnostic.position());
-            for (const auto& expected : diagnostic.expected()) {
-                hash.number(static_cast<unsigned>(expected.kind));
-                hash.text(expected.text);
+            tree_fingerprint(semantic, tree);
+        for (const auto& diagnostic_item : diagnostics) {
+            diagnostic.number(diagnostic_item.position());
+            for (const auto& expected : diagnostic_item.expected()) {
+                diagnostic.number(static_cast<unsigned>(expected.kind));
+                diagnostic.text(expected.text);
             }
         }
-        result.fingerprint = hash.str();
+        result.fingerprint = semantic.str();
+        if (!diagnostics.empty())
+            result.diagnostic = diagnostic.str();
     }
     return result;
 }
@@ -676,7 +813,9 @@ void run_recovery(int iterations)
            std::nullopt,
            reference.observation.stats.nodes,
            reference.observation.stats.memo,
-           reference.fingerprint});
+           reference.fingerprint,
+           reference.diagnostic,
+           mode_name("tree", "diag_full")});
 }
 
 #if defined(YUESHI_FRONTEND_MEMORY_DRIVER)
@@ -789,9 +928,9 @@ OwnershipUsage document_ownership(const AstDocument& document, bool include_shar
             usage.nodes};
 }
 
-MemoryPass memory_lex(const Workload& workload, bool capture)
+MemoryPass memory_lex(const Workload& workload, bool capture, bool diag_single)
 {
-    auto result = lex_once(workload, false, capture);
+    auto result = lex_once(workload, false, capture, diag_single);
     return {result.observation, current_live_bytes(), stream_ownership(result.tokens)};
 }
 
@@ -822,11 +961,9 @@ MemoryPass memory_parse(const TokenStream& tokens, bool capture, bool diag_singl
     return {observation, current_live_bytes(), document_ownership(doc, false)};
 }
 
-MemoryPass memory_full(const Workload& workload, bool capture)
+MemoryPass memory_full(const Workload& workload, bool capture, bool diag_single)
 {
-    auto result = ys::lua::compile_source(
-        workload.source, workload.name,
-        capture ? ys::lua::ParserMode::capture : ys::lua::ParserMode::tree);
+    auto result = compile_once(workload, capture, diag_single);
     Observation observation{workload.succeeds ? result.ast && result.errors.empty()
                                               : !result.ast && !result.errors.empty(),
                             {},
@@ -927,7 +1064,9 @@ MemoryRow run_memory(const std::string& suite,
                     row,
                     workload,
                     [](const Workload& item) -> const Workload& { return item; },
-                    [capture](const Workload& item) { return memory_lex(item, capture); });
+                    [capture, diag_single](const Workload& item) {
+                        return memory_lex(item, capture, diag_single);
+                    });
             } else if (stage == "parse") {
                 accumulate_memory(
                     row,
@@ -941,7 +1080,9 @@ MemoryRow run_memory(const std::string& suite,
                     row,
                     workload,
                     [](const Workload& item) -> const Workload& { return item; },
-                    [capture](const Workload& item) { return memory_full(item, capture); });
+                    [capture, diag_single](const Workload& item) {
+                        return memory_full(item, capture, diag_single);
+                    });
             }
         }
     }
@@ -1164,7 +1305,7 @@ try {
     require(selected_workload.empty() || files.empty(), "--workload cannot select among custom files");
 
     std::cout << "suite\tstage\tworkload\tfiles\tbytes\titerations\tms\tmib_s\ttokens"
-                 "\tnodes\tmemo\tdigest\tok\n";
+                 "\tnodes\tmemo\tsemantic_digest\tdiagnostic_digest\tmode\tok\n";
     if (!files.empty()) {
         std::vector<Workload> custom;
         for (const auto& path : files)

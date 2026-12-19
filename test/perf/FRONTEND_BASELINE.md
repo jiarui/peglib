@@ -52,9 +52,12 @@ Options:
   successful inputs.
 - `--capture` uses `parse_ast_capture` for the Lua lexer and parser in `lex`,
   `parse` and `full`. The separate recovery workload still uses the compatibility executor.
-- `--diag-single` selects `Context<Token, void, diag_single>` for the standalone
-  `parse` stage only. It composes with `--capture`; `lex`, `full` and `recover`
-  still use their existing Contexts and diagnostic fingerprints.
+- `--diag-single` selects the single-expectation diagnostic policy for `lex`,
+  `parse`, `full` and the two error workloads. The lexer and the complete
+  compile then run through `BasicTokenizer<peg::diag_single>` and
+  `compile_source<peg::diag_single>`, the same code as the default classes with
+  that `Context`. It composes with `--capture`. The recovery workload keeps the
+  tree executor and the full policy.
 - `--full-only` emits only `full` rows and suppresses the separate recovery
   workload. `--workload NAME` selects one file from `--suite corpus` or
   `--suite micro`. These options support the official Lua reference below.
@@ -65,8 +68,9 @@ Options:
 
 `frontend_paired.sh` runs each executable seven times in AB/BA order and takes a
 median for every stage/workload. Pass a positive third argument for more rounds;
-an even count gives both executables the same number of first/second positions. `FRONTEND_BENCH_ARGS` passes the same options to
-both executables, for example:
+an even count gives both executables the same number of first/second positions.
+`FRONTEND_BENCH_ARGS` passes the same options to both executables, and the two
+sides may run different modes, for example:
 
 ```sh
 FRONTEND_BENCH_ARGS="--suite corpus" \
@@ -75,10 +79,20 @@ FRONTEND_BENCH_ARGS="--suite micro --per-file" \
     sh test/perf/frontend_paired.sh <old>/yueshi_frontend_bench <new>/yueshi_frontend_bench
 FRONTEND_BENCH_ARGS_B="--capture" \
     sh test/perf/frontend_paired.sh <new>/yueshi_frontend_bench <new>/yueshi_frontend_bench
+FRONTEND_BENCH_ARGS="--capture" FRONTEND_BENCH_ARGS_B="--diag-single" \
+    sh test/perf/frontend_paired.sh <new>/yueshi_frontend_bench <new>/yueshi_frontend_bench
 ```
 
 `FRONTEND_BENCH_ARGS_A` and `FRONTEND_BENCH_ARGS_B` append options to only one
-side. The last example therefore compares the two parser executors in one binary.
+side. The third example compares the two executors in one binary and the fourth
+the two diagnostic policies.
+
+A row has fifteen tab-separated fields: `suite`, `stage`, `workload`, `files`,
+`bytes`, `iterations`, `ms`, `mib_s`, `tokens`, `nodes`, `memo`,
+`semantic_digest`, `diagnostic_digest`, `mode` and `ok`. `mode` is the executor
+and the diagnostic policy the row ran with, `tree` or `capture` and `diag_full`
+or `diag_single`, as in `capture/diag_single`; the official reference prints
+`official/lua-5.4.8`.
 
 Current optimization keep/reject decisions use eight balanced rounds and 20 timed
 iterations, with a same-executable noise control:
@@ -98,13 +112,17 @@ noise range are reported as unproven. The full protocol, phase/counter targets a
 correctness gates are summarized in `docs/PERFORMANCE.md` section 5.1.
 
 For the different-output official comparison, `FRONTEND_BENCH_REFERENCE=1`
-keeps the metadata and per-engine stability checks but does not compare AST and
-bytecode digests or their token-count fields. Use it with `--full-only` on the
-yueshi side. Ordinarily, the script rejects missing rows, failed checks, changed
-metadata, unstable counts and differing fingerprints. Node/memo changes **between** versions are reported,
-because reducing them can be the purpose of an optimization. Do not run other
-CPU-heavy work while sampling. Numbers from different machines or compiler
-options are separate baselines.
+keeps the metadata and per-engine stability checks but does not compare the two
+engines' fingerprints or their token-count fields. Use it with `--full-only` on
+the yueshi side. Ordinarily, the script rejects missing rows, failed checks,
+changed metadata, unstable counts, a semantic fingerprint that differs between
+the two sides, and a diagnostic fingerprint that differs between two sides
+running one diagnostic policy. When the sides run different policies the
+diagnostic fingerprints are expected to differ; what must still agree is that an
+error workload produced an error on both. Node/memo changes **between** versions
+are reported, because reducing them can be the purpose of an optimization. Do
+not run other CPU-heavy work while sampling. Numbers from different machines or
+compiler options are separate baselines.
 
 ## What is measured
 
@@ -154,7 +172,7 @@ powershell -ExecutionPolicy Bypass -File test/perf/frontend_memory.ps1 `
     -AllocationBench build-bench/test/Release/yueshi_frontend_memory.exe `
     -RssBench build-bench/test/Release/yueshi_frontend_rss.exe `
     -Suite all -Capture > capture-memory.tsv
-# Add -DiagSingle to either command for the standalone parser's single policy.
+# Add -DiagSingle to either command to measure every stage under the single policy.
 ```
 
 The launcher starts a fresh process for every stage/workload, checks that both
@@ -213,31 +231,47 @@ Boxes/vectors and arena bookkeeping; final `memo_count` is not a high-water mark
 
 Token fingerprints cover ids, exact numeric/string payloads and byte ranges. AST
 fingerprints cover the existing S-expression printer's node kinds, fields,
-children and emitted source spans. Errors include their formatted diagnostics; recovery
-includes tree structure, flags, spans and expected items. Direct pre-lexed and
-full ASTs must agree. A combined digest identifies each workload and its corpus
-aggregation. Changing the debug printer's format also changes this harness's
-fingerprint version and requires a new fingerprint baseline.
+children and emitted source spans. The two are a workload's **semantic
+fingerprint**: what every executor and diagnostic policy must produce alike. An
+error workload's is its token stream, with a lexical error's sentinel in it, and
+where the compile failed: the `<chunk>:<line>:` prefix and the `near '<token>'`
+suffix of each error. The **diagnostic fingerprint** is the complete wording of
+the errors, and `-` when there are none; the full and the single policy word an
+error differently, so it is compared between two runs of one policy. Direct
+pre-lexed and full ASTs must agree. A suite's two digests identify its workloads
+over their per-workload digests. Changing the debug printer's or the diagnostics'
+format changes these fingerprints and requires a new fingerprint baseline.
 
 ### Recognition, fold and destruction phases
 
 `yueshi_frontend_phases` uses the real Lua grammar but times recognition, fold,
-returned-value destruction and parser-state destruction separately. Its
-`lex_capture` column uses the same capture control flow with compile-time record
-storage disabled, so it builds neither TreeNodes nor Tokens. `lex_tree` and
-`lex_fold` share one tree parse; `parse_capture` and `ast_fold` share one capture
-parse. The lexer rows apply Tokenizer's leading-`#` line handling. Every iteration
-checks success, consumption, Token count and AST root kind; the full Token/AST /
-diagnostic fingerprint gate remains `yueshi_frontend_bench`.
+returned-value destruction and parser-state destruction separately. Recognition
+with the capture executor is timed four times per stage: with records kept and
+with compile-time record storage disabled (`CaptureRecognitionContext`), under
+the full policy and under the single one. `lex_capture` and `parse_capture` are
+what `LexerMode::capture` and `ParserMode::capture` run; a capture column minus
+its no-record column is what writing the records costs, and the full column
+minus the single column is what the complete expectation set costs over one
+expectation. `lex_tree` and `lex_fold` share one tree parse; `ast_fold` follows
+the storing parse under the full policy. The lexer phases apply Tokenizer's
+leading-`#` line handling. Every iteration checks success, consumption, Token
+count and AST root kind; the full Token/AST and diagnostic fingerprint gate
+remains `yueshi_frontend_bench`.
 
 `yueshi_frontend_stats --stats-only` is a separate `PEGLIB_CAPTURE_STATS` build.
 It reports one fresh lex and parser run per file, including rule evaluations,
 active-chain visits/depth, simple and generic rule frames, failed alternatives
 and repetitions, rewind operations, final/reachable/rewound records and capture
-storage. Counts are summed over files; max depth and storage live peak are maxima.
-The lexer statistics retain captures, matching `LexerMode::capture`; the phase
-benchmark's no-record lexing is a different diagnostic row. Neither instrumented
-executable is used for ordinary throughput numbers.
+storage. The reachable records are also counted by what they stand for: a rule
+with a value, a value leaf, an alternation with its winner, a repetition or
+sequence, and a boundary kept for diagnostics alone (a void rule). `tokens` and
+`ast_nodes` are the outputs those records stand for, so `records_*` over `tokens`
+is the events-per-Token baseline of a sparse event log. Statistics builds mark a
+value leaf's record, which otherwise has no tag and no winner to tell it from an
+empty repetition; the timing builds never do. Counts are summed over files; max
+depth and storage live peak are maxima. The lexer statistics retain captures,
+matching `LexerMode::capture`. Neither instrumented executable is used for
+ordinary throughput numbers.
 
 ## Official Lua target baseline on 2026-12-14
 
@@ -1303,3 +1337,168 @@ final build, started right after `ALL_BUILD`, failed `peglib_as_subproject`; it
 passed alone and in the next full run. That test configures and builds a
 throw-away subproject and does not run the executor, and its output of the
 failed run was not kept.
+
+## Diagnostic levels, record kinds and the single policy on every stage on 2026-12-19
+
+The harness changes of this date are described above: `--diag-single` reaches
+`lex`, `parse`, `full` and the error workloads; every row names its mode and
+carries a semantic and a diagnostic fingerprint; `yueshi_frontend_phases` times
+capture recognition with and without records under both policies;
+`yueshi_frontend_stats` counts the reachable records by kind. This section is
+what they measured on `0d1236a`, whose engine is that of `823fe8b`.
+
+Every timing below is a median of seven or eight runs in which each process was
+pinned to logical processor 0 at high priority, on an otherwise idle machine.
+Absolute times drift with the machine's state: the capture executor under the
+full policy measured 237 ms on this corpus two days earlier and 213 ms here.
+Compare within one table.
+
+### Records by kind
+
+`yueshi_frontend_stats --stats-only`, one pass, capture:
+
+| | corpus lex | corpus parse | micro lex | micro parse |
+|---|---:|---:|---:|---:|
+| Tokens / AST nodes | 106,737 | 106,737 / 85,753 | 23,746 | 23,746 / 20,776 |
+| rule evaluations | 346,466 | 587,308 | 84,686 | 111,838 |
+| reachable records | 341,221 | 1,376,108 | 82,062 | 269,567 |
+| records per Token | 3.20 | 12.89 | 3.46 | 11.35 |
+| a rule with a value | 165,744 | 453,793 | 40,455 | 86,358 |
+| a value leaf | 244 | 8,983 | 128 | 5,216 |
+| an alternation with its winner | 173,365 | 98,902 | 41,348 | 24,770 |
+| a repetition or sequence | 1,868 | 814,430 | 131 | 153,223 |
+| kept for diagnostics alone | 0 | 0 | 0 | 0 |
+| rewound records | 931 | 38,489 | 0 | 4,066 |
+
+The lexer's rule records are 106,737 Tokens, one for each of the rules with an
+action (`name` 40,741, `ops` 51,953, `numeral` 8,224, `string_short` 5,580,
+`string_long` 239), and 58,974 records of `ws` (43,303), `linebreak` (13,836),
+`comment_line` (1,830) and `comment_long` (5): they yield the default Token
+that the `lexer` action drops. The first three have a void body and no action
+in a grammar whose result type is `StreamToken`, so they yield that Token;
+`comment_long`'s action returns it. Nothing is kept for diagnostics alone, in
+either stage. The lexer writes 3.2 records per Token, of which 1.62 are
+alternation records and 0.55 are the dropped trivia Tokens. The parser writes
+12.9 records per Token and 16.0 per AST node, and 59% of them are repetitions
+and sequences: a level of the expression chain, `operand >> *(operator >>
+operand)`, opens a sequence record and a repetition record on every evaluation,
+and the chain is evaluated about 400,000 times per corpus pass. This is the
+events-per-Token baseline of a sparse event log.
+
+### Recognition phases
+
+`yueshi_frontend_phases`, milliseconds:
+
+| | lex no records, full | lex no records, single | lex capture, full | lex capture, single | parse no records, full | parse no records, single | parse capture, full | parse capture, single |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| corpus | 114.461 | 24.959 | 120.273 | 30.416 | 51.222 | 34.094 | 76.535 | 57.841 |
+| lex-scan | 2.337 | 0.714 | 2.543 | 0.891 | 0.826 | 0.643 | 1.472 | 1.195 |
+| expr-dense | 3.616 | 1.621 | 4.217 | 2.129 | 2.577 | 1.405 | 4.028 | 3.009 |
+| stat-dispatch | 13.375 | 2.824 | 13.910 | 3.342 | 5.186 | 3.654 | 8.732 | 6.777 |
+
+The rest of one corpus pass: tree lexing 435.897 and its destruction 20.150,
+Token fold 9.406, AST fold 27.876, AST destruction 0.724, capture state
+destruction 1.570 (lexer) and 3.467 (parser).
+
+What the differences say, on the corpus:
+
+- **Writing the records costs the lexer 5.8 ms of 120.3 (4.8%) under the full
+  policy and 5.5 of 30.4 (17.9%) under the single one.** The parser's records
+  cost 25.3 of 76.5 ms (33.1%) and 23.7 of 57.8 ms (41.1%).
+- **The complete expectation set costs the lexer 89.9 of 120.3 ms (74.7%) and
+  the parser 18.7 of 76.5 ms (24.4%).** With no records kept it is 89.5 and
+  17.1 ms, so the two costs are additive.
+- Recognition without records and without the complete set is 25.0 ms for the
+  lexer and 34.1 ms for the parser: the lexer spends three quarters of its
+  capture recognition on diagnostics, the parser a quarter on diagnostics and a
+  third on records.
+
+### Four diagnostic levels in one binary
+
+A throwaway build, not in the repository, completes the picture below the single
+policy. It is a copy of this commit with two switches in the engine, run in one
+process: `none` makes `records_failure_at` return false, so no failure is
+recorded, every summary stays empty and every merge returns at once, while each
+simple rule still opens its LR frame; `bare` is `none` and lets a simple rule
+run without the frame. The calls into the fail functions remain in both, so
+`none` is a conservative ceiling of a `diag_none` engine. The full-policy cells
+are 3% (lexer) and 9% (parser) above the phases tool's: another binary, another
+layout. Compare within the table.
+
+| corpus, records kept | full | single | none | bare |
+|---|---:|---:|---:|---:|
+| lexer recognition | 123.624 | 29.511 | 26.819 | 24.320 |
+| parser recognition | 83.318 | 61.447 | 58.435 | 56.435 |
+
+| corpus, no records | full | single | none | bare |
+|---|---:|---:|---:|---:|
+| lexer recognition | 115.921 | 24.152 | 22.999 | 21.089 |
+| parser recognition | 54.592 | 34.854 | 32.361 | 30.603 |
+
+| micro, records kept | full | single | none | bare |
+|---|---:|---:|---:|---:|
+| lexer recognition | 20.941 | 6.172 | 5.694 | 5.064 |
+| parser recognition | 14.923 | 11.665 | 11.194 | 11.163 |
+
+- The single policy takes 76.1% off lexer recognition and 26.3% off parser
+  recognition. Not recording anything takes 78.3% and 29.9%; without the simple
+  rules' frames 80.3% and 32.3%.
+- So `diag_single` already has most of what a `diag_none` engine could give. What
+  it could add on top is 5.2 ms per corpus pass in the lexer (17.6% of the
+  single-policy recognition) and 5.0 ms in the parser (8.2%): about 10 ms of the
+  116 ms the single configuration takes for `full`. The frames alone are 2.5 and
+  2.0 ms.
+- Under the single policy the records are 18.2% of lexer recognition and 43.3%
+  of parser recognition. The 1.38 million parser records, 59% of them
+  repetitions and sequences, are the larger remaining cost.
+
+### The single policy on lex, parse and full
+
+`yueshi_frontend_bench`, one binary, `--capture`, A under the full policy and B
+under `--diag-single`, eight AB/BA rounds of 20 iterations:
+
+| workload | full ms | single ms | change | control, full | control, single |
+|---|---:|---:|---:|---:|---:|
+| corpus `lex` | 115.795 | 34.995 | -69.8% | +2.0% | 0.0% |
+| corpus `parse` | 92.238 | 79.626 | -13.7% | -0.8% | -1.8% |
+| corpus `full` | 212.499 | 116.306 | -45.3% | +1.5% | -0.7% |
+| micro `lex` | 21.003 | 7.476 | -64.4% | +1.7% | -0.1% |
+| micro `parse` | 16.554 | 13.787 | -16.7% | +2.7% | +0.6% |
+| micro `full` | 38.629 | 22.084 | -42.8% | +1.5% | +0.9% |
+
+The two control columns are same-mode comparisons of the same binary in the same
+session. The recovery row, which keeps the full policy, is -2.0%. Semantic
+fingerprints agree in every row; the two error workloads word their diagnostics
+differently and report them at the same Token.
+
+### Memory under the single policy
+
+Corpus, `--capture`, through `frontend_memory.ps1`, full policy → single:
+
+| measurement | lex | parse | full |
+|---|---:|---:|---:|
+| allocated bytes | 40,848,483 → 19,161,988 (-53.1%) | 66,951,070 → 62,940,972 (-6.0%) | 107,796,881 → 82,100,288 (-23.8%) |
+| allocation calls | 46,765 → 3,473 (-92.6%) | 86,871 → 72,320 (-16.8%) | 133,570 → 75,727 (-43.3%) |
+| live peak bytes | 2,007,178 → 1,564,475 (-22.1%) | 5,444,411 → 5,364,724 (-1.5%) | 5,822,590 → 5,742,903 (-1.4%) |
+| retained bytes | 4,434,744 → 4,434,744 | 4,789,640 → 4,789,640 | 5,246,033 → 5,246,033 |
+
+The lexer's 43,292 dropped allocation calls are the complete expectation sets:
+`ExpectSet` items and their interned sets. The output is the same, so the
+retained bytes are.
+
+### Verification
+
+`ALL_BUILD` without warnings, 34/34 CTest, 263 doctest cases with 39,995
+assertions in `peglib_test`, and 9 cases with 147 assertions in
+`peglib_yueshi_frontend_test`; its new case checks that the single policy gives
+the same Tokens and AST as the default and reports a syntax error and a lexical
+one at the same place naming the same Token. With `--quick --per-file`, the
+`tree`, `capture` and `capture --diag-single` runs agree in the semantic
+fingerprint of all 117 rows, and the semantic fingerprint of every successful
+workload is the combined digest the same modes produced before this change; the
+error workloads and the recovery row have a new semantic fingerprint by design.
+`frontend_paired.sh` was run end to end against itself in one mode, between the
+two policies and, in reference mode, against `yueshi_official_bench`; its
+comparison rules were checked on synthetic rows as well. The repository's files
+are not formatted with its own `.clang-format` (clang-format 22 reflows
+unrelated lines), so the new code follows the surrounding layout by hand.

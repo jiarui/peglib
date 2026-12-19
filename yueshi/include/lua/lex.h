@@ -287,14 +287,18 @@ namespace ys
             capture
         };
 
-        class Tokenizer {
+        // The diagnostic policy is a type parameter: BasicTokenizer<peg::diag_single>
+        // keeps one expectation at the furthest failure. Tokenizer is the default
+        // policy. Both are instantiated in lex.cpp.
+        template<class Diag = peg::diag_full>
+        class BasicTokenizer {
         public:
             // The lexer's grammar is over the source characters (lex_grammar.h).
             // The user pointer gives lexer actions the shared TextStore so
             // decoded escapes and source slices can be recorded as TextRefs.
-            using Context = peg::Context<char, TextStore*>;
+            using Context = peg::Context<char, TextStore*, Diag>;
 
-            explicit Tokenizer(std::string input, LexerMode mode = LexerMode::tree);
+            explicit BasicTokenizer(std::string input, LexerMode mode = LexerMode::tree);
 
             // New owning token stream: tokens refer to source/decoded text in
             // the returned TokenStream, with no per-token string allocations.
@@ -343,6 +347,10 @@ namespace ys
 
             [[nodiscard]] TokenStream lex_stream();
         };
+
+        using Tokenizer = BasicTokenizer<>;
+        extern template class BasicTokenizer<>;
+        extern template class BasicTokenizer<peg::diag_single>;
 
     } // namespace lua
 }

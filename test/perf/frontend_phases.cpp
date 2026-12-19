@@ -4,8 +4,10 @@
 #include <cstddef>
 #include <iomanip>
 #include <iostream>
+#include <iterator>
 #include <map>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -14,6 +16,14 @@
 #include "frontend_workloads.hpp"
 #include "lua/lex_grammar.h"
 #include "lua/parser_grammar.h"
+
+#if !defined(PEGLIB_CAPTURE_STATS)
+// Without the statistics build only the pointer is named.
+namespace peg::detail
+{
+struct CaptureStats;
+} // namespace peg::detail
+#endif
 
 namespace
 {
@@ -31,18 +41,48 @@ using ys::lua::parserconv::LuaParser;
 using peglib_bench::frontend::Workload;
 using peglib_bench::frontend::require;
 
+// One workload's phases, in the order they are printed. Recognition with the
+// capture executor is timed with and without record storage, under each
+// diagnostic policy: `lex_capture` and `parse_capture` are what
+// LexerMode::capture and ParserMode::capture run, the no-record columns are the
+// same control flow keeping nothing, and the difference is what writing the
+// records costs.
+enum Phase
+{
+    lex_norecord,
+    lex_norecord_single,
+    lex_capture,
+    lex_capture_single,
+    lex_capture_destroy,
+    lex_tree,
+    lex_fold,
+    lex_tokens_destroy,
+    lex_tree_destroy,
+    parse_norecord,
+    parse_norecord_single,
+    parse_capture,
+    parse_capture_single,
+    ast_fold,
+    ast_destroy,
+    parse_capture_destroy,
+    phase_count
+};
+
+constexpr std::string_view phase_names[phase_count] = {
+    "lex_norecord_ms",         "lex_norecord_single_ms", "lex_capture_ms",
+    "lex_capture_single_ms",   "lex_capture_destroy_ms", "lex_tree_ms",
+    "lex_fold_ms",             "lex_tokens_destroy_ms",  "lex_tree_destroy_ms",
+    "parse_norecord_ms",       "parse_norecord_single_ms", "parse_capture_ms",
+    "parse_capture_single_ms", "ast_fold_ms",            "ast_destroy_ms",
+    "parse_capture_destroy_ms"};
+static_assert(std::size(phase_names) == phase_count);
+
 struct Phases
 {
-    double lex_capture{0};
-    double lex_capture_destroy{0};
-    double lex_tree{0};
-    double lex_fold{0};
-    double lex_tokens_destroy{0};
-    double lex_tree_destroy{0};
-    double parse_capture{0};
-    double ast_fold{0};
-    double ast_destroy{0};
-    double parse_capture_destroy{0};
+    double ms[phase_count]{};
+
+    double& operator[](Phase phase) { return ms[phase]; }
+    double operator[](Phase phase) const { return ms[phase]; }
 };
 
 double elapsed(Clock::time_point start)
@@ -96,25 +136,77 @@ Prepared prepare(const Workload& workload)
     return {std::move(tokens), raw_tokens, ast->index()};
 }
 
-void lex_capture(const Workload& workload, Phases& phases)
+// The capture executor over `Input`. The input's type decides whether records
+// are kept: CaptureRecognitionContext keeps none.
+template<class Input>
+using Capture = peg::detail::CaptureContext<Input>;
+template<class Ctx>
+using NoRecords = peg::detail::CaptureRecognitionContext<Ctx>;
+
+template<class Input>
+void emplace_capture(std::optional<Capture<Input>>& capture,
+                     Input& input,
+                     peg::detail::CaptureStats* statistics)
 {
-    TextStore store;
-    store.source = workload.source;
-    using Input = peg::detail::CaptureRecognitionContext<peg::Context<char, TextStore*>>;
+#if defined(PEGLIB_CAPTURE_STATS)
+    capture.emplace(input, statistics);
+#else
+    (void)statistics;
+    capture.emplace(input);
+#endif
+}
+
+template<class Input>
+void take_statistics(peg::detail::CaptureStats* statistics,
+                     const Capture<Input>& capture,
+                     std::uint32_t root)
+{
+#if defined(PEGLIB_CAPTURE_STATS)
+    if constexpr (peg::detail::store_captures_v<Input>) {
+        if (statistics != nullptr) {
+            *statistics = capture.log.statistics(root);
+        }
+    } else {
+        (void)statistics;
+        (void)capture;
+        (void)root;
+    }
+#else
+    (void)statistics;
+    (void)capture;
+    (void)root;
+#endif
+}
+
+// One recognition run: constructing the contexts, resetting to the first line
+// after a leading `#`, and the run; then destroying what it kept.
+struct Timed
+{
+    double run{0};
+    double destroy{0};
+};
+
+template<class Input>
+Timed lex_recognition(const Workload& workload,
+                      TextStore& store,
+                      peg::detail::CaptureStats* statistics)
+{
     auto start = Clock::now();
     std::optional<Input> input{std::in_place, store.source, &store};
-    std::optional<peg::detail::CaptureContext<Input>> capture{std::in_place, *input};
+    std::optional<Capture<Input>> capture;
+    emplace_capture(capture, *input, statistics);
     input->reset(initial_position(store.source));
     const auto result = peg::detail::run_capture<LuaLexer, LuaLexer::lexer_tag>(*capture);
-    phases.lex_capture += elapsed(start);
+    const double run = elapsed(start);
     require(result.success && input->ended(), workload.name + ": capture lexing failed");
+    take_statistics(statistics, *capture, result.capture);
     start = Clock::now();
     capture.reset();
     input.reset();
-    phases.lex_capture_destroy += elapsed(start);
+    return {run, elapsed(start)};
 }
 
-void lex_tree(const Workload& workload, const Prepared& expected, Phases& phases)
+void lex_tree_phases(const Workload& workload, const Prepared& expected, Phases& phases)
 {
     auto start = Clock::now();
     TextStore store;
@@ -122,112 +214,115 @@ void lex_tree(const Workload& workload, const Prepared& expected, Phases& phases
     std::optional<peg::Context<char, TextStore*>> input{std::in_place, store.source, &store};
     input->reset(initial_position(store.source));
     const auto result = peg::detail::run_rule<LuaLexer, LuaLexer::lexer_tag>(*input);
-    phases.lex_tree += elapsed(start);
+    phases[Phase::lex_tree] += elapsed(start);
     require(result.success && input->ended(), workload.name + ": tree lexing failed");
     start = Clock::now();
     std::optional<std::vector<StreamToken>> tokens{std::in_place,
         peg::detail::fold_rule<LuaLexer, LuaLexer::lexer_tag>(*input, *result.node)};
-    phases.lex_fold += elapsed(start);
+    phases[Phase::lex_fold] += elapsed(start);
     require(tokens->size() == expected.raw_tokens, workload.name + ": token fold changed output");
     start = Clock::now();
     tokens.reset();
-    phases.lex_tokens_destroy += elapsed(start);
+    phases[Phase::lex_tokens_destroy] += elapsed(start);
     start = Clock::now();
     input.reset();
-    phases.lex_tree_destroy += elapsed(start);
+    phases[Phase::lex_tree_destroy] += elapsed(start);
 }
 
-void parse_capture(const Workload& workload,
-                   const Prepared& expected,
-                   Phases& phases
-#if defined(PEGLIB_CAPTURE_STATS)
-                   , peg::detail::CaptureStats* statistics = nullptr
-#endif
-)
+// A recognition run over the prepared Tokens. With Fold set, the AST fold that
+// parse_ast_capture performs follows in the same document, as do its
+// destruction and the document's; they are added to their phases here.
+template<bool Fold, class Input>
+Timed parse_recognition(const Prepared& expected,
+                        Phases& phases,
+                        peg::detail::CaptureStats* statistics,
+                        std::size_t* ast_nodes)
 {
     std::optional<AstDocument> doc;
     doc.emplace(expected.tokens.shared_store());
-    using Input = peg::Context<StreamToken, ParserUser>;
     auto start = Clock::now();
     std::optional<Input> input{std::in_place, expected.tokens.tokens(),
                                ParserUser{&expected.tokens.store(), &*doc}};
-#if defined(PEGLIB_CAPTURE_STATS)
-    std::optional<peg::detail::CaptureContext<Input>> capture{std::in_place, *input, statistics};
-#else
-    std::optional<peg::detail::CaptureContext<Input>> capture{std::in_place, *input};
-#endif
+    std::optional<Capture<Input>> capture;
+    emplace_capture(capture, *input, statistics);
     const auto result = peg::detail::run_capture<LuaParser, LuaParser::chunk_tag>(*capture);
-    phases.parse_capture += elapsed(start);
+    const double run = elapsed(start);
     require(result.success && input->mark() + 1 == expected.tokens.size(),
-            workload.name + ": capture parsing failed");
-#if defined(PEGLIB_CAPTURE_STATS)
-    if (statistics != nullptr) {
-        *statistics = capture->log.statistics(result.capture);
+            "capture parsing failed");
+    take_statistics(statistics, *capture, result.capture);
+    if constexpr (Fold) {
+        start = Clock::now();
+        const AstNode ast = peg::detail::fold_rule<LuaParser, LuaParser::chunk_tag>(
+            *input, capture->log.view(result.capture));
+        phases[Phase::ast_fold] += elapsed(start);
+        require(ast.index() == expected.root, "AST fold changed the root");
+        if (ast_nodes != nullptr) {
+            *ast_nodes = doc->node_count();
+        }
+        start = Clock::now();
+        doc.reset();
+        phases[Phase::ast_destroy] += elapsed(start);
     }
-#endif
-    start = Clock::now();
-    const AstNode ast = peg::detail::fold_rule<LuaParser, LuaParser::chunk_tag>(
-        *input, capture->log.view(result.capture));
-    phases.ast_fold += elapsed(start);
-    require(ast.index() == expected.root, workload.name + ": AST fold changed the root");
-    start = Clock::now();
-    doc.reset();
-    phases.ast_destroy += elapsed(start);
     start = Clock::now();
     capture.reset();
     input.reset();
-    phases.parse_capture_destroy += elapsed(start);
+    return {run, elapsed(start)};
 }
 
 Phases measure(const Workload& workload, int iterations)
 {
     const auto expected = prepare(workload);
+    using LexFull = peg::Context<char, TextStore*>;
+    using LexSingle = peg::Context<char, TextStore*, peg::diag_single>;
+    using ParseFull = peg::Context<StreamToken, ParserUser>;
+    using ParseSingle = peg::Context<StreamToken, ParserUser, peg::diag_single>;
     Phases result;
     for (int i = 0; i <= iterations; ++i) {
         Phases current;
-        lex_capture(workload, current);
-        lex_tree(workload, expected, current);
-        parse_capture(workload, expected, current);
+        TextStore store;
+        store.source = workload.source;
+        current[Phase::lex_norecord] =
+            lex_recognition<NoRecords<LexFull>>(workload, store, nullptr).run;
+        current[Phase::lex_norecord_single] =
+            lex_recognition<NoRecords<LexSingle>>(workload, store, nullptr).run;
+        const auto lex_kept = lex_recognition<LexFull>(workload, store, nullptr);
+        current[Phase::lex_capture] = lex_kept.run;
+        current[Phase::lex_capture_destroy] = lex_kept.destroy;
+        current[Phase::lex_capture_single] =
+            lex_recognition<LexSingle>(workload, store, nullptr).run;
+        lex_tree_phases(workload, expected, current);
+        current[Phase::parse_norecord] =
+            parse_recognition<false, NoRecords<ParseFull>>(expected, current, nullptr, nullptr)
+                .run;
+        current[Phase::parse_norecord_single] =
+            parse_recognition<false, NoRecords<ParseSingle>>(expected, current, nullptr, nullptr)
+                .run;
+        // The destroy column is the storing run's: the records are what it
+        // has to free.
+        const auto parse_kept =
+            parse_recognition<true, ParseFull>(expected, current, nullptr, nullptr);
+        current[Phase::parse_capture] = parse_kept.run;
+        current[Phase::parse_capture_destroy] = parse_kept.destroy;
+        current[Phase::parse_capture_single] =
+            parse_recognition<false, ParseSingle>(expected, current, nullptr, nullptr).run;
         if (i != 0) {
-            result.lex_capture += current.lex_capture / iterations;
-            result.lex_capture_destroy += current.lex_capture_destroy / iterations;
-            result.lex_tree += current.lex_tree / iterations;
-            result.lex_fold += current.lex_fold / iterations;
-            result.lex_tokens_destroy += current.lex_tokens_destroy / iterations;
-            result.lex_tree_destroy += current.lex_tree_destroy / iterations;
-            result.parse_capture += current.parse_capture / iterations;
-            result.ast_fold += current.ast_fold / iterations;
-            result.ast_destroy += current.ast_destroy / iterations;
-            result.parse_capture_destroy += current.parse_capture_destroy / iterations;
+            for (int phase = 0; phase < phase_count; ++phase) {
+                result.ms[phase] += current.ms[phase] / iterations;
+            }
         }
     }
     return result;
-}
-
-Phases& operator+=(Phases& into, const Phases& from)
-{
-    into.lex_capture += from.lex_capture;
-    into.lex_capture_destroy += from.lex_capture_destroy;
-    into.lex_tree += from.lex_tree;
-    into.lex_fold += from.lex_fold;
-    into.lex_tokens_destroy += from.lex_tokens_destroy;
-    into.lex_tree_destroy += from.lex_tree_destroy;
-    into.parse_capture += from.parse_capture;
-    into.ast_fold += from.ast_fold;
-    into.ast_destroy += from.ast_destroy;
-    into.parse_capture_destroy += from.parse_capture_destroy;
-    return into;
 }
 
 void print(std::string_view suite, std::string_view workload, std::size_t files,
            std::size_t bytes, int iterations, const Phases& phases)
 {
     std::cout << suite << '\t' << workload << '\t' << files << '\t' << bytes << '\t' << iterations
-              << std::fixed << std::setprecision(3) << '\t' << phases.lex_capture << '\t'
-              << phases.lex_capture_destroy << '\t' << phases.lex_tree << '\t' << phases.lex_fold
-              << '\t' << phases.lex_tokens_destroy << '\t' << phases.lex_tree_destroy << '\t'
-              << phases.parse_capture << '\t' << phases.ast_fold << '\t' << phases.ast_destroy
-              << '\t' << phases.parse_capture_destroy << "\t1\n";
+              << std::fixed << std::setprecision(3);
+    for (const double ms : phases.ms) {
+        std::cout << '\t' << ms;
+    }
+    std::cout << "\t1\n";
 }
 
 #if defined(PEGLIB_CAPTURE_STATS)
@@ -257,11 +352,16 @@ void add_stats(peg::detail::CaptureStats& into, const peg::detail::CaptureStats&
     into.shared_roots += from.shared_roots;
     into.rewound_records += from.rewound_records;
     into.undo_count += from.undo_count;
-    into.undo_reserved_bytes += from.undo_reserved_bytes;
     into.record_count += from.record_count;
     into.reserved_records += from.reserved_records;
     into.reserved_bytes += from.reserved_bytes;
     into.reachable_records += from.reachable_records;
+    into.records_rule += from.records_rule;
+    into.records_leaf += from.records_leaf;
+    into.records_choice += from.records_choice;
+    into.records_container += from.records_container;
+    into.records_diagnostic_only += from.records_diagnostic_only;
+    into.records_shared += from.records_shared;
     into.storage_allocations += from.storage_allocations;
     into.storage_allocated_bytes += from.storage_allocated_bytes;
     into.storage_peak_bytes = std::max(into.storage_peak_bytes, from.storage_peak_bytes);
@@ -277,48 +377,58 @@ void add_stats(peg::detail::CaptureStats& into, const peg::detail::CaptureStats&
     }
 }
 
-peg::detail::CaptureStats parser_stats(const Prepared& expected)
+// One pass over a workload with the statistics kept: the parse also folds its
+// AST, so that the node count is the output the records stand for.
+struct StageStats
 {
-    peg::detail::CaptureStats stats;
+    peg::detail::CaptureStats capture;
+    std::size_t tokens{0};
+    std::size_t ast_nodes{0};
+};
+
+StageStats parser_stats(const Prepared& expected)
+{
+    StageStats result;
     Phases ignored;
-    Workload valid{"stats", {}, true};
-    parse_capture(valid, expected, ignored, &stats);
-    return stats;
+    parse_recognition<true, peg::Context<StreamToken, ParserUser>>(
+        expected, ignored, &result.capture, &result.ast_nodes);
+    result.tokens = expected.raw_tokens;
+    return result;
 }
 
-peg::detail::CaptureStats lexer_stats(const Workload& workload)
+StageStats lexer_stats(const Workload& workload)
 {
     TextStore store;
     store.source = workload.source;
-    using Input = peg::Context<char, TextStore*>;
-    peg::detail::CaptureStats stats;
-    Input input{store.source, &store};
-    peg::detail::CaptureContext<Input> capture{input, &stats};
-    input.reset(initial_position(store.source));
-    const auto result = peg::detail::run_capture<LuaLexer, LuaLexer::lexer_tag>(capture);
-    require(result.success && input.ended(), workload.name + ": capture lexing failed");
-    return capture.log.statistics(result.capture);
+    StageStats result;
+    lex_recognition<peg::Context<char, TextStore*>>(workload, store, &result.capture);
+    return result;
 }
 
 void print_stats(std::string_view suite, std::string_view stage, std::size_t files,
-                 const peg::detail::CaptureStats& stats)
+                 const StageStats& stats)
 {
-    std::cout << suite << '\t' << stage << '\t' << files << '\t' << stats.rule_evaluations << '\t'
-              << stats.active_rule_visits << '\t' << stats.max_active_rule_depth << '\t'
-              << stats.generic_rule_frames << '\t' << stats.simple_rule_frames << '\t'
-              << stats.loop_rule_frames << '\t'
-              << stats.lr_head_frames << '\t' << stats.alternative_failures << '\t'
-              << stats.repetition_failures << '\t' << stats.choice_direct << '\t'
-              << stats.choice_groups << '\t' << stats.choice_no_match << '\t'
-              << stats.choice_generic << '\t' << stats.choice_skipped << '\t'
-              << stats.first_probes << '\t' << stats.first_skipped_rules << '\t'
-              << stats.rewind_operations << '\t'
-              << stats.lr_attempts << '\t' << stats.accepted_growth_rounds << '\t'
-              << stats.seed_hits << '\t' << stats.record_count << '\t' << stats.reachable_records
-              << '\t' << stats.rewound_records << '\t' << stats.undo_count << '\t'
-              << stats.reserved_bytes << '\t' << stats.storage_allocations << '\t'
-              << stats.storage_allocated_bytes << '\t' << stats.storage_peak_bytes << '\t'
-              << stats.shared_roots << "\t1\n";
+    const auto& s = stats.capture;
+    std::cout << suite << '\t' << stage << '\t' << files << '\t' << stats.tokens << '\t'
+              << stats.ast_nodes << '\t' << s.rule_evaluations << '\t'
+              << s.active_rule_visits << '\t' << s.max_active_rule_depth << '\t'
+              << s.generic_rule_frames << '\t' << s.simple_rule_frames << '\t'
+              << s.loop_rule_frames << '\t'
+              << s.lr_head_frames << '\t' << s.alternative_failures << '\t'
+              << s.repetition_failures << '\t' << s.choice_direct << '\t'
+              << s.choice_groups << '\t' << s.choice_no_match << '\t'
+              << s.choice_generic << '\t' << s.choice_skipped << '\t'
+              << s.first_probes << '\t' << s.first_skipped_rules << '\t'
+              << s.rewind_operations << '\t'
+              << s.lr_attempts << '\t' << s.accepted_growth_rounds << '\t'
+              << s.seed_hits << '\t' << s.record_count << '\t' << s.reachable_records
+              << '\t' << s.records_rule << '\t' << s.records_leaf << '\t'
+              << s.records_choice << '\t' << s.records_container << '\t'
+              << s.records_diagnostic_only << '\t' << s.records_shared << '\t'
+              << s.rewound_records << '\t' << s.undo_count << '\t'
+              << s.reserved_bytes << '\t' << s.storage_allocations << '\t'
+              << s.storage_allocated_bytes << '\t' << s.storage_peak_bytes << '\t'
+              << s.shared_roots << "\t1\n";
 }
 
 void print_rule_stats(std::string_view suite, std::string_view stage,
@@ -406,27 +516,35 @@ try {
 
     if (stats_only) {
 #if defined(PEGLIB_CAPTURE_STATS)
-        peg::detail::CaptureStats lex_total;
-        peg::detail::CaptureStats parse_total;
+        StageStats lex_total;
+        StageStats parse_total;
         for (const auto& workload : workloads) {
             const auto expected = prepare(workload);
-            add_stats(lex_total, lexer_stats(workload));
-            add_stats(parse_total, parser_stats(expected));
+            auto lex = lexer_stats(workload);
+            auto parse = parser_stats(expected);
+            lex_total.tokens += expected.raw_tokens;
+            parse_total.tokens += expected.raw_tokens;
+            parse_total.ast_nodes += parse.ast_nodes;
+            add_stats(lex_total.capture, lex.capture);
+            add_stats(parse_total.capture, parse.capture);
         }
         if (rule_stats) {
             std::cout << "suite\tstage\trule\tevaluations\tfailures\tchoice_direct"
                          "\tchoice_groups\tchoice_no_match\tchoice_generic\tchoice_skipped\tok\n";
-            print_rule_stats(suite, "lex", lex_total);
-            print_rule_stats(suite, "parse", parse_total);
+            print_rule_stats(suite, "lex", lex_total.capture);
+            print_rule_stats(suite, "parse", parse_total.capture);
         } else {
-            std::cout << "suite\tstage\tfiles\trule_evaluations\tactive_rule_visits"
+            std::cout << "suite\tstage\tfiles\ttokens\tast_nodes\trule_evaluations"
+                         "\tactive_rule_visits"
                          "\tmax_active_rule_depth\tgeneric_rule_frames\tsimple_rule_frames"
                          "\tloop_rule_frames"
                          "\tlr_head_frames\talternative_failures\trepetition_failures"
                          "\tchoice_direct\tchoice_groups\tchoice_no_match\tchoice_generic"
                          "\tchoice_skipped\tfirst_probes\tfirst_skipped_rules"
                          "\trewind_operations\tlr_attempts\tgrowth_rounds"
-                         "\tseed_hits\trecords\treachable\trewound\tundo\treserved_bytes"
+                         "\tseed_hits\trecords\treachable\trecords_rule\trecords_leaf"
+                         "\trecords_choice\trecords_container\trecords_diagnostic_only"
+                         "\trecords_shared\trewound\tundo\treserved_bytes"
                          "\tstorage_allocations\tstorage_allocated_bytes\tstorage_peak_bytes"
                          "\tshared_roots\tok\n";
             print_stats(suite, "lex", workloads.size(), lex_total);
@@ -438,15 +556,18 @@ try {
 #endif
     }
 
-    std::cout << "suite\tworkload\tfiles\tbytes\titerations\tlex_capture_ms"
-                 "\tlex_capture_destroy_ms\tlex_tree_ms\tlex_fold_ms\tlex_tokens_destroy_ms"
-                 "\tlex_tree_destroy_ms\tparse_capture_ms\tast_fold_ms\tast_destroy_ms"
-                 "\tparse_capture_destroy_ms\tok\n";
+    std::cout << "suite\tworkload\tfiles\tbytes\titerations";
+    for (const auto name : phase_names) {
+        std::cout << '\t' << name;
+    }
+    std::cout << "\tok\n";
     Phases total;
     std::size_t bytes = 0;
     for (const auto& workload : workloads) {
         const auto phases = measure(workload, iterations);
-        total += phases;
+        for (int phase = 0; phase < phase_count; ++phase) {
+            total.ms[phase] += phases.ms[phase];
+        }
         bytes += workload.source.size();
         print(suite, workload.name, 1, workload.source.size(), iterations, phases);
     }

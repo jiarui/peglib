@@ -592,13 +592,21 @@ tuple/vector/optional 形状和 move-only 值与 `parse_ast` 一致。fold 的 `
   规则缓存，也不跨公开入口保留。无 memo 的 PEG 在病态回溯下可能重复甚至指数执行；matcher 及谓词的
   调用次数可与 `parse_ast` 不同。需要在同一规则/位置复用识别结果或这些调用次数时，应使用原入口。
 - `CaptureLog` 不跨入口保留。动作异常按 I5 清理 Context；不支持的能力不会静默退回兼容执行器。
+- `CaptureLog<false>` 是只识别不写记录的日志，`CaptureRecognitionContext<Ctx>` 选择它，prefix 探测和
+  `yueshi_frontend_phases` 的 no-record 列使用它。
 - `peglib_capture_stats --capture-stats` 是独立的插桩基准，统计规则求值、seed/grow、记录可达性、undo
-  和日志分配高水位。`PEGLIB_CAPTURE_STATS` 不给普通计时构建增加计数器或分配器开销。
+  和日志分配高水位。`PEGLIB_CAPTURE_STATS` 不给普通计时构建增加计数器或分配器开销。统计构建还把可达
+  记录按种类计数（值规则、值叶子、带 winner 的 alternation、repetition/sequence、仅诊断边界），并用
+  `open_leaf` 标记值叶子的记录；非统计构建下 `open_leaf` 就是 `open`。
 
 性能计划及实测见 `docs/PERFORMANCE.md` 和 `test/perf/FRONTEND_BASELINE.md`。Lua 的
 `Parser::parse(ParserMode::capture)`、`Tokenizer(..., LexerMode::capture)` 与
 `compile_source(..., ParserMode::capture)` 使用该实验入口；完整 capture 编译同时覆盖词法与语法，
-默认 `ParserMode::tree` / `LexerMode::tree` 保持原路径。
+默认 `ParserMode::tree` / `LexerMode::tree` 保持原路径。诊断策略是这三个入口的类型参数：
+`BasicTokenizer<Diag>`、`BasicParser<Diag>`、`compile_source<Diag>`，`Tokenizer`、`Parser` 和
+`compile_source` 是默认 `diag_full` 的别名。词法的两种策略都在 `lex.cpp` 实例化；parser 只在
+`parser.cpp` 实例化默认策略，另一种策略由使用它的翻译单元实例化，因为第二份 parser 实例化要约四分半
+分钟。`ParserMode` 定义在 `parser.h`。
 
 ### 4.4 规则实体与 memo
 

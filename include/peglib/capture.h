@@ -91,6 +91,9 @@ namespace peg::detail
 inline constexpr std::uint32_t no_capture = std::numeric_limits<std::uint32_t>::max();
 inline constexpr std::uint32_t capture_shared = 0x80u;
 inline constexpr std::uint32_t capture_has_winner = 0x100u;
+// Statistics builds mark a value leaf's record with this. Such a record has no
+// tag and no winner, which is also what an empty repetition looks like.
+inline constexpr std::uint32_t capture_leaf = 0x200u;
 
 struct CaptureRecord
 {
@@ -161,6 +164,17 @@ struct CaptureStats
     std::size_t reserved_records = 0;
     std::size_t reserved_bytes = 0;
     std::size_t reachable_records = 0;
+    // The reachable records by the event they stand for: a rule with a value,
+    // a value leaf, an alternation with its winner, a repetition or sequence
+    // with its children, and a boundary kept for diagnostics alone (a void
+    // rule, or a recovery's parent). records_shared counts those a
+    // left-recursive seed handed out again, whatever kind they are.
+    std::size_t records_rule = 0;
+    std::size_t records_leaf = 0;
+    std::size_t records_choice = 0;
+    std::size_t records_container = 0;
+    std::size_t records_diagnostic_only = 0;
+    std::size_t records_shared = 0;
     std::size_t storage_allocations = 0;
     std::size_t storage_allocated_bytes = 0;
     std::size_t storage_live_bytes = 0;
@@ -497,6 +511,22 @@ public:
             }
             seen[index] = 1;
             ++result.reachable_records;
+            const auto flags = m_records[index].flags;
+            if ((flags & capture_has_winner) != 0) {
+                ++result.records_choice;
+            } else if (m_records[index].tag != combinator_tag) {
+                ++((flags & node_diagnostic_only) != 0 ? result.records_diagnostic_only
+                                                       : result.records_rule);
+            } else if ((flags & capture_leaf) != 0) {
+                ++result.records_leaf;
+            } else if ((flags & node_diagnostic_only) != 0) {
+                ++result.records_diagnostic_only;
+            } else {
+                ++result.records_container;
+            }
+            if ((flags & capture_shared) != 0) {
+                ++result.records_shared;
+            }
             for (auto child = first_child(index); child != no_capture;
                  child = next_sibling(child)) {
                 pending.push_back(child);
@@ -542,6 +572,20 @@ public:
             m_records.back().start = start;
             return static_cast<std::uint32_t>(m_records.size() - 1);
         }
+    }
+
+    // A value leaf's record. Without statistics this is open().
+    [[nodiscard]] std::uint32_t open_leaf(std::size_t start)
+    {
+        const auto index = open(start);
+#if defined(PEGLIB_CAPTURE_STATS)
+        if constexpr (Store) {
+            m_records[index].flags |= capture_leaf;
+        }
+#else
+        (void)index;
+#endif
+        return index;
     }
 
     void add_child(std::uint32_t parent, std::uint32_t child)
@@ -1017,7 +1061,7 @@ CaptureResult capture_expr(CaptureContext<Ctx>& ctx, const tok_t<E>& e)
     if (!result.success) {
         return {false, no_capture, result.aborted};
     }
-    const auto capture = ctx.log.open(start);
+    const auto capture = ctx.log.open_leaf(start);
     ctx.log.finish(capture, ctx.input->mark());
     return {true, capture};
 }
@@ -1030,7 +1074,7 @@ CaptureResult capture_expr(CaptureContext<Ctx>& ctx, const tok_lit_t<N>& e)
     if (!result.success) {
         return {false, no_capture, result.aborted};
     }
-    const auto capture = ctx.log.open(start);
+    const auto capture = ctx.log.open_leaf(start);
     ctx.log.finish(capture, ctx.input->mark());
     return {true, capture};
 }
@@ -1047,7 +1091,7 @@ CaptureResult capture_expr(CaptureContext<Ctx>& ctx, const matcher_t<F>& e)
         return {};
     }
     ctx.input->reset(consumed->end);
-    const auto capture = ctx.log.open(start);
+    const auto capture = ctx.log.open_leaf(start);
     ctx.log.finish(capture, consumed->end);
     return {true, capture};
 }

@@ -6,6 +6,41 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added — a diagnostic policy for every frontend stage, split fingerprints and record kinds
+
+- **`ys::lua::BasicTokenizer<Diag>`, `BasicParser<Diag>` and
+  `compile_source<Diag>` take the diagnostic policy as a type parameter.**
+  `Tokenizer`, `Parser` and `compile_source` remain the names of the default
+  policy and keep their declarations. Both lexer policies are instantiated in
+  `lex.cpp`. The parser's default policy is instantiated in `parser.cpp` as
+  before and another one by the translation unit that names it, because a
+  second policy costs about four and a half minutes there; `ParserMode` moved
+  from `compile.h` to `parser.h` so that `compile_source` can be a template in
+  the header.
+- **`yueshi_frontend_bench --diag-single` covers `lex`, `parse`, `full` and the
+  two error workloads**, and `-DiagSingle` of the memory launcher every stage.
+  The recovery workload keeps its executor and policy.
+- **Every benchmark row names its mode and carries two fingerprints.** `mode`
+  is the executor and the diagnostic policy, such as `capture/diag_single`.
+  The semantic fingerprint is the Token stream and the AST and, for an error
+  workload, the line and the Token each error is at; every executor and policy
+  must produce it alike. The diagnostic fingerprint is the wording of the
+  errors, `-` when there are none. `frontend_paired.sh` requires the semantic
+  fingerprint to agree, and the diagnostic one to agree whenever both sides run
+  one policy; when they do not, an error workload must still be an error on
+  both. `yueshi_official_bench` prints the same fifteen columns.
+- **`yueshi_frontend_phases` times capture recognition four times per stage**:
+  with records kept and with record storage compiled out, each under the full
+  policy and under the single one. The difference between a capture column and
+  its no-record column is what writing the records costs; between the full and
+  the single column, what the complete expectation set costs.
+- **`yueshi_frontend_stats` counts the reachable records by kind**: a rule with
+  a value, a value leaf, an alternation with its winner, a repetition or
+  sequence, and a boundary kept for diagnostics alone. With `tokens` and
+  `ast_nodes` in the same row this is the events-per-Token baseline of a sparse
+  event log. Statistics builds mark a value leaf's record (`CaptureLog::open_leaf`,
+  `capture_leaf`); without `PEGLIB_CAPTURE_STATS` it is `open`.
+
 ### Changed — static choice plans in the capture executor
 
 - **Alternations of at least four branches whose deciding elements are all

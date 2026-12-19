@@ -3,9 +3,13 @@
 # Alternates complete runs in AB/BA order, compares fingerprints and reports medians.
 # FRONTEND_BENCH_ARGS supplies the same whitespace-separated options to both.
 # FRONTEND_BENCH_ARGS_A/B append options to one side, such as B's --capture.
+# Every row names its executor and diagnostic policy in `mode`. The semantic
+# fingerprint must agree whatever the two modes are. The diagnostic fingerprint
+# must agree when both sides run the same diagnostic policy; when they do not,
+# an error workload must still produce an error on either side.
 # FRONTEND_BENCH_REFERENCE=1 compares different output kinds (for example AST
-# versus official Lua bytecode): each side's digest must be stable, but the two
-# digests and the token counts are not compared.
+# versus official Lua bytecode): each side's fingerprints must be stable, but
+# the two are not compared.
 # Example: FRONTEND_BENCH_ARGS="--suite micro --per-file" sh test/perf/frontend_paired.sh A B
 set -f
 reference=${FRONTEND_BENCH_REFERENCE:-0}
@@ -79,8 +83,8 @@ function median(side, key,    n, i, j, value) {
     return (n % 2) ? sorted[(n + 1) / 2] : (sorted[n / 2] + sorted[n / 2 + 1]) / 2
 }
 $1 == "suite" { next }
-NF != 13 {
-    print FILENAME ": expected 13 tab-separated fields, got " NF > "/dev/stderr"
+NF != 15 {
+    print FILENAME ": expected 15 tab-separated fields, got " NF > "/dev/stderr"
     bad = 1
     next
 }
@@ -94,13 +98,27 @@ NF != 13 {
     sample = ++samples[side, key]
     elapsed[side, key, sample] = $7 + 0
     if (sample == 1) {
-        digest[side, key] = $12
+        semantic[side, key] = $12
+        diagnostic[side, key] = $13
+        mode[side, key] = $14
+        if (!((side, $14) in seen_mode)) {
+            seen_mode[side, $14] = 1
+            mode_list[side] = mode_list[side] (mode_list[side] == "" ? "" : ", ") $14
+        }
         nodes[side, key] = $10
         memo[side, key] = $11
         metadata[side, key] = $4 FS $5 FS $6 FS (reference ? "" : $9)
     } else {
-        if (digest[side, key] != $12) {
-            print side ": digest changed between rounds for " $2 "/" $3 > "/dev/stderr"
+        if (semantic[side, key] != $12) {
+            print side ": semantic fingerprint changed between rounds for " $2 "/" $3 > "/dev/stderr"
+            bad = 1
+        }
+        if (diagnostic[side, key] != $13) {
+            print side ": diagnostic fingerprint changed between rounds for " $2 "/" $3 > "/dev/stderr"
+            bad = 1
+        }
+        if (mode[side, key] != $14) {
+            print side ": mode changed between rounds for " $2 "/" $3 > "/dev/stderr"
             bad = 1
         }
         if (nodes[side, key] != $10 || memo[side, key] != $11) {
@@ -112,7 +130,7 @@ NF != 13 {
             bad = 1
         }
     }
-    if ($13 != 1) {
+    if ($15 != 1) {
         print side ": output check failed for " $2 "/" $3 > "/dev/stderr"
         bad = 1
     }
@@ -126,18 +144,31 @@ END {
             bad = 1
             continue
         }
-        if (!reference && digest["A", key] != digest["B", key]) {
-            print "A/B digest mismatch: " key > "/dev/stderr"
-            bad = 1
-        }
         if (metadata["A", key] != metadata["B", key]) {
             print "A/B input metadata mismatch: " key > "/dev/stderr"
+            bad = 1
+        }
+        if (!reference && semantic["A", key] != semantic["B", key]) {
+            print "A/B semantic fingerprint mismatch: " key > "/dev/stderr"
+            bad = 1
+        }
+        split(mode["A", key], modes_a, "/")
+        split(mode["B", key], modes_b, "/")
+        has_a = (diagnostic["A", key] != "-")
+        has_b = (diagnostic["B", key] != "-")
+        if (has_a != has_b) {
+            print "A/B diagnostic presence mismatch: " key > "/dev/stderr"
+            bad = 1
+        } else if (!reference && has_a && modes_a[2] == modes_b[2] &&
+                   diagnostic["A", key] != diagnostic["B", key]) {
+            print "A/B diagnostic fingerprint mismatch: " key > "/dev/stderr"
             bad = 1
         }
     }
     if (bad) exit 1
     print "A: " a
     print "B: " b
+    print "modes A: " mode_list["A"] "; B: " mode_list["B"]
     print "median of " rounds " AB/BA-balanced runs; ms per file or summed per-file means for a suite"
     printf "%-8s %-18s %12s %12s %9s %12s %12s %12s %12s\n", \
         "stage", "workload", "A_ms", "B_ms", "change", "nodes_A", "nodes_B", "memo_A", "memo_B"
@@ -153,7 +184,7 @@ END {
     if (reference) {
         print "Input metadata agrees and each engine output fingerprint is stable in all " keys " workloads; output kinds differ."
     } else {
-        print "Token/AST/diagnostic fingerprints and input metadata agree in all " keys " workloads."
+        print "Semantic fingerprints and input metadata agree in all " keys " workloads; diagnostic fingerprints agree wherever both sides run one diagnostic policy."
     }
 }
 ' "$tmp/a" "$tmp/b"

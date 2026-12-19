@@ -456,16 +456,18 @@ Token/AstDocument 定义和语义指纹，不做字节码生成或执行；sourc
 - **诊断指纹**：full 对 full 精确比较完整集合；single 对 single 使用独立固定基线，不要求文本等于 full。
   官方 Lua 只要求选定错误用例的成功/失败类别、非空消息及明确约定的位置/found，不要求 PEG 期望集合文本。
 
-每行结果必须带 executor、diagnostic policy、suite/workload 和输出类型，禁止把 full 与 single 当成同一指纹
-配置。当前 harness 的 `--diag-single` **只覆盖 standalone parse**，lex/full/error 仍走 full，且组合指纹把 AST
-和错误文本混在一起；因此必须先扩展词法和完整编译入口、拆分上述指纹，才能把新口径用于保留决定。现有
-`FRONTEND_BENCH_REFERENCE=1` 允许不同输出类型，但不能用来掩盖同 AST 前端之间的语义差异。
+每行结果带 `mode`（executor/diagnostic policy）以及 suite/workload 和输出类型，禁止把 full 与 single 当成同一指纹
+配置。harness 自 2026-12-19 起按这一口径工作：`--diag-single` 覆盖 `lex`、`parse`、`full` 和两个错误负载
+（`BasicTokenizer<Diag>`、`BasicParser<Diag>`、`compile_source<Diag>` 以类型参数选择策略，`Tokenizer`、`Parser`
+和 `compile_source` 是默认策略的别名）；每行输出 `semantic_digest` 和 `diagnostic_digest` 两份指纹，错误负载的语义
+指纹含 Token 流、失败所在行和 near 的 Token。`frontend_paired.sh` 要求两侧语义指纹一致；两侧诊断策略相同时还要求
+诊断指纹一致，不同时只要求错误负载在两侧都报错。现有 `FRONTEND_BENCH_REFERENCE=1` 允许不同输出类型，但不能用来
+掩盖同 AST 前端之间的语义差异。
 
 #### 时间测量
 
 性能保留决定使用独立构建的旧/新 `yueshi_frontend_bench`，在相同 MSVC Release、相同机器和输入下做
-AB/BA 平衡对照。`--quick` 只用于指纹与失败路径 smoke check，不用于判断小幅度收益。诊断入口扩展后的
-主命令为：
+AB/BA 平衡对照。`--quick` 只用于指纹与失败路径 smoke check，不用于判断小幅度收益。主命令为：
 
 ```sh
 FRONTEND_BENCH_ARGS="--capture --diag-single --full-only --suite corpus --iterations 20" \
@@ -475,7 +477,7 @@ FRONTEND_BENCH_ARGS="--capture --diag-single --full-only --suite corpus --iterat
 
 官方对照在相同轮次中让 A 使用上述 single 配置、B 使用官方可执行文件，并设置
 `FRONTEND_BENCH_REFERENCE=1`。严格手写参照可用同一脚本，但必须关闭 reference 模式并直接比较语义指纹。
-在入口扩展前，原有无 `--diag-single` 命令只作为 full 的过渡兼容测量，不能冒充手写主对照。
+无 `--diag-single` 的同一命令是 full 策略的测量，不能冒充 single 主对照。
 
 - corpus 是 Lua 5.4.8 的 33 个根级文件、446,121 字节；`full` 包括词法、Token、语法、AST、所选诊断和析构。
   修改词法或 parser 时另报同策略的 `lex` / `parse`，但不以独立阶段替代 full 验收。
@@ -497,22 +499,36 @@ FRONTEND_BENCH_ARGS="--capture --diag-single --full-only --suite corpus --iterat
 - 对照双方都从记录了提交号的源码构建，复制保存的旧二进制不能充当基线。`build-perf-msvc/baseline-d4a`
   里的 bench 实际是 static-first 构建，曾让一次对照得出与相对 main 相反的结论。
 - `yueshi_frontend_phases` 和 `yueshi_frontend_stats` 分别提供识别/fold/析构分解及规则、分支、rewind、
-  capture 计数。计数用于解释成本，不能替代时间验收。
+  capture 计数和记录种类。计数用于解释成本，不能替代时间验收。
 
 #### 阶段指标与决策门槛
 
-实施前先补覆盖率并固定基线：增加 direct/group/no-match/generic 分派计数，以及实际 FIRST 探测、被跳过
-规则帧和各类语义事件的数量；固定当前 full/single 指纹和诊断样例。
+覆盖率和基线已固定（2026-12-19，`0d1236a` 的引擎，固定核 7 轮中位数，数据见前端 baseline）：
 
-- D4a 同时报告 corpus lex/full 和 stat-dispatch。
-- D2 同时报告 corpus parse/full、capture 识别、AST fold 和事件数/Token。
-- 内存独立采样分配调用、实时高水位、事件日志峰值、进程峰值和 AST retained。
+- `yueshi_frontend_stats` 报告分派计数、FIRST 探测、被跳过规则帧和记录种类；`yueshi_frontend_phases` 在一次
+  运行里给出“记录有无 × full/single”四格识别时间。
+- 事件数/Token 基线：corpus 一遍词法 341,221 条记录，3.20 条/Token（值规则 1.55、选择 1.62、容器与叶子
+  0.02；值规则里 0.55 是被 ACT 丢弃的空白/换行/注释 Token）；语法 1,376,108 条，12.89 条/Token、
+  16.05 条/AST 节点（值规则 4.25、容器 7.63、选择 0.93、叶子 0.08）。两个阶段的“仅诊断”记录都是 0。
+- 诊断补记与记录各占多少（capture 识别，corpus）：词法 120.3 ms 中完整期望集合占 89.9 ms（74.7%），写记录
+  占 5.8 ms（4.8%）；语法 76.5 ms 中诊断占 18.7 ms（24.4%），写记录占 25.3 ms（33.1%）；AST fold 27.9 ms。
+  两者可相加。
+- `diag_none` 的上限（丢弃式探针，同一二进制内比较）：词法识别最多 -80.3%，语法最多 -32.3%。`diag_single`
+  已拿到其中 -76.1% 和 -26.3%；剩余约 10 ms（词法 5.2、语法 5.0），约为 single 配置 corpus full 的 9%。
+- single 主配置可以测 lex/full 了：同二进制 capture 下 full → single 为 corpus lex -69.8%、parse -13.7%、
+  full 212.5 → 116.3 ms（-45.3%），micro full -42.8%；同二进制对照在 ±3% 内。lex 累计分配 -53.1%、
+  分配调用 -92.6%，retained 不变。
+
+D2 同时报告 corpus parse/full、capture 识别、AST fold 和事件数/Token；D4b 同时报告 corpus lex/full 和
+stat-dispatch。内存独立采样分配调用、实时高水位、事件日志峰值、进程峰值和 AST retained。
 
 继续条件：
 
-- D4 覆盖率提高但时间不变：检查诊断补记和表访问成本，不立即扩大表规模。
-- D2 事件数下降但 full 不变：停止进一步压缩单条事件，转向确定性 parser 循环。
-- 两项都有效后，再评估 D1 删除诊断传输，以及 LR 图的局部 sparse 适配。
+- D4 覆盖率提高但时间不变：检查诊断补记和表访问成本，不立即扩大表规模。D4a 已落在这一条上，转向 D2。
+- D2 事件数下降但 full 不变：停止进一步压缩单条事件，转向确定性 parser 循环。语法识别里写记录占
+  33–43%，记录的 59% 是 repetition/sequence 容器，这是 D2 的可用空间；AST fold 另占 27.9 ms。
+- 两项都有效后，再评估 D1 和 LR 图的局部 sparse 适配。按上限，D1 比 single 最多再多约 9% 的 full 时间；
+  除非 D2、D4b 之后仍需要这部分，否则保持暂缓。
 
 每次交付先通过 `ALL_BUILD`、完整 CTest，以及 tree、capture、capture+diag-single 的 corpus/micro/error/
 recovery 语义和各自诊断指纹。正确性包括消费位置、full/single 期望、动作最终路径执行和预期失败，而不只
@@ -627,14 +643,20 @@ corpus 仍有 657,570 次规则求值和 2,563,599 次 alternation 失败，约�
 
 本阶段继续保持单遍识别和现有 full/single 诊断契约。Lua 的词法和语法 RULE、ACT 保持原样：trivia 规则、
 `token` 的分支顺序和 `+token` 循环都不为性能改写，它们的成本由引擎的确定性分派和稀疏事件消除。手工
-改写文法只作为对照实验，用来估计自动计划的上限。动手前先按 5.1 补齐分派计数、FIRST 探测、被跳过
-规则帧和语义事件数量，并固定 full/single 指纹与诊断样例。
+改写文法只作为对照实验，用来估计自动计划的上限。5.1 的度量已补齐（2026-12-19）：分派计数、FIRST 探测、
+被跳过规则帧、记录种类、诊断与记录各占的时间、`diag_none` 的上限，以及覆盖 lex/full/错误路径的
+full/single 语义与诊断指纹。
 
 以下各节按编号排列，不代表执行顺序。
 
 #### D1. 无诊断成功路径，失败时重算 full（暂缓）
 
 D4a 与 D2 都满足 5.1 的继续条件后再评估，不阻塞主线。
+
+2026-12-19 的丢弃式探针给出了它的上限（5.1）：不记任何诊断时，词法识别最多比 full 快 80.3%，语法最多
+32.3%；`diag_single` 已经拿到其中 76.1% 和 26.3%。也就是说删除摘要传输比现有 single 策略最多再多约
+10 ms（single 配置下 corpus full 116 ms 的 9%），其中 4.5 ms 是 simple rule 的 LR 帧。这是把它排在 D2 和
+D4b 之后的依据。
 
 先补 `record_failure`、摘要 merge/absorb/replay 的独立插桩，确认分支失败对应的实际诊断调用量；随后
 实现 4.4 的 capture `diag_none`，先在独立入口验证，再由 yueshi 组合“成功快路径、失败 full 重算”。
@@ -661,8 +683,10 @@ alternation 保存 winner，repetition 保存连续子范围和计数。void seq
 skipper、recovery 保持现有能力边界。
 
 这一阶段的首要指标是最终事件数/Token、parser capture 识别时间和 AST fold 时间，其次才是单条记录字节数。
-动作仍在最终接受路径执行，full/single 诊断、列表形状、move-only 值、cut 和异常清理必须对照。不能以
-减少记录为名改变 AST 或重放回溯分支动作。
+2026-12-19 的基线（5.1）：语法每 Token 12.89 条记录、每 AST 节点 16.05 条，59% 是 repetition/sequence
+容器；single 策略下写记录占语法识别的 43.3%（26.6 ms），AST fold 27.9 ms；词法每 Token 3.20 条，写记录
+只占 5.4 ms。动作仍在最终接受路径执行，full/single 诊断、列表形状、move-only 值、cut 和异常清理必须对照。
+不能以减少记录为名改变 AST 或重放回溯分支动作。
 
 #### D3. 统一 TokenStream 与 AstDocument 的文本所有权（已落地）
 
@@ -842,3 +866,13 @@ AOT 用于展开已经验证的规则计划，不直接实现机器码后端。�
   成为回退屏障。parser 仍只有 `stat` 和 `simple_exp` 建表，`stat` 的多数语句以 Name 或 `(` 开头、三个
   分支共享，查表只省掉之前 13 个分支的探测；parser 时间持平属于 5.1 的“覆盖率提高但时间不变”，按
   继续条件转向 D2。
+- 2026-12-19 补齐度量后，`0d1236a` 的引擎有了直接的成本读数（固定核 7 轮中位数）。corpus 一遍 capture
+  识别：词法 120.3 ms，其中完整期望集合 89.9 ms（74.7%）、写记录 5.8 ms（4.8%）；语法 76.5 ms，其中诊断
+  18.7 ms（24.4%）、写记录 25.3 ms（33.1%）；AST fold 27.9 ms。记录数：词法 341,221 条（3.20/Token），
+  语法 1,376,108 条（12.89/Token、16.05/AST 节点，59% 为 repetition/sequence 容器），两阶段都没有仅诊断
+  记录。丢弃式探针在同一二进制内比较 full / single / none / bare：词法识别 123.6 → 29.5 → 26.8 → 24.3 ms，
+  语法 83.3 → 61.4 → 58.4 → 56.4 ms，single 已取得 diag_none 上限的绝大部分。bench 的 `--diag-single`
+  现在覆盖 lex/full/错误路径：同二进制 capture 下 corpus lex -69.8%、parse -13.7%、full 212.5 → 116.3 ms
+  （-45.3%），对照在 ±3% 内；lex 累计分配 -53.1%、分配调用 -92.6%，retained 不变。由此三件事：词法在
+  full 策略下的成本几乎全是期望集合记账，single 配置下它已不是瓶颈；语法的下一步是 D2 的记录与 fold，
+  不是诊断；D1 相对 single 的增量上限约为 full 时间的 9%，保持暂缓。

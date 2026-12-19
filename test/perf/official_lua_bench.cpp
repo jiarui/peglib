@@ -1,5 +1,6 @@
 // Lua 5.4.8's source-to-Proto front end: load and destroy, never execute.
-// The output fingerprint is a binary chunk (or a syntax error), not a yueshi AST.
+// The semantic fingerprint is a binary chunk and the diagnostic one a syntax
+// error's message, not a yueshi AST.
 #include "frontend_workloads.hpp"
 
 #include <lua.hpp>
@@ -119,10 +120,13 @@ struct Observation
     std::size_t retained{0};
 };
 
+// A chunk's dump is the semantic fingerprint and a syntax error's message the
+// diagnostic one; a chunk that loads has no diagnostic, which is "-".
 struct LoadResult
 {
     Observation observation;
     std::string fingerprint;
+    std::string diagnostic{"-"};
 };
 
 int dump_chunk(lua_State*, const void* data, std::size_t size, void* user)
@@ -152,18 +156,21 @@ LoadResult load_once(const Workload& workload,
     require(workload.succeeds || !success, workload.name + ": expected a syntax error");
     const bool valid = workload.succeeds ? success : status == LUA_ERRSYNTAX && message != nullptr;
     Fingerprint hash;
+    Fingerprint diagnostic;
     if (canonicalize) {
         hash.text("lua-5.4.8-source-to-proto-v1");
         if (success) {
             require(lua_dump(state, dump_chunk, &hash, 0) == 0,
                     workload.name + ": cannot dump the compiled chunk");
         } else if (message != nullptr) {
-            hash.text(message);
+            diagnostic.text(message);
         }
     }
-    LoadResult result{{valid, success ? 1 : static_cast<std::size_t>(status), 0}, {}};
+    LoadResult result{{valid, success ? 1 : static_cast<std::size_t>(status), 0}, {}, "-"};
     if (canonicalize) {
         result.fingerprint = hash.str();
+        if (!workload.succeeds)
+            result.diagnostic = diagnostic.str();
     }
     if (tracker != nullptr) {
         result.observation.retained = tracker->live;
@@ -196,6 +203,7 @@ struct Result
     int iterations{1};
     double milliseconds{0};
     std::string fingerprint;
+    std::string diagnostic{"-"};
 };
 
 void print(const Result& result)
@@ -205,7 +213,8 @@ void print(const Result& result)
     std::cout << result.suite << "\tfull\t" << result.workload << '\t' << result.files << '\t'
               << result.bytes << '\t' << result.iterations << '\t' << std::fixed
               << std::setprecision(3) << result.milliseconds << '\t' << mib
-              << "\t-\t-\t-\t" << result.fingerprint << "\t1\n";
+              << "\t-\t-\t-\t" << result.fingerprint << '\t' << result.diagnostic
+              << "\tofficial/lua-5.4.8\t1\n";
 }
 
 Result run_workload(const Workload& workload, const std::string& suite, int iterations)
@@ -225,7 +234,8 @@ Result run_workload(const Workload& workload, const std::string& suite, int iter
             workload.source.size(),
             iterations,
             seconds * 1000.0,
-            reference.fingerprint};
+            reference.fingerprint,
+            reference.diagnostic};
 }
 
 void run_suite(const std::vector<Workload>& workloads,
@@ -234,12 +244,18 @@ void run_suite(const std::vector<Workload>& workloads,
                bool per_file)
 {
     require(!workloads.empty(), "an empty benchmark suite");
-    Result total{suite, suite, 0, 0, iterations, 0, {}};
+    Result total{suite, suite, 0, 0, iterations, 0, {}, "-"};
     Fingerprint hash;
+    Fingerprint diagnostic;
+    bool any_diagnostic = false;
     for (const auto& workload : workloads) {
         auto result = run_workload(workload, suite, iterations);
         hash.text(workload.name);
         hash.text(result.fingerprint);
+        diagnostic.text(workload.name);
+        diagnostic.text(result.diagnostic);
+        // A suite's diagnostic fingerprint is "-" while no workload of it has one.
+        any_diagnostic = any_diagnostic || result.diagnostic != "-";
         ++total.files;
         total.bytes += result.bytes;
         total.milliseconds += result.milliseconds;
@@ -249,6 +265,7 @@ void run_suite(const std::vector<Workload>& workloads,
         }
     }
     total.fingerprint = hash.str();
+    total.diagnostic = any_diagnostic ? diagnostic.str() : "-";
     print(total);
 }
 
@@ -448,7 +465,7 @@ try {
     require(selected_workload != "lex-scan",
             "official Lua rejects lex-scan: 384 locals exceed its limit of 200");
     std::cout << "suite\tstage\tworkload\tfiles\tbytes\titerations\tms\tmib_s\ttokens"
-                 "\tnodes\tmemo\tdigest\tok\n";
+                 "\tnodes\tmemo\tsemantic_digest\tdiagnostic_digest\tmode\tok\n";
     if (suite == "corpus") {
         run_suite(select_workload(corpus(YUESHI_CORPUS_DIR), selected_workload),
                   "corpus", iterations, per_file);

@@ -320,7 +320,8 @@ ys::lua::StreamToken ys::lua::lexconv::short_string_token(TextStore& store,
 }
 
 // ---------------------------------------------------------------------------
-// Tokenizer implementation
+// Tokenizer implementation. One definition for both diagnostic policies; the
+// policies are instantiated at the end of this file.
 // ---------------------------------------------------------------------------
 
 namespace
@@ -336,14 +337,16 @@ std::shared_ptr<ys::lua::TextStore> make_text_store(std::string input)
 }
 } // namespace
 
-ys::lua::Tokenizer::Tokenizer(std::string input, LexerMode mode)
+template<class Diag>
+ys::lua::BasicTokenizer<Diag>::BasicTokenizer(std::string input, LexerMode mode)
     : m_text(make_text_store(std::move(input)))
     , m_context(m_text->source, m_text.get())
     , m_mode{mode}
 {
 }
 
-ys::lua::TokenStream ys::lua::Tokenizer::lex_stream()
+template<class Diag>
+ys::lua::TokenStream ys::lua::BasicTokenizer<Diag>::lex_stream()
 {
     std::vector<StreamToken> out;
 
@@ -403,12 +406,14 @@ ys::lua::TokenStream ys::lua::Tokenizer::lex_stream()
     return TokenStream{m_text, std::move(out)};
 }
 
-ys::lua::TokenStream ys::lua::Tokenizer::tokenize_stream()
+template<class Diag>
+ys::lua::TokenStream ys::lua::BasicTokenizer<Diag>::tokenize_stream()
 {
     return lex_stream();
 }
 
-std::vector<ys::lua::Token> ys::lua::Tokenizer::tokenize()
+template<class Diag>
+std::vector<ys::lua::Token> ys::lua::BasicTokenizer<Diag>::tokenize()
 {
     auto stream = lex_stream();
     std::vector<Token> out;
@@ -431,7 +436,8 @@ std::vector<ys::lua::Token> ys::lua::Tokenizer::tokenize()
     return out;
 }
 
-std::optional<std::string> ys::lua::Tokenizer::take_error()
+template<class Diag>
+std::optional<std::string> ys::lua::BasicTokenizer<Diag>::take_error()
 {
     // An out-of-range escape error takes priority (it was the cause of the
     // sentinel; peglib's take_error would return a spurious "expected ...").
@@ -632,3 +638,7 @@ bool ys::lua::Token::operator==(const Token& rhs) const {
         return text() == rhs.text();
     }
 }
+
+// The complete policy (Tokenizer) and the single-expectation one.
+template class ys::lua::BasicTokenizer<>;
+template class ys::lua::BasicTokenizer<peg::diag_single>;
