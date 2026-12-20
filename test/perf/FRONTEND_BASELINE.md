@@ -13,10 +13,13 @@ POSIX-only evaluator sources is needed.
 ## Reproduce
 
 ```sh
+# On MSVC, one at a time: the translation units that hold the Lua frontend
+# (the bench, the frontend tests) take up to 8 GB each while they compile, and
+# two of them together do not fit in 16 GB.
 cmake -S . -B build-bench \
     -DPEGLIB_BUILD_BENCHMARKS=ON \
     -DPEGLIB_BUILD_YUESHI=OFF
-cmake --build build-bench --config Release --target yueshi_frontend_bench
+cmake --build build-bench --config Release --target yueshi_frontend_bench -- -m:1
 
 # Single-configuration generators:
 build-bench/test/yueshi_frontend_bench --quick
@@ -38,7 +41,24 @@ sh test/perf/frontend_paired.sh <old>/yueshi_frontend_bench <new>/yueshi_fronten
 # same-binary controls, phases, stats and memory, every process on one logical
 # processor, each burst started only when the machine has settled:
 powershell -File test/perf/frontend_pinned.ps1 -Base <old>/Release -New <new>/Release -Out <results> -Memory
+
+# The same for several builds in one run: -New against -Base, then each of the
+# chain against the one before it, each a complete comparison under -Out:
+powershell -File test/perf/frontend_pinned.ps1 -Base <old>/Release -New <step 1>/Release `
+    -Chain <step 2>/Release,<step 3>/Release -Out <results> -Memory
 ```
+
+The machine matters as much as the load on it. This one is a laptop on S0
+low-power idle: on its battery it enters modern standby three minutes after
+the last input, pinned bursts or not, and leaves it again at irregular
+intervals. In the two runs of 2026-12-20, 80 of the 164 calibrations were
+taken in standby and read normal, but for up to five minutes after each leave
+(Kernel-Power 506 and 507 in the System log) they read from 2.5% fast to 15%
+slow: one leave fell in the middle of a run and voided the full-policy A/B of
+its first step. `frontend_pinned.ps1` holds the system and the display on
+while it runs, and plugged in the machine does not standby at all. Read the
+calibrations next to a section before its numbers, and the System log when
+they jump.
 
 The default is three timed iterations per file. `--quick` uses one; `--iterations N`
 selects another positive count. Every iteration has a fresh Context and includes
@@ -265,10 +285,20 @@ the events column is what the linked graph cost over them; the full column
 minus the single column is what the complete expectation set costs over one
 expectation. `lex_tree` and `lex_fold` share one tree parse; `ast_fold` follows
 the storing graph parse under the full policy and `ast_event_fold` the storing
-events parse. The lexer phases apply Tokenizer's leading-`#` line handling.
+events parse. `lex_events_fold` is the Token fold from the events of the
+storing single-policy lex, what the lexer's actions cost without the
+recognition. The lexer phases apply Tokenizer's leading-`#` line handling.
 Every iteration checks success, consumption, Token count and AST root kind;
 the full Token/AST and diagnostic fingerprint gate remains
 `yueshi_frontend_bench`.
+
+The deterministic plans change what the counters see (`docs/DESIGN.md` 4.3.3).
+A rule matched over the trie of its literals (`ops`, `linebreak`) makes no
+choice to count, so its `choice_*` columns stay at zero while its evaluations
+are counted. The levels of an operator chain that the entry rule's body runs
+are not rule evaluations any more: from `or_exp` down, only `or_exp` is
+evaluated as a rule, and the rule events, the repetition events and the
+failures of the levels in between are gone with their frames.
 
 `yueshi_frontend_stats --stats-only` is a separate `PEGLIB_CAPTURE_STATS` build.
 It reports one fresh lex and parser run per file, including rule evaluations,
@@ -1695,3 +1725,370 @@ two error workloads' wording and place. `capture_events_test.cpp` holds the
 hand-derived event log of a small grammar and passed in a Debug build as well,
 with the cursor's assertions in. MSVC only; there is no GCC or Clang on this
 machine.
+
+## Deterministic capture plans and a static lexicon on 2026-12-20
+
+The capture executor now decides four more shapes at compile time
+(`docs/DESIGN.md` 4.3.3, `docs/PERFORMANCE.md` 4.5 and 5.1): an alternation of
+literals walks a trie, a long FIRST chain tests a 256-bit table, a repetition
+over one classified leaf or over `A… | S` scans a run of elements, and a
+precedence ladder runs as one loop from its entry rule. The trie is a table
+with a row of 256 entries a node, and the pass over the literals that failed
+stops at the winner and at the first record the position does not keep; the
+first form of it was slower than what it replaced (below). The Lua lexer's
+`name_token` and `operator_token` look a word up in a static lexicon (`lex.h`)
+instead of two `std::map`s. The baseline is `816ca63`. No Lua `RULE` or `ACT`
+changed.
+
+**How it was measured.** `test/perf/frontend_pinned.ps1 -Chain`, in one run on
+an otherwise idle machine, 19:44 to 20:24, on the machine's battery, and the
+first step once more from 21:00 to 21:14, plugged in. Three steps, each a
+complete comparison (fingerprints, A/B with same-binary controls, the micro
+loads, phases, stats, memory) of one build against the one before it:
+
+| step | recorded source | what it adds |
+|---|---|---|
+| 1 | `1de4454` | the lexer engine's plans: the trie, the FIRST table, the scans; the `std::map` lexicon as before |
+| 2 | `07e1ce2` | the static lexicon |
+| 3 | `3521f3f` | the operator chain; this is the final source |
+
+Every comparison is the run the Reproduce section describes: the fingerprint
+gate, the A/B and the same-binary control under the single and under the full
+policy, the three micro loads, the phases and the statistics of the new build,
+and memory. The chain run's steps are `build-perf-d4b/pinned/1-b0`, `2-b1` and
+`3-b2`; the second run of the first step is `build-perf-d4b/pinned-s1`; the
+first run, with the trie's first form, is under `pinned-trie1`. The steps join
+on the binaries they share: `b0` reads 169.110 and 169.165 ms on corpus `full`
+under the full policy, as step 2's base and as step 1's new in the second run,
+`b1` 167.647 and 167.253 in step 3's base and in step 2, and 23.508 and 23.504
+under the single one.
+
+The chain run's first step has no full-policy columns below. The machine left
+modern standby at 19:47:52, in the middle of their A/B (the Reproduce section):
+that A/B and its control read 12% to 14% slow on both sides, with controls of
+5% to 6%. The second run supplies them, and repeats the single-policy ones to
+within half a point: `lex` -18.4% against -18.1%, `full` -8.1% against -7.6%,
+the micro loads -8.6%, -1.3% and -11.9% against -8.5%, -2.3% and -12.0%.
+
+The calibrations, corpus `full` of the baseline bench under the single policy:
+71.4 to 74.7 ms in 74 of the chain run's 81, and 72.2 to 74.1 in 24 of the
+second run's 27. The chain's seven outside are the minutes around leaving
+standby: 77.3 at 19:47:41, in it; 83.1, 82.9 and 81.8 from 19:51:05 to
+19:51:16; and 75.3, 77.6 and 75.6 from 20:21:37 to 20:22:24. The second run's
+three are 76.7, 76.2 and 75.5 from 21:03:05 to 21:03:16: its single-policy A/B
+ran 4% slow in its last five rounds, both sides alike, its rounds from -17.3%
+to -19.3% on `lex`. The same-binary controls are within 0.8% in every workload
+but the quarter-millisecond recovery one (2.0%) and one micro load (1.6%), under
+both policies and in both runs.
+
+### The trie's first form
+
+The chain was run once before this, 13:02 to 13:47 the same day, with the
+trie's first form: `capture_trie_run` took the rule's literals as one argument
+each, 33 for `ops`, was not inlined, and its pass over what to record went over
+every literal whatever the winner. The sources were `de8b662`, `f56b840` and
+`2aaf812`; the calibrations were 71.0 to 73.8 ms for `full` in 75 of 83 runs and
+the controls within 1.8%. Its first step, against `816ca63`: `lex` -5.0% and
+`full` -2.3% under the single policy (28.649 → 27.223 and 72.448 → 70.802 ms),
+`lex` +2.4% and micro `lex` +2.9% under the full one; lex-scan -6.5%,
+**expr-dense +4.9%**, stat-dispatch -3.8%. The phases tool agreed: the lexer's
+recognition of expr-dense 1.651 → 1.868 ms. Its second and third steps read as
+the chain run's do: the lexicon -4.9% on `lex` with the Token fold 5.416 →
+4.219 ms, the operator chain -24.8% on `parse`.
+
+To find what in the first step moved expr-dense, the lexer's recognition alone
+(sparse log, single policy, the contexts made and destroyed outside the clock)
+was timed from one small program compiled against the baseline's headers, the
+first step as it was first built, and the first step's remade headers with
+each combination of the trie, the FIRST table and the scans switched off; every
+process on logical processor 0 at high priority, the ten builds in alternation,
+19:08 to 19:09, medians of nine runs, µs, against the baseline's headers:
+
+| headers | lex-scan | expr-dense | stat-dispatch | corpus |
+|---|---:|---:|---:|---:|
+| the baseline's, `816ca63` | 820.4 | 1,934.2 | 3,309.4 | 27,368.5 |
+| the first form: its trie, the table, the scans | 699.1 (-14.8%) | 2,221.1 (**+14.8%**) | 3,110.7 (-6.0%) | 26,951.7 (-1.5%) |
+| the remade trie's, no plan | 822.8 (+0.3%) | 1,933.8 (0.0%) | 3,337.5 (+0.9%) | 27,551.2 (+0.7%) |
+| the scans | 701.3 (-14.5%) | 1,900.0 (-1.8%) | 3,259.5 (-1.5%) | 26,416.7 (-3.5%) |
+| the trie | 747.2 (-8.9%) | 1,919.2 (-0.8%) | 2,723.0 (-17.7%) | 24,097.2 (-12.0%) |
+| the FIRST table | 807.5 (-1.6%) | 1,887.1 (-2.4%) | 3,237.7 (-2.2%) | 26,604.5 (-2.8%) |
+| the table and the scans | 698.5 (-14.9%) | 1,858.9 (-3.9%) | 3,112.8 (-5.9%) | 25,106.1 (-8.3%) |
+| the trie and the scans | 633.8 (-22.7%) | 1,874.2 (-3.1%) | 2,640.0 (-20.2%) | 23,026.5 (-15.9%) |
+| the trie and the table | 732.4 (-10.7%) | 1,858.1 (-3.9%) | 2,579.6 (-22.1%) | 22,732.3 (-16.9%) |
+| all three: the recorded first step, `1de4454` | 615.2 (-25.0%) | 1,844.2 (-4.7%) | 2,470.0 (-25.4%) | 21,742.0 (-20.6%) |
+
+One round in nine read 8% above the median on the corpus, on the baseline's
+headers and on the FIRST table alone; the medians do not carry it.
+
+- **The plans are the whole of the difference.** The remade headers with no
+  plan are the baseline's within 0.9%; and in a run of eight of these builds
+  just before, the first form without its trie against the remade headers
+  without theirs, which are the same code, read 25,409.9 against 25,410.7 µs
+  on the corpus. That run's five builds in common with this one agree to
+  within 1.5%.
+- **The trie is most of it**: -12.0% alone, -13.4% on top of the table and
+  the scans (25,106.1 → 21,742.0), and it is stat-dispatch's, -17.7% there.
+  The FIRST table takes 5.6% off on top of the trie and the scans
+  (23,026.5 → 21,742.0) and 2.8% alone; the scans 4.4% on top of the trie and
+  the table (22,732.3 → 21,742.0) and 3.5% alone, and they are lex-scan's,
+  -14.5% there. The table and the scans together give -8.3%, more than the
+  -2.8% and -3.5% they give alone.
+- **The first form's trie cost what the plan saves.** Against the same headers
+  with the trie switched off (the run before), it put 5.8% on the corpus
+  (25,409.9 → 26,879.9) and 19.9% on expr-dense (1,857.1 → 2,227.4); the
+  remade trie takes 15.6% off the corpus (25,410.7 → 21,438.7) and 1.6% off
+  expr-dense. So the trie's call and its pass were the cost, and all three
+  plans now take a fifth off the lexer's recognition of the corpus, where the
+  first form, with the same table and scans, had taken 1.5%.
+
+### What the plans apply to
+
+Asked of every rule the executor's own questions (`capture_chain_v`,
+`capture_trie_rule_v`, `capture_first_table_rule`, `capture_scalar_leaf_v`,
+`capture_scalar_tail`), from the two start rules:
+
+| plan | in the Lua frontend |
+|---|---|
+| literal trie | `ops` (33 literals) and `linebreak` (3): a table with a row of 256 entries a node, 12.0 KB of constant data for `ops` (34 nodes in 45 rows) and 1.3 KB for `linebreak` |
+| FIRST table | `token` (47 leaves) and `ops` (33) |
+| scalar scan | `name`'s continuation, `ws`, a line comment's characters, ten sites in `numeral`, and in each short-string quote the whitespace after `\z`, the two digits of `\x` and the digits of `\u{…}` |
+| tail scan | the body of both short-string quotes: `*((ch('\\') >> …) \| pred(body_char<Q>))` |
+| operator chain | `or_exp` → `and_exp` → `rel_exp` → `bor_exp` → `bxor_exp` → `band_exp` → `shift_exp` → `concat_exp` → `add_exp` → `mul_exp`, ten levels with `concat_exp` to the right and `unop_exp` the operand; `mul_exp` entered alone is a chain of one |
+
+The table is the executor's own: each plan says of a rule whether it applies,
+and these are the rules under the two start rules, `lexer` and `block`, that
+answer yes. The trie and the FIRST table need an input of 8-bit elements, so
+the Token-keyed rules of the parser get neither and keep the choice plans of
+D4a. `ops` answers yes to both and the trie goes first, so the table's work is
+`token`'s. The operator chain needs the sparse log, and `mul_exp`, entered
+alone, is a chain of one level. The first step's counters (below) are the
+lexer plans' work: two thirds of the lexer's alternative failures and of the
+branches its FIRST sets skipped are gone, and the records and the events are
+the same 341,221 and 280,417.
+
+### Counters
+
+`yueshi_frontend_stats --stats-only`, one pass, capture: the counters, the
+frames and the records are those of one run of the linked-graph executor, the
+events those of one run of the sparse one, both under the tool's default
+contexts, the full policy. The lexer columns are the first step's and do not
+move after it; the parser's are the third step's.
+
+| | corpus lex | micro lex | corpus parse | micro parse |
+|---|---:|---:|---:|---:|
+| rule evaluations | 346,466 → 346,466 | 84,686 → 84,686 | 587,308 → 587,308 | 111,838 → 111,838 |
+| alternative failures | 1,893,483 → 626,168 (-66.9%) | 365,859 → 136,578 (-62.7%) | 599,024 → 599,024 | 151,552 → 151,552 |
+| FIRST probes | 662,561 → 293,963 (-55.6%) | 152,486 → 67,204 (-55.9%) | 374,340 → 374,340 | 112,988 → 112,988 |
+| branches FIRST skipped | 1,537,248 → 529,757 (-65.5%) | 278,434 → 113,410 (-59.3%) | 320,520 → 320,520 | 78,680 → 78,680 |
+| rules FIRST skipped | 545,135 → 545,135 | 117,890 → 117,890 | 436,997 → 436,997 | 96,746 → 96,746 |
+| choices: direct, grouped, generic | 196,220 / 14,416 / 7,028 → 157,375 / 5,570 / 2,766 | 45,796 / 4,576 / 1,984 → 37,828 / 2,496 / 128 | 31,006 / 9,710 / 1,352 → the same | 8,833 / 1,568 / 0 → the same |
+| rewind operations | 85,374 → 71,939 (-15.7%) | 21,990 → 17,542 (-20.2%) | 123,931 → 123,931 | 23,439 → 23,439 |
+| records, the linked graph | 341,221 → 341,221 | 82,062 → 82,062 | 1,376,108 → 1,376,108 | 269,567 → 269,567 |
+| events | 280,417 → 280,417 | 65,228 → 65,228 | 958,143 → 428,649 (-55.3%) | 188,493 → 103,866 (-44.9%) |
+| per Token | 2.63 → 2.63 | 2.75 → 2.75 | 8.98 → 4.02 | 7.94 → 4.37 |
+| per AST node | - | - | 11.17 → 5.00 | 9.07 → 5.00 |
+| a rule with an action | 106,775 → 106,775 | 23,749 → 23,749 | 453,793 → 203,384 (-55.2%) | 86,358 → 47,789 |
+| a value leaf | 244 → 244 | 128 → 128 | 8,983 → 8,983 | 5,216 → 5,216 |
+| an alternation with its winner | 173,365 → 173,365 | 41,348 → 41,348 | 98,902 → 93,533 (-5.4%) | 24,770 → 20,898 |
+| a repetition | 33 → 33 | 3 → 3 | 396,465 → 122,749 (-69.0%) | 72,149 → 29,963 |
+| events written | 286,810 → 286,810 | 68,108 → 68,108 | 1,036,342 → 500,089 | 207,249 → 122,622 |
+| events rewound | 6,393 → 6,393 | 2,880 → 2,880 | 78,199 → 71,440 | 18,756 → 18,756 |
+| event storage allocated | 9,134,080 → 9,134,080 | 2,113,160 → 2,113,160 | 30,916,496 → 13,936,248 (-54.9%) | 6,075,184 → 3,353,528 |
+| in allocations of | 1,408 → 1,408 | 293 → 293 | 4,158 → 2,028 | 782 → 446 |
+| event storage peak | 770,800 → 770,800 | 1,074,280 → 1,074,280 | 2,731,728 → 1,197,720 (-56.2%) | 3,649,232 → 1,713,816 |
+
+The lexer plans leave two thirds of the alternative failures, and of the
+branches the FIRST sets skipped, behind, and what is written is the same. The
+parser's counters of the graph run do not move at all: the chain is a plan of
+the sparse log only, and there the ladder is still ten rules. In the sparse
+run it takes 250,409 rule events and 273,716 repetition events away, and
+5,369 alternation events. The counts are the same in the first run, with the
+trie's first form.
+
+### Recognition and fold
+
+`yueshi_frontend_phases --suite corpus` and `--suite micro`, medians of seven
+pinned runs, ms, the new build of each step. The baseline column is the record
+of 2026-12-19, whose engine is the baseline's, from another session: `b0` and
+`b1` have the baseline's parser and read within 2.5% of it under both
+policies, so the two sessions are at one level.
+
+| corpus, single policy | baseline | `b0` | `b1` | `b2` |
+|---|---:|---:|---:|---:|
+| lexer, graph | 27.397 | 22.683 | 22.595 | 22.824 |
+| lexer, events | 24.265 | 19.329 | 19.391 | 18.985 |
+| lexer, events, no storage | 22.117 | 17.665 | 17.859 | 17.426 |
+| Token fold | - | 5.298 | 4.260 | 4.126 |
+| parser, graph | 52.613 | 50.688 | 50.561 | 50.805 |
+| parser, events | 34.396 | 33.529 | 33.662 | 23.103 |
+| parser, events, no storage | 26.057 | 26.038 | 26.019 | 19.654 |
+| AST fold, graph | 24.047 | 23.213 | 23.156 | 23.457 |
+| AST fold, events | 12.729 | 12.540 | 12.409 | 11.968 |
+| destroyed, graph → events | 2.248 → 2.179 | 2.002 → 2.194 | 1.839 → 2.003 | 1.903 → 1.626 |
+
+| corpus, full policy | baseline | `b0` | `b1` | `b2` |
+|---|---:|---:|---:|---:|
+| lexer, graph | 101.956 | 106.117 | 114.086 | 105.333 |
+| lexer, events | 99.129 | 102.330 | 109.959 | 101.565 |
+| parser, graph | 66.862 | 66.485 | 66.938 | 65.873 |
+| parser, events | 45.130 | 44.695 | 45.492 | 35.406 |
+
+| micro, single policy | baseline | `b0` | `b1` | `b2` |
+|---|---:|---:|---:|---:|
+| lex-scan: lexer, events | 0.712 | 0.551 | 0.562 | 0.554 |
+| expr-dense: lexer, events | 1.651 | 1.566 | 1.567 | 1.544 |
+| stat-dispatch: lexer, events | 2.818 | 2.107 | 2.115 | 2.043 |
+| micro: lexer, events | 5.199 | 4.235 | 4.313 | 4.153 |
+| micro: Token fold | - | 1.041 | 0.796 | 0.799 |
+| lex-scan: parser, events | 0.684 | 0.671 | 0.665 | 0.444 |
+| expr-dense: parser, events | 1.572 | 1.548 | 1.582 | 1.313 |
+| stat-dispatch: parser, events | 3.716 | 3.898 | 3.816 | 2.644 |
+| micro: parser, events | 5.967 | 6.105 | 6.040 | 4.374 |
+| micro: AST fold, events | 2.084 | 2.028 | 2.063 | 1.933 |
+
+The second run of `b0` reads 19.442 and 17.706 ms for the lexer with and
+without storage, 5.328 for the fold and 33.633 for the parser.
+
+- **The lexer's recognition under the single policy is 20.3% faster, 24.265 →
+  19.329 ms**, with the same 280,417 events: without storage 22.117 → 17.665
+  (-20.1%), writing 2.148 → 1.664. It is the harness's number for the plans,
+  -20.6% on this corpus. On the micro inputs lex-scan is -22.6%, expr-dense
+  -5.1% and stat-dispatch -25.2%, where the harness has -25.0%, -4.7% and
+  -25.4%.
+- **The lexicon is the Token fold**: 5.298 → 4.260 ms (-19.6%), and 1.041 →
+  0.796 on the micro inputs; the recognition columns are within 1% of `b0`'s.
+- **The operator chain takes a third off the parser's recognition under the
+  single policy, 33.662 → 23.103 ms (-31.4%), and 22.2% under the full one.**
+  Without storage it goes 26.019 → 19.654: the loop runs the ten levels
+  without their frames. Writing goes 7.643 → 3.449 ms for half the events
+  (Counters), destroying the state 2.003 → 1.626 ms, and the AST fold, with
+  fewer events to walk, 12.409 → 11.968 ms (-3.6%).
+- **Under the full policy this tool does not arbitrate the lexer.** It has
+  `b0` at 102.330 against the baseline's 99.129, +3.3%, where the bench's A/B
+  reads +8.7% (End to end), and `b1`, whose recognition code is `b0`'s, at
+  109.959: the column moves by 7% between builds. The A/B is the number.
+
+### End to end
+
+`yueshi_frontend_bench`, `--capture`, eight AB/BA rounds of 20 timed iterations,
+medians, ms. Each cell is base → new (change; control), each step against the
+one before it; the last column is the product of the three, the baseline's
+against the final build's.
+
+| single policy | step 1 | step 2 | step 3 | `816ca63` → `3521f3f` |
+|---|---:|---:|---:|---:|
+| corpus `lex` | 28.714 → 23.508 (-18.1%; -0.1%) | 23.504 → 22.361 (-4.9%; 0.4%) | 22.392 → 22.398 (0.0%; 0.0%) | 28.714 → 22.398 (-22.0%) |
+| corpus `parse` | 42.933 → 42.757 (-0.4%; -0.3%) | 42.685 → 42.711 (0.1%; 0.5%) | 42.889 → 32.149 (-25.0%; 0.3%) | 42.933 → 32.149 (-25.1%) |
+| corpus `full` | 72.659 → 67.128 (-7.6%; -0.1%) | 67.427 → 66.201 (-1.8%; 0.1%) | 66.096 → 55.318 (-16.3%; 0.7%) | 72.659 → 55.318 (-23.9%) |
+| micro `lex` | 6.135 → 5.133 (-16.3%; 0.4%) | 5.120 → 4.870 (-4.9%; 0.2%) | 4.908 → 4.877 (-0.6%; -0.8%) | 6.135 → 4.877 (-20.5%) |
+| micro `parse` | 7.370 → 7.401 (0.4%; 0.5%) | 7.401 → 7.426 (0.3%; -0.2%) | 7.429 → 5.807 (-21.8%; 0.0%) | 7.370 → 5.807 (-21.2%) |
+| micro `full` | 14.015 → 12.962 (-7.5%; 0.2%) | 12.900 → 12.650 (-1.9%; 0.1%) | 12.687 → 10.998 (-13.3%; 0.2%) | 14.015 → 10.998 (-21.5%) |
+| `core-recovery` | 0.262 → 0.261 (-0.4%; 0.6%) | 0.257 → 0.253 (-1.6%; 1.0%) | 0.257 → 0.256 (-0.2%; 2.0%) | 0.262 → 0.256 (-2.3%) |
+
+| full policy, step 1 from the second run | step 1 | step 2 | step 3 | `816ca63` → `3521f3f` |
+|---|---:|---:|---:|---:|
+| corpus `lex` | 103.048 → 112.053 (**8.7%**; 0.2%) | 111.703 → 110.136 (-1.4%; 0.1%) | 110.243 → 107.285 (-2.7%; -0.4%) | 103.048 → 107.285 (**4.1%**) |
+| corpus `parse` | 55.094 → 54.845 (-0.5%; -0.2%) | 54.443 → 55.753 (2.4%; -0.1%) | 55.556 → 45.208 (-18.6%; 0.3%) | 55.094 → 45.208 (-17.9%) |
+| corpus `full` | 160.268 → 169.165 (**5.6%**; -0.1%) | 169.110 → 167.253 (-1.1%; 0.1%) | 167.647 → 153.636 (-8.4%; -0.6%) | 160.268 → 153.636 (-4.1%) |
+| micro `lex` | 18.294 → 19.881 (8.7%; 0.2%) | 19.892 → 19.320 (-2.9%; 0.8%) | 19.216 → 18.647 (-3.0%; 0.4%) | 18.294 → 18.647 (1.9%) |
+| micro `parse` | 9.714 → 9.651 (-0.6%; -0.2%) | 9.766 → 9.802 (0.4%; -0.3%) | 9.803 → 8.194 (-16.4%; -0.2%) | 9.714 → 8.194 (-15.6%) |
+| micro `full` | 28.909 → 30.428 (5.3%; -0.1%) | 30.204 → 29.834 (-1.2%; 0.7%) | 29.955 → 27.723 (-7.4%; 0.0%) | 28.909 → 27.723 (-4.1%) |
+| `core-recovery` | 0.261 → 0.261 (0.0%; 1.6%) | 0.254 → 0.256 (1.0%; 1.8%) | 0.254 → 0.255 (0.6%; -0.4%) | 0.261 → 0.255 (-2.3%) |
+
+**Corpus `full` under the single policy is 55.3 ms, from 72.7 (-23.9%)**: `lex`
+28.7 → 22.4 and `parse` 42.9 → 32.1. Under the full policy it is 153.6 from
+160.3 (-4.1%): the operator chain's -18.6% on `parse` pays for **the lexer
+plans' +8.7% on `lex`**.
+
+- Every round of the first step under the single policy is within 1% of its
+  median, `lex` 28.565 to 28.796 against 23.388 to 23.597 ms. The first form's
+  first step gave -5.0% there, and +4.9% on expr-dense.
+- The third step leaves the lexer alone, 0.0% with a control of 0.0%: its
+  16.3% of corpus `full` is the parser's.
+- **Under the full policy the lexer plans cost `lex` 8.7%, on the corpus and
+  on the micro input alike, and corpus `full` 5.6%**, with controls within
+  0.4%. The first form's first step cost 2.4% and 2.9% there. What that policy
+  adds is every failure: `Context::records_failure_at` is always true under
+  it, so the trie records each literal before the winner, as many of `ops`'s
+  thirty-three as precede it, where under the single policy the position
+  keeps them for a moment only. And the remade trie finds the literal to
+  record by a chain of comparisons on its index: in the listing of
+  `capture_trie_run`'s lambda, `cmp dword ptr [rcx], 0`, then `…, 1`, `…, 2`
+  and so on to 32, a call and a walk down that chain for every record. The
+  first form's pass was a straight line of calls. So the cost looks like the
+  record pass's dispatch and not the plan; a pass that is a straight line
+  again would say.
+- Under the full policy the last two steps move `lex` by -1.4% and -2.7% with
+  no change to the lexer's recognition, and `parse` by 2.4% with no change to
+  the parser's: one build moves a stage there by about 3%. The final build is
+  4.1% above the baseline on `lex`, 1.9% on the micro input, and 4.1% below it
+  on `full`.
+
+### Micro loads
+
+`yueshi_frontend_bench --full-only`, each load on its own, end to end under
+the single policy, the same rounds and iterations. The last column is the
+product of the steps.
+
+| load | step 1 | step 2 | step 3 | `816ca63` → `3521f3f` | the first form's step 1 |
+|---|---:|---:|---:|---:|---:|
+| lex-scan | 1.833 → 1.676 (-8.5%; 1.0%) | 1.676 → 1.654 (-1.3%; -0.1%) | 1.729 → 1.353 (-21.7%; 0.0%) | 1.833 → 1.353 (-26.2%) | -6.5% |
+| expr-dense | 4.664 → 4.557 (-2.3%; 0.9%) | 4.552 → 4.477 (-1.6%; -0.7%) | 4.459 → 4.000 (-10.3%; 0.4%) | 4.664 → 4.000 (-14.2%) | +4.9% |
+| stat-dispatch | 9.311 → 8.195 (-12.0%; 0.5%) | 8.467 → 8.322 (-1.7%; 1.6%) | 8.159 → 6.754 (-17.2%; -0.2%) | 9.311 → 6.754 (-27.5%) | -3.8% |
+
+The second run of the first step reads -8.6%, -1.3% and -11.9%, with controls
+of 0.4%, -0.6% and 0.9%.
+
+Each load is the lexing, the parsing and the two folds of one input, so a
+change to one of them is a fraction of it. The lexer's recognition alone is
+-25.0%, -4.7% and -25.4% on these three (the harness above) and the parser's
+-33.2%, -17.0% and -30.7% (Recognition and fold). The first form's +4.9% on
+expr-dense is gone. stat-dispatch, heavy in statements, gains from both steps
+that touch anything: -12.0% from the trie and the scans, -17.2% from the
+chain.
+
+### Memory
+
+Corpus, `--capture --diag-single`, through `frontend_memory.ps1`, in the chain
+run. The first two steps allocate as the baseline does, to the byte; the
+third:
+
+| measurement | lex | parse | full |
+|---|---:|---:|---:|
+| allocated bytes | 14,443,217 → 14,443,217 | 38,443,546 → 21,404,699 (-44.3%) | 52,884,091 → 35,845,244 (-32.2%) |
+| allocation calls | 3,219 → 3,219 | 70,660 → 69,002 (-2.3%) | 73,813 → 72,155 (-2.2%) |
+| live peak bytes | 1,176,286 → 1,176,286 | 3,180,071 → 1,638,770 (-48.5%) | 3,558,250 → 2,016,949 (-43.3%) |
+| retained bytes | 4,434,744 → 4,434,744 | 4,789,640 → 4,789,640 | 5,246,033 → 5,246,033 |
+| peak working set bytes | 6,680,576 → 6,684,672 (0.1%) | 12,333,056 → 12,181,504 (-1.2%) | 9,871,360 → 8,183,808 (-17.1%) |
+| peak private bytes | 3,207,168 → 3,211,264 (0.1%) | 7,970,816 → 7,966,720 (-0.1%) | 5,763,072 → 4,042,752 (-29.9%) |
+
+The parser's log is 17.0 MB less to allocate per corpus pass, in 1,658 calls
+fewer, and its live peak is half; the output is the same, so the retained
+bytes are. The process peaks of corpus `full`, which the first two steps
+allocate no differently, read 5.53 → 5.43, 5.48 → 5.73 and 6.07 → 5.70 MB of
+private bytes in the chain's first step, its second run and the second step
+(-1.9%, 4.5%, -6.0%): a reading of them moves by that much between runs. The
+third step's -29.9% is beyond it.
+
+### Verification
+
+`ALL_BUILD` without warnings and 34/34 in CTest on `3521f3f`, the final
+source, and `ALL_BUILD` without warnings on `1de4454` and `07e1ce2`.
+`peglib_test` was built once more in Release from the working tree, which has
+two cases more in `capture_deterministic_test.cpp` than the snapshot: without
+warnings, 282 cases, 105,604 assertions.
+
+With `--per-file`, the semantic and the diagnostic fingerprints of all 351
+rows agree with the baseline's for each of the three builds, by hand before
+the runs and in each comparison's gate, in tree, in `--capture` and in
+`--capture --diag-single`: the Token stream of every corpus file through the
+sparse lexer, the AST through the sparse parser, and the two error workloads'
+wording and place under both policies. `capture_deterministic_test.cpp` holds
+the two cases the remade trie got, bytes above 127 under two literals of one
+first byte, and input of elements wider than a byte, where the trie is the
+ordered choice; with them it is 8 cases, 2,920 assertions in a Debug build,
+with the cursor's assertions in. A Debug build of `peglib_test` under `/WX`
+fails on C4702, unreachable code, in `capture_alt` as `capture_test.cpp` and
+`capture_events_test.cpp` instantiate it; the baseline `816ca63` fails the
+same way on the same function, and built in Debug without `/WX` its tests
+pass. MSVC only; there is no GCC or Clang on this machine.

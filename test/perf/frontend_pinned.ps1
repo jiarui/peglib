@@ -13,7 +13,8 @@
 # not always: so the run is a sequence of bursts, each started only when two
 # calibration runs of the baseline bench (single policy, capture, corpus) agree
 # to within -Settle, and each followed by one more calibration. The
-# calibrations are in summary.md, next to the numbers they bracket.
+# calibrations are in summary.md, next to the numbers they bracket. The script
+# keeps the system and the display on for as long as it runs.
 #
 #   fingerprints     every row of both benches, in tree, capture and
 #                    capture + single: a row's semantic and diagnostic
@@ -22,6 +23,8 @@
 #   control, single  the new binary against itself, the same arguments: the noise
 #   A/B, full        baseline against new, --capture, AB/BA
 #   control, full    the new binary against itself
+#   micro loads      lex-scan, expr-dense and stat-dispatch on their own, end
+#                    to end under the single policy: A/B, and the control
 #   phases           the new yueshi_frontend_phases: both logs of the capture
 #                    executor, per-column medians over -PhaseRounds runs
 #   stats            the new yueshi_frontend_stats: records and events by kind
@@ -30,10 +33,21 @@
 # -Quick runs one round of one iteration of each, a smoke test of the script;
 # -NoWait skips the settling: one calibration before each burst, for a machine
 # known to be idle.
+#
+# -Chain measures several builds in one session: -New against -Base, then each
+# directory of the chain against the one before it. Every pair is a complete
+# comparison of its own under -Out (1-<name>, 2-<name>, ...), and every pair
+# calibrates on -Base's bench, so the calibrations read the same across them.
+# The -Out summary.md is the chain's, each step under its own heading:
+#
+#   powershell -File test/perf/frontend_pinned.ps1 -Base <dir> -New <dir> `
+#       -Chain <dir>,<dir>,<dir> -Out <dir>
 param(
     [Parameter(Mandatory = $true)][string]$Base,
     [Parameter(Mandatory = $true)][string]$New,
     [Parameter(Mandatory = $true)][string]$Out,
+    [string[]]$Chain = @(),
+    [string]$Calibrate = "",
     [int]$Rounds = 8,
     [int]$Iterations = 20,
     [int]$PhaseRounds = 7,
@@ -60,8 +74,75 @@ if ($Quick) {
 }
 $Base = (Resolve-Path $Base).Path
 $New = (Resolve-Path $New).Path
+# Under `powershell -File` the list arrives as one string with the commas in it.
+$Chain = @($Chain | ForEach-Object { $_ -split "," } | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne "" })
 if (-not (Test-Path $Out)) { New-Item -ItemType Directory -Path $Out | Out-Null }
 $Out = (Resolve-Path $Out).Path
+
+# The system and the display stay on while this measures. On its battery the
+# machine enters modern standby three minutes after the last input, with the
+# bursts still running; one left standby at 19:47:52 on 2026-12-20, in the
+# middle of a run, and the five minutes after that read 12% to 14% slow on
+# every stage. The request is this thread's and ends with the process.
+$keepAwake = $null
+try {
+    Add-Type -ErrorAction Stop -Namespace PegPinned -Name ExecutionState -MemberDefinition @'
+[System.Runtime.InteropServices.DllImport("kernel32.dll")]
+public static extern uint SetThreadExecutionState(uint esFlags);
+'@
+    $keepAwake = [PegPinned.ExecutionState]
+} catch {
+    Write-Warning "could not ask the system to stay on: $_"
+}
+if ($keepAwake) {
+    # ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED
+    $null = $keepAwake::SetThreadExecutionState([uint32]2147483651)
+}
+
+# A chain of builds: one comparison per consecutive pair, each a run of this
+# script, then their summaries under one heading each.
+if ($Chain.Count -ne 0) {
+    $builds = @($New) + $Chain
+    $powerShell = (Get-Process -Id $PID).Path
+    $sections = @()
+    for ($i = 0; $i -lt $builds.Count; $i++) {
+        $pairBase = $Base
+        if ($i -gt 0) { $pairBase = $builds[$i - 1] }
+        $pairNew = (Resolve-Path $builds[$i]).Path
+        # The step's directory is named after the build: when the build was
+        # given as its Release directory, the directory two above it.
+        $pairName = Split-Path -Leaf $pairNew
+        if ($pairName -eq "Release") { $pairName = Split-Path -Leaf (Split-Path -Parent (Split-Path -Parent $pairNew)) }
+        $pairOut = Join-Path $Out ("{0}-{1}" -f ($i + 1), $pairName)
+        Write-Host ("[step {0} of {1}] {2} -> {3}" -f ($i + 1), $builds.Count, $pairBase, $pairNew)
+        $arguments = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $PSCommandPath,
+            "-Base", $pairBase, "-New", $pairNew, "-Out", $pairOut, "-Calibrate", $Base,
+            "-Rounds", "$Rounds", "-Iterations", "$Iterations", "-PhaseRounds", "$PhaseRounds",
+            "-CorpusIterations", "$CorpusIterations", "-MicroIterations", "$MicroIterations",
+            "-Processor", "$Processor", "-Settle", "$Settle", "-SettleChecks", "$SettleChecks")
+        if ($Memory) { $arguments += "-Memory" }
+        if ($Quick) { $arguments += "-Quick" }
+        if ($NoWait) { $arguments += "-NoWait" }
+        & $powerShell $arguments
+        if ($LASTEXITCODE -ne 0) { throw "the comparison of $pairNew failed with exit code $LASTEXITCODE" }
+        $text = Get-Content (Join-Path $pairOut "summary.md") -Raw -Encoding UTF8
+        $baseName = Split-Path -Leaf $pairBase
+        if ($baseName -eq "Release") { $baseName = Split-Path -Leaf (Split-Path -Parent (Split-Path -Parent $pairBase)) }
+        $heading = "## Step {0}: {1} -> {2}" -f ($i + 1), $baseName, $pairName
+        # The step's summary goes under the heading: its own headings two levels down.
+        $text = $text -replace "(?m)^(#+) ", '##$1 '
+        $sections += ($heading + "`n`n" + $text)
+    }
+    $combined = ("# Pinned frontend comparison, a chain of {0} builds`n`n" -f $builds.Count) +
+        ("- every step calibrates on the bench of ``{0}``; its own samples are under its directory." -f $Base) +
+        "`n`n"
+    $path = Join-Path $Out "summary.md"
+    [System.IO.File]::WriteAllText($path, ($combined + ($sections -join "`n")), (New-Object System.Text.UTF8Encoding $false))
+    Write-Host ""
+    Write-Host "chain done: $path"
+    if ($keepAwake) { $null = $keepAwake::SetThreadExecutionState([uint32]2147483648) }
+    exit 0
+}
 $log = Join-Path $Out "run.log"
 if (Test-Path $log) { Remove-Item $log }
 
@@ -109,7 +190,13 @@ $baseBench = Join-Path $Base "yueshi_frontend_bench.exe"
 $newBench = Join-Path $New "yueshi_frontend_bench.exe"
 $phases = Join-Path $New "yueshi_frontend_phases.exe"
 $stats = Join-Path $New "yueshi_frontend_stats.exe"
-foreach ($exe in @($baseBench, $newBench, $phases, $stats)) {
+# The bench every calibration runs: the baseline's, or in a chain the first
+# baseline's, so that the calibrations of the steps read the same.
+$calibrateBench = $baseBench
+if ($Calibrate -ne "") {
+    $calibrateBench = Join-Path (Resolve-Path $Calibrate).Path "yueshi_frontend_bench.exe"
+}
+foreach ($exe in @($baseBench, $newBench, $phases, $stats, $calibrateBench)) {
     if (-not (Test-Path $exe)) { throw "missing: $exe" }
 }
 if ($Memory) {
@@ -127,7 +214,7 @@ $body = New-Object System.Text.StringBuilder
 $processorName = (Get-CimInstance Win32_Processor | Select-Object -First 1).Name
 
 function Invoke-Calibration([string]$label) {
-    $rows = Invoke-Pinned $baseBench @("--capture", "--diag-single", "--iterations", "$Iterations", "--suite", "corpus") (Join-Path $Out "calibration.tsv")
+    $rows = Invoke-Pinned $calibrateBench @("--capture", "--diag-single", "--iterations", "$Iterations", "--suite", "corpus") (Join-Path $Out "calibration.tsv")
     $times = @{}
     foreach ($row in $rows) { $times[$row.stage] = [double]$row.ms }
     $when = Get-Date -Format HH:mm:ss
@@ -276,6 +363,27 @@ function Write-PairedTable([string]$title, $single, $full, $singleControl, $full
 }
 
 # -------------------------------------------------------------- Phases ------
+# The three directed loads, each against the baseline and against itself.
+function Write-MicroTable($ab, $control) {
+    [void]$body.AppendLine("")
+    [void]$body.AppendLine("### Micro workloads")
+    [void]$body.AppendLine("")
+    [void]$body.AppendLine("Each load on its own, ``--full-only``, the single policy, the same rounds and iterations; the control")
+    [void]$body.AppendLine("columns are the new binary against itself.")
+    [void]$body.AppendLine("")
+    [void]$body.AppendLine("| workload | base -> new ms | change | control |")
+    [void]$body.AppendLine("|---|---:|---:|---:|")
+    foreach ($load in $ab.Keys) {
+        foreach ($key in $ab[$load].Keys) {
+            $a = $ab[$load][$key]
+            $c = $control[$load][$key]
+            # The bench names the row after the suite; the load is the one asked for.
+            [void]$body.AppendLine(("| {0} | {1} -> {2} | {3:P1} | {4:P1} |" -f `
+                    $load, (Format-Ms $a.base), (Format-Ms $a.new), $a.change, $c.change))
+        }
+    }
+}
+
 # The per-column medians of -PhaseRounds runs, in the tool's own layout.
 function Invoke-Phases([string]$suite, [int]$iterations) {
     $dir = Join-Path $Out "phases-$suite.d"
@@ -337,6 +445,7 @@ function Add-PhaseTable([string]$suite, [string[]]$workloads, [string[]]$shown) 
     [void]$body.AppendLine("columns are the linked capture log, the events columns the sparse one, which is what")
     [void]$body.AppendLine("the frontend's capture modes run. A column minus its no-record column is what writing")
     [void]$body.AppendLine("the output costs.")
+    [void]$body.AppendLine("The lex_events_fold column is the Token fold from those events: the lexer's actions on their own.")
     [void]$body.AppendLine("")
     [void]$body.AppendLine(("| workload | " + (($shown | ForEach-Object { $_ -replace "_ms$", "" }) -join " | ") + " |"))
     [void]$body.AppendLine(("|---|" + (($shown | ForEach-Object { "---:" }) -join "|") + "|"))
@@ -480,6 +589,19 @@ Wait-Settled "control, full"
 $controlFull = Invoke-Paired $newBench $newBench "control-full" $full
 $null = Invoke-Calibration "after control, full"
 
+# The three directed loads on their own, end to end, single policy.
+$microLoads = @("lex-scan", "expr-dense", "stat-dispatch")
+$microAb = [ordered]@{}
+$microControl = [ordered]@{}
+foreach ($load in $microLoads) {
+    Wait-Settled "micro $load"
+    $loadArguments = @("--capture", "--diag-single", "--full-only", "--suite", "micro", "--workload", $load,
+        "--iterations", "$MicroIterations")
+    $microAb[$load] = Invoke-Paired $baseBench $newBench "ab-single-$load" $loadArguments
+    $microControl[$load] = Invoke-Paired $newBench $newBench "control-single-$load" $loadArguments
+    $null = Invoke-Calibration "after micro $load"
+}
+
 Wait-Settled "phases"
 Invoke-Phases "corpus" $CorpusIterations
 Invoke-Phases "micro" $MicroIterations
@@ -508,6 +630,9 @@ $summary = New-Object System.Text.StringBuilder
 [void]$summary.AppendLine("# Pinned frontend comparison")
 [void]$summary.AppendLine("")
 [void]$summary.AppendLine(("- {0}; baseline bench ``{1}``, new bench, phases and stats ``{2}``." -f $processorName, $Base, $New))
+if ($Calibrate -ne "") {
+    [void]$summary.AppendLine(("- every calibration ran the bench of ``{0}``." -f $Calibrate))
+}
 [void]$summary.AppendLine(("- {0} AB/BA rounds of {1} iterations; phases {2} runs (corpus {3}, micro {4} iterations per run)." -f `
     $Rounds, $Iterations, $PhaseRounds, $CorpusIterations, $MicroIterations))
 [void]$summary.AppendLine("")
@@ -525,13 +650,14 @@ foreach ($item in $script:calibrations) {
 }
 
 Write-PairedTable "End to end" $abSingle $abFull $controlSingle $controlFull
+Write-MicroTable $microAb $microControl
 $corpusShown = @("lex_norecord_single_ms", "lex_capture_single_ms", "lex_events_norecord_single_ms", "lex_events_single_ms",
-    "lex_capture_ms", "lex_events_ms", "parse_norecord_single_ms", "parse_capture_single_ms",
+    "lex_events_fold_ms", "lex_capture_ms", "lex_events_ms", "parse_norecord_single_ms", "parse_capture_single_ms",
     "parse_events_norecord_single_ms", "parse_events_single_ms", "parse_capture_ms", "parse_events_ms",
     "ast_fold_ms", "ast_event_fold_ms", "parse_capture_destroy_ms", "parse_events_destroy_ms")
 Add-PhaseTable "corpus" @("corpus") $corpusShown
-$microShown = @("lex_capture_single_ms", "lex_events_single_ms", "parse_capture_single_ms",
-    "parse_events_single_ms", "ast_fold_ms", "ast_event_fold_ms")
+$microShown = @("lex_capture_single_ms", "lex_events_single_ms", "lex_events_fold_ms",
+    "parse_capture_single_ms", "parse_events_single_ms", "ast_fold_ms", "ast_event_fold_ms")
 Add-PhaseTable "micro" @("micro", "lex-scan", "expr-dense", "stat-dispatch") $microShown
 Add-StatsTable
 if ($Memory) { Add-MemoryTable }
@@ -539,5 +665,6 @@ if ($Memory) { Add-MemoryTable }
 $path = Join-Path $Out "summary.md"
 [System.IO.File]::WriteAllText($path, ($summary.ToString() + $body.ToString()), (New-Object System.Text.UTF8Encoding $false))
 Note "done: $path"
+if ($keepAwake) { $null = $keepAwake::SetThreadExecutionState([uint32]2147483648) }
 Write-Host ""
 Write-Host ($summary.ToString() + $body.ToString())

@@ -440,6 +440,11 @@ public:
     // -----------------------------------------------------------------------
 
     [[nodiscard]] std::size_t input_size() const noexcept { return m_input_size; }
+    // The whole input as one array when the source is contiguous, null for a
+    // paged one. A loop over many elements can then read the array and reset
+    // to where it stopped: the position is the one stepping would reach, and
+    // what is recorded for the stop is the same.
+    [[nodiscard]] const value_type* contiguous_data() const noexcept { return m_fast_data; }
     [[nodiscard]] std::size_t mark() const noexcept { return m_position; }
     [[nodiscard]] bool ended() const noexcept { return m_position >= m_input_size; }
 
@@ -937,6 +942,15 @@ public:
         if (records_failure_at(pos)) {
             record_failure(pos, producer());
         }
+    }
+
+    // Whether a failure at `pos` would be recorded right now. The executor
+    // asks it before it replays, one after another, what several expressions
+    // would each have recorded at one position: once one of them was not,
+    // neither is the next.
+    [[nodiscard]] bool keeps_failure_at(std::size_t pos) const noexcept
+    {
+        return records_failure_at(pos);
     }
 
     // Around a rule's body (RuleEntity::match). A rule asked for inside !e or

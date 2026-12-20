@@ -491,6 +491,15 @@ struct EventLeaf
 template<class G, class Tag, class Ctx>
 auto fold_rule_events(Ctx& ctx, auto& cursor);
 
+// A rule whose events a plan of the executor (capture.h) wrote in place of
+// its body's. There is none here: capture.h names the rules it has a plan
+// for, and folds their events itself.
+template<class G, class Tag, class Ctx, class = void>
+struct rule_event_plan
+{
+    static constexpr bool value = false;
+};
+
 template<class E, class Ctx>
 struct event_folder
 {
@@ -727,7 +736,12 @@ auto fold_rule_events(Ctx& ctx, auto& cursor)
         const Span span{event.source_start, event.source_end};
         ++cursor;
         constexpr auto act = Tag::template action<G>();
-        if constexpr (std::is_void_v<BodyResult>) {
+        if constexpr (rule_event_plan<G, Tag, Ctx>::value) {
+            // Once an action that only throws is inlined into the fold, MSVC
+            // reports whatever follows the call as unreachable code (C4702,
+            // an error under /WX): the call is the last statement.
+            return rule_event_plan<G, Tag, Ctx>::fold(ctx, cursor, span, end);
+        } else if constexpr (std::is_void_v<BodyResult>) {
             PEGLIB_DETAIL_EVENT_CHECK(cursor.index() == end);
             return invoke_action<Result>(act, ctx, span);
         } else {

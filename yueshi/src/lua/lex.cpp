@@ -213,12 +213,9 @@ std::string decode_escapes(std::string_view raw, std::size_t start, std::size_t 
 ys::lua::StreamToken ys::lua::lexconv::name_token(std::string_view text, peg::Span sp)
 {
     StreamToken t;
-    auto iter = str2tkid.find(text);
-    if (iter == str2tkid.end()) {
-        t.id = static_cast<StreamToken::TokenIDType>(TokenID::TK_NAME);
+    t.id = static_cast<StreamToken::TokenIDType>(keyword_id(text));
+    if (t.id == static_cast<StreamToken::TokenIDType>(TokenID::TK_NAME)) {
         t.info.text = TextRef::source(sp.start, sp.end - sp.start);
-    } else {
-        t.id = static_cast<StreamToken::TokenIDType>(iter->second);
     }
     t.start = static_cast<std::uint32_t>(sp.start);
     t.end = static_cast<std::uint32_t>(sp.end);
@@ -229,16 +226,9 @@ ys::lua::StreamToken ys::lua::lexconv::operator_token(std::string_view text, peg
 {
     StreamToken t;
     assert(!text.empty() && text.size() <= 3);
-    if (text.size() > 1) {
-        auto iter = str2tkid.find(text);
-        if (iter != str2tkid.end()) {
-            t.id = static_cast<StreamToken::TokenIDType>(iter->second);
-        } else {
-            assert(false);
-        }
-    } else {
-        t.id = text[0];
-    }
+    const auto id = operator_id(text);
+    assert(id >= 0);
+    t.id = id;
     t.start = static_cast<std::uint32_t>(sp.start);
     t.end = static_cast<std::uint32_t>(sp.end);
     return t;
@@ -576,40 +566,17 @@ const static std::vector<const char *> tk_type_str = {
 
 #undef STR_ELEMENT
 
-const std::map<std::string_view, TokenID> ys::lua::str2tkid = {
-    {"and", TokenID::TK_AND},
-    {"break", TokenID::TK_BREAK},
-    {"do", TokenID::TK_DO},
-    {"else", TokenID::TK_ELSE},
-    {"elseif", TokenID::TK_ELSEIF},
-    {"end", TokenID::TK_END},
-    {"false", TokenID::TK_FALSE},
-    {"for", TokenID::TK_FOR},
-    {"function", TokenID::TK_FUNCTION},
-    {"goto", TokenID::TK_GOTO},
-    {"if", TokenID::TK_IF},
-    {"in", TokenID::TK_IN},
-    {"local", TokenID::TK_LOCAL},
-    {"nil", TokenID::TK_NIL},
-    {"not", TokenID::TK_NOT},
-    {"or", TokenID::TK_OR},
-    {"repeat", TokenID::TK_REPEAT},
-    {"return", TokenID::TK_RETURN},
-    {"then", TokenID::TK_THEN},
-    {"true", TokenID::TK_TRUE},
-    {"until", TokenID::TK_UNTIL},
-    {"while", TokenID::TK_WHILE},
-    {"//", TokenID::TK_IDIV},
-    {"..", TokenID::TK_CONCAT},
-    {"...", TokenID::TK_DOTS},
-    {"==", TokenID::TK_EQ},
-    {">=", TokenID::TK_GE},
-    {"<=", TokenID::TK_LE},
-    {"~=", TokenID::TK_NE},
-    {"<<", TokenID::TK_SHL},
-    {">>", TokenID::TK_SHR},
-    {"::", TokenID::TK_DBCOLON},
-};
+// The two constexpr lists of lex.h as a map.
+const std::map<std::string_view, TokenID> ys::lua::str2tkid = [] {
+    std::map<std::string_view, TokenID> table;
+    for (const auto& keyword : keywords) {
+        table.emplace(keyword.text, keyword.id);
+    }
+    for (const auto& op : long_operators) {
+        table.emplace(op.text, op.id);
+    }
+    return table;
+}();
 
 std::ostream& ys::lua::operator<<(std::ostream& s, const Token& t) {
     auto id = static_cast<typename std::underlying_type<TokenID>::type>(t.id);

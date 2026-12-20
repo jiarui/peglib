@@ -2322,6 +2322,20 @@ struct CaptureKeyProbe<Key, CaptureKeyKind::token_id>
     constexpr CaptureKeyToken<Key> current() const noexcept { return {key}; }
 };
 
+// A reader of one element, for a FIRST chain that is asked about an element
+// of the input array instead of the Context's position: never ended, the
+// current element the one it points to. A loop over a contiguous input steps
+// through the array itself.
+template<class T>
+struct CaptureElementProbe
+{
+    using value_type = std::remove_cv_t<T>;
+    const T* element;
+
+    constexpr bool ended() const noexcept { return false; }
+    constexpr const T& current() const noexcept { return *element; }
+};
+
 template<class E, class Seen = typelist<>>
 struct capture_first
 {
@@ -2620,6 +2634,66 @@ constexpr const auto& capture_body()
     }
 }
 
+// Which of the 256 values of an 8-bit element can start an expression. The
+// FIRST chain is asked once for each value, at compile time, so the table
+// says what the chain would: it is a backend for the same FIRST, not a
+// second analysis. It is built for a rule whose body is a constant
+// expression, whose FIRST is known and cannot match empty and is decided by
+// a character. A wider element, a token id, a body that is not a constant
+// expression or an unknown FIRST keep the chain.
+struct CaptureFirstTable
+{
+    std::array<std::uint64_t, 4> bits{};
+
+    constexpr void set(std::size_t value) noexcept
+    {
+        bits[value >> 6] |= std::uint64_t{1} << (value & 63);
+    }
+    [[nodiscard]] constexpr bool test(std::size_t value) const noexcept
+    {
+        return ((bits[value >> 6] >> (value & 63)) & std::uint64_t{1}) != 0;
+    }
+};
+
+template<class G, class Tag, bool Skip, class Key>
+constexpr CaptureFirstTable capture_first_table_value()
+{
+    using Body = bind_t<G, decltype(Tag::template body<G>()), Skip>;
+    using Chain = capture_first<Body, typelist<Tag>>;
+    CaptureFirstTable table;
+    for (std::size_t value = 0; value < 256; ++value) {
+        const CaptureKeyProbe<Key, CaptureKeyKind::character> probe{
+            static_cast<Key>(static_cast<unsigned char>(value))};
+        if (Chain::matches(probe, capture_body_value<G, Tag, Skip>())) {
+            table.set(value);
+        }
+    }
+    return table;
+}
+
+// True, with the table, when the rule is one the table is for and the table
+// is a constant expression; false otherwise.
+template<class G, class Tag, bool Skip, class Key, bool Eligible, class = void>
+struct capture_first_table : std::false_type
+{
+};
+
+template<class G, class Tag, bool Skip, class Key>
+struct capture_first_table<
+    G,
+    Tag,
+    Skip,
+    Key,
+    true,
+    std::void_t<std::integral_constant<int, (capture_first_table_value<G, Tag, Skip, Key>(), 0)>>>
+    : std::true_type
+{
+    static constexpr CaptureFirstTable table = capture_first_table_value<G, Tag, Skip, Key>();
+};
+
+template<class G, class Tag, bool Skip, class Key>
+struct capture_first_table_rule;
+
 template<class G, class Tag, bool Skip, class Seen, bool Recursive>
 struct capture_first_rule
 {
@@ -2632,7 +2706,18 @@ struct capture_first_rule
     template<class Ctx>
     static constexpr bool matches(Ctx& ctx, const bound_rule<G, Tag, Skip>&)
     {
-        return First::matches(ctx, capture_body<G, Tag, Skip>());
+        using Key = typename Ctx::value_type;
+        if constexpr (sizeof(Key) == 1 && known && !nullable &&
+                      key_kind == CaptureKeyKind::character) {
+            using Table = capture_first_table_rule<G, Tag, Skip, Key>;
+            if constexpr (Table::value) {
+                return !ctx.ended() && Table::table.test(static_cast<unsigned char>(ctx.current()));
+            } else {
+                return First::matches(ctx, capture_body<G, Tag, Skip>());
+            }
+        } else {
+            return First::matches(ctx, capture_body<G, Tag, Skip>());
+        }
     }
     template<class Ctx>
     static void fail(Ctx& ctx, const bound_rule<G, Tag, Skip>&)
@@ -2653,6 +2738,85 @@ struct capture_first_rule<G, Tag, Skip, Seen, true>
     static constexpr bool known = false;
     static constexpr bool nullable = false;
     static constexpr CaptureKeyKind key_kind = CaptureKeyKind::unknown;
+};
+
+// A chain this long is worth a table; a shorter one is cheaper to run than
+// its table was to build.
+inline constexpr std::size_t capture_first_table_leasts = 12;
+
+// How many leaf tests the FIRST chain of an expression makes for one
+// element, at most: what decides whether a table pays for its building. It
+// counts the chain's shape, not what the chain answers.
+template<class E, class Seen = typelist<>>
+struct capture_first_leaves : std::integral_constant<std::size_t, 1>
+{
+};
+template<class Seen, class... A>
+struct capture_first_leaves_seq : std::integral_constant<std::size_t, 0>
+{
+};
+template<class Seen, class Head, class... Rest>
+struct capture_first_leaves_seq<Seen, Head, Rest...>
+{
+    // The head decides, unless it can match empty: then the rest is asked too.
+    static constexpr std::size_t value =
+        capture_first_leaves<Head, Seen>::value +
+        (capture_nullable<Head, Seen>::value ? capture_first_leaves_seq<Seen, Rest...>::value : 0);
+};
+template<bool Skip, class... A, class Seen>
+struct capture_first_leaves<seq<Skip, A...>, Seen> : capture_first_leaves_seq<Seen, A...>
+{
+};
+template<class... A, class Seen>
+struct capture_first_leaves<alt<A...>, Seen>
+    : std::integral_constant<std::size_t, (capture_first_leaves<A, Seen>::value + ...)>
+{
+};
+template<bool Skip, class A, class Seen>
+struct capture_first_leaves<star<Skip, A>, Seen> : capture_first_leaves<A, Seen>
+{
+};
+template<bool Skip, class A, class Seen>
+struct capture_first_leaves<plus<Skip, A>, Seen> : capture_first_leaves<A, Seen>
+{
+};
+template<bool Skip, class A, class Seen>
+struct capture_first_leaves<opt<Skip, A>, Seen> : capture_first_leaves<A, Seen>
+{
+};
+template<bool Skip, class A, class Seen>
+struct capture_first_leaves<times<Skip, A>, Seen> : capture_first_leaves<A, Seen>
+{
+};
+template<class G, class Tag, bool Skip, class... Seen>
+struct capture_first_leaves<bound_rule<G, Tag, Skip>, typelist<Seen...>>
+{
+    // A rule on the path is not looked through again.
+    static constexpr std::size_t value =
+        (std::is_same_v<Tag, Seen> || ...)
+            ? 0
+            : capture_first_leaves<bind_t<G, decltype(Tag::template body<G>()), Skip>,
+                                   typelist<Seen..., Tag>>::value;
+};
+
+// The FIRST table of one rule for one element type. The rule is one the table
+// is for when the element is 8 bits, its FIRST is known, cannot match empty
+// and is decided by a character, and its chain is long enough to be worth a
+// table; asked of the rule's own answers, so that a rule the table is not
+// for never tries to build one.
+template<class G, class Tag, bool Skip, class Key>
+struct capture_first_table_rule
+    : capture_first_table<
+          G,
+          Tag,
+          Skip,
+          Key,
+          sizeof(Key) == 1 && capture_first_rule<G, Tag, Skip, typelist<Tag>, false>::known &&
+              !capture_first_rule<G, Tag, Skip, typelist<Tag>, false>::nullable &&
+              capture_first_rule<G, Tag, Skip, typelist<Tag>, false>::key_kind ==
+                  CaptureKeyKind::character &&
+              capture_first_leaves<bound_rule<G, Tag, Skip>>::value >= capture_first_table_leasts>
+{
 };
 
 template<class G, class Tag, bool Skip, class... Seen>
@@ -4125,11 +4289,852 @@ inline constexpr bool capture_constexpr_plan_v<
     std::void_t<std::integral_constant<int, (CaptureRulePlan<G, Tag, Skip, Ctx, Body, true>{}, 0)>>>
     = true;
 
+// ---------------------------------------------------------------------------
+// Operator chains
+// ---------------------------------------------------------------------------
+// A precedence ladder written as rules `L = N >> *((ops) >> N)` (one that
+// binds to the left) and `L = N >> -(ops >> L)` (one that binds to the
+// right) is evaluated one level at a time: every operand passes through all
+// of them, and each opens a frame, writes its event and probes its
+// operators. Where the levels are levels of one chain, the entry rule's body
+// runs them as one loop instead. The operand is evaluated as it was; what
+// lies between the operands, the operators, is looked up in one table that
+// says which level takes the token. The levels in between leave no frame and
+// no event; the fold calls their actions in the order the ladder's fold
+// would, with the same arguments, so the value is the ladder's.
+
+// Whether a cut, a commit or an attempt region is reachable from an
+// expression: through every rule it references, a rule on the path not
+// looked through again. Where one is, evaluation can end in Abort.
+template<class G, class E, class Seen = typelist<>>
+struct capture_reaches_cut : std::false_type
+{
+};
+template<class G, class Seen>
+struct capture_reaches_cut<G, cut_t, Seen> : std::true_type
+{
+};
+template<class G, class A, class Seen>
+struct capture_reaches_cut<G, commit<A>, Seen> : std::true_type
+{
+};
+template<class G, class A, class Seen>
+struct capture_reaches_cut<G, attempt<A>, Seen> : std::true_type
+{
+};
+template<class G, class Tag, bool Skip, class... Seen>
+struct capture_reaches_cut<G, bound_rule<G, Tag, Skip>, typelist<Seen...>>
+{
+    using Body = bind_t<G, decltype(Tag::template body<G>()), Skip>;
+    static constexpr bool value = [] {
+        if constexpr ((std::is_same_v<Tag, Seen> || ...)) {
+            return false;
+        } else {
+            return capture_reaches_cut<G, Body, typelist<Seen..., Tag>>::value;
+        }
+    }();
+};
+template<class G, bool Skip, class... A, class Seen>
+struct capture_reaches_cut<G, seq<Skip, A...>, Seen>
+    : std::bool_constant<(capture_reaches_cut<G, A, Seen>::value || ...)>
+{
+};
+template<class G, class... A, class Seen>
+struct capture_reaches_cut<G, alt<A...>, Seen>
+    : std::bool_constant<(capture_reaches_cut<G, A, Seen>::value || ...)>
+{
+};
+template<class G, bool Skip, class A, class Seen>
+struct capture_reaches_cut<G, star<Skip, A>, Seen> : capture_reaches_cut<G, A, Seen>
+{
+};
+template<class G, bool Skip, class A, class Seen>
+struct capture_reaches_cut<G, plus<Skip, A>, Seen> : capture_reaches_cut<G, A, Seen>
+{
+};
+template<class G, bool Skip, class A, class Seen>
+struct capture_reaches_cut<G, times<Skip, A>, Seen> : capture_reaches_cut<G, A, Seen>
+{
+};
+template<class G, bool Skip, class A, class Seen>
+struct capture_reaches_cut<G, opt<Skip, A>, Seen> : capture_reaches_cut<G, A, Seen>
+{
+};
+template<class G, class A, class Seen>
+struct capture_reaches_cut<G, not_<A>, Seen> : capture_reaches_cut<G, A, Seen>
+{
+};
+template<class G, class A, class Seen>
+struct capture_reaches_cut<G, and_<A>, Seen> : capture_reaches_cut<G, A, Seen>
+{
+};
+template<class G, class A, class Seen>
+struct capture_reaches_cut<G, lexeme<A>, Seen> : capture_reaches_cut<G, A, Seen>
+{
+};
+
+// One level of a chain: a rule whose body is an operand and then zero or
+// more (operator operand), both operands the same rule; or an operand and
+// one optional (operator this rule).
+template<class G,
+         class Tag,
+         bool Skip,
+         class Body = bind_t<G, decltype(Tag::template body<G>()), Skip>>
+struct capture_chain_level
+{
+    static constexpr bool left = false;
+    static constexpr bool right = false;
+    using Operand = Tag;
+    using Ops = void;
+};
+template<class G, class Tag, bool Skip, bool S, class Next, class Operators>
+struct capture_chain_level<
+    G,
+    Tag,
+    Skip,
+    seq<S, bound_rule<G, Next, S>, star<S, seq<S, Operators, bound_rule<G, Next, S>>>>>
+{
+    static constexpr bool left = true;
+    static constexpr bool right = false;
+    using Operand = Next;
+    using Ops = Operators;
+};
+template<class G, class Tag, bool Skip, bool S, class Next, class Operators>
+struct capture_chain_level<
+    G,
+    Tag,
+    Skip,
+    seq<S, bound_rule<G, Next, S>, opt<S, seq<S, Operators, bound_rule<G, Tag, S>>>>>
+{
+    static constexpr bool left = false;
+    static constexpr bool right = true;
+    using Operand = Next;
+    using Ops = Operators;
+};
+
+// The operators of a level: a value token, or an alternation of them all
+// over one token type, so that the operator's value is the token whatever
+// branch matched.
+template<class Ops>
+struct capture_chain_ops
+{
+    static constexpr bool value = false;
+    static constexpr std::size_t count = 0;
+};
+template<class T, class V>
+struct capture_chain_ops<tok_t<tok_is<T, V>>>
+{
+    static constexpr bool value = true;
+    static constexpr std::size_t count = 1;
+};
+// The token type an operator's expression is over: none for anything else.
+template<class Ops>
+struct capture_chain_token
+{
+    using type = void;
+};
+template<class T, class V>
+struct capture_chain_token<tok_t<tok_is<T, V>>>
+{
+    using type = T;
+};
+template<class A, class... Rest>
+struct capture_chain_same_token
+    : std::bool_constant<capture_chain_ops<A>::value && (capture_chain_ops<Rest>::value && ...) &&
+                         (std::is_same_v<typename capture_chain_token<A>::type,
+                                         typename capture_chain_token<Rest>::type> && ...)>
+{
+};
+template<class... A>
+struct capture_chain_ops<alt<A...>>
+    : std::bool_constant<(sizeof...(A) >= 2) && capture_chain_same_token<A...>::value>
+{
+    static constexpr std::size_t count = sizeof...(A);
+};
+
+// The expression the fold reads an operator's leaf through: the token, or
+// the alternation's first branch (every branch reads it the same way).
+template<class Ops>
+struct capture_chain_branch;
+template<class E>
+struct capture_chain_branch<tok_t<E>>
+{
+    using type = tok_t<E>;
+};
+template<class... A>
+struct capture_chain_branch<alt<A...>>
+{
+    using type = child_type_t<0, child_list<A...>>;
+};
+
+// Whether the rule is a level of a chain: of the shape, with an action, a
+// constant body (its operators are read at compile time), operators that are
+// value tokens over one type, and no recovery. A rule on the path is not
+// looked through again.
+template<class G, class Tag, bool Skip, class Path>
+inline constexpr bool capture_chain_is_level_v =
+    !capture_tag_on_path_v<Tag, Path> && [] {
+        using Level = capture_chain_level<G, Tag, Skip>;
+        return (Level::left || Level::right) && Tag::template has_action<G>() &&
+               !Tag::template has_recover<G>() && capture_constexpr_body_v<G, Tag, Skip> &&
+               capture_chain_ops<typename Level::Ops>::value;
+    }();
+
+template<class T, class List>
+struct capture_chain_cons;
+template<class T, class... Ts>
+struct capture_chain_cons<T, typelist<Ts...>>
+{
+    using type = typelist<T, Ts...>;
+};
+
+// The levels from a rule: itself, then the operand of each level for as long
+// as that is a level too. What is left is the operand they all take.
+template<bool Level, class G, class Tag, bool Skip, class Path>
+struct capture_chain_from;
+template<class G, class Tag, bool Skip, class Path>
+struct capture_chain_from<false, G, Tag, Skip, Path>
+{
+    using Levels = typelist<>;
+    using Base = Tag;
+};
+template<class G, class Tag, bool Skip, class Path>
+struct capture_chain_from<true, G, Tag, Skip, Path>
+{
+    using Level = capture_chain_level<G, Tag, Skip>;
+    using Below =
+        capture_chain_from<capture_chain_is_level_v<G, typename Level::Operand, Skip, append_t<Path, Tag>>,
+                           G,
+                           typename Level::Operand,
+                           Skip,
+                           append_t<Path, Tag>>;
+    using Levels = typename capture_chain_cons<Tag, typename Below::Levels>::type;
+    using Base = typename Below::Base;
+};
+
+template<class List, std::size_t I>
+struct capture_chain_at;
+template<class... Ts, std::size_t I>
+struct capture_chain_at<typelist<Ts...>, I>
+{
+    using type = child_type_t<I, child_list<Ts...>>;
+};
+
+// One operator of a chain: its token id and its level.
+struct CaptureChainOp
+{
+    std::int64_t id = 0;
+    std::uint32_t level = 0;
+};
+
+// The table has a fixed size, so that a switch over its ids can be written
+// once; the slots past the chain's operators hold ids of their own, below
+// every id a token has, and name no level.
+inline constexpr std::size_t capture_chain_table_size = 64;
+using CaptureChainTable = std::array<CaptureChainOp, capture_chain_table_size>;
+
+// The chain from a rule: its levels, lowest precedence first. Whether it runs
+// is capture_chain_v below.
+template<class G, class Tag, bool Skip>
+struct capture_chain
+{
+    using From =
+        capture_chain_from<capture_chain_is_level_v<G, Tag, Skip, typelist<>>, G, Tag, Skip, typelist<>>;
+    using Levels = typename From::Levels;
+    using Base = typename From::Base;
+    static constexpr std::size_t count = Levels::size;
+};
+
+template<class G, class Tag, bool Skip, std::size_t I>
+using capture_chain_level_tag = typename capture_chain_at<typename capture_chain<G, Tag, Skip>::Levels, I>::type;
+
+// How many operators the levels hold.
+template<class G,
+         class Tag,
+         bool Skip,
+         std::size_t I = 0,
+         bool More = (I < capture_chain<G, Tag, Skip>::count)>
+struct capture_chain_op_count : std::integral_constant<std::size_t, 0>
+{
+};
+template<class G, class Tag, bool Skip, std::size_t I>
+struct capture_chain_op_count<G, Tag, Skip, I, true>
+    : std::integral_constant<
+          std::size_t,
+          capture_chain_ops<
+              typename capture_chain_level<G, capture_chain_level_tag<G, Tag, Skip, I>, Skip>::Ops>::count +
+              capture_chain_op_count<G, Tag, Skip, I + 1>::value>
+{
+};
+
+// One operator in the next slot; `at` counts past the table's end too, and
+// nothing is written there.
+constexpr void capture_chain_put(auto& table, std::size_t& at, std::int64_t id, std::size_t level)
+{
+    if (at < table.size()) {
+        table[at] = CaptureChainOp{id, static_cast<std::uint32_t>(level)};
+    }
+    ++at;
+}
+
+template<class... A>
+constexpr void capture_chain_add_ops(auto& table, std::size_t& at, std::size_t level, const alt<A...>& ops)
+{
+    ops.map_children([&](const auto&... branch) {
+        (capture_chain_put(table, at, capture_choice_number(branch.inner.v), level), ...);
+    });
+}
+template<class E>
+constexpr void capture_chain_add_ops(auto& table, std::size_t& at, std::size_t level, const tok_t<E>& ops)
+{
+    capture_chain_put(table, at, capture_choice_number(ops.inner.v), level);
+}
+
+// The operators of the levels I on, from slot `at`: each level's body is its
+// operand, then the repetition or the optional, whose first element is the
+// operators.
+template<std::size_t I, class G, class Tag, bool Skip>
+constexpr CaptureChainTable capture_chain_table_fill(CaptureChainTable table, std::size_t& at)
+{
+    if constexpr (I < capture_chain<G, Tag, Skip>::count) {
+        using LevelTag = capture_chain_level_tag<G, Tag, Skip, I>;
+        constexpr auto body = capture_body_value<G, LevelTag, Skip>();
+        const auto& ops = get<0>(get<1>(body.kids).kid.kids);
+        capture_chain_add_ops(table, at, I, ops);
+        return capture_chain_table_fill<I + 1, G, Tag, Skip>(table, at);
+    } else {
+        (void)at;
+        return table;
+    }
+}
+
+// No operator of two levels: the next token then would not say which level
+// takes it.
+template<class G, class Tag, bool Skip>
+struct capture_chain_disjoint
+{
+    static constexpr bool value = [] {
+        CaptureChainTable table{};
+        std::size_t at = 0;
+        table = capture_chain_table_fill<0, G, Tag, Skip>(table, at);
+        const std::size_t held = at < table.size() ? at : table.size();
+        for (std::size_t i = 0; i < held; ++i) {
+            for (std::size_t j = 0; j < i; ++j) {
+                if (table[i].id == table[j].id) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }();
+};
+
+// A rule that is no level is no chain, and nothing more is asked of it. One
+// that is: a chain whose operand nothing under can abort (an Abort inside
+// the ladder would stop it where the loop cannot), which the table holds,
+// and in which no operator is of two levels.
+template<bool Chain, class G, class Tag, bool Skip>
+struct capture_chain_whole : std::false_type
+{
+};
+template<class G, class Tag, bool Skip>
+struct capture_chain_whole<true, G, Tag, Skip>
+    : std::bool_constant<
+          !capture_reaches_cut<
+              G,
+              bound_rule<G, typename capture_chain<G, Tag, Skip>::Base, Skip>>::value &&
+          capture_chain_op_count<G, Tag, Skip>::value <= capture_chain_table_size &&
+          capture_chain_disjoint<G, Tag, Skip>::value>
+{
+};
+
+template<class G, class Tag, bool Skip>
+inline constexpr bool capture_chain_v =
+    capture_chain_whole<(capture_chain<G, Tag, Skip>::count != 0), G, Tag, Skip>::value;
+
+template<class G, class Tag, bool Skip>
+consteval CaptureChainTable capture_chain_table()
+{
+    CaptureChainTable table{};
+    std::size_t at = 0;
+    table = capture_chain_table_fill<0, G, Tag, Skip>(table, at);
+    const std::uint32_t none = static_cast<std::uint32_t>(capture_chain<G, Tag, Skip>::count);
+    const std::int64_t below = (std::numeric_limits<std::int64_t>::min)();
+    for (std::size_t slot = at; slot < table.size(); ++slot) {
+        table[slot] = CaptureChainOp{below + static_cast<std::int64_t>(slot), none};
+    }
+    return table;
+}
+
+// The level of the operator with this token id: the chain's count when it
+// is none.
+template<class G, class Tag, bool Skip>
+std::uint32_t capture_chain_level_of(std::int64_t id)
+{
+    static constexpr auto table = capture_chain_table<G, Tag, Skip>();
+    switch (id) {
+#define PEGLIB_DETAIL_CHAIN_CASE(I)                                                                   \
+    case table[I].id:                                                                                 \
+        return table[I].level;
+        PEGLIB_DETAIL_CHAIN_CASE(0)
+        PEGLIB_DETAIL_CHAIN_CASE(1)
+        PEGLIB_DETAIL_CHAIN_CASE(2)
+        PEGLIB_DETAIL_CHAIN_CASE(3)
+        PEGLIB_DETAIL_CHAIN_CASE(4)
+        PEGLIB_DETAIL_CHAIN_CASE(5)
+        PEGLIB_DETAIL_CHAIN_CASE(6)
+        PEGLIB_DETAIL_CHAIN_CASE(7)
+        PEGLIB_DETAIL_CHAIN_CASE(8)
+        PEGLIB_DETAIL_CHAIN_CASE(9)
+        PEGLIB_DETAIL_CHAIN_CASE(10)
+        PEGLIB_DETAIL_CHAIN_CASE(11)
+        PEGLIB_DETAIL_CHAIN_CASE(12)
+        PEGLIB_DETAIL_CHAIN_CASE(13)
+        PEGLIB_DETAIL_CHAIN_CASE(14)
+        PEGLIB_DETAIL_CHAIN_CASE(15)
+        PEGLIB_DETAIL_CHAIN_CASE(16)
+        PEGLIB_DETAIL_CHAIN_CASE(17)
+        PEGLIB_DETAIL_CHAIN_CASE(18)
+        PEGLIB_DETAIL_CHAIN_CASE(19)
+        PEGLIB_DETAIL_CHAIN_CASE(20)
+        PEGLIB_DETAIL_CHAIN_CASE(21)
+        PEGLIB_DETAIL_CHAIN_CASE(22)
+        PEGLIB_DETAIL_CHAIN_CASE(23)
+        PEGLIB_DETAIL_CHAIN_CASE(24)
+        PEGLIB_DETAIL_CHAIN_CASE(25)
+        PEGLIB_DETAIL_CHAIN_CASE(26)
+        PEGLIB_DETAIL_CHAIN_CASE(27)
+        PEGLIB_DETAIL_CHAIN_CASE(28)
+        PEGLIB_DETAIL_CHAIN_CASE(29)
+        PEGLIB_DETAIL_CHAIN_CASE(30)
+        PEGLIB_DETAIL_CHAIN_CASE(31)
+        PEGLIB_DETAIL_CHAIN_CASE(32)
+        PEGLIB_DETAIL_CHAIN_CASE(33)
+        PEGLIB_DETAIL_CHAIN_CASE(34)
+        PEGLIB_DETAIL_CHAIN_CASE(35)
+        PEGLIB_DETAIL_CHAIN_CASE(36)
+        PEGLIB_DETAIL_CHAIN_CASE(37)
+        PEGLIB_DETAIL_CHAIN_CASE(38)
+        PEGLIB_DETAIL_CHAIN_CASE(39)
+        PEGLIB_DETAIL_CHAIN_CASE(40)
+        PEGLIB_DETAIL_CHAIN_CASE(41)
+        PEGLIB_DETAIL_CHAIN_CASE(42)
+        PEGLIB_DETAIL_CHAIN_CASE(43)
+        PEGLIB_DETAIL_CHAIN_CASE(44)
+        PEGLIB_DETAIL_CHAIN_CASE(45)
+        PEGLIB_DETAIL_CHAIN_CASE(46)
+        PEGLIB_DETAIL_CHAIN_CASE(47)
+        PEGLIB_DETAIL_CHAIN_CASE(48)
+        PEGLIB_DETAIL_CHAIN_CASE(49)
+        PEGLIB_DETAIL_CHAIN_CASE(50)
+        PEGLIB_DETAIL_CHAIN_CASE(51)
+        PEGLIB_DETAIL_CHAIN_CASE(52)
+        PEGLIB_DETAIL_CHAIN_CASE(53)
+        PEGLIB_DETAIL_CHAIN_CASE(54)
+        PEGLIB_DETAIL_CHAIN_CASE(55)
+        PEGLIB_DETAIL_CHAIN_CASE(56)
+        PEGLIB_DETAIL_CHAIN_CASE(57)
+        PEGLIB_DETAIL_CHAIN_CASE(58)
+        PEGLIB_DETAIL_CHAIN_CASE(59)
+        PEGLIB_DETAIL_CHAIN_CASE(60)
+        PEGLIB_DETAIL_CHAIN_CASE(61)
+        PEGLIB_DETAIL_CHAIN_CASE(62)
+        PEGLIB_DETAIL_CHAIN_CASE(63)
+#undef PEGLIB_DETAIL_CHAIN_CASE
+    default:
+        return static_cast<std::uint32_t>(capture_chain<G, Tag, Skip>::count);
+    }
+}
+
+// The level of the operator the current token is; the chain's count when the
+// input ended or the token starts no operator.
+template<class G, class Tag, bool Skip, class Ctx>
+std::uint32_t capture_chain_token_level(const Ctx& input)
+{
+    if (input.ended()) {
+        return static_cast<std::uint32_t>(capture_chain<G, Tag, Skip>::count);
+    }
+    return capture_chain_level_of<G, Tag, Skip>(capture_choice_number(input.current().id));
+}
+
+// One operand of level I: the level above it, or, past the last level, the
+// operand every level takes, evaluated as the rule it is.
+template<class G, class Tag, bool Skip, class Ctx, bool Sparse, std::size_t I>
+CaptureResult capture_chain_operand(CaptureContext<Ctx, Sparse>& ctx);
+
+// Level I of the chain at the input's position: what the level's rule does
+// without its frame and its event. The operand; then, for as long as the next
+// token is an operator of this level, the operator's event and the operand
+// after it (the level above for a level that binds to the left, this level
+// for one that binds to the right).
+//
+// The records are the rule's. An operand that fails makes the level record
+// its own failure, as a rule whose first child failed does. A repetition
+// that ends because the next token starts none of its operators records what
+// that probe records; one that ends because the operand after an operator
+// failed records nothing and leaves the operator unconsumed.
+template<class G, class Tag, bool Skip, class Ctx, bool Sparse, std::size_t I>
+CaptureResult capture_chain_run(CaptureContext<Ctx, Sparse>& ctx)
+{
+    using LevelTag = capture_chain_level_tag<G, Tag, Skip, I>;
+    using Level = capture_chain_level<G, LevelTag, Skip>;
+    using Ops = typename Level::Ops;
+    constexpr auto body = capture_body_value<G, LevelTag, Skip>();
+    const auto& ops = get<0>(get<1>(body.kids).kid.kids);
+    auto& input = *ctx.input;
+    const std::size_t start = input.mark();
+    if (!capture_chain_operand<G, Tag, Skip, Ctx, Sparse, I + 1>(ctx).success) {
+        input.reset(start);
+        record_capture_failure<G, LevelTag, Skip>(ctx, start);
+        return {};
+    }
+    while (capture_chain_token_level<G, Tag, Skip>(input) == I) {
+        const auto log_mark = ctx.log.mark();
+        const std::size_t before = input.mark();
+        input.next();
+        capture_value_leaf(ctx, before, input.mark());
+        if (!capture_chain_operand<G, Tag, Skip, Ctx, Sparse, Level::left ? I + 1 : I>(ctx).success) {
+            ctx.log.rewind(log_mark);
+            input.reset(before);
+            return {true, no_capture};
+        }
+        if constexpr (Level::right) {
+            // The optional is satisfied: nothing is probed after it.
+            return {true, no_capture};
+        }
+    }
+    capture_first<Ops, typelist<>>::fail(input, ops);
+    return {true, no_capture};
+}
+
+template<class G, class Tag, bool Skip, class Ctx, bool Sparse, std::size_t I>
+CaptureResult capture_chain_operand(CaptureContext<Ctx, Sparse>& ctx)
+{
+    if constexpr (I == capture_chain<G, Tag, Skip>::count) {
+        return capture_rule<G, typename capture_chain<G, Tag, Skip>::Base, Skip>(ctx);
+    } else {
+        return capture_chain_run<G, Tag, Skip, Ctx, Sparse, I>(ctx);
+    }
+}
+
+// The fold of the chain. `cursor` is at the operand's first event; the chain's
+// events end at index `end`, and `stop` is where the whole chain ends, which
+// is where its last operand ends.
+// The value of level I: what the level's rule returns. It is said here, not
+// deduced: a level that binds to the right folds its own level again.
+template<class G, class Tag, std::size_t I, class Ctx>
+rule_result<typename G::node_type, capture_chain_level_tag<G, Tag, true, I>>
+fold_chain_level(Ctx& ctx, auto& cursor, std::uint32_t end, std::size_t stop);
+
+template<class G, class Tag, std::size_t I, class Ctx>
+auto fold_chain_operand(Ctx& ctx, auto& cursor, std::uint32_t end, std::size_t stop)
+{
+    if constexpr (I == capture_chain<G, Tag, true>::count) {
+        return fold_rule_events<G, typename capture_chain<G, Tag, true>::Base, Ctx>(ctx, cursor);
+    } else {
+        return fold_chain_level<G, Tag, I, Ctx>(ctx, cursor, end, stop);
+    }
+}
+
+// The level of the operator that follows what was just folded: none when the
+// chain's events are over. The operator is one leaf, whose start is the
+// token's index.
+template<class G, class Tag, class Ctx>
+std::uint32_t fold_chain_next(Ctx& ctx, const auto& cursor, std::uint32_t end)
+{
+    if (cursor.index() == end) {
+        return static_cast<std::uint32_t>(capture_chain<G, Tag, true>::count);
+    }
+    return capture_chain_level_of<G, Tag, true>(
+        capture_choice_number(ctx.at((*cursor).source_start).id));
+}
+
+// Level I from its events, as the ladder's fold goes through the level's
+// rule: the first operand's value, each (operator, operand) of this level in
+// turn, then the action, with the span from the first operand's start to
+// where the level ends. The levels above leave no events: their actions are
+// the calls made while an operand is folded.
+template<class G, class Tag, std::size_t I, class Ctx>
+rule_result<typename G::node_type, capture_chain_level_tag<G, Tag, true, I>>
+fold_chain_level(Ctx& ctx, auto& cursor, std::uint32_t end, std::size_t stop)
+{
+    using LevelTag = capture_chain_level_tag<G, Tag, true, I>;
+    using Level = capture_chain_level<G, LevelTag, true>;
+    using Body = bind_t<G, decltype(LevelTag::template body<G>()), true>;
+    using BodyResult = expr_result_t<Ctx, Body>;
+    using First = std::tuple_element_t<0, BodyResult>;
+    using Rest = std::tuple_element_t<1, BodyResult>;
+    using Branch = typename capture_chain_branch<typename Level::Ops>::type;
+    const std::size_t start = (*cursor).source_start;
+    auto first = fold_chain_operand<G, Tag, I + 1, Ctx>(ctx, cursor, end, stop);
+    Rest rest{};
+    while (fold_chain_next<G, Tag>(ctx, cursor, end) == I) {
+        auto op = fold_event<Branch>(ctx, cursor);
+        auto rhs = fold_chain_operand<G, Tag, Level::left ? I + 1 : I, Ctx>(ctx, cursor, end, stop);
+        if constexpr (Level::left) {
+            rest.emplace_back(std::move(op), std::move(rhs));
+        } else {
+            rest.emplace(std::move(op), std::move(rhs));
+            break;
+        }
+    }
+    const std::size_t finish = cursor.index() == end ? stop : (*cursor).source_start;
+    using Result = rule_result<typename G::node_type, LevelTag>;
+    if constexpr (!action_fits<G, LevelTag, Ctx>()) {
+        return action_mismatch<Result>();
+    } else {
+        constexpr auto act = LevelTag::template action<G>();
+        auto value = std::tuple<First, Rest>{std::move(first), std::move(rest)};
+        return std::apply(
+            [&](auto&&... v) {
+                return invoke_action<Result>(act, ctx, Span{start, finish},
+                                             std::forward<decltype(v)>(v)...);
+            },
+            std::move(value));
+    }
+}
+
+// A rule whose body ran as a chain: its event stands for the whole chain,
+// and the levels are read back as the chain wrote them.
+template<class G, class Tag, class Ctx>
+struct rule_event_plan<G, Tag, Ctx, std::enable_if_t<capture_chain_v<G, Tag, true>>>
+{
+    static constexpr bool value = true;
+
+    template<class Cursor>
+    static auto fold(Ctx& ctx, Cursor& cursor, Span span, std::uint32_t end)
+    {
+        return fold_chain_level<G, Tag, 0, Ctx>(ctx, cursor, end, span.end);
+    }
+};
+
+// A rule whose body is an alternation of literals, each lit("...") or one
+// character, and a constant expression: a trie over their spellings, built at
+// compile time. An ordered choice of literals is decided by the first
+// characters alone: a literal matches when it is a prefix of the input, so the
+// winner is the one lowest in the grammar's order among those that are, and
+// the walk follows the input only as far as the trie goes. It does not take
+// the longest match unless the grammar's order says so.
+//
+// What is recorded is the ordered path's: nothing for the winner; on failure
+// every literal in order; on success each literal before the winner that is
+// not a prefix of the input, while the position keeps expectations (under the
+// single policy that is the first of them). A literal that fails records at
+// the alternation's start whatever it matched before, so the positions agree.
+// So the pass goes over the literals before the winner only, and stops at the
+// first record the position does not keep; the literals are read from the
+// rule's body by index, none is passed along.
+//
+// The walk reads a table with a row of 256 entries a node: the node an element
+// leads to. The plan is for an input of 8-bit elements, like the FIRST table.
+template<class E>
+struct capture_trie_literal : std::false_type
+{
+};
+template<std::size_t N>
+struct capture_trie_literal<lit_t<N>> : std::bool_constant<(N > 1)>
+{
+};
+template<class V>
+struct capture_trie_literal<ch<V>> : std::bool_constant<sizeof(V) == 1>
+{
+};
+
+template<class E>
+struct capture_trie_body : std::false_type
+{
+};
+template<class... A>
+struct capture_trie_body<alt<A...>>
+    : std::bool_constant<(sizeof...(A) >= 2) && (capture_trie_literal<A>::value && ...)>
+{
+};
+
+template<class G,
+         class Tag,
+         bool Skip,
+         class Body = bind_t<G, decltype(Tag::template body<G>()), Skip>>
+inline constexpr bool capture_trie_rule_v =
+    capture_constexpr_body_v<G, Tag, Skip> && capture_trie_body<Body>::value;
+
+// A literal's length in elements, and its element at `depth`.
+template<class E>
+struct capture_trie_length : std::integral_constant<std::size_t, 0>
+{
+};
+template<std::size_t N>
+struct capture_trie_length<lit_t<N>> : std::integral_constant<std::size_t, N - 1>
+{
+};
+template<class V>
+struct capture_trie_length<ch<V>> : std::integral_constant<std::size_t, 1>
+{
+};
+
+template<std::size_t N>
+constexpr char capture_trie_element(const lit_t<N>& literal, std::size_t depth)
+{
+    return literal.text[depth];
+}
+template<class V>
+constexpr char capture_trie_element(const ch<V>& literal, std::size_t)
+{
+    return static_cast<char>(literal.v);
+}
+
+template<class... A>
+struct CaptureLiteralTrie
+{
+    static constexpr std::size_t count = sizeof...(A);
+    // Every literal adds at most one node per element: the root, and one
+    // more wherever it leaves the paths already in.
+    static constexpr std::size_t node_capacity = 1 + (capture_trie_length<A>::value + ... + 0);
+    static constexpr std::size_t longest = [] {
+        std::size_t value = 0;
+        ((value = std::max(value, capture_trie_length<A>::value)), ...);
+        return value;
+    }();
+
+    // A node's number fits a byte while there can be fewer than 255 of them;
+    // the value that is left over says an element leads nowhere.
+    static constexpr bool small = node_capacity < 255;
+    using Index = std::conditional_t<small, std::uint8_t, std::uint16_t>;
+    static constexpr Index none = static_cast<Index>(small ? 0xFF : 0xFFFF);
+    static_assert(node_capacity < 0xFFFF, "peglib: a literal trie of more than 65534 nodes");
+
+    // One row of 256 entries a node: the node each element leads to. The rows
+    // of the nodes nothing leaves are never read.
+    std::array<Index, node_capacity * 256> next{};
+    // The literal lowest in the grammar's order that ends at each node
+    // (no_capture when none does).
+    std::array<std::uint32_t, node_capacity> terminal{};
+    std::array<std::uint32_t, count> end_node{};
+    std::array<std::uint32_t, count> length{};
+    std::uint32_t node_count{1};
+};
+
+template<class... A>
+constexpr CaptureLiteralTrie<A...> capture_trie_value(const alt<A...>& e)
+{
+    using Trie = CaptureLiteralTrie<A...>;
+    Trie trie;
+    trie.next.fill(Trie::none);
+    trie.terminal.fill(no_capture);
+    const auto add = [&]<std::size_t I>(std::integral_constant<std::size_t, I>) {
+        using Literal = child_type_t<I, child_list<A...>>;
+        const auto& literal = get<I>(e.kids);
+        constexpr std::size_t length = capture_trie_length<Literal>::value;
+        std::size_t node = 0;
+        for (std::size_t depth = 0; depth < length; ++depth) {
+            const std::size_t entry = node * 256 + static_cast<unsigned char>(capture_trie_element(literal, depth));
+            if (trie.next[entry] == Trie::none) {
+                trie.next[entry] = static_cast<typename Trie::Index>(trie.node_count++);
+            }
+            node = trie.next[entry];
+        }
+        if (trie.terminal[node] == no_capture || I < trie.terminal[node]) {
+            trie.terminal[node] = static_cast<std::uint32_t>(I);
+        }
+        trie.end_node[I] = static_cast<std::uint32_t>(node);
+        trie.length[I] = static_cast<std::uint32_t>(length);
+    };
+    [&]<std::size_t... I>(std::index_sequence<I...>) {
+        (add(std::integral_constant<std::size_t, I>{}), ...);
+    }(std::index_sequence_for<A...>{});
+    return trie;
+}
+
+// What the ordered path records for a literal it tried and left behind. False
+// when the position no longer keeps expectations: nothing after it is kept
+// either.
+template<class Literal, class Ctx>
+bool capture_trie_record(Ctx& input, const Literal& literal, std::size_t start)
+{
+    if (!input.keeps_failure_at(start)) {
+        return false;
+    }
+    capture_first<Literal, typelist<>>::fail(input, literal);
+    return true;
+}
+
+// The same for the literal at index I of the rule's body.
+template<std::size_t I, class Body, class Ctx>
+bool capture_trie_record_indexed(Ctx& input, const Body& body, std::size_t start)
+{
+    return capture_trie_record(input, get<I>(body.kids), start);
+}
+
+template<class... A, class Ctx, bool Sparse>
+CaptureResult capture_trie_run(CaptureContext<Ctx, Sparse>& ctx,
+                               const CaptureLiteralTrie<A...>& trie,
+                               const alt<A...>& body)
+{
+    using Trie = CaptureLiteralTrie<A...>;
+    static_assert(sizeof(typename Ctx::value_type) == 1, "peglib: internal: a literal trie over 8-bit elements");
+    auto& input = *ctx.input;
+    const std::size_t start = input.mark();
+    const std::size_t size = input.input_size();
+    // The node the walk is at after each depth: a literal matched when the
+    // node where it ends is the one on the path.
+    std::uint32_t path[Trie::longest + 1];
+    path[0] = 0;
+    std::uint32_t node = 0;
+    std::size_t depth = 0;
+    std::uint32_t winner = no_capture;
+    std::size_t winner_length = 0;
+    while (depth < Trie::longest && start + depth < size) {
+        const auto next = trie.next[node * 256 + static_cast<unsigned char>(input.at(start + depth))];
+        if (next == Trie::none) {
+            break;
+        }
+        node = next;
+        path[++depth] = node;
+        const std::uint32_t terminal = trie.terminal[node];
+        if (terminal != no_capture && (winner == no_capture || terminal < winner)) {
+            winner = terminal;
+            winner_length = depth;
+        }
+    }
+    // Only the literals before the winner can have failed, in the grammar's
+    // order; the first record the position does not keep ends the pass.
+    bool keep = true;
+    const std::uint32_t limit = winner == no_capture ? static_cast<std::uint32_t>(Trie::count) : winner;
+    for (std::uint32_t index = 0; keep && index < limit; ++index) {
+        const std::uint32_t length = trie.length[index];
+        if (depth < length || path[length] != trie.end_node[index]) {
+            keep = [&]<std::size_t... I>(std::index_sequence<I...>) {
+                bool kept = true;
+                ((index == I ? kept = capture_trie_record_indexed<I>(input, body, start) : false), ...);
+                return kept;
+            }(std::index_sequence_for<A...>{});
+        }
+    }
+    if (winner == no_capture) {
+        return {};
+    }
+    input.reset(start + winner_length);
+    return {true, no_capture};
+}
+
+template<class G, class Tag, bool Skip, class Ctx, bool Sparse>
+CaptureResult capture_trie_rule(CaptureContext<Ctx, Sparse>& ctx)
+{
+    static constexpr auto trie = capture_trie_value(capture_body_value<G, Tag, Skip>());
+    const auto& body = capture_body<G, Tag, Skip>();
+    return capture_trie_run(ctx, trie, body);
+}
+
 template<class G, class Tag, bool Skip, class Ctx, bool Sparse>
 CaptureResult capture_planned_rule_body(CaptureContext<Ctx, Sparse>& ctx)
 {
     using Body = bind_t<G, decltype(Tag::template body<G>()), Skip>;
-    if constexpr (capture_choice_supported<Body, Ctx>()) {
+    if constexpr (Sparse && capture_chain_v<G, Tag, Skip>) {
+        // The rule's frame and event are the chain's; the levels in between
+        // are run inside the body (capture_chain_run).
+        return capture_chain_run<G, Tag, Skip, Ctx, Sparse, 0>(ctx);
+    } else if constexpr (sizeof(typename Ctx::value_type) == 1 && capture_trie_rule_v<G, Tag, Skip>) {
+        return capture_trie_rule<G, Tag, Skip>(ctx);
+    } else if constexpr (capture_choice_supported<Body, Ctx>()) {
         if constexpr (capture_constexpr_plan_v<G, Tag, Skip, Ctx, Body>) {
             static constexpr CaptureRulePlan<G, Tag, Skip, Ctx, Body, true> plan{};
             return plan.run(ctx);
@@ -4143,6 +5148,194 @@ CaptureResult capture_planned_rule_body(CaptureContext<Ctx, Sparse>& ctx)
     }
 }
 
+
+// A leaf that consumes at most one element on its own: a repetition of it
+// has no iteration structure to keep.
+template<class E>
+inline constexpr bool capture_scalar_leaf_v = false;
+template<class F>
+inline constexpr bool capture_scalar_leaf_v<pred_t<F>> = true;
+template<class V>
+inline constexpr bool capture_scalar_leaf_v<ch<V>> = true;
+template<class V>
+inline constexpr bool capture_scalar_leaf_v<rng_t<V>> = true;
+template<std::size_t N>
+inline constexpr bool capture_scalar_leaf_v<set_t<N>> = true;
+template<class T, class V>
+inline constexpr bool capture_scalar_leaf_v<tok_is<T, V>> = true;
+template<>
+inline constexpr bool capture_scalar_leaf_v<any_t> = true;
+
+// Whether evaluating an expression can end in Abort: it holds a cut, a commit
+// or an attempt region, or something this does not look into (a rule
+// reference, a predicate).
+template<class E, class Seen = typelist<>>
+struct capture_may_abort : std::false_type
+{
+};
+template<class A, class Seen>
+struct capture_may_abort<commit<A>, Seen> : std::true_type
+{
+};
+template<class A, class Seen>
+struct capture_may_abort<attempt<A>, Seen> : std::true_type
+{
+};
+template<class Seen>
+struct capture_may_abort<cut_t, Seen> : std::true_type
+{
+};
+template<class G, class Tag, bool Skip, class... Seen>
+struct capture_may_abort<bound_rule<G, Tag, Skip>, typelist<Seen...>> : std::true_type
+{
+};
+template<class A, class Seen>
+struct capture_may_abort<not_<A>, Seen> : std::true_type
+{
+};
+template<class A, class Seen>
+struct capture_may_abort<and_<A>, Seen> : std::true_type
+{
+};
+template<bool Skip, class... A, class Seen>
+struct capture_may_abort<seq<Skip, A...>, Seen>
+    : std::bool_constant<(capture_may_abort<A, Seen>::value || ...)>
+{
+};
+template<class... A, class Seen>
+struct capture_may_abort<alt<A...>, Seen>
+    : std::bool_constant<(capture_may_abort<A, Seen>::value || ...)>
+{
+};
+template<bool Skip, class A, class Seen>
+struct capture_may_abort<star<Skip, A>, Seen> : capture_may_abort<A, Seen>
+{
+};
+template<bool Skip, class A, class Seen>
+struct capture_may_abort<plus<Skip, A>, Seen> : capture_may_abort<A, Seen>
+{
+};
+template<bool Skip, class A, class Seen>
+struct capture_may_abort<times<Skip, A>, Seen> : capture_may_abort<A, Seen>
+{
+};
+template<bool Skip, class A, class Seen>
+struct capture_may_abort<opt<Skip, A>, Seen> : capture_may_abort<A, Seen>
+{
+};
+template<class A, class Seen>
+struct capture_may_abort<lexeme<A>, Seen> : capture_may_abort<A, Seen>
+{
+};
+
+// An alternation `A... | S` whose last branch S is one single-element leaf,
+// and whose other branches are each decided by their first element, a
+// character like S's: at an element that S matches and none of them can start
+// with, the iteration is S alone.
+//
+// A run of such elements is scanned as one. What the scan leaves out is what
+// each of those iterations recorded, the first elements of the branches before
+// S; it is never reported. Nothing can stop the repetition before it exits
+// (nothing in the alternation can abort), and it exits at the first element
+// that is not one of these, where the ordered path records those same first
+// elements again, and S's failure, at a position after every scanned one. The
+// records of the scanned positions were kept by the rule's own summary alone,
+// which S, a leaf, never leaves, and a later position replaces them under both
+// policies.
+// What the scan needs of one branch of the alternation. Before the last:
+// decided by its first element, a character. The last: one single-element
+// leaf whose FIRST is a character's.
+template<class E, bool Last>
+struct capture_tail_branch : std::false_type
+{
+};
+template<class E>
+struct capture_tail_branch<E, false>
+    : std::bool_constant<StaticInfo<E>::dispatchable &&
+                         StaticInfo<E>::key_kind == CaptureKeyKind::character>
+{
+};
+template<class E>
+struct capture_tail_branch<E, true>
+    : std::bool_constant<capture_scalar_leaf_v<E> && capture_first<E>::known &&
+                         !capture_first<E>::nullable &&
+                         capture_first<E>::key_kind == CaptureKeyKind::character>
+{
+};
+
+// Whether every branch of the list is as above, the last one as the last.
+template<class List>
+struct capture_tail_branches : std::true_type
+{
+};
+template<class E, class... Rest>
+struct capture_tail_branches<typelist<E, Rest...>>
+    : std::bool_constant<capture_tail_branch<E, sizeof...(Rest) == 0>::value &&
+                         capture_tail_branches<typelist<Rest...>>::value>
+{
+};
+
+template<class E>
+struct capture_scalar_tail : std::false_type
+{
+};
+template<class... A>
+struct capture_scalar_tail<alt<A...>>
+    : std::bool_constant<(sizeof...(A) >= 2) && capture_tail_branches<typelist<A...>>::value &&
+                         !capture_may_abort<alt<A...>>::value>
+{
+    // Whether a branch before the last can start with the probe's element.
+    template<class Ctx>
+    static constexpr bool head(const alt<A...>& e, Ctx& probe)
+    {
+        return [&]<std::size_t... I>(std::index_sequence<I...>) {
+            return (capture_first<child_type_t<I, child_list<A...>>, typelist<>>::matches(
+                        probe, get<I>(e.kids)) || ...);
+        }(std::make_index_sequence<sizeof...(A) - 1>{});
+    }
+
+    // What the ordered path asks of the last branch once it gets there: its
+    // own test, for a predicate (the class only said that it may match), its
+    // FIRST otherwise.
+    template<class Ctx>
+    static constexpr bool tail(const alt<A...>& e, Ctx& probe)
+    {
+        constexpr std::size_t last = sizeof...(A) - 1;
+        const auto& leaf = get<last>(e.kids);
+        if constexpr (requires { leaf.f; }) {
+            return leaf.f(probe.current());
+        } else {
+            return capture_first<child_type_t<last, child_list<A...>>, typelist<>>::matches(probe,
+                                                                                             leaf);
+        }
+    }
+};
+
+// How many elements at the current position only the last branch matches:
+// the position moves past them. Zero for a paged input or with a skipper,
+// whose joint would have to run between the iterations.
+template<class... A, class Ctx>
+std::size_t capture_tail_scan(Ctx& input, const alt<A...>& e)
+{
+    const auto* data = input.contiguous_data();
+    if (data == nullptr || input.has_skipper()) {
+        return 0;
+    }
+    using Scan = capture_scalar_tail<alt<A...>>;
+    using Element = typename Ctx::value_type;
+    const std::size_t start = input.mark();
+    const Element* position = data + start;
+    const Element* const end = data + input.input_size();
+    while (position < end) {
+        const CaptureElementProbe<const Element> probe{position};
+        if (Scan::head(e, probe) || !Scan::tail(e, probe)) {
+            break;
+        }
+        ++position;
+    }
+    input.reset(static_cast<std::size_t>(position - data));
+    return static_cast<std::size_t>(position - data) - start;
+}
 
 // The loop behind * + n* ?. `NodeOut` says whether the repetition has a
 // result: then its record, or its event, is written before the first
@@ -4185,6 +5378,18 @@ CaptureResult capture_repeat(CaptureContext<Ctx, Sparse>& ctx,
         if constexpr (Skip) {
             if (count > 0) {
                 input.run_skipper();
+            }
+        }
+        // A run of iterations that only the last branch of the alternation
+        // matches: each consumed one element and kept nothing.
+        if constexpr (!NodeOut && capture_scalar_tail<E>::value) {
+            if (unbounded) {
+                const std::size_t run = capture_tail_scan(input, e);
+                if (run != 0) {
+                    count += run;
+                    last_success = input.mark();
+                    input.iteration_matched(last_success);
+                }
             }
         }
         const std::size_t before = input.mark();
@@ -4259,21 +5464,6 @@ CaptureResult capture_repeat(CaptureContext<Ctx, Sparse>& ctx,
     }
 }
 
-template<class E>
-inline constexpr bool capture_scalar_leaf_v = false;
-template<class F>
-inline constexpr bool capture_scalar_leaf_v<pred_t<F>> = true;
-template<class V>
-inline constexpr bool capture_scalar_leaf_v<ch<V>> = true;
-template<class V>
-inline constexpr bool capture_scalar_leaf_v<rng_t<V>> = true;
-template<std::size_t N>
-inline constexpr bool capture_scalar_leaf_v<set_t<N>> = true;
-template<class T, class V>
-inline constexpr bool capture_scalar_leaf_v<tok_is<T, V>> = true;
-template<>
-inline constexpr bool capture_scalar_leaf_v<any_t> = true;
-
 template<class A, class Ctx, bool Sparse>
 CaptureResult capture_scalar_repeat(CaptureContext<Ctx, Sparse>& ctx, const A& e, std::size_t min_rep)
 {
@@ -4288,9 +5478,29 @@ CaptureResult capture_scalar_repeat(CaptureContext<Ctx, Sparse>& ctx, const A& e
             throw CapturePrefixUnsupported{};
         }
     }
-    while (First::matches(input, e)) {
-        input.next();
-        ++count;
+    // Over a contiguous input the elements are counted in the array and the
+    // position set once: the same elements, and what is recorded afterwards
+    // is recorded at the same position, the one after the last of them.
+    const auto* data = input.contiguous_data();
+    if (data != nullptr) {
+        using Element = typename Ctx::value_type;
+        const Element* position = data + initial;
+        const Element* const end = data + input.input_size();
+        CaptureElementProbe<const Element> probe{position};
+        while (position < end) {
+            probe.element = position;
+            if (!First::matches(probe, e)) {
+                break;
+            }
+            ++position;
+        }
+        count = static_cast<std::size_t>(position - data) - initial;
+        input.reset(initial + count);
+    } else {
+        while (First::matches(input, e)) {
+            input.next();
+            ++count;
+        }
     }
     First::fail(input, e);
 #if defined(PEGLIB_CAPTURE_STATS)

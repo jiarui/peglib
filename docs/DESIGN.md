@@ -395,7 +395,11 @@ auto tokens = Lex::parse_ast(ctx);          // std::optional<std::vector<Token>>
   （id 是 −1），长注释的 matcher 体带一个返回默认 `StreamToken` 的动作；`lexer` 的动作把它们滤掉。
   关键字表、数字的进制转换、转义解码是数据相关的，放在 `lex.cpp` 的几个函数里，动作只调用它们。
   `tokenize_stream()` 返回拥有源码与解码 arena 的 `TokenStream`；旧 `tokenize()` 保留为物化
-  `std::vector<Token>` 的兼容适配层。
+  `std::vector<Token>` 的兼容适配层。关键字和长运算符是 `lex.h` 里的两个 `constexpr` 列表
+  （`keywords`、`long_operators`），动作经 `keyword_id()` / `operator_id()` 查它们：先比长度再比
+  拼写，没有树，也不建节点；`str2tkid` 由同一份列表填成 map，留给动作之外的查找
+  （`lex_correctness.cpp` 的 H5c 断言两边一致）。数字的进制转换、转义解码是数据相关的，放在
+  `lex.cpp` 的几个函数里，动作只调用它们。
 - 长括号（`[==[ ... ]==]`）是 `matcher`：规则体产出一个跨度，动作多收一个参数（3.5）。
   给规则体用的无参辅助函数是 `static constexpr` 成员**对象**（`newline`），不是函数——函数在
   MSVC 上过不去（第 5 节第 14 条，C3779）。
@@ -642,6 +646,56 @@ throw 的动作内联之后，会把其后任何语句报成 C4702（`/WX` 下�
 `compile_source` 是默认 `diag_full` 的别名。词法的两种策略都在 `lex.cpp` 实例化；parser 只在
 `parser.cpp` 实例化默认策略，另一种策略由使用它的翻译单元实例化，因为第二份 parser 实例化要约四分半
 分钟。`ParserMode` 定义在 `parser.h`。
+
+### 4.3.3 确定性计划：字面量 trie、FIRST 表、正规扫描与操作符链
+
+4.3.1 的分派对每个 alternation 逐分支探测，每条规则逐层求值。下面四个计划由编译期的形状判定
+启用，任何条件不成立就回到原路径；判定全是类型上的是非题，没有运行期开关，文法作者也不需要
+标注。它们不引入新的输出种类：trie、FIRST 表和扫描在两种日志上都生效，操作符链只在稀疏日志上。
+
+- **字面量 trie。** 规则体是全由 `lit("...")` 和单字符组成、且是常量表达式的 alternation 时
+  （yueshi 的 `ops`、`linebreak`），编译期按拼写建一棵 trie。沿输入走到 trie 能走到的最深处，胜出者
+  是路径上文法顺序最靠前的字面量，不做最长匹配。记录与有序选择相同：胜出者不记；全部失败时按顺序
+  记每个字面量的期望；成功时对排在胜出者之前、但不是输入前缀的字面量补记，并且只在起始位置还保留
+  期望时才继续（single 策略下即第一条）。为此 `Context` 公开 `keeps_failure_at(pos)`。
+  trie 是每个节点一行 256 项的 next 表（元素 → 下一节点），走一步读一项，所以只对 8 位元素的输入
+  启用，其余留在选择计划。补记按索引从规则体里取字面量，只走到胜出者为止，第一条不被保留就停：
+  这两点是它的成本所在。把字面量逐个传参、每次遍历全部字面量的第一版，比它要替代的选择计划还慢
+  （`test/perf/FRONTEND_BASELINE.md`，2026-12-20）。
+- **FIRST 表。** 规则体是常量表达式、FIRST 已知、不能空匹配、由字符决定，并且链至少
+  `capture_first_table_leasts`（12）个叶子时，把 FIRST 链对 256 个 8 位值各问一次，得到 256 位表
+  （`token` 的链是 47 个叶子，`ops` 是 33 个）。表是同一份 FIRST 的另一个后端，不是第二份分析；
+  短链、宽字符、TokenID、非常量 body 和未知 FIRST 都留在比较链。只给长链建表还有编译时间上的
+  原因：MSVC 在常量求值里每次读到嵌套规则的 `constexpr` 表都重新算一遍，给每条规则都建表时
+  `lex.cpp` 的编译时间明显变长。
+- **正规扫描。** 连续输入上，单叶子的 `*` / `+`（`capture_scalar_repeat`）是数组上的指针循环，
+  结束后 `reset` 到停下的位置：消费的元素相同，之后记录的是同一个终止期望（`Context` 为此公开
+  `contiguous_data()`，分页输入返回空指针）。repetition 的 child 是 `*(A… | S)`、S 是已分类的单元素
+  叶子、各 A 由首元素（字符）决定、alternation 不产生值、其中没有 cut / `commit` / `attempt` / 规则
+  引用时（yueshi 短字符串的 body），先扫过一段“属于 S 且不会起任何 A”的元素，停下后再走有序路径。
+  扫描省掉的是每个普通字符处对前面分支首元素的那次补记；它不会被报告：循环一定在更靠后的位置
+  退出（S 每轮消费一个元素），退出时有序路径在同一停止位置再记这些首元素和 S 的失败，更早位置的
+  记录在 full 和 single 下都被丢弃；被扫过的记录只留在当前规则的 working 里，S 是叶子，不会把它们
+  发布出去。分页输入或装有 skipper 时不扫描。
+- **操作符链。** 规则体是 `operand >> *((ops) >> operand)`（左结合）或 `operand >> -(ops >> self)`
+  （右结合）、有 ACT、`ops` 全是同一 Token 类型的 `tok(tok_is)`、body 是常量表达式、没有 recovery
+  时，它是一级；从入口规则起沿 operand 一路向上，各级的操作数就是最后剩下的那条规则（yueshi：
+  `or_exp` 起十级，到 `mul_exp`，操作数 `unop_exp`）。各级操作符两两不相交（否则下一个 token 说不清
+  属于哪级）、链上的操作符不超过 64 个、操作数子图里没有可达的 cut / `commit` / `attempt`（Abort
+  会停在循环停不下的地方）时，入口规则的 body 作为一个循环运行：操作数照旧作为规则求值；操作符由
+  一张编译期的（TokenID → 级）表判定，只写叶子事件；中间各级不开帧、不写事件。记录逐项重放原
+  阶梯：操作数失败时本级记自己的规则名；因下一个 token 不是本级的操作符而结束的 repetition 记
+  一次操作符期望；因操作符后的操作数失败而结束的不记，操作符也不消费；右结合的一级取到一个操作符
+  后不再探测。fold（`fold_chain_level`）按同样的层级递归：先 fold 操作数，遇到本级的操作符就取它
+  的叶子和后面的操作数，最后以（首操作数的起点，本级结束处）为 span 调用本级的 ACT，参数是
+  `(first, rest)`，右结合是 `(first, optional)`。这和原阶梯对每条规则的调用逐个相同，顺序也相同。
+  `fold.h` 只留一个钩子：`rule_event_plan<G, Tag, Ctx>` 默认为空，capture.h 对链上的规则给出特化。
+
+每个计划都有差分测试（`capture_deterministic_test.cpp`、`operator_chain_test.cpp`）：同一个文法
+走 `parse_ast`（tree 执行器，不含任何计划）和 `parse_ast_capture`，比较结果、消费位置、full 与
+single 的诊断，以及分页输入上的 capture；FIRST 表对 256 个值逐一与链比较；操作符链再比较每个动作
+的调用（规则名、span、`rest` 的长度），输入是 3000 组随机 token 序列，文法里还有只 throw 的动作，
+用来确认 `/O2 /WX` 下能编译。yueshi 的 351 个语义与诊断指纹是 corpus 和错误路径上的闸门。
 
 ### 4.4 规则实体与 memo
 
@@ -968,7 +1022,7 @@ include/
     context.h           引擎内核：memo、LR、cut、arena、诊断状态、UserData；RuleEntity
     leaves.h            叶子与运算数协议（PegExpr）
     expr.h              表达式类型、子表达式的存储（child_list）、result_type、produces_node、运算符、规则绑定
-    capture.h           实验的可回滚 capture 识别：链接图与稀疏语义事件两种日志（4.3.1、4.3.2）
+    capture.h           实验的可回滚 capture 识别：链接图与稀疏语义事件两种日志（4.3.1、4.3.2），确定性计划（4.3.3）
     fold.h              TreeNode / CaptureView 共用的静态 fold，以及读语义事件的游标 fold（parse_ast 与 parse_ast_capture 的值的来源）
     grammar.h           RULE / ACT / PEG_* 宏、叶子的注入、parse / parse_tree / parse_ast / parse_ast_capture / to_dot / parse_string 入口
 test/

@@ -6,6 +6,70 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added — deterministic plans in the capture executor: a literal trie, a FIRST table, scans and operator chains; a static lexicon
+
+- **An alternation of literals runs a trie.** A rule whose body is `lit("...")` and single
+  characters only, and a constant expression, is matched over a trie built at compile time
+  (`capture_trie_rule`), for an input of 8-bit elements. The winner is the first literal in
+  the grammar's order among those that are a prefix of the input, not the longest. What is
+  recorded is what the ordered choice records: nothing for the winner, every literal in
+  order on failure, and on success the literals before the winner that do not match, while
+  the position keeps expectations (`Context::keeps_failure_at`). The trie is a table with a
+  row of 256 entries a node, and the pass over the failed literals stops at the first record
+  the position does not keep: a first form that passed every literal along and went over all
+  of them each time was slower than the choice plan it replaces.
+- **A rule's FIRST can be a 256-bit table.** Where the body is a constant expression, the FIRST
+  is known, cannot match empty, is decided by an 8-bit element and its chain has at least
+  twelve leaves, the chain is asked once for each value at compile time
+  (`capture_first_table_rule`). The table is the same FIRST through another backend;
+  everything else keeps the chain. Only long chains get a table: MSVC evaluates a nested
+  rule's `constexpr` table again each time a constant evaluation reads it, so a table for every
+  rule made `lex.cpp` compile much longer for nothing at run time.
+- **Repetitions of one leaf scan the input array** over a contiguous source
+  (`Context::contiguous_data()`); a paged one keeps stepping through the Context. A repetition
+  of `A... | S`, S one classified leaf and the branches before it each decided by their first
+  element, first scans the elements that only S matches, then runs the ordered path where it
+  stops. The records it leaves out are never reported: the loop always exits at a later
+  element, where the ordered path records those first elements again.
+- **A precedence ladder runs as one loop.** Rules `L = N >> *((ops) >> N)` and
+  `L = N >> -(ops >> L)`, with an action and operators that are value tokens, are the levels of
+  one chain (`capture_chain_v<G, Tag>`): the entry rule's body runs the levels as a loop, the
+  operator looked up in a compile-time table by its token id, and the levels in between leave
+  no frame and no event. The operand is evaluated as it was. The records replay the ladder's
+  rule by rule, and the fold calls each level's action with the span and the arguments the
+  ladder's fold gave it, in the same order (`fold_chain_level`; `fold.h` has one hook,
+  `rule_event_plan`). A chain needs operators of no two levels alike, at most 64 operators, and
+  no cut, commit or attempt reachable under the operand; otherwise the ladder runs as rules.
+  yueshi's `or_exp` down to `mul_exp` is one chain of ten levels.
+- **yueshi's keyword table is a static lexicon.** `keywords` and `long_operators` in `lex.h`
+  are two `constexpr` lists; `keyword_id()` and `operator_id()` compare the length before the
+  spelling. `str2tkid` is filled from the same lists, for lookups outside the lexer's actions.
+  No RULE and no ACT changed.
+- **`frontend_pinned.ps1 -Chain`** measures several builds in one run, each against the one
+  before it, all calibrated on `-Base`'s bench. The script keeps the system and the display on
+  while it runs: a laptop on its battery enters modern standby three minutes after the last
+  input, with the bursts still running, and reads slow for minutes after it leaves.
+  **`yueshi_frontend_phases`** has a
+  `lex_events_fold_ms` column: the Token fold from the events, the lexer's actions on their own.
+- **`capture_deterministic_test.cpp`** checks each plan against the tree executor, which has
+  none of them, on the result, the consumption and the report of both policies, and against
+  capture over a paged input; the FIRST table against the chain, value by value.
+  **`operator_chain_test.cpp`** runs 3000 random token sequences through both executors,
+  comparing the value, the report and every action call with its span and its arguments' count,
+  and compiles a chain whose actions only throw.
+
+Measured against `816ca63` on the Lua frontend, `test/perf/frontend_pinned.ps1 -Chain` in
+three steps on an otherwise idle machine (the record is in `test/perf/FRONTEND_BASELINE.md`).
+Under the single policy: corpus `lex` -22.0% (28.7 → 22.4 ms), `parse` -25.1% (42.9 → 32.1 ms)
+and `full` -23.9% (72.7 → 55.3 ms); the micro inputs' `full` -21.5%; lex-scan -26.2%,
+expr-dense -14.2% and stat-dispatch -27.5%. Of it the lexer plans give `lex` -18.1% and the
+operator chain `parse` -25.0%. The parser writes 428,649 events for 958,143 and allocates
+44.3% less for its log; what the lexer writes is the same. Under the full policy the lexer
+plans cost `lex` 8.7% and the operator chain takes 18.6% off `parse`: `full` -4.1%
+(160.3 → 153.6 ms). The cost is in the trie's record pass, which finds the literal to record
+through a chain of comparisons on its index; a pass that is a straight line again is the next
+step.
+
 ### Added — sparse semantic events for a rule that reaches no left recursion
 
 - **`parse_ast_capture` writes semantic events for a rule from which no

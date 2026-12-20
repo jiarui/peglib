@@ -193,6 +193,41 @@ TEST_CASE("H5a do_keyword") {
 }
 
 // ---------------------------------------------------------------------------
+// H5c: the static lexicon. The lexer's actions look a spelling up through
+// keyword_id and operator_id; str2tkid is filled from the same two lists.
+// They must say the same for every keyword and long operator, a name that
+// only resembles a keyword is a name, and one character is its own id.
+// ---------------------------------------------------------------------------
+TEST_CASE("H5c lexicon_agrees_with_the_map") {
+    CHECK(str2tkid.size() == sizeof(keywords) / sizeof(keywords[0]) +
+                                sizeof(long_operators) / sizeof(long_operators[0]));
+    for (const auto& keyword : keywords) {
+        CHECK(keyword_id(keyword.text) == keyword.id);
+        CHECK(str2tkid.at(keyword.text) == keyword.id);
+    }
+    for (const auto& op : long_operators) {
+        CHECK(operator_id(op.text) == id_of(op.id));
+        CHECK(str2tkid.at(op.text) == op.id);
+    }
+    for (auto name : {"a", "i", "e", "en", "endx", "xend", "End", "ENDIF", "and_", "_and",
+                      "anda", "functions", "functionx", "or", "o", "orr"}) {
+        const bool is_keyword = keyword_id(name) != TokenID::TK_NAME;
+        CHECK(is_keyword == (str2tkid.count(name) != 0));
+    }
+    for (auto name : {"a", "i", "e", "en", "endx", "xend", "End", "ENDIF", "and_", "_and",
+                      "anda", "functions", "functionx", "o", "orr", ""}) {
+        CHECK(keyword_id(name) == TokenID::TK_NAME);
+    }
+    CHECK(operator_id("+") == static_cast<Token::TokenIDType>('+'));
+    CHECK(operator_id("<") == static_cast<Token::TokenIDType>('<'));
+    CHECK(operator_id(".") == static_cast<Token::TokenIDType>('.'));
+    CHECK(operator_id("++") == -1);
+    CHECK(operator_id("....") == -1);
+    CHECK(operator_id("<>") == -1);
+    CHECK(operator_id("") == -1);
+}
+
+// ---------------------------------------------------------------------------
 // H5b: operator<< index math. It used to be off-by-one AND tk_type_str was
 // missing entries, so streaming TK_NAME/TK_EOS/TK_FLT read out of bounds (UB).
 // ---------------------------------------------------------------------------

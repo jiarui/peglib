@@ -49,7 +49,8 @@ using peglib_bench::frontend::require;
 // so those are what LexerMode::capture and ParserMode::capture run. The
 // no-record columns are the same control flow keeping nothing, and the
 // difference is what writing the output costs. The event columns come after
-// the graph's, so the first sixteen keep their meaning.
+// the graph's, so the first sixteen keep their meaning. The last one is the
+// Token fold from the events, what the lexer's actions cost on their own.
 enum Phase
 {
     lex_norecord,
@@ -77,6 +78,7 @@ enum Phase
     parse_events_single,
     ast_event_fold,
     parse_events_destroy,
+    lex_events_fold,
     phase_count
 };
 
@@ -92,8 +94,8 @@ constexpr std::string_view phase_names[phase_count] = {
     "lex_events_norecord_single_ms",   "lex_events_ms",
     "lex_events_single_ms",            "lex_events_destroy_ms",
     "parse_events_norecord_single_ms", "parse_events_ms",
-    "parse_events_single_ms",          "ast_event_fold_ms",
-    "parse_events_destroy_ms"};
+    "parse_events_single_ms",            "ast_event_fold_ms",
+    "parse_events_destroy_ms",           "lex_events_fold_ms"};
 static_assert(std::size(phase_names) == phase_count);
 
 struct Phases
@@ -226,6 +228,28 @@ Timed lex_recognition(const Workload& workload,
     return {run, elapsed(start)};
 }
 
+// The Token fold from the events the sparse log kept, under the single
+// policy: the lexer's actions on their own, recognition left out.
+void lex_events_fold_phase(const Workload& workload, const Prepared& expected, Phases& phases)
+{
+    using LexSingle = peg::Context<char, TextStore*, peg::diag_single>;
+    TextStore store;
+    store.source = workload.source;
+    std::optional<LexSingle> input{std::in_place, store.source, &store};
+    std::optional<Capture<LexSingle, true>> capture;
+    emplace_capture(capture, *input, nullptr);
+    input->reset(initial_position(store.source));
+    const auto result = peg::detail::run_capture<LuaLexer, LuaLexer::lexer_tag>(*capture);
+    require(result.success && input->ended(), workload.name + ": capture lexing failed");
+    auto start = Clock::now();
+    std::optional<std::vector<StreamToken>> tokens{
+        std::in_place,
+        peg::detail::fold_events<LuaLexer, LuaLexer::lexer_tag>(*input, capture->log, result.capture)};
+    phases[Phase::lex_events_fold] += elapsed(start);
+    require(tokens->size() == expected.raw_tokens,
+            workload.name + ": the event token fold changed the output");
+}
+
 void lex_tree_phases(const Workload& workload, const Prepared& expected, Phases& phases)
 {
     auto start = Clock::now();
@@ -352,6 +376,7 @@ Phases measure(const Workload& workload, int iterations)
         current[Phase::parse_events_single] =
             parse_recognition<false, ParseSingle, true>(expected, current, nullptr, nullptr)
                 .run;
+        lex_events_fold_phase(workload, expected, current);
         if (i != 0) {
             for (int phase = 0; phase < phase_count; ++phase) {
                 result.ms[phase] += current.ms[phase] / iterations;

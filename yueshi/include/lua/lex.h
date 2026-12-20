@@ -167,6 +167,67 @@ namespace ys
         // qualified definition in lex.cpp resolves cleanly.
         std::ostream& operator<<(std::ostream& s, const Token& t);
 
+        // A keyword, or an operator longer than one character, with its id.
+        struct Lexeme
+        {
+            std::string_view text;
+            TokenID id;
+        };
+
+        // The 22 keywords of Lua 5.4 (§3.1).
+        inline constexpr Lexeme keywords[]{
+            {"and", TokenID::TK_AND},     {"break", TokenID::TK_BREAK},
+            {"do", TokenID::TK_DO},       {"else", TokenID::TK_ELSE},
+            {"elseif", TokenID::TK_ELSEIF}, {"end", TokenID::TK_END},
+            {"false", TokenID::TK_FALSE}, {"for", TokenID::TK_FOR},
+            {"function", TokenID::TK_FUNCTION}, {"goto", TokenID::TK_GOTO},
+            {"if", TokenID::TK_IF},       {"in", TokenID::TK_IN},
+            {"local", TokenID::TK_LOCAL}, {"nil", TokenID::TK_NIL},
+            {"not", TokenID::TK_NOT},     {"or", TokenID::TK_OR},
+            {"repeat", TokenID::TK_REPEAT}, {"return", TokenID::TK_RETURN},
+            {"then", TokenID::TK_THEN},   {"true", TokenID::TK_TRUE},
+            {"until", TokenID::TK_UNTIL}, {"while", TokenID::TK_WHILE}};
+
+        // The operators longer than one character: one character is its own
+        // id.
+        inline constexpr Lexeme long_operators[]{
+            {"//", TokenID::TK_IDIV},     {"..", TokenID::TK_CONCAT},
+            {"...", TokenID::TK_DOTS},    {"==", TokenID::TK_EQ},
+            {">=", TokenID::TK_GE},       {"<=", TokenID::TK_LE},
+            {"~=", TokenID::TK_NE},       {"<<", TokenID::TK_SHL},
+            {">>", TokenID::TK_SHR},      {"::", TokenID::TK_DBCOLON}};
+
+        // A keyword's id by its spelling, TK_NAME when the text is none. The
+        // lengths are compared first: a keyword of another length costs one
+        // comparison of integers and reads no character.
+        [[nodiscard]] constexpr TokenID keyword_id(std::string_view text) noexcept
+        {
+            for (const Lexeme& keyword : keywords) {
+                if (keyword.text.size() == text.size() && keyword.text == text) {
+                    return keyword.id;
+                }
+            }
+            return TokenID::TK_NAME;
+        }
+
+        // An operator's id by its text, -1 when the text is none: a single
+        // character is its own id, a longer one comes from the list.
+        [[nodiscard]] constexpr std::underlying_type_t<TokenID> operator_id(std::string_view text) noexcept
+        {
+            if (text.size() == 1) {
+                return static_cast<std::underlying_type_t<TokenID>>(text[0]);
+            }
+            for (const Lexeme& op : long_operators) {
+                if (op.text == text) {
+                    return static_cast<std::underlying_type_t<TokenID>>(op.id);
+                }
+            }
+            return static_cast<std::underlying_type_t<TokenID>>(-1);
+        }
+
+        // The keywords and the long operators as a map, filled from the two
+        // lists above (lex.cpp): for a lookup outside the lexer's actions.
+        // The actions themselves go through keyword_id and operator_id.
         extern const std::map<std::string_view, TokenID> str2tkid;
 
         // -------------------------------------------------------------------

@@ -82,6 +82,7 @@ endfunction()
 peglib_add_test(peglib_test
     action_test.cpp
     capture_test.cpp
+    capture_deterministic_test.cpp
     capture_events_test.cpp
     char32_test.cpp
     context_test.cpp
@@ -92,6 +93,7 @@ peglib_add_test(peglib_test
     lr_triangle_repro_test.cpp
     matcher_test.cpp
     negative_path_test.cpp
+    operator_chain_test.cpp
     parser_test.cpp
     recover_test.cpp
     skipper_test.cpp

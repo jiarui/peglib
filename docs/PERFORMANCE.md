@@ -89,11 +89,14 @@ D3 最终一轮三次迭代分解为：无记录词法识别 121.231 ms、parser
   最新一次 corpus 插桩中 parser 最终保留 958,143 条事件（8.98 条/Token，此前是 1,376,108 条记录），回滚
   78,199 条：453,793 条是带 ACT 的规则事件，396,465 条是带值 repetition 的计数事件，98,902 条是选择，叶子不到
   一万。可能左递归的规则继续用 40 字节的 `CaptureRecord` 链接图和沿兄弟链的 fold。
-- **确定性计划已落地，但表达式循环尚未专用化。** Lua `stat` 的 FIRST 与多个赋值/调用分支的公共
-  prefixexp 已进入 capture 计划，parser 规则求值由 2,394,933 降至 593,338，约 5.6 次/token。
-  固定优先级链仍逐层执行 `operand >> *((ops) >> operand)`。共用静态计划和 D4a 的字符/Token 分派已经
-  落地，D2 的稀疏事件也已落地，下一步是 D4b；保持原 capture/fold 形状的操作符循环与跨层 precedence climbing 排在 D4b，后者
-  必须另行证明结合性、动作顺序和诊断等价。
+- **确定性计划已落地，优先级链是一个循环。** Lua `stat` 的 FIRST 与多个赋值/调用分支的公共
+  prefixexp 进入 capture 计划（D4a）。D4b 之后，`or_exp` 起的十级阶梯由入口规则的一个循环运行：
+  中间各级不开帧、不写事件，操作数 `unop_exp` 以下照旧逐规则求值。带 ACT 的规则事件从 453,793 条降到
+  203,384 条（4.25 → 1.90 条/Token），语法事件从 958,143 条降到 428,649 条（8.98 → 4.02 条/Token）。
+  词法一侧，`ops` 的 33 个字面量走 trie（每节点一行 256 项的 next 表），`token` 的 FIRST 查 256 位表，
+  短字符串的 body 按类扫描，事件数不变。`explist`、
+  `namelist` 这类 `x >> *(sep >> x)` 的分隔符不产生值，不是操作符链的形状，仍是通用 repetition；
+  `+token` 每一轮的帧与循环协议也还在。四个计划的形状条件见 DESIGN 4.3.3。
 - **无 cut 不等于所有 Context 状态都可删除。** alternation/predicate 的作用域只在子树静态不含 cut、
   也不含可能推进 floor 的无界 repetition 时省略，matcher 和无法分析的边界必须保守处理。这是因为外层
   选择/谓词自身还会回退位置，内部 repetition 的 `iteration_matched()` 不能越过该回退点释放输入/memo。
@@ -353,6 +356,23 @@ Generic(index)       从第一个无法静态排除的分支进入通用路径
 语法 stat（TokenID 表，以及 local、for、Name/( 三类有序候选组）。两者都接入现有 RULE，不改变
 token 的分支顺序，也不把 trivia 移出 token。
 
+D4b 落地的四个计划（形状条件与等价论证见 DESIGN 4.3.3）：全由字面量组成的 alternation 走编译期
+trie，胜出者与记录同有序选择；规则 FIRST 的链足够长（至少 12 个叶子）且 body 是常量表达式时，把链
+对 256 个 8 位值各问一次得到位表，它是同一份 FIRST 的另一个后端；连续输入上单叶子的 `*` / `+` 是
+指针循环，`*(A… | S)` 先扫过只有 S 匹配的元素；优先级链 `operand >> *((ops) >> operand)` 与
+`operand >> -(ops >> self)` 从入口规则起合成一个循环，操作符由编译期的（TokenID → 级）表判定，
+fold 按原来的层级递归调用各级的 ACT，参数与顺序同原阶梯。
+
+跨层 climbing 没有“另行证明”的单独文档：等价由三样东西支撑——逐项重放的构造（操作数失败记规则名、
+探测退出记操作符期望、迭代失败不记且不消费操作符）、同一文法对 tree 执行器的差分（值、消费位置、
+full/single 诊断、每个动作的调用与 span，3000 组随机 token 序列），以及 corpus 与错误路径的 351 个
+指纹。它要求链上的操作符两两不相交、操作数子图里没有可达的 cut / `commit` / `attempt`；有一条不
+满足，整条阶梯回到逐层求值。单层循环不是单独的一步：一级的链就是单层循环，yueshi 的 `mul_exp`
+单独作为入口时正是这种情形。
+
+没有做的：`numeral` 的多分支回溯扫描（每条失败路径在不同位置各记一笔，要逐状态复现）；
+`+token` 层面的帧与循环协议融合（词法剩余的大头，设计未定型）；AOT 与 SIMD。
+
 输出布局的首个保留改动只改变存储，不改变逻辑 AST：超过 72 字节的少数 alternative 使用
 `Boxed<T>`，其余保持内联，`index()` 与 `holds/get/visit_ast` 的逻辑类型不变。MSVC x64 的
 `AstNode` 从 152 降至 80 字节，corpus retained 降低 42.6%； directed 时间大体持平，但
@@ -496,6 +516,11 @@ FRONTEND_BENCH_ARGS="--capture --diag-single --full-only --suite corpus --iterat
   full（single）在一小时内漂移于 106–168 ms，未改动的 tree 执行器在 392–567 ms；刚结束 25 分钟构建之后的
   那一组测量因此作废。校准值必须和表一起读。当晚在空闲机器上的完整运行里，校准全程保持在
   32.2–34.3 / 70.2–76.3 / 103.5–109.8 ms，同二进制对照在 ±1.4% 内。
+- 同一脚本的 `-Chain <dir>,<dir>` 把多步对照做成一次运行：`-New` 对 `-Base`，链上的每个目录对它
+  前一个，每一步都是完整对照（指纹门、A/B 与同二进制对照、phases、stats、内存），落在 `-Out` 下的
+  `1-<name>`、`2-<name>` 里；校准始终跑 `-Base` 的 bench，各步的校准因此可以互相对读。
+  `yueshi_frontend_phases` 多一列 `lex_events_fold_ms`（从事件 fold 出 Token 的时间，词法动作自身
+  的成本），给静态 lexicon 单独归因。
 - 对照双方都从记录了提交号的源码构建，复制保存的旧二进制不能充当基线。`build-perf-msvc/baseline-d4a`
   里的 bench 实际是 static-first 构建，曾让一次对照得出与相对 main 相反的结论。
 - `yueshi_frontend_phases` 和 `yueshi_frontend_stats` 分别提供识别/fold/析构分解及规则、分支、rewind、
@@ -526,15 +551,26 @@ FRONTEND_BENCH_ARGS="--capture --diag-single --full-only --suite corpus --iterat
   lex -3.4%、parse -34.3%、full -17.3%，micro full -18.7%。同二进制对照在 ±1.4% 内，校准全程在
   104–110 ms。
 
-D4b 同时报告 corpus lex/full 和 stat-dispatch。内存独立采样分配调用、实时高水位、事件日志峰值、进程峰值
-和 AST retained。
+- D4b 的三步（`frontend_pinned.ps1 -Chain`，空闲机器）：词法引擎一组（trie、FIRST 表、正规扫描）
+  相对 `816ca63`：single 配置下 corpus lex -18.1%（28.714 → 23.508 ms）、full -7.6%，micro lex -16.3%，
+  lex-scan -8.5%、expr-dense -2.3%、stat-dispatch -12.0%；full 策略下 lex +8.7%、corpus full +5.6%（第 1 步的
+  full 策略段因机器退出待机作废，单独补跑）。静态 lexicon 再相对它：lex -4.9%（Token fold 5.30 → 4.26 ms）、
+  full -1.8%，micro lex -4.9%。语法一组（操作符链）再相对它：parse -25.0%（42.889 → 32.149 ms）、
+  full -16.3%，lex 0.0%，stat-dispatch -17.2%。累计 single 配置 corpus lex -22.0%、parse -25.1%、
+  full 72.659 → 55.318 ms（-23.9%），micro full -21.5%，lex-scan -26.2%、expr-dense -14.2%、
+  stat-dispatch -27.5%；full 策略下 lex +4.1%、parse -17.9%、full -4.1%。同二进制对照在 ±0.8% 内
+  （0.28 ms 的 recovery 负载与一个微负载最大 2.0%），校准全程在 71–75 ms。D4b 同时报告 corpus lex/full 和
+  stat-dispatch。内存独立采样分配调用、实时高水位、事件日志峰值、进程峰值和 AST retained。
 
 继续条件：
 
 - D4 覆盖率提高但时间不变：检查诊断补记和表访问成本，不立即扩大表规模。D4a 已落在这一条上，转向 D2。
-- D2 事件数下降且 full 同步下降：已满足（见上）。语法识别里写事件现在占 8.3 ms（24%）；无存储的识别
-  26.1 ms 是最大的一块，所以下一步是 D4b 的确定性循环，而不是继续压缩事件。可以评估的后续压缩有两处：
-  带值 repetition 的计数并入所属规则的事件，以及让 alternation 不必自带 winner 事件。
+- D2 事件数下降且 full 同步下降：已满足（见上），D4b 也已满足（见上）。single 配置下 corpus full 的
+  组成（phases 各列，相加 58.2 ms，bench 为 55.3 ms）：词法识别 19.0 ms（无存储 17.4、写 1.6）、
+  Token fold 4.1、语法识别 23.1 ms（无存储 19.7、写 3.4）、AST fold 12.0。最大的三块是无存储的语法识别、
+  无存储的词法识别和 AST fold；写事件合计 5.0 ms，不再是目标。D4b 留下三件事：trie 的补记循环在
+  full 策略下让 lex +8.7%（补记按下标线性查找；改回直线展开后用一次对照确认）；full 策略下一个构建能让
+  一个阶段移动约 3%，那一侧 3% 以内的差异不作结论；`diag_none` 的上限要在新引擎上重测，再决定 D1。
 - 两项都有效后，再评估 D1 和 LR 图的局部 sparse 适配。按上限，D1 比 single 最多再多约 9% 的 full 时间；
   除非 D2、D4b 之后仍需要这部分，否则保持暂缓。
 
@@ -653,7 +689,7 @@ corpus 仍有 657,570 次规则求值和 2,563,599 次 alternation 失败，约�
 `token` 的分支顺序和 `+token` 循环都不为性能改写，它们的成本由引擎的确定性分派和稀疏事件消除。手工
 改写文法只作为对照实验，用来估计自动计划的上限。5.1 的度量已补齐（2026-12-19）：分派计数、FIRST 探测、
 被跳过规则帧、记录种类、诊断与记录各占的时间、`diag_none` 的上限，以及覆盖 lex/full/错误路径的
-full/single 语义与诊断指纹。D2 已在此之后落地：非 LR 文法的事件与游标 fold，见 D2 一节。
+full/single 语义与诊断指纹。D2 已在此之后落地：非 LR 文法的事件与游标 fold，见 D2 一节；D4b 也已落地，见 D4。
 
 以下各节按编号排列，不代表执行顺序。
 
@@ -736,10 +772,25 @@ D4a 落实 4.2 的共用静态计划和 4.5 的 ChoicePlan：实现 StaticInfo�
 stat-dispatch 同时报告，并带 tree 对 capture 的 full/single 诊断对照。D4a 已实现并合入 main，
 实测见第 7 节。
 
-D4b 扩展 literal/trie、关键字长度分派、操作符循环和可标注谓词的正规扫描，并将 `name_token()` /
-`operator_token()` 的 std::map 查找迁到静态 lexicon；最后这项是语义转换优化，单独测量。任意
-`pred(lambda)` 仍不能自动推导字符类别；分类只来自谓词类型的 additive trait，未标注谓词保守回退，
-RULE/ACT 不变。AOT 与 SIMD 只展开这些已验证计划，暂不单独作为收益来源。
+D4b 落地的是四个确定性计划和一份静态 lexicon，没有改任何 RULE 或 ACT（形状与等价论证见 4.5 与
+DESIGN 4.3.3）：
+
+- literal trie：全由字面量组成的 alternation（yueshi 的 `ops`、`linebreak`）。每个节点一行 256 项的
+  next 表，补记只走到胜出者、第一条不被保留就停，只对 8 位元素的输入启用。把字面量逐个传参、每次
+  遍历全部字面量的第一版比它要替代的选择计划还慢，测量后重做（前端 baseline，2026-12-20）。
+- FIRST 表：只给 8 位字符的长链（`token` 47 个叶子、`ops` 33 个、`lexer`）；TokenID 的 alternation
+  最多 6 个分支，留在比较链。
+- 正规扫描：单叶子 `*` / `+` 的指针循环，以及 `*(A… | S)` 对只有尾分支匹配的元素的扫描（短字符串
+  的 body）。`numeral` 不做。
+- 操作符循环：单层与跨层是同一个计划，yueshi 的 `or_exp` 起十级合成一个循环。
+- 静态 lexicon：`name_token()` / `operator_token()` 不再查 `std::map`；它是语义转换优化，在链式
+  对照里单独占一步。
+
+原计划里的“关键字长度分派”在 yueshi 里就是静态 lexicon 的长度优先比较：关键字不在识别期分类，
+`name` 规则之后由动作查表。任意 `pred(lambda)` 仍不能自动推导字符类别；分类只来自谓词类型的
+additive trait，未标注谓词保守回退。AOT 与 SIMD 只展开这些已验证计划，暂不单独作为收益来源。
+
+D4b 已实现（2026-12-20），数据见 5.1 与前端 baseline。
 
 ### E. 默认策略、完整能力、AOT 与 SIMD
 
@@ -907,3 +958,20 @@ AOT 用于展开已经验证的规则计划，不直接实现机器码后端。�
   -35.6%，分配调用 -2.5%，实时高水位 -38.0%，retained 不变。当天下午在带负载的机器上，同一基线二进制的
   corpus full 在 106–168 ms 间漂移，那一组作废，脚本因此按两次校准门控每段测量。语法剩余事件里 41% 是
   带值 repetition 的计数事件；无存储的语法识别 26.1 ms 是语法识别里最大的一块，下一步是 D4b。
+- D4b（2026-12-20）给 capture 加了四个确定性计划和静态 lexicon，不改 RULE/ACT。相对 `816ca63` 的三步
+  链式对照（`test/perf/frontend_pinned.ps1 -Chain`，空闲机器，校准 71–75 ms，同二进制对照在 ±0.8% 内）：
+  single 配置下词法一组（trie、FIRST 表、正规扫描）corpus lex 28.714 → 23.508 ms（-18.1%）、full -7.6%，
+  lex-scan -8.5%、expr-dense -2.3%、stat-dispatch -12.0%；静态 lexicon 再 lex -4.9%（Token fold
+  5.30 → 4.26 ms）、full -1.8%；操作符链再 parse 42.889 → 32.149 ms（-25.0%）、full -16.3%。累计
+  single 配置 corpus lex -22.0%、parse 42.933 → 32.149 ms（-25.1%）、full 72.659 → 55.318 ms（-23.9%），
+  micro full -21.5%，lex-scan -26.2%、expr-dense -14.2%、stat-dispatch -27.5%。同一二进制的 phases：
+  词法识别 24.265 → 19.329 ms（-20.3%），事件仍是 280,417 条；语法识别 33.662 → 23.103 ms（-31.4%），
+  无存储部分 26.019 → 19.654 ms，事件 958,143 → 428,649 条（4.02/Token、5.00/AST 节点），语法事件存储
+  30.9 → 13.9 MB；内存（single）parse 累计分配 -44.3%、full -32.2%，full 实时高水位 -43.3%，
+  retained 不变。词法分发计数：alternative failures 1,893,483 → 626,168，FIRST 探测 662,561 → 293,963，
+  记录与事件数不变。full 策略下是取舍：词法一组让 lex +8.7%（103.048 → 112.053 ms，corpus full +5.6%），
+  操作符链 parse -18.6%，累计 lex +4.1%、parse -17.9%、full 160.268 → 153.636 ms（-4.1%）。+8.7% 在
+  trie 的补记循环：full 策略下 winner 之前的每个字面量都要补记，而补记按下标线性查找（MSVC 把 fold 里的
+  `index == I` 编成比较链）；旧 trie 的直线补记只有 +2.4%。改成直线展开是下一步，不在本次测量里。
+  trie 的第一次形态（33 个字面量逐个传参、不内联，补记遍历全部字面量）在 single 配置下 lex 只有 -5.0%、
+  expr-dense +4.9%，改成走 next 表并按下标提前停止后重测，记录里的数字都是重测的。
