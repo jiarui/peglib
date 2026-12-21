@@ -577,6 +577,16 @@ FRONTEND_BENCH_ARGS="--capture --diag-single --full-only --suite corpus --iterat
   无存储的词法识别和 AST fold；写事件合计 5.0 ms，不再是目标。D4b 留下三件事，补记改成直线展开后
   是两件：full 策略下 lex 的 +8.7% 已收回（见上）；full 策略下一个构建能让
   一个阶段移动约 3%，那一侧 3% 以内的差异不作结论；`diag_none` 的上限要在新引擎上重测，再决定 D1。
+- 无存储识别的 37 ms 在 2026-12-21 拆开了（采样剖析，方法与数字见前端 baseline）：single 策略的失败
+  记录 9.1 ms、cut 作用域 6.6 ms、规则帧 6.7 ms、`rule_entity` 的静态初始化守卫 3.4 ms，合计 25.8 ms
+  （70%）；真正的分发是 alternation 4.9、repetition 2.6、操作符链 2.5、sequence 0.5、trie 0.15，共
+  10.6 ms（29%）。其中三件是文法用不上的记账：yueshi 没有 cut/commit/attempt，每个 alternation、
+  repetition 和谓词仍开一个 cut 作用域，`init_cut` 里的 `push_back` 占这一项的七成；每次规则求值都查一次
+  `rule_entity` 的局部 static 守卫；single 策略下每个失败的叶子都问 `records_failure_at`，比规则里已有的
+  更远的才构造并保存。12-19 的丢弃式探针把诊断估成词法 18%、语法 8%，剖析按实际执行的指令读到 32%
+  和 18%。按大小，下一步依次是：文法到不了 cut 时不开 cut 作用域（上限 6.6 ms）；D1 在 single 侧的
+  做法（上限 9.1 ms，探针要在新引擎上重测）；`rule_entity` 改成常量初始化或命名空间作用域的
+  `inline const`（上限 3.4 ms）。
 - 两项都有效后，再评估 D1 和 LR 图的局部 sparse 适配。按上限，D1 比 single 最多再多约 9% 的 full 时间；
   除非 D2、D4b 之后仍需要这部分，否则保持暂缓。
 

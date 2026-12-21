@@ -2232,3 +2232,108 @@ end, with rounds of the full-policy section at up to twice their time):
 
 Every reading is within its control: the Release code did not move in time.
 The fingerprints of all 351 rows agree.
+
+## A sampling profile of the recognition without storage on 2026-12-21
+
+What the two no-storage columns of the phases tool are made of: the 37 ms
+that the record of 2026-12-20 leaves as the largest part of corpus `full`
+under the single policy, 17.4 ms of lexer and 19.7 ms of parser.
+
+### How measured
+
+A scratch tool outside the repository. A thread suspends the worker every
+250 µs, reads its context and walks the stack through the unwind tables
+(`RtlLookupFunctionEntry`, `RtlVirtualUnwind`); the addresses are resolved
+afterwards through DIA, the inline frames included. The worker runs what
+`lex_recognition` and `parse_recognition` run for `lex_events_norecord_single`
+and `parse_events_norecord_single`, `CaptureRecognitionContext` over the
+single-policy Context, over the 33 corpus files: 4000 passes in one process
+built with the product's Release flags and debug information, on the tree of
+`2f8903b`. 127,549 samples of the lexer and 134,685 of the parser; a stack is
+12 frames deep in the lexer and 43 in the parser at the median, no sample
+holds an address outside every image, and 535 of the parser's, 0.4%, are cut
+at 160 frames. The first form of the walker lost a frame in a tenth of the
+samples: a leaf left the context one slot low for the next `RtlVirtualUnwind`,
+and a saved register passed for a return address.
+
+The shares are the profile's. The milliseconds are them on the phases tool's
+17.426 and 19.654 ms of 2026-12-20: the harness read 20.5 and 21.5 ms of
+thread time a pass at 09:58–10:06, when the machine was no longer idle (the
+same tool read 22.98 and 27.08 without storage half an hour later).
+
+### By what the instruction was doing
+
+| | lexer | parser | both | share |
+|---|---:|---:|---:|---:|
+| diagnostics: the single policy's failure records | 5.53 | 3.55 | 9.08 | 24.5% |
+| cut scopes: `init_cut`, `cut`, `iteration_matched`, `remove_cut` | 3.69 | 2.95 | 6.64 | 17.9% |
+| the frame of a rule: `capture_simple_rule` around its body | 2.31 | 4.43 | 6.74 | 18.2% |
+| `rule_entity`: its initialized static | 1.61 | 1.79 | 3.40 | 9.2% |
+| alternation: `capture_alt`, the choice plans, the FIRST probes | 2.43 | 2.42 | 4.85 | 13.1% |
+| the operator chain | - | 2.51 | 2.51 | 6.8% |
+| repetition | 1.37 | 1.22 | 2.59 | 7.0% |
+| sequence | 0.05 | 0.44 | 0.49 | 1.3% |
+| the literal trie | 0.15 | - | 0.15 | 0.4% |
+| the input, the skipper, the rest | 0.28 | 0.34 | 0.62 | 1.7% |
+| together | 17.43 | 19.65 | 37.08 | |
+
+- **Failure records are 9.1 ms.** Half is `record_lazy` over `leaves.h`'s
+  producers, 2.87 ms in the lexer and 1.68 in the parser. Every leaf that
+  fails asks `records_failure_at`, and one further than the rule's so far is
+  built and kept: a numeral tried on a `.`, `string_literal` on a `[`, the
+  element that ends a name or a run of spaces, a token leaf in the parser.
+  The rules' own failures are next, `record_capture_input_failure` at 0.60
+  and 0.55 ms; and `strlen` on the literals and names that FIRST's failure
+  records carry is 0.57 ms in the lexer. The probe of 2026-12-19 put
+  diagnostics at 18% of the lexer and 8% of the parser by leaving them out;
+  the profile, which counts what is executed and not what a cheaper path
+  replaces, reads 32% and 18%.
+- **Cut scopes are 6.6 ms, and the grammars have no cut.** yueshi's lexer and
+  parser use no `cut`, `commit` or `attempt`, and every alternation,
+  repetition and predicate opens a scope all the same:
+  `m_cut.push_back(CutRecord{...})` in `init_cut` is 70% of the bucket (2.59
+  and 1.99 ms), `cut()`'s scan down to the rule's depth 9%, the rest
+  `iteration_matched` and `cut_depth`.
+- **The frame of a rule is 6.7 ms.** In the parser, where a rule's body is
+  called through `capture_planned_rule_body`, the call and its return are
+  1.32 ms, the two `frame.working = {}` 0.70, `merge_failure` 0.40, the
+  entry that makes the `LRFrame` 0.23, the exit 0.29, the failure path 0.29
+  and `absorb` 0.23. In the lexer, 2.31 ms in all.
+- **`rule_entity` is 3.4 ms for a guard.** Each rule evaluation asks for the
+  rule's entity, a function-local `static const` whose initialization MSVC
+  checks on every call: 0.87 and 1.18 ms on the line of the `static`, the
+  rest on the function's entry and exit, for the 346,466 and 330,140
+  evaluations of a pass.
+- **What recognizes is 10.6 ms**: the alternations 4.85, the repetitions 2.59,
+  the operator chain 2.51, the sequences 0.49 and the trie 0.15.
+
+### By rule
+
+The rule nearest to the instruction, so each sample is counted once.
+
+| lexer | share | | parser | share |
+|---|---:|---|---|---:|
+| `token` | 55.7% | | `or_exp`, the chain's loop | 19.2% |
+| `numeral` | 8.4% | | `prefixexp` | 13.6% |
+| `name` | 7.4% | | `simple_exp` | 11.9% |
+| `ws` | 6.7% | | `stat` | 11.0% |
+| `ops` | 6.5% | | `unop_exp` | 8.7% |
+| `lexer` | 6.2% | | `pow_exp` | 5.0% |
+| `string_short` | 3.6% | | `explist` | 3.8% |
+| `linebreak` | 1.7% | | `args_paren`, `primary` | 3.4% |
+| | | | `args`, `exp` | 2.5% |
+| | | | `stat_assign`, `block` | 1.9%, 1.6% |
+
+`token` is the alternation over the seven kinds of trivia and token, with its
+scope and its frame: the work of dispatching is half of the lexer.
+
+### The trie's record pass, the same way
+
+A second sampling, the same tool on `f083b3b`'s headers next to this tree's,
+4000 passes each: the lexer's recognition reads 21.80 and 20.49 ms of thread
+time a pass (-6.0%), and in it the trie 1.54 and 0.18 ms; every other
+category is within 0.15 ms. That is the -4% of `lex` under the single policy
+of the first section above. Under that policy the pass records twice for
+every evaluation of `ops`, the first failed literal and the one that ends the
+pass, and the loop, its closure and the chain around the two were a seventh of
+the lexer's recognition.
