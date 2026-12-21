@@ -82,6 +82,20 @@ through a chain of comparisons on its index; the straight line below takes it ba
   -2.3%. Taken with the chain above, `lex` under the full policy is 5.1–6.0% below `816ca63`
   and `full` 9.3–10.0% below it.
 
+### Fixed — C4702 (unreachable code) in Debug builds, in `capture_alt`
+
+The factoring of an alternation with a shared prefix was chosen in a nested `if constexpr`
+whose inner branch returns, with the unfactored path after the block. MSVC reports what
+follows that block as unreachable in a Debug build only — an error under the tests'
+`/W4 /WX`, as it was for `parseSeq` and `parseAlt` on 2026-12-02. One condition decides now
+and the unfactored path is its `else`. The condition asks the new `capture_prefix_node`
+whether the prefix produces a record, since a branch without a shared prefix has `void` for
+it and MSVC instantiates the right operand of an `&&` in an `if constexpr` condition even
+when the left one is false. `peglib_test` builds in Debug under `/WX` and passes; the
+Release code differs in 44 bytes of branch displacements in `yueshi_frontend_bench.exe`,
+and a pinned comparison against the commit before reads every stage within its
+same-binary control.
+
 ### Added — sparse semantic events for a rule that reaches no left recursion
 
 - **`parse_ast_capture` writes semantic events for a rule from which no

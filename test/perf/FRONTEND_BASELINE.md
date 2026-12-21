@@ -2187,3 +2187,48 @@ without it. `peglib_test` in Release: 282 cases, 105,604 assertions. The
 semantic and the diagnostic fingerprints of all 351 rows agree in both
 comparisons. A Debug build under `/WX` still stops at C4702 in `capture_alt`;
 that is the next commit's.
+
+## The factored alternation's condition under Debug /WX on 2026-12-21
+
+`capture_alt` chose the factoring in a nested `if constexpr`: the outer on
+the plan, the inner on whether the shared prefix produces a record, with a
+`return` in the inner, and the unfactored path after the block. MSVC takes the
+end of a nested `if constexpr` whose branch returns for the end of the block
+around it, and reports what follows as unreachable, C4702, in a Debug build
+only: 56 errors in `capture_events_test.cpp` and as many in
+`capture_test.cpp`, seven statements for eight instantiations. It is the shape
+the changelog has for `parseSeq` and `parseAlt`: a statement after an
+`if constexpr` block whose taken branch always returns.
+
+One condition decides now, `Factor && PrefixPlan::enabled &&
+(!Sparse || PrefixPlan::uniform_events) && capture_prefix_node<Prefix,
+Ctx>::value`, and the unfactored path is its `else`. The last conjunct is a
+trait of its own: `Prefix` is `void` for a branch without a shared prefix,
+`OutputPlan<void>` has no `produces_node`, and MSVC instantiates the right
+operand of an `&&` in an `if constexpr` condition even when the left one is
+false.
+
+### Verification
+
+`peglib_test` in Debug under `/WX` builds without a warning and passes: 282
+cases, 105,604 assertions. `ALL_BUILD` in Release without warnings and 34/34
+in CTest.
+
+The Release code is not the same byte for byte: in
+`yueshi_frontend_bench.exe` 44 bytes of `.text` differ, in 31 places of one or
+two, the displacements of branches around the factoring. One comparison of the
+trie commit's build against this commit's (`frontend_pinned.ps1`, 09:43–09:58;
+the calibrations read 59.6–76.7 ms, the machine growing slower towards the
+end, with rounds of the full-policy section at up to twice their time):
+
+| | full policy | control | single policy | control |
+|---|---:|---:|---:|---:|
+| `lex` corpus | 112.238 → 113.415 (1.0%) | 2.7% | 24.924 → 24.559 (-1.5%) | 1.4% |
+| `parse` corpus | 53.070 → 52.598 (-0.9%) | 2.1% | 37.455 → 36.951 (-1.3%) | 1.1% |
+| `full` corpus | 170.780 → 168.435 (-1.4%) | 2.1% | 63.060 → 62.686 (-0.6%) | 0.0% |
+| `lex` micro | 19.844 → 19.865 (0.1%) | -2.0% | 5.325 → 5.366 (0.8%) | -0.1% |
+| `parse` micro | 9.674 → 9.635 (-0.4%) | -3.7% | 6.627 → 6.585 (-0.6%) | 2.1% |
+| `full` micro | 30.128 → 30.511 (1.3%) | -1.4% | 12.483 → 12.376 (-0.9%) | 0.3% |
+
+Every reading is within its control: the Release code did not move in time.
+The fingerprints of all 351 rows agree.

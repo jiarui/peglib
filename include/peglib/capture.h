@@ -3793,7 +3793,22 @@ struct capture_prefix_plan<0, Head, Tail...>
 };
 template<std::size_t I, class Head, class... Tail>
 struct capture_prefix_plan<I, Head, Tail...> : capture_prefix_plan<I - 1, Tail...>
-{};
+{
+};
+
+// Whether the shared prefix of a factoring produces a record of its own. A
+// branch without one has `void` for its prefix, and `OutputPlan<void>` names
+// nothing: MSVC instantiates the right operand of an `if constexpr`
+// condition's `&&` all the same.
+template<class Prefix, class Ctx>
+struct capture_prefix_node : std::false_type
+{
+};
+template<class G, class Tag, bool Skip, class Ctx>
+struct capture_prefix_node<bound_rule<G, Tag, Skip>, Ctx>
+    : std::bool_constant<OutputPlan<bound_rule<G, Tag, Skip>, Ctx>::produces_node>
+{
+};
 
 template<class G, class Tag, bool Skip, class Prefix, class Ctx, bool Sparse>
 CaptureResult capture_factored_rule(CaptureContext<Ctx, Sparse>& ctx,
@@ -4040,31 +4055,35 @@ CaptureResult capture_alt(CaptureContext<Ctx, Sparse>& ctx,
                 return capture_alt<I + 1>(ctx, e, start, event);
             }
         }
+        // One condition, and the branch that is not factored in its else:
+        // MSVC takes a return that ends the branch of a nested `if constexpr`
+        // for the end of the block around it, and reports what follows the
+        // block as unreachable code (C4702) in a Debug build.
         using PrefixPlan = capture_prefix_plan<I, A...>;
         if constexpr (Factor && PrefixPlan::enabled &&
-                      (!Sparse || PrefixPlan::uniform_events)) {
-            using Prefix = typename PrefixPlan::Prefix;
-            if constexpr (OutputPlan<Prefix, Ctx>::produces_node) {
-                return capture_factored_alt<I, Prefix, PrefixPlan::count>(ctx, e, start, event);
+                      (!Sparse || PrefixPlan::uniform_events) &&
+                      capture_prefix_node<typename PrefixPlan::Prefix, Ctx>::value) {
+            return capture_factored_alt<I, typename PrefixPlan::Prefix, PrefixPlan::count>(
+                ctx, e, start, event);
+        } else {
+            const auto log_mark = ctx.log.mark();
+            auto result = capture_expr(ctx, get<I>(e.kids));
+            if (result.success) {
+                return capture_alt_success<I>(ctx, e, start, result, event);
             }
-        }
-        const auto log_mark = ctx.log.mark();
-        auto result = capture_expr(ctx, get<I>(e.kids));
-        if (result.success) {
-            return capture_alt_success<I>(ctx, e, start, result, event);
-        }
 #if defined(PEGLIB_CAPTURE_STATS)
-        ctx.log.note(CaptureCounter::alternative_failure);
+            ctx.log.note(CaptureCounter::alternative_failure);
 #endif
-        ctx.log.rewind(log_mark);
-        if (result.aborted) {
-            return result;
+            ctx.log.rewind(log_mark);
+            if (result.aborted) {
+                return result;
+            }
+            if (ctx.input->cut_here()) {
+                return {false, no_capture, true};
+            }
+            ctx.input->reset(start);
+            return capture_alt<I + 1>(ctx, e, start, event);
         }
-        if (ctx.input->cut_here()) {
-            return {false, no_capture, true};
-        }
-        ctx.input->reset(start);
-        return capture_alt<I + 1>(ctx, e, start, event);
     }
 }
 
