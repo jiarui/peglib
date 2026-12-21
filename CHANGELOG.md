@@ -67,8 +67,20 @@ operator chain `parse` -25.0%. The parser writes 428,649 events for 958,143 and 
 44.3% less for its log; what the lexer writes is the same. Under the full policy the lexer
 plans cost `lex` 8.7% and the operator chain takes 18.6% off `parse`: `full` -4.1%
 (160.3 → 153.6 ms). The cost is in the trie's record pass, which finds the literal to record
-through a chain of comparisons on its index; a pass that is a straight line again is the next
-step.
+through a chain of comparisons on its index; the straight line below takes it back.
+
+### Changed — the trie's record pass is a straight line
+
+- **`capture_trie_record_pass` lays the literals out one after another**, each with its limit,
+  its failure test and its own record call; the first record the position does not keep, or a
+  literal at the limit, ends the pass. The loop it replaces found the record to call by
+  comparing the literal's number with every index, and under the full policy every failed
+  literal before the winner made one. Measured twice against `f083b3b`'s build, the same
+  binaries both times: under the full policy `lex` -9.7% and -8.9% on the corpus (122.7 →
+  110.8 and 113.5 → 103.4 ms), -8.8% and -9.8% on the micro inputs, `full` -5.4% and -6.2%,
+  with controls within 1.3%; under the single policy `lex` -4.0% and -4.2%, `full` -1.3% and
+  -2.3%. Taken with the chain above, `lex` under the full policy is 5.1–6.0% below `816ca63`
+  and `full` 9.3–10.0% below it.
 
 ### Added — sparse semantic events for a rule that reaches no left recursion
 

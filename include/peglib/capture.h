@@ -5064,6 +5064,46 @@ bool capture_trie_record_indexed(Ctx& input, const Body& body, std::size_t start
     return capture_trie_record(input, get<I>(body.kids), start);
 }
 
+// One literal of the record pass, and whether the pass goes on. A literal at
+// or past the limit ends it, and so does one the position kept no record of.
+template<std::size_t I, class Trie, class Body, class Ctx>
+bool capture_trie_record_step(bool keep,
+                              std::size_t limit,
+                              const Trie& trie,
+                              std::size_t depth,
+                              const std::uint32_t* path,
+                              Ctx& input,
+                              const Body& body,
+                              std::size_t start)
+{
+    if (!keep || I >= limit) {
+        return false;
+    }
+    const std::uint32_t length = trie.length[I];
+    if (depth < length || path[length] != trie.end_node[I]) {
+        return capture_trie_record_indexed<I>(input, body, start);
+    }
+    return true;
+}
+
+// The literals are laid out one after another, each with its own record
+// call: a loop that finds the call by the literal's number is a chain of
+// compares for every record, and under the full policy every failed
+// literal before the winner makes one.
+template<std::size_t... I, class Trie, class Body, class Ctx>
+void capture_trie_record_pass(std::index_sequence<I...>,
+                              const Trie& trie,
+                              const Body& body,
+                              Ctx& input,
+                              std::size_t start,
+                              std::size_t depth,
+                              const std::uint32_t* path,
+                              std::size_t limit)
+{
+    bool keep = true;
+    ((keep = capture_trie_record_step<I>(keep, limit, trie, depth, path, input, body, start)), ...);
+}
+
 template<class... A, class Ctx, bool Sparse>
 CaptureResult capture_trie_run(CaptureContext<Ctx, Sparse>& ctx,
                                const CaptureLiteralTrie<A...>& trie,
@@ -5097,18 +5137,14 @@ CaptureResult capture_trie_run(CaptureContext<Ctx, Sparse>& ctx,
     }
     // Only the literals before the winner can have failed, in the grammar's
     // order; the first record the position does not keep ends the pass.
-    bool keep = true;
-    const std::uint32_t limit = winner == no_capture ? static_cast<std::uint32_t>(Trie::count) : winner;
-    for (std::uint32_t index = 0; keep && index < limit; ++index) {
-        const std::uint32_t length = trie.length[index];
-        if (depth < length || path[length] != trie.end_node[index]) {
-            keep = [&]<std::size_t... I>(std::index_sequence<I...>) {
-                bool kept = true;
-                ((index == I ? kept = capture_trie_record_indexed<I>(input, body, start) : false), ...);
-                return kept;
-            }(std::index_sequence_for<A...>{});
-        }
-    }
+    capture_trie_record_pass(std::index_sequence_for<A...>{},
+                             trie,
+                             body,
+                             input,
+                             start,
+                             depth,
+                             path,
+                             winner == no_capture ? Trie::count : winner);
     if (winner == no_capture) {
         return {};
     }

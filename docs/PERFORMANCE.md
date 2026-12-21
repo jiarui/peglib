@@ -561,6 +561,12 @@ FRONTEND_BENCH_ARGS="--capture --diag-single --full-only --suite corpus --iterat
   stat-dispatch -27.5%；full 策略下 lex +4.1%、parse -17.9%、full -4.1%。同二进制对照在 ±0.8% 内
   （0.28 ms 的 recovery 负载与一个微负载最大 2.0%），校准全程在 71–75 ms。D4b 同时报告 corpus lex/full 和
   stat-dispatch。内存独立采样分配调用、实时高水位、事件日志峰值、进程峰值和 AST retained。
+- trie 的补记改直线展开（2026-12-21，`f083b3b` 的构建对改后的构建，同一对二进制跑两次
+  `frontend_pinned.ps1`）：full 策略下 lex -9.7% / -8.9%（corpus，122.685 → 110.775、113.479 → 103.435 ms），
+  micro lex -8.8% / -9.8%，corpus full -5.4% / -6.2%，对照在 1.3% 内；single 配置下 lex -4.0% / -4.2%，
+  micro lex -5.0% / -4.4%，corpus full -1.3% / -2.3%，parse 不动。与 D4b 的链相乘，full 策略下 lex 由对
+  `816ca63` 的 +4.1% 变为 -5.1% 至 -6.0%，full 由 -4.1% 变为 -9.3% 至 -10.0%；single 配置下 lex -25.1%，
+  full -24.8% 至 -25.6%。
 
 继续条件：
 
@@ -568,8 +574,8 @@ FRONTEND_BENCH_ARGS="--capture --diag-single --full-only --suite corpus --iterat
 - D2 事件数下降且 full 同步下降：已满足（见上），D4b 也已满足（见上）。single 配置下 corpus full 的
   组成（phases 各列，相加 58.2 ms，bench 为 55.3 ms）：词法识别 19.0 ms（无存储 17.4、写 1.6）、
   Token fold 4.1、语法识别 23.1 ms（无存储 19.7、写 3.4）、AST fold 12.0。最大的三块是无存储的语法识别、
-  无存储的词法识别和 AST fold；写事件合计 5.0 ms，不再是目标。D4b 留下三件事：trie 的补记循环在
-  full 策略下让 lex +8.7%（补记按下标线性查找；改回直线展开后用一次对照确认）；full 策略下一个构建能让
+  无存储的词法识别和 AST fold；写事件合计 5.0 ms，不再是目标。D4b 留下三件事，补记改成直线展开后
+  是两件：full 策略下 lex 的 +8.7% 已收回（见上）；full 策略下一个构建能让
   一个阶段移动约 3%，那一侧 3% 以内的差异不作结论；`diag_none` 的上限要在新引擎上重测，再决定 D1。
 - 两项都有效后，再评估 D1 和 LR 图的局部 sparse 适配。按上限，D1 比 single 最多再多约 9% 的 full 时间；
   除非 D2、D4b 之后仍需要这部分，否则保持暂缓。
@@ -777,7 +783,9 @@ DESIGN 4.3.3）：
 
 - literal trie：全由字面量组成的 alternation（yueshi 的 `ops`、`linebreak`）。每个节点一行 256 项的
   next 表，补记只走到胜出者、第一条不被保留就停，只对 8 位元素的输入启用。把字面量逐个传参、每次
-  遍历全部字面量的第一版比它要替代的选择计划还慢，测量后重做（前端 baseline，2026-12-20）。
+  遍历全部字面量的第一版比它要替代的选择计划还慢，测量后重做（前端 baseline，2026-12-20）。补记是
+  一段直线：每个字面量一处上限检查、一处失败判定和一处记录调用，按下标查记录调用的比较链在
+  full 策略下让 lex 多 9%（前端 baseline，2026-12-21）。
 - FIRST 表：只给 8 位字符的长链（`token` 47 个叶子、`ops` 33 个、`lexer`）；TokenID 的 alternation
   最多 6 个分支，留在比较链。
 - 正规扫描：单叶子 `*` / `+` 的指针循环，以及 `*(A… | S)` 对只有尾分支匹配的元素的扫描（短字符串
@@ -972,6 +980,8 @@ AOT 用于展开已经验证的规则计划，不直接实现机器码后端。�
   记录与事件数不变。full 策略下是取舍：词法一组让 lex +8.7%（103.048 → 112.053 ms，corpus full +5.6%），
   操作符链 parse -18.6%，累计 lex +4.1%、parse -17.9%、full 160.268 → 153.636 ms（-4.1%）。+8.7% 在
   trie 的补记循环：full 策略下 winner 之前的每个字面量都要补记，而补记按下标线性查找（MSVC 把 fold 里的
-  `index == I` 编成比较链）；旧 trie 的直线补记只有 +2.4%。改成直线展开是下一步，不在本次测量里。
+  `index == I` 编成比较链）；旧 trie 的直线补记只有 +2.4%。改成直线展开后收回（2026-12-21，两次对照）：
+  full 策略下 lex -9.7% 和 -8.9%，single 配置下 -4.0% 和 -4.2%；与这条链相乘，full 策略下 lex 对
+  `816ca63` 为 -5.1% 至 -6.0%，full -9.3% 至 -10.0%，single 配置下 lex -25.1%、full -24.8% 至 -25.6%。
   trie 的第一次形态（33 个字面量逐个传参、不内联，补记遍历全部字面量）在 single 配置下 lex 只有 -5.0%、
   expr-dense +4.9%，改成走 next 表并按下标提前停止后重测，记录里的数字都是重测的。

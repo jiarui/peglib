@@ -2092,3 +2092,98 @@ fails on C4702, unreachable code, in `capture_alt` as `capture_test.cpp` and
 `capture_events_test.cpp` instantiate it; the baseline `816ca63` fails the
 same way on the same function, and built in Debug without `/WX` its tests
 pass. MSVC only; there is no GCC or Clang on this machine.
+
+## The trie's record pass as a straight line on 2026-12-21
+
+The trie of the day before found the literal to record by its number: a loop
+over the literals before the winner whose body was a fold comparing `index`
+with every `I`, which MSVC made a chain of compares, `cmp dword ptr [rcx], 0`,
+then `…, 1`, `…, 2` and so on to 32, around a call to
+`capture_trie_record_indexed<I>`. Under the full policy every failed literal
+before the winner is recorded; under the single one the first is, and the next
+ends the pass. Either way the loop, its closure and the chain ran for each
+evaluation of `ops`.
+
+The pass is now `capture_trie_record_pass`, one instantiation for a trie: the
+literals laid out one after another, each with its limit, its failure test and
+its own record call, `keeps_failure_at` inlined and the record out of line in
+the cold part. A literal at the limit ends the pass at once, `limit` 0 with the
+first compare. The first form of the change, the same fold inside a `[&]`
+lambda, stayed out of line and reloaded its captures through pointers for
+every literal, six loads a literal in the listing; the functions with explicit
+arguments are what is committed.
+
+### How measured
+
+Two comparisons of `b2`, the build of `f083b3b` (the build the record above
+ends with), against `b3`, the build of the tree of this commit, the same two
+binaries both times (`frontend_pinned.ps1 -Base … -New … -Memory`): the first
+from 22:46 to 23:01 on 2026-12-20, the second from 08:38 to 08:52 on
+2026-12-21. The calibrations, `b2`'s bench on the corpus under the single
+policy, read 60.1–69.0 ms in the first run, whose single-policy section moved
+from 60 to 66 within its bursts, and 58.3–66.3 in the second, the rest of
+which is within 58–63.
+
+### End to end
+
+`yueshi_frontend_bench --capture`, eight AB/BA rounds of 20 timed iterations,
+medians, ms; each cell is base → new (change; control).
+
+| | first run | second run |
+|---|---|---|
+| full policy, `lex` corpus | 122.685 → 110.775 (**-9.7%**; 0.2%) | 113.479 → 103.435 (**-8.9%**; 0.2%) |
+| full policy, `lex` micro | 21.236 → 19.366 (-8.8%; 0.4%) | 20.008 → 18.045 (-9.8%; -1.3%) |
+| full policy, `full` corpus | 176.300 → 166.708 (-5.4%; 0.5%) | 163.799 → 153.720 (-6.2%; -0.4%) |
+| full policy, `parse` corpus | 51.668 → 51.895 (0.4%; 1.1%) | 48.102 → 48.218 (0.2%; 0.0%) |
+| single policy, `lex` corpus | 24.639 → 23.650 (**-4.0%**; 1.5%) | 24.340 → 23.323 (**-4.2%**; 0.4%) |
+| single policy, `lex` micro | 5.439 → 5.164 (-5.0%; 3.9%) | 5.301 → 5.069 (-4.4%; -1.3%) |
+| single policy, `full` corpus | 60.936 → 60.170 (-1.3%; 4.3%) | 61.002 → 59.582 (-2.3%; -1.7%) |
+| single policy, `parse` corpus | 35.385 → 35.365 (-0.1%; 2.9%) | 35.515 → 35.574 (0.2%; -0.5%) |
+
+The micro loads on their own (`--full-only`, the single policy), the first run
+and the second: lex-scan 1.535 → 1.517 (-1.2%; -0.2%) and 1.409 → 1.388
+(-1.5%; 0.1%), expr-dense 4.540 → 4.425 (-2.5%; -0.7%) and 4.243 → 4.234
+(-0.2%; 0.8%), stat-dispatch 7.724 → 7.566 (-2.1%; 1.3%) and 7.187 → 6.727
+(-6.4%; -1.1%).
+
+- **Under the full policy the cost of the record pass is gone: `lex` reads 9%
+  lower, 9.7% and 8.9% on the corpus and 8.8% and 9.8% on the micro input,
+  with controls within 1.3%, and corpus `full` 5.4% and 6.2% lower.** The
+  record above left `lex` 4.1% above `816ca63` and `full` 4.1% below; the
+  product of the medians puts `lex` at 96.9–97.8 ms, 5.1–6.0% below the
+  baseline's 103.048, and `full` at 144.2–145.3, 9.3–10.0% below 160.268.
+- **Under the single policy `lex` reads 4% lower as well**, 4.0% and 4.2% on
+  the corpus and 4.4% and 5.0% on the micro input. The pass does the same
+  work there, one record and the one that ends it for each evaluation of
+  `ops`; what went is the loop, the closure and the chain around the two, on
+  this corpus 51,953 evaluations a pass. Every round of the first run is
+  lower, -0.8% to -8.3%, in a section whose calibration moved by 8%; the
+  second run's control is 0.4%. With the record above, `lex` stands at
+  21.5 ms against the baseline's 28.714 (-25.1% and -25.3%) and `full` at
+  54.0–54.6 against 72.659 (-24.8% to -25.6%).
+
+### Recognition and fold
+
+`yueshi_frontend_phases --suite corpus` on `b3`, medians of seven pinned
+runs, ms, the first run and the second: the lexer with events 20.435 and
+18.939, without storage 18.465 and 16.560, the Token fold 4.768 and 4.434; the
+parser with events 26.288 and 24.364, without storage 22.176 and 20.638, the
+AST fold from the events 13.697 and 12.728. One build read in two sessions a
+tenth apart: the comparisons above are the numbers.
+
+### Memory
+
+Corpus, `--capture --diag-single`: allocated bytes, allocation calls, live
+peak and retained bytes are the same to the byte on both sides in both runs;
+the process peaks move by less than 1%.
+
+### Verification
+
+`ALL_BUILD` without warnings and 34/34 in CTest on the tree of this commit:
+32 in the batch, where `peglib_configure_is_clean` and `peglib_as_subproject`
+failed because the shell that ran CTest carried a variable named `RC`, which
+CMake takes for the resource compiler, and both passed at once in a shell
+without it. `peglib_test` in Release: 282 cases, 105,604 assertions. The
+semantic and the diagnostic fingerprints of all 351 rows agree in both
+comparisons. A Debug build under `/WX` still stops at C4702 in `capture_alt`;
+that is the next commit's.
