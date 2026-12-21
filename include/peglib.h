@@ -22,13 +22,11 @@
 // are ordinary C++ over `>>`, `|`, `*`, `+`, `-`, `!`, `&`, `cut` and the
 // leaves (`digit`, `lit("if")`, `tok('x')`, `rng('a', 'z')`, ...); see
 // README.md and docs/DESIGN.md section 3.
+//
+// This umbrella provides the tree and capture executors plus file input.
+// Use peglib/core.h for the tree executor alone.
 #pragma once
 
-#include "peglib/context.h"
-#include "peglib/diagnostic.h"
-#include "peglib/expr.h"
-#include "peglib/fold.h"
-#include "peglib/grammar.h"
-#include "peglib/input.h"
-#include "peglib/leaves.h"
-#include "peglib/sourcemap.h"
+#include "peglib/core.h"
+#include "peglib/capture.h"
+#include "peglib/file.h"

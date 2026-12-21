@@ -24,7 +24,6 @@
 // The macros are verified on MSVC 14.51 (new and traditional preprocessor)
 // and GCC 15 (docs/DESIGN.md, appendix A). Keep library macros this simple.
 #pragma once
-#include "peglib/capture.h"
 #include "peglib/fold.h"
 
 #include <algorithm>
@@ -39,6 +38,8 @@ namespace peg
 {
 namespace detail
 {
+
+struct CaptureStats;
 
 // Whether M is a rule handle. RULE's tag asks whether the grammar has the
 // rule's action, label or recovery spec by looking for a member of a known
@@ -567,66 +568,20 @@ struct grammar
     // that reaches no left recursion records semantic events, which the fold
     // reads in order (detail::capture_sparse_v): sequences, transparent rules
     // and void expressions record nothing. Any other rule keeps the linked
-    // graph, whose seed graph grows left recursion.
+    // graph, whose seed graph grows left recursion. The entry definitions are
+    // provided by peglib/capture.h; the full peglib.h includes it.
     template<class Tag, class Ctx>
     [[nodiscard]] static std::optional<detail::rule_result<NodeType, Tag>>
-    parse_ast_capture(rule_ref<Tag> /*rule*/,
+    parse_ast_capture(rule_ref<Tag> rule,
                       Ctx& ctx
 #if defined(PEGLIB_CAPTURE_STATS)
                       ,
                       detail::CaptureStats* stats = nullptr
 #endif
-    )
-    {
-        if constexpr (detail::capture_sparse_v<Derived, Tag>) {
-#if defined(PEGLIB_CAPTURE_STATS)
-            detail::CaptureContext<Ctx, true> capture{ctx, stats};
-#else
-            detail::CaptureContext<Ctx, true> capture{ctx};
-#endif
-            const auto r = detail::run_capture<Derived, Tag>(capture);
-#if defined(PEGLIB_CAPTURE_STATS)
-            if (stats != nullptr) {
-                *stats = capture.log.statistics(r.capture);
-            }
-#endif
-            if (!r.success) {
-                return std::nullopt;
-            }
-            try {
-                return detail::fold_events<Derived, Tag>(ctx, capture.log, r.capture);
-            } catch (...) {
-                ctx.clear_memo();
-                throw;
-            }
-        } else {
-#if defined(PEGLIB_CAPTURE_STATS)
-            detail::CaptureContext<Ctx> capture{ctx, stats};
-#else
-            detail::CaptureContext<Ctx> capture{ctx};
-#endif
-            const auto r = detail::run_capture<Derived, Tag>(capture);
-#if defined(PEGLIB_CAPTURE_STATS)
-            if (stats != nullptr) {
-                *stats = capture.log.statistics(r.capture);
-            }
-#endif
-            if (!r.success) {
-                return std::nullopt;
-            }
-            try {
-                return detail::fold_rule<Derived, Tag>(ctx, capture.log.view(r.capture));
-            } catch (...) {
-                ctx.clear_memo();
-                throw;
-            }
-        }
-    }
+    );
+
     template<class Ctx>
-    [[nodiscard]] static auto parse_ast_capture(Ctx& ctx)
-    {
-        return parse_ast_capture(Derived::_peg_start, ctx);
-    }
+    [[nodiscard]] static auto parse_ast_capture(Ctx& ctx);
 
     template<class Tag, class Ctx>
     [[nodiscard]] static std::optional<detail::rule_result<NodeType, Tag>>
@@ -636,21 +591,10 @@ struct grammar
                                 ,
                                 detail::CaptureStats* stats = nullptr
 #endif
-    )
-    {
-        const detail::ConsumingFold consuming{ctx};
-#if defined(PEGLIB_CAPTURE_STATS)
-        return parse_ast_capture(rule, ctx, stats);
-#else
-        (void)rule;
-        return parse_ast_capture(rule, ctx);
-#endif
-    }
+    );
+
     template<class Ctx>
-    [[nodiscard]] static auto parse_ast_capture_consuming(Ctx& ctx)
-    {
-        return parse_ast_capture_consuming(Derived::_peg_start, ctx);
-    }
+    [[nodiscard]] static auto parse_ast_capture_consuming(Ctx& ctx);
 
     // Graphviz DOT digraph of the rules reachable from the start rule (or
     // from a given rule): a node per rule, an edge per reference, the start

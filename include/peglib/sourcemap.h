@@ -7,7 +7,7 @@
 // (column - 1 on a 0-based column) and return a wrapped offset; it now
 // returns npos, like an out-of-range line.
 #pragma once
-#include "peglib/input.h"
+#include "peglib/input_core.h"
 
 #include <algorithm>
 #include <cassert>
@@ -39,14 +39,10 @@ public:
     explicit SourceMap(std::string_view source_) : m_contiguous{source_} { prescan(); }
 
     // The FileSource must outlive this SourceMap. PageSize is deduced; the
-    // source is held type-erased so SourceMap stays non-templated.
+    // source is held type-erased so SourceMap stays non-templated. The
+    // definition is provided by peglib/file.h.
     template<std::size_t PageSize>
-    explicit SourceMap(const FileSource<char, PageSize>& source)
-        : m_file_source{&source}, m_file_size{&SourceMap::impl_size<FileSource<char, PageSize>>},
-          m_file_at{&SourceMap::impl_at<FileSource<char, PageSize>>}
-    {
-        prescan_file();
-    }
+    explicit SourceMap(const FileSource<char, PageSize>& source);
 
     SourceMap(const SourceMap&) = default;
     SourceMap(SourceMap&&) noexcept = default;

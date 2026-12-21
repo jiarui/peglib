@@ -36,7 +36,8 @@
 #include <utility>
 #include <vector>
 
-#include "peglib.h"
+#include "peglib/core.h"
+#include "peglib/capture.h"
 #include "lua/ast.h"
 #include "lua/lex.h"
 

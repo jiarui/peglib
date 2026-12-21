@@ -29,8 +29,8 @@ namespace ys
         // node arena and shares the source/decoded TextStore. On failure,
         // `errors` holds the diagnostic strings and `ast` is std::nullopt.
         // `chunkname` is the source name used in error messages. `Diag` is the
-        // diagnostic policy of both stages; compile_source is the default
-        // policy, instantiated in compile.cpp.
+        // diagnostic policy of both stages; the full and single policies are
+        // instantiated in compile.cpp and compile_single.cpp, respectively.
         template<class Diag = peg::diag_full>
         ParseResult compile_source(std::string source,
                                    std::string chunkname = "input",
@@ -69,5 +69,7 @@ namespace ys
         }
 
         extern template ParseResult compile_source(std::string, std::string, ParserMode);
+        extern template ParseResult compile_source<peg::diag_single>(
+            std::string, std::string, ParserMode);
     } // namespace lua
 }

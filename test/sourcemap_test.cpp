@@ -8,6 +8,7 @@
 #include <string_view>
 
 #include "support.hpp"
+#include "peglib/file.h"
 
 TEST_CASE("sourcemap-empty-source")
 {

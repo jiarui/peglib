@@ -20,7 +20,7 @@
 #include <string_view>
 #include <vector>
 
-#include "peglib.h"
+#include "peglib/context.h"
 #include "lua/ast.h"
 #include "lua/lex.h"  // Token, StreamToken, TokenStream, TokenID, ParserUser
 #include "lua/parser_grammar.h"
@@ -36,9 +36,8 @@ namespace ys
         };
 
         // The diagnostic policy is a type parameter: BasicParser<peg::diag_single>
-        // keeps one expectation at the furthest failure. Parser is the default
-        // policy; it is instantiated in parser.cpp and nowhere else, while
-        // another policy is instantiated by the translation unit that uses it.
+        // keeps one expectation at the furthest failure. Both policies' tree and
+        // capture entries are instantiated separately in parser_*_*.cpp.
         template<class Diag = peg::diag_full>
         class BasicParser {
         public:
@@ -66,10 +65,7 @@ namespace ys
             {
                 AstDocument document{m_stream.shared_store()};
                 m_context.user().doc = &document;
-                using LuaParser = parserconv::LuaParser;
-                auto ast = mode == ParserMode::capture
-                               ? LuaParser::parse_ast_capture(LuaParser::chunk, m_context)
-                               : LuaParser::parse_ast(LuaParser::chunk, m_context);
+                auto ast = mode == ParserMode::capture ? parse_capture() : parse_tree();
                 m_consumed = m_context.mark();
 #ifdef YS_PARSER_DEBUG
                 std::cerr << "[parser] parse_ast: ast=" << (ast ? "has_value" : "nullopt")
@@ -135,6 +131,9 @@ namespace ys
             [[nodiscard]] const TokenStream& token_stream() const noexcept { return m_stream; }
 
         private:
+            std::optional<AstNode> parse_tree();
+            std::optional<AstNode> parse_capture();
+
             static TokenStream make_compat_stream(std::vector<Token> tokens);
 
             // Build a human-readable "expected ..." suffix from a Diagnostic's
@@ -169,7 +168,6 @@ namespace ys
         };
 
         using Parser = BasicParser<>;
-        extern template class BasicParser<>;
 
     } // namespace lua
 }

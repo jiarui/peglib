@@ -405,6 +405,25 @@ What there is to do about it:
 
 ## Compile time
 
+### Current engine: 2026-12-21 compile-memory baseline
+
+Visual Studio 18 / MSVC 19.51 Release, default `ALL_BUILD`, `--parallel 1`.
+The measurement polls the build's compiler process tree every 75 ms and records
+`PeakWorkingSet64`; the table uses the largest observed single-compiler peak.
+Both complete builds succeeded.
+
+| version | peak compiler memory | change |
+|---|---:|---:|
+| modular headers, before constexpr probe deduplication | 9265.5 MiB | baseline |
+| reuse the body probe for FIRST/choice-table initialization | 8878.5 MiB | -4.2% |
+
+The second value is the baseline for subsequent compile-memory work. The
+machine changed power state during the comparison, so wall-clock times are not
+compared. Raw process samples and build logs are under
+`build-compile-experiment/` when that directory is retained.
+
+### Earlier translation-unit measurements
+
 A grammar is C++, so what it costs to compile is part of what it costs.
 `compile_time.cmake` builds each translation unit below three times from
 scratch, reports the best, and subtracts the time the build tool takes by

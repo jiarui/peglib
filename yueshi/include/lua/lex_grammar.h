@@ -26,7 +26,8 @@
 #include <optional>
 #include <string_view>
 
-#include "peglib.h"
+#include "peglib/core.h"
+#include "peglib/capture.h"
 #include "lua/lex.h"
 
 namespace ys

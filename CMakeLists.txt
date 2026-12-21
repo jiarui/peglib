@@ -29,8 +29,8 @@ add_library(peglib::peglib ALIAS peglib)
 
 # Nothing is defined for MSVC here. The headers are clean under /W4 /WX by
 # themselves, also for a consumer that copies include/ (the one call MSVC
-# reports, std::fopen, is scoped in input.h); _CRT_SECURE_NO_WARNINGS on this
-# target would reach the consumer's own translation units.
+# reports, std::fopen, is scoped in file_source.h); _CRT_SECURE_NO_WARNINGS on
+# this target would reach the consumer's own translation units.
 
 # ---------------------------------------------------------------------------
 # Options
@@ -109,6 +109,23 @@ if(PEGLIB_BUILD_TESTS OR PEGLIB_BUILD_YUESHI)
     if(PROJECT_IS_TOP_LEVEL)
         enable_testing()
     endif()
+endif()
+
+# Compile the ordinary Lua frontend once for every consumer. Benchmark targets
+# keep their own objects because their optimization and instrumentation differ.
+if(PEGLIB_BUILD_TESTS OR (PEGLIB_BUILD_YUESHI AND UNIX))
+    set(peglib_yueshi_frontend_sources
+        "${PROJECT_SOURCE_DIR}/yueshi/src/lua/compile.cpp"
+        "${PROJECT_SOURCE_DIR}/yueshi/src/lua/compile_single.cpp"
+        "${PROJECT_SOURCE_DIR}/yueshi/src/lua/lex.cpp"
+        "${PROJECT_SOURCE_DIR}/yueshi/src/lua/parser.cpp"
+        "${PROJECT_SOURCE_DIR}/yueshi/src/lua/parser_tree_full.cpp"
+        "${PROJECT_SOURCE_DIR}/yueshi/src/lua/parser_tree_single.cpp"
+        "${PROJECT_SOURCE_DIR}/yueshi/src/lua/parser_capture_full.cpp"
+        "${PROJECT_SOURCE_DIR}/yueshi/src/lua/parser_capture_single.cpp")
+    add_library(peglib_yueshi_frontend OBJECT ${peglib_yueshi_frontend_sources})
+    target_link_libraries(peglib_yueshi_frontend PUBLIC peglib)
+    target_include_directories(peglib_yueshi_frontend PUBLIC yueshi/include)
 endif()
 
 if(PEGLIB_BUILD_TESTS)

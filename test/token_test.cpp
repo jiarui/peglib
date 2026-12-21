@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "support.hpp"
+#include "peglib/capture.h"
 
 // A lexer token: an id, and a payload that makes it neither trivially
 // copyable nor literal.

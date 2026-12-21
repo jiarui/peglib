@@ -14,12 +14,15 @@
 #   empty           int main() {} - what the build tool and the compiler cost
 #                   by themselves. Reported next to every other line.
 #   headers         an empty translation unit that includes <peglib.h>
+#   core_headers    the same, with <peglib/core.h>
 #   bench           test/perf/bench.cpp: four grammars over char, no actions
 #   json            the JSON example test: a DOM through typed actions, a skipper
 #   lua             the Lua example test: a Token grammar, and a grammar with
 #                   left recursion
 #   yueshi_lex      yueshi/src/lua/lex.cpp: yueshi's lexer grammar, 13 rules
-#   yueshi_parser   yueshi/src/lua/parser.cpp: yueshi's token grammar, 65 rules
+#   yueshi_parser_{tree,capture}_{full,single}
+#                   yueshi's token grammar, one executor and diagnostic policy
+#                   per translation unit
 #
 # Nothing runs here, so MSVC's small default stack does not matter. The other
 # figure to watch on MSVC is C1202 (docs/DESIGN.md 4.5): a limit on how much
@@ -48,6 +51,7 @@ file(REMOVE_RECURSE "${scratch}")
 file(MAKE_DIRECTORY "${scratch}")
 file(WRITE "${scratch}/empty.cpp" "int main() { return 0; }\n")
 file(WRITE "${scratch}/headers.cpp" "#include \"peglib.h\"\nint main() { return 0; }\n")
+file(WRITE "${scratch}/core_headers.cpp" "#include \"peglib/core.h\"\nint main() { return 0; }\n")
 
 # The scratch project. Every target is an OBJECT library: a compile and
 # nothing else.
@@ -80,6 +84,8 @@ endfunction()
 tu(empty empty.cpp)
 tu(headers headers.cpp)
 target_include_directories(headers PRIVATE ${root}/include)
+tu(core_headers core_headers.cpp)
+target_include_directories(core_headers PRIVATE ${root}/include)
 tu(bench ${root}/test/perf/bench.cpp)
 target_include_directories(bench PRIVATE ${root}/include ${root}/test/perf)
 foreach(example json lua)
@@ -89,9 +95,11 @@ foreach(example json lua)
     target_compile_definitions(${example} PRIVATE
         PEGLIB_TEST_DATA_DIR="${root}/test" PEGLIB_PROJECT_ROOT="${root}")
 endforeach()
-foreach(front lex parser)
-    tu(yueshi_${front} ${root}/yueshi/src/lua/${front}.cpp)
-    target_include_directories(yueshi_${front} PRIVATE ${root}/include ${root}/yueshi/include)
+tu(yueshi_lex ${root}/yueshi/src/lua/lex.cpp)
+target_include_directories(yueshi_lex PRIVATE ${root}/include ${root}/yueshi/include)
+foreach(part IN ITEMS tree_full tree_single capture_full capture_single)
+    tu(yueshi_parser_${part} ${root}/yueshi/src/lua/parser_${part}.cpp)
+    target_include_directories(yueshi_parser_${part} PRIVATE ${root}/include ${root}/yueshi/include)
 endforeach()
 
 message(STATUS "compile_time: ${CMAKE_CXX_COMPILER_ID} ${CMAKE_CXX_COMPILER_VERSION}, "
@@ -103,7 +111,9 @@ file(WRITE "${scratch}/CMakeLists.txt" "${scratch_lists}")
 
 # TARGETS=<subset> is for trying the script itself.
 if(NOT TARGETS)
-    set(targets empty headers bench json lua yueshi_lex yueshi_parser)
+    set(targets empty headers core_headers bench json lua yueshi_lex
+        yueshi_parser_tree_full yueshi_parser_tree_single
+        yueshi_parser_capture_full yueshi_parser_capture_single)
 else()
     set(targets empty ${TARGETS})
 endif()

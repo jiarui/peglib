@@ -643,9 +643,10 @@ throw 的动作内联之后，会把其后任何语句报成 C4702（`/WX` 下�
 `compile_source(..., ParserMode::capture)` 使用该实验入口；完整 capture 编译同时覆盖词法与语法，
 默认 `ParserMode::tree` / `LexerMode::tree` 保持原路径。诊断策略是这三个入口的类型参数：
 `BasicTokenizer<Diag>`、`BasicParser<Diag>`、`compile_source<Diag>`，`Tokenizer`、`Parser` 和
-`compile_source` 是默认 `diag_full` 的别名。词法的两种策略都在 `lex.cpp` 实例化；parser 只在
-`parser.cpp` 实例化默认策略，另一种策略由使用它的翻译单元实例化，因为第二份 parser 实例化要约四分半
-分钟。`ParserMode` 定义在 `parser.h`。
+`compile_source` 是默认 `diag_full` 的别名。词法的两种策略都在 `lex.cpp` 实例化；parser 的
+tree/capture 入口在 `parser_{tree,capture}_{full,single}.cpp` 分四种组合显式实例化，
+`compile_source` 的两种策略分别在 `compile.cpp` 和 `compile_single.cpp` 实例化。普通构建通过
+`peglib_yueshi_frontend` OBJECT 库在所有可执行文件间共享这些对象。`ParserMode` 定义在 `parser.h`。
 
 ### 4.3.3 确定性计划：字面量 trie、FIRST 表、正规扫描与操作符链
 
@@ -689,7 +690,7 @@ throw 的动作内联之后，会把其后任何语句报成 C4702（`/WX` 下�
   后不再探测。fold（`fold_chain_level`）按同样的层级递归：先 fold 操作数，遇到本级的操作符就取它
   的叶子和后面的操作数，最后以（首操作数的起点，本级结束处）为 span 调用本级的 ACT，参数是
   `(first, rest)`，右结合是 `(first, optional)`。这和原阶梯对每条规则的调用逐个相同，顺序也相同。
-  `fold.h` 只留一个钩子：`rule_event_plan<G, Tag, Ctx>` 默认为空，capture.h 对链上的规则给出特化。
+  `capture_fold.h` 只留一个钩子：`rule_event_plan<G, Tag, Ctx>` 默认为空，capture.h 对链上的规则给出特化。
 
 每个计划都有差分测试（`capture_deterministic_test.cpp`、`operator_chain_test.cpp`）：同一个文法
 走 `parse_ast`（tree 执行器，不含任何计划）和 `parse_ast_capture`，比较结果、消费位置、full 与
@@ -1014,17 +1015,23 @@ Clang 构建会在同样的单元上做同样的检查）。同一轮还抓到�
 
 ```
 include/
-  peglib.h              伞头文件
+  peglib.h              完整伞头文件：core + capture + file
   peglib/
+    core.h              tree 执行器、文法接口与内存输入的轻量入口
     diagnostic.h        ExpectedItem、Diagnostic、ParseError、RecoverSpec
-    input.h             Span、InputSourceBase、SpanSource、FileSource、from_file
+    diagnostic_format.h Diagnostic 的 SourceMap 格式化，按需包含
+    input_core.h        Span、InputSourceBase、SpanSource
+    input.h             兼容输入入口，包含文件输入与适配
+    file.h              FileSource 的 Context/SourceMap 适配与 from_file
+    file_source.h       分页 FileSource 与 InputSourceBase 适配
     sourcemap.h         字节偏移 ↔ (行, 列)
     context.h           引擎内核：memo、LR、cut、arena、诊断状态、UserData；RuleEntity
     leaves.h            叶子与运算数协议（PegExpr）
     expr.h              表达式类型、子表达式的存储（child_list）、result_type、produces_node、运算符、规则绑定
-    capture.h           实验的可回滚 capture 识别：链接图与稀疏语义事件两种日志（4.3.1、4.3.2），确定性计划（4.3.3）
-    fold.h              TreeNode / CaptureView 共用的静态 fold，以及读语义事件的游标 fold（parse_ast 与 parse_ast_capture 的值的来源）
-    grammar.h           RULE / ACT / PEG_* 宏、叶子的注入、parse / parse_tree / parse_ast / parse_ast_capture / to_dot / parse_string 入口
+    capture.h           实验的可回滚 capture 识别与 parse_ast_capture 入口定义（4.3）
+    capture_fold.h      稀疏语义事件的游标 fold
+    fold.h              TreeNode / CaptureView 共用的静态 fold
+    grammar.h           RULE / ACT / PEG_* 宏、叶子注入与入口声明；capture 入口定义在 capture.h
 test/
   *_test.cpp            库测试，一个可执行文件 peglib_test；support.hpp
   json_test.cpp         例子：JSON（带 skipper 的 DOM），自己的可执行文件

@@ -12,6 +12,7 @@
 #include <system_error>
 
 #include "support.hpp"
+#include "peglib/file.h"
 
 #if !defined(_WIN32)
 #include <unistd.h>

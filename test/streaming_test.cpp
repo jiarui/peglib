@@ -17,6 +17,7 @@
 #include <string>
 
 #include "support.hpp"
+#include "peglib/file.h"
 
 // Two alternatives, each consuming a discriminator token, a run of padding,
 // a cut inside its own commit region, then a tail. The enclosing choice keeps

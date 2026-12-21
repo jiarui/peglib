@@ -19,7 +19,11 @@
 #include "lua/free_vars.h"
 #include "lua/heap.h"
 #include "lua/value.h"
-#include "peglib.h"   // peg::SourceMap (for error location rendering)
+
+namespace peg
+{
+class SourceMap;
+}
 
 namespace ys
 {

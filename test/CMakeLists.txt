@@ -44,7 +44,7 @@ target_compile_options(peglib_test_warnings INTERFACE
 #
 # No _CRT_SECURE_NO_WARNINGS with /W4 /WX: the tests compile the headers the
 # way a consumer that copies include/ does, and they are clean there by
-# themselves (std::fopen in input.h is scoped with a pragma). The peglib
+# themselves (std::fopen in file_source.h is scoped with a pragma). The peglib
 # target does not define it either.
 #
 # -Wno-c2y-extensions: clang 22+ (under -Wpedantic) flags __COUNTER__ — used by
@@ -57,6 +57,8 @@ if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang"
    AND CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL "22")
     target_compile_options(peglib_test_warnings INTERFACE -Wno-c2y-extensions)
 endif()
+
+target_link_libraries(peglib_yueshi_frontend PRIVATE peglib_test_warnings)
 
 # Every test executable: peglib, the shared doctest main, the strict flags,
 # the vendored doctest header as a SYSTEM include path, and two paths. The
@@ -108,10 +110,8 @@ peglib_add_test(peglib_commit_test commit_test.cpp)
 # StreamToken text references, AST fold/move semantics, and compatibility
 # adapters. Only lexer/parser/compile TUs are needed (no POSIX evaluator).
 peglib_add_test(peglib_yueshi_frontend_test
-    yueshi_frontend_test.cpp
-    ../yueshi/src/lua/lex.cpp
-    ../yueshi/src/lua/parser.cpp
-    ../yueshi/src/lua/compile.cpp)
+    yueshi_frontend_test.cpp)
+target_link_libraries(peglib_yueshi_frontend_test PRIVATE peglib_yueshi_frontend)
 target_include_directories(peglib_yueshi_frontend_test PRIVATE
     ${PROJECT_SOURCE_DIR}/yueshi/include)
 
@@ -123,10 +123,8 @@ peglib_add_test(peglib_yueshi_compat_test
     ../yueshi/test/lex_correctness.cpp
     ../yueshi/test/parser_test.cpp
     ../yueshi/test/parser_structure.cpp
-    ../yueshi/test/parser_corpus.cpp
-    ../yueshi/src/lua/lex.cpp
-    ../yueshi/src/lua/parser.cpp
-    ../yueshi/src/lua/compile.cpp)
+    ../yueshi/test/parser_corpus.cpp)
+target_link_libraries(peglib_yueshi_compat_test PRIVATE peglib_yueshi_frontend)
 target_include_directories(peglib_yueshi_compat_test PRIVATE
     ${PROJECT_SOURCE_DIR}/yueshi/include
     ${PROJECT_SOURCE_DIR}/yueshi/test)
@@ -293,9 +291,7 @@ if(PEGLIB_BUILD_BENCHMARKS)
     # on Windows and when PEGLIB_BUILD_YUESHI is OFF.
     add_executable(yueshi_frontend_bench
         perf/frontend_bench.cpp
-        ../yueshi/src/lua/compile.cpp
-        ../yueshi/src/lua/lex.cpp
-        ../yueshi/src/lua/parser.cpp)
+        ${peglib_yueshi_frontend_sources})
     target_link_libraries(yueshi_frontend_bench PRIVATE peglib peglib_test_warnings)
     target_include_directories(yueshi_frontend_bench PRIVATE
         ${PROJECT_SOURCE_DIR}/yueshi/include)
@@ -331,9 +327,7 @@ if(PEGLIB_BUILD_BENCHMARKS)
         foreach(memory_target IN ITEMS yueshi_frontend_memory yueshi_frontend_rss)
             add_executable(${memory_target}
                 perf/frontend_bench.cpp
-                ../yueshi/src/lua/compile.cpp
-                ../yueshi/src/lua/lex.cpp
-                ../yueshi/src/lua/parser.cpp)
+                ${peglib_yueshi_frontend_sources})
             target_link_libraries(${memory_target} PRIVATE peglib peglib_test_warnings psapi)
             target_include_directories(${memory_target} PRIVATE
                 ${PROJECT_SOURCE_DIR}/yueshi/include)

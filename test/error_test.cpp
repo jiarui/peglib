@@ -9,6 +9,7 @@
 #include <string_view>
 
 #include "support.hpp"
+#include "peglib/diagnostic_format.h"
 
 struct PEG_GRAMMAR(ErrG, void)
 {

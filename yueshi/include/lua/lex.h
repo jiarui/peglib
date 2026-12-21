@@ -16,7 +16,7 @@
 #include <utility>
 #include <vector>
 
-#include "peglib.h"
+#include "peglib/context.h"
 #include "lua/text.h"
 
 namespace ys

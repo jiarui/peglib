@@ -730,16 +730,30 @@ tests into its `ctest`.
 
 ## Layout
 
+`peglib.h` remains the complete umbrella. To reduce compilation work, include
+`peglib/core.h` for tree parsing over memory, add `peglib/capture.h` only for
+`parse_ast_capture`, and add `peglib/file.h` only for `FileSource`/`from_file`.
+`Diagnostic::format` is provided by `peglib/diagnostic_format.h` (also included
+by `file.h`). The capture and file headers provide opt-in out-of-line member
+definitions and adapters, so grammar types keep one definition in every TU.
+
 ```
 include/
-  peglib.h            the umbrella
+  peglib.h            complete umbrella: core + capture + file
   peglib/
+    core.h            tree executor and memory input
     grammar.h         PEG_GRAMMAR, RULE, ACT, PEG_*, the entries
     expr.h, leaves.h  operators and leaves
-    fold.h            the fold behind parse_ast
+    fold.h            the TreeNode/CaptureView fold behind parse_ast
+    capture.h         capture executor and parse_ast_capture definitions
+    capture_fold.h    sparse semantic-event fold
     context.h         the engine: memo, left recursion, cut, recovery
     diagnostic.h      Diagnostic, ParseError, recovery specs
-    input.h           SpanSource, FileSource
+    diagnostic_format.h SourceMap-backed Diagnostic formatting
+    input_core.h      Span, InputSourceBase, SpanSource
+    input.h           compatibility input entry, including file support
+    file.h            FileSource Context/SourceMap adapters and from_file
+    file_source.h     paged FileSource and its input adapter
     sourcemap.h       offset <-> line and column
 test/
   *_test.cpp          the tests (peglib_test), test/compile_fail/ (grammars

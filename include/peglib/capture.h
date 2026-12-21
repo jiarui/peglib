@@ -3,11 +3,11 @@
 // is a parent/child graph: failed branches rewind records and shared sibling
 // links, the final graph is folded without materializing TreeNodes. The
 // sparse log is for a rule that reaches no left recursion: semantic events
-// in the order the fold reads them (fold.h), where backtracking is a
+// in the order the fold reads them (capture_fold.h), where backtracking is a
 // truncation.
 #pragma once
-#include "peglib/expr.h"
-#include "peglib/fold.h"
+#include "peglib/capture_fold.h"
+#include "peglib/grammar.h"
 
 #include <algorithm>
 #include <array>
@@ -874,7 +874,7 @@ inline CaptureChildren::Iterator CaptureChildren::begin() const
 }
 
 // The sparse log: the semantic events of a parse, in the order the fold
-// reads them (fold.h). An event that heads others, a rule's, an
+// reads them (capture_fold.h). An event that heads others, a rule's, an
 // alternation's or a repetition's, is opened before them and closed once
 // they are written; a leaf is one complete event. Backtracking is a
 // truncation: no event links to another, so there is nothing to undo.
@@ -2685,7 +2685,7 @@ struct capture_first_table<
     Skip,
     Key,
     true,
-    std::void_t<std::integral_constant<int, (capture_first_table_value<G, Tag, Skip, Key>(), 0)>>>
+    std::enable_if_t<capture_constexpr_body_v<G, Tag, Skip>>>
     : std::true_type
 {
     static constexpr CaptureFirstTable table = capture_first_table_value<G, Tag, Skip, Key>();
@@ -4295,18 +4295,10 @@ private:
 
 // A plan whose body is a constant expression is built at compile time; one
 // whose grammar has expressions that are not literal types is initialized on
-// first use.
+// first use. Reuse the body probe instead of constructing the complete table
+// once for detection and again for static initialization.
 template<class G, class Tag, bool Skip, class Ctx, class Body, class = void>
-inline constexpr bool capture_constexpr_plan_v = false;
-template<class G, class Tag, bool Skip, class Ctx, class Body>
-inline constexpr bool capture_constexpr_plan_v<
-    G,
-    Tag,
-    Skip,
-    Ctx,
-    Body,
-    std::void_t<std::integral_constant<int, (CaptureRulePlan<G, Tag, Skip, Ctx, Body, true>{}, 0)>>>
-    = true;
+inline constexpr bool capture_constexpr_plan_v = capture_constexpr_body_v<G, Tag, Skip>;
 
 // ---------------------------------------------------------------------------
 // Operator chains
@@ -5791,3 +5783,99 @@ CaptureResult run_capture(CaptureContext<Ctx, Sparse>& capture)
 }
 
 } // namespace peg::detail
+
+
+namespace peg
+{
+
+template<class Derived, class NodeType>
+template<class Tag, class Ctx>
+std::optional<detail::rule_result<NodeType, Tag>>
+grammar<Derived, NodeType>::parse_ast_capture(rule_ref<Tag> /*rule*/,
+                                              Ctx& ctx
+#if defined(PEGLIB_CAPTURE_STATS)
+                                              ,
+                                              detail::CaptureStats* stats
+#endif
+)
+{
+    if constexpr (detail::capture_sparse_v<Derived, Tag>) {
+#if defined(PEGLIB_CAPTURE_STATS)
+        detail::CaptureContext<Ctx, true> capture{ctx, stats};
+#else
+        detail::CaptureContext<Ctx, true> capture{ctx};
+#endif
+        const auto r = detail::run_capture<Derived, Tag>(capture);
+#if defined(PEGLIB_CAPTURE_STATS)
+        if (stats != nullptr) {
+            *stats = capture.log.statistics(r.capture);
+        }
+#endif
+        if (!r.success) {
+            return std::nullopt;
+        }
+        try {
+            return detail::fold_events<Derived, Tag>(ctx, capture.log, r.capture);
+        } catch (...) {
+            ctx.clear_memo();
+            throw;
+        }
+    } else {
+#if defined(PEGLIB_CAPTURE_STATS)
+        detail::CaptureContext<Ctx> capture{ctx, stats};
+#else
+        detail::CaptureContext<Ctx> capture{ctx};
+#endif
+        const auto r = detail::run_capture<Derived, Tag>(capture);
+#if defined(PEGLIB_CAPTURE_STATS)
+        if (stats != nullptr) {
+            *stats = capture.log.statistics(r.capture);
+        }
+#endif
+        if (!r.success) {
+            return std::nullopt;
+        }
+        try {
+            return detail::fold_rule<Derived, Tag>(ctx, capture.log.view(r.capture));
+        } catch (...) {
+            ctx.clear_memo();
+            throw;
+        }
+    }
+}
+
+template<class Derived, class NodeType>
+template<class Ctx>
+auto grammar<Derived, NodeType>::parse_ast_capture(Ctx& ctx)
+{
+    return parse_ast_capture(Derived::_peg_start, ctx);
+}
+
+template<class Derived, class NodeType>
+template<class Tag, class Ctx>
+std::optional<detail::rule_result<NodeType, Tag>>
+grammar<Derived, NodeType>::parse_ast_capture_consuming(rule_ref<Tag> rule,
+                                                        Ctx& ctx
+#if defined(PEGLIB_CAPTURE_STATS)
+                                                        ,
+                                                        detail::CaptureStats* stats
+#endif
+)
+{
+    const detail::ConsumingFold consuming{ctx};
+#if defined(PEGLIB_CAPTURE_STATS)
+    return parse_ast_capture(rule, ctx, stats);
+#else
+    (void)rule;
+    return parse_ast_capture(rule, ctx);
+#endif
+}
+
+template<class Derived, class NodeType>
+template<class Ctx>
+auto grammar<Derived, NodeType>::parse_ast_capture_consuming(Ctx& ctx)
+{
+    return parse_ast_capture_consuming(Derived::_peg_start, ctx);
+}
+
+} // namespace peg

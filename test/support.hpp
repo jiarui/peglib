@@ -1,7 +1,7 @@
 // Shared helpers for the v2 engine tests: an RAII temp file and tree
 // comparison / dump helpers.
 #pragma once
-#include "peglib.h"
+#include "peglib/core.h"
 
 #include <cstdio>
 #include <fstream>

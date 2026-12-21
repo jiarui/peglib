@@ -1,5 +1,5 @@
 // The sparse event executor: what parse_ast_capture runs for a rule that
-// reaches no left recursion (capture.h, fold.h). The events recognition
+// reaches no left recursion (capture.h, capture_fold.h). The events recognition
 // writes, the values the cursor fold builds from them, and the boundary that
 // keeps left recursion on the linked executor.
 
@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "support.hpp"
+#include "peglib/capture.h"
 
 namespace
 {

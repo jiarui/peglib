@@ -17,13 +17,12 @@ endif()
 # C++20 propagation included, already exists when this file runs.
 
 add_executable(yueshi)
-target_link_libraries(yueshi PRIVATE peglib)
+target_link_libraries(yueshi PRIVATE peglib peglib_yueshi_frontend)
 target_include_directories(yueshi PUBLIC include)
 target_sources(yueshi PRIVATE
     src/yueshi.cpp
     src/lua/state.cpp
     src/lua/evaluator.cpp
-    src/lua/compile.cpp
     src/lua/goto_check.cpp
     src/lua/strlib.cpp
     src/lua/tablib.cpp
@@ -37,18 +36,15 @@ target_sources(yueshi PRIVATE
     src/lua/free_vars.cpp
     src/lua/pattern.cpp
     src/lua/numops.cpp
-    src/lua/heap.cpp
-    src/lua/parser.cpp
-    src/lua/lex.cpp)
+    src/lua/heap.cpp)
 
 add_executable(yueshic)
-target_link_libraries(yueshic PRIVATE peglib)
+target_link_libraries(yueshic PRIVATE peglib peglib_yueshi_frontend)
 target_include_directories(yueshic PUBLIC include)
 target_sources(yueshic PRIVATE
     src/yueshic.cpp
     src/lua/state.cpp
     src/lua/evaluator.cpp
-    src/lua/compile.cpp
     src/lua/goto_check.cpp
     src/lua/strlib.cpp
     src/lua/tablib.cpp
@@ -62,9 +58,7 @@ target_sources(yueshic PRIVATE
     src/lua/free_vars.cpp
     src/lua/pattern.cpp
     src/lua/numops.cpp
-    src/lua/heap.cpp
-    src/lua/parser.cpp
-    src/lua/lex.cpp)
+    src/lua/heap.cpp)
 
 # Sanitizers: no option of its own. The parent project's
 # PEGLIB_ENABLE_SANITIZERS adds -fsanitize=address,undefined to every target

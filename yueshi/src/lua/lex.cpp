@@ -1,5 +1,6 @@
 #include "lua/lex.h"
 #include "lua/lex_grammar.h"
+#include "peglib/diagnostic_format.h"
 
 #include <charconv>
 #include <iostream>

@@ -25,6 +25,8 @@
 #include <vector>
 
 #include "support.hpp"
+#include "peglib/capture.h"
+#include "peglib/file.h"
 
 namespace
 {

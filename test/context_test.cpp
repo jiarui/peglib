@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "support.hpp"
+#include "peglib/file.h"
 
 // ---------------------------------------------------------------------------
 // Position

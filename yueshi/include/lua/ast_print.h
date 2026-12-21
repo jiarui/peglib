@@ -23,7 +23,7 @@
 #include <string>
 
 #include "lua/ast.h"
-#include "peglib.h"  // peg::SourceMap, peg::SourceLocation
+#include "peglib/sourcemap.h"
 
 namespace ys
 {

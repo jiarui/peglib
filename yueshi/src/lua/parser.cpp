@@ -19,9 +19,8 @@ std::string to_display(const Token& t)
 } // namespace ys::lua
 
 // ---------------------------------------------------------------------------
-// Parser implementation. The members are defined in parser.h, one definition
-// for every diagnostic policy; this file instantiates the default policy
-// (Parser) so that its users do not.
+// Parser support outside the grammar executors. The tree/capture entries are
+// instantiated separately for each diagnostic policy in parser_*_*.cpp.
 // ---------------------------------------------------------------------------
 
 template<class Diag>
@@ -48,4 +47,7 @@ TokenStream BasicParser<Diag>::make_compat_stream(std::vector<Token> tokens)
     return TokenStream{std::move(store), std::move(out)};
 }
 
-template class ys::lua::BasicParser<>;
+template ys::lua::TokenStream
+ys::lua::BasicParser<>::make_compat_stream(std::vector<ys::lua::Token>);
+template ys::lua::TokenStream
+ys::lua::BasicParser<peg::diag_single>::make_compat_stream(std::vector<ys::lua::Token>);

@@ -29,7 +29,7 @@
 //     and owned texts are reclaimed with memo eviction.
 #pragma once
 #include "peglib/diagnostic.h"
-#include "peglib/input.h"
+#include "peglib/input_core.h"
 
 #include <algorithm>
 #include <cassert>
@@ -310,17 +310,11 @@ public:
 
     template<class C, std::size_t PageSize>
         requires std::same_as<C, CharT>
-    explicit Context(FileSource<C, PageSize>&& fs)
-        : m_input{std::make_unique<FileSourceSource<C, PageSize>>(std::move(fs))},
-          m_fast_data{nullptr}, m_input_size{m_input->size()}
-    {}
+    explicit Context(FileSource<C, PageSize>&& fs);
 
     template<class C, std::size_t PageSize, class U = UserData>
         requires(std::same_as<C, CharT> && std::same_as<U, UserData>)
-    Context(FileSource<C, PageSize>&& fs, U user) : Context(std::move(fs))
-    {
-        m_user = std::move(user);
-    }
+    Context(FileSource<C, PageSize>&& fs, U user);
 
     // Move is allowed (e.g. from from_file); copy is not - copying mid-parse
     // would duplicate memo entries keyed by raw RuleEntity* and silently
@@ -1654,20 +1648,7 @@ Context(FileSource<C, PageSize>&&) -> Context<C, void>;
 template<class C, std::size_t PageSize, class U>
 Context(FileSource<C, PageSize>&&, U) -> Context<C, U>;
 
-// Context over a file, opened by FileSource (page size in elements). With
-// user data, it is taken by value, as the constructors take it: an lvalue is
-// copied, and whatever is passed names the type of the data, not of the
-// member (from_file(path, data) is the Context that Context{input, data} is).
-template<class CharT, std::size_t PageSize = 4096>
-auto from_file(const std::string& path)
-{
-    return Context<CharT>(FileSource<CharT, PageSize>(path));
-}
-template<class CharT, std::size_t PageSize = 4096, class U>
-auto from_file(const std::string& path, U user)
-{
-    return Context<CharT, U>(FileSource<CharT, PageSize>(path), std::move(user));
-}
+// FileSource constructors and from_file() are defined in peglib/file.h.
 
 namespace detail
 {
