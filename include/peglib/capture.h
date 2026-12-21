@@ -4322,11 +4322,64 @@ inline constexpr bool capture_constexpr_plan_v<
 // no event; the fold calls their actions in the order the ladder's fold
 // would, with the same arguments, so the value is the ladder's.
 
-// Whether a cut, a commit or an attempt region is reachable from an
-// expression: through every rule it references, a rule on the path not
-// looked through again. Where one is, evaluation can end in Abort.
+// Whether evaluation can end in Abort: through every rule an expression
+// references, a rule on the path not looked through again. A custom expression
+// implements ParseResult and may abort, so an unknown one is a barrier. The
+// built-in leaves below are the ones known not to.
 template<class G, class E, class Seen = typelist<>>
-struct capture_reaches_cut : std::false_type
+struct capture_reaches_cut : std::true_type
+{
+};
+template<class G, class F, class Seen>
+struct capture_reaches_cut<G, pred_t<F>, Seen> : std::false_type
+{
+};
+template<class G, class Seen>
+struct capture_reaches_cut<G, any_t, Seen> : std::false_type
+{
+};
+template<class G, class Seen>
+struct capture_reaches_cut<G, eof_t, Seen> : std::false_type
+{
+};
+template<class G, class Seen>
+struct capture_reaches_cut<G, eol_t, Seen> : std::false_type
+{
+};
+template<class G, class V, class Seen>
+struct capture_reaches_cut<G, ch<V>, Seen> : std::false_type
+{
+};
+template<class G, class V, class Seen>
+struct capture_reaches_cut<G, rng_t<V>, Seen> : std::false_type
+{
+};
+template<class G, std::size_t N, class Seen>
+struct capture_reaches_cut<G, set_t<N>, Seen> : std::false_type
+{
+};
+template<class G, std::size_t N, class Seen>
+struct capture_reaches_cut<G, lit_t<N>, Seen> : std::false_type
+{
+};
+template<class G, class T, class V, class Seen>
+struct capture_reaches_cut<G, tok_is<T, V>, Seen> : std::false_type
+{
+};
+template<class G, class E, class Seen>
+struct capture_reaches_cut<G, tok_t<E>, Seen> : capture_reaches_cut<G, E, Seen>
+{
+};
+template<class G, std::size_t N, class Seen>
+struct capture_reaches_cut<G, tok_lit_t<N>, Seen> : std::false_type
+{
+};
+template<class G, class F, class Seen>
+struct capture_reaches_cut<G, matcher_t<F>, Seen> : std::false_type
+{
+};
+template<class G, class Seen>
+struct capture_reaches_cut<G, eps_t, Seen> : std::false_type
 {
 };
 template<class G, class Seen>
@@ -4802,17 +4855,27 @@ CaptureResult capture_chain_run(CaptureContext<Ctx, Sparse>& ctx)
     const auto& ops = get<0>(get<1>(body.kids).kid.kids);
     auto& input = *ctx.input;
     const std::size_t start = input.mark();
-    if (!capture_chain_operand<G, Tag, Skip, Ctx, Sparse, I + 1>(ctx).success) {
+    const auto initial_log = ctx.log.mark();
+    auto first = capture_chain_operand<G, Tag, Skip, Ctx, Sparse, I + 1>(ctx);
+    if (!first.success) {
         input.reset(start);
+        ctx.log.rewind(initial_log);
         record_capture_failure<G, LevelTag, Skip>(ctx, start);
-        return {};
+        return {false, no_capture, first.aborted};
     }
     while (capture_chain_token_level<G, Tag, Skip>(input) == I) {
         const auto log_mark = ctx.log.mark();
         const std::size_t before = input.mark();
         input.next();
         capture_value_leaf(ctx, before, input.mark());
-        if (!capture_chain_operand<G, Tag, Skip, Ctx, Sparse, Level::left ? I + 1 : I>(ctx).success) {
+        auto rhs = capture_chain_operand<G, Tag, Skip, Ctx, Sparse, Level::left ? I + 1 : I>(ctx);
+        if (!rhs.success) {
+            if (rhs.aborted) {
+                input.reset(start);
+                ctx.log.rewind(initial_log);
+                record_capture_failure<G, LevelTag, Skip>(ctx, start);
+                return {false, no_capture, true};
+            }
             ctx.log.rewind(log_mark);
             input.reset(before);
             return {true, no_capture};
@@ -4836,22 +4899,28 @@ CaptureResult capture_chain_operand(CaptureContext<Ctx, Sparse>& ctx)
     }
 }
 
-// The fold of the chain. `cursor` is at the operand's first event; the chain's
+// The fold of the chain. `cursor` is at the operand's first event when it has
+// one, and `start` is its input position even when it has none. The chain's
 // events end at index `end`, and `stop` is where the whole chain ends, which
 // is where its last operand ends.
 // The value of level I: what the level's rule returns. It is said here, not
 // deduced: a level that binds to the right folds its own level again.
 template<class G, class Tag, std::size_t I, class Ctx>
 rule_result<typename G::node_type, capture_chain_level_tag<G, Tag, true, I>>
-fold_chain_level(Ctx& ctx, auto& cursor, std::uint32_t end, std::size_t stop);
+fold_chain_level(Ctx& ctx,
+                 auto& cursor,
+                 std::size_t start,
+                 std::uint32_t end,
+                 std::size_t stop);
 
 template<class G, class Tag, std::size_t I, class Ctx>
-auto fold_chain_operand(Ctx& ctx, auto& cursor, std::uint32_t end, std::size_t stop)
+auto fold_chain_operand(Ctx& ctx, auto& cursor, std::size_t start, std::uint32_t end, std::size_t stop)
 {
     if constexpr (I == capture_chain<G, Tag, true>::count) {
+        (void)start;
         return fold_rule_events<G, typename capture_chain<G, Tag, true>::Base, Ctx>(ctx, cursor);
     } else {
-        return fold_chain_level<G, Tag, I, Ctx>(ctx, cursor, end, stop);
+        return fold_chain_level<G, Tag, I, Ctx>(ctx, cursor, start, end, stop);
     }
 }
 
@@ -4875,7 +4944,7 @@ std::uint32_t fold_chain_next(Ctx& ctx, const auto& cursor, std::uint32_t end)
 // the calls made while an operand is folded.
 template<class G, class Tag, std::size_t I, class Ctx>
 rule_result<typename G::node_type, capture_chain_level_tag<G, Tag, true, I>>
-fold_chain_level(Ctx& ctx, auto& cursor, std::uint32_t end, std::size_t stop)
+fold_chain_level(Ctx& ctx, auto& cursor, std::size_t start, std::uint32_t end, std::size_t stop)
 {
     using LevelTag = capture_chain_level_tag<G, Tag, true, I>;
     using Level = capture_chain_level<G, LevelTag, true>;
@@ -4884,12 +4953,13 @@ fold_chain_level(Ctx& ctx, auto& cursor, std::uint32_t end, std::size_t stop)
     using First = std::tuple_element_t<0, BodyResult>;
     using Rest = std::tuple_element_t<1, BodyResult>;
     using Branch = typename capture_chain_branch<typename Level::Ops>::type;
-    const std::size_t start = (*cursor).source_start;
-    auto first = fold_chain_operand<G, Tag, I + 1, Ctx>(ctx, cursor, end, stop);
+    auto first = fold_chain_operand<G, Tag, I + 1, Ctx>(ctx, cursor, start, end, stop);
     Rest rest{};
     while (fold_chain_next<G, Tag>(ctx, cursor, end) == I) {
+        const std::size_t rhs_start = (*cursor).source_end;
         auto op = fold_event<Branch>(ctx, cursor);
-        auto rhs = fold_chain_operand<G, Tag, Level::left ? I + 1 : I, Ctx>(ctx, cursor, end, stop);
+        auto rhs = fold_chain_operand<G, Tag, Level::left ? I + 1 : I, Ctx>(
+            ctx, cursor, rhs_start, end, stop);
         if constexpr (Level::left) {
             rest.emplace_back(std::move(op), std::move(rhs));
         } else {
@@ -4923,7 +4993,7 @@ struct rule_event_plan<G, Tag, Ctx, std::enable_if_t<capture_chain_v<G, Tag, tru
     template<class Cursor>
     static auto fold(Ctx& ctx, Cursor& cursor, Span span, std::uint32_t end)
     {
-        return fold_chain_level<G, Tag, 0, Ctx>(ctx, cursor, end, span.end);
+        return fold_chain_level<G, Tag, 0, Ctx>(ctx, cursor, span.start, end, span.end);
     }
 };
 
@@ -5221,6 +5291,20 @@ inline constexpr bool capture_scalar_leaf_v<tok_is<T, V>> = true;
 template<>
 inline constexpr bool capture_scalar_leaf_v<any_t> = true;
 
+// FIRST may be a classified superset, which is enough to reject a branch but
+// not to consume an element. A predicate's consuming test is the functor
+// itself; the other scalar leaves have exact FIRST tests.
+template<class Ctx, class E>
+constexpr bool capture_leaf_matches_exact(Ctx& input, const E& e)
+{
+    return capture_first<E, typelist<>>::matches(input, e);
+}
+template<class Ctx, class F>
+constexpr bool capture_leaf_matches_exact(Ctx& input, const pred_t<F>& e)
+{
+    return !input.ended() && e.f(input.current());
+}
+
 // Whether evaluating an expression can end in Abort: it holds a cut, a commit
 // or an attempt region, or something this does not look into (a rule
 // reference, a predicate).
@@ -5350,19 +5434,12 @@ struct capture_scalar_tail<alt<A...>>
     }
 
     // What the ordered path asks of the last branch once it gets there: its
-    // own test, for a predicate (the class only said that it may match), its
-    // FIRST otherwise.
+    // exact consuming test, not a predicate's possibly wider FIRST class.
     template<class Ctx>
     static constexpr bool tail(const alt<A...>& e, Ctx& probe)
     {
         constexpr std::size_t last = sizeof...(A) - 1;
-        const auto& leaf = get<last>(e.kids);
-        if constexpr (requires { leaf.f; }) {
-            return leaf.f(probe.current());
-        } else {
-            return capture_first<child_type_t<last, child_list<A...>>, typelist<>>::matches(probe,
-                                                                                             leaf);
-        }
+        return capture_leaf_matches_exact(probe, get<last>(e.kids));
     }
 };
 
@@ -5544,7 +5621,7 @@ CaptureResult capture_scalar_repeat(CaptureContext<Ctx, Sparse>& ctx, const A& e
         CaptureElementProbe<const Element> probe{position};
         while (position < end) {
             probe.element = position;
-            if (!First::matches(probe, e)) {
+            if (!capture_leaf_matches_exact(probe, e)) {
                 break;
             }
             ++position;
@@ -5552,7 +5629,7 @@ CaptureResult capture_scalar_repeat(CaptureContext<Ctx, Sparse>& ctx, const A& e
         count = static_cast<std::size_t>(position - data) - initial;
         input.reset(initial + count);
     } else {
-        while (First::matches(input, e)) {
+        while (capture_leaf_matches_exact(input, e)) {
             input.next();
             ++count;
         }

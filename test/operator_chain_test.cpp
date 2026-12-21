@@ -411,6 +411,150 @@ TEST_CASE("operator chain: random token sequences through both executors")
 }
 
 // ---------------------------------------------------------------------------
+// A default-valued operand with no event, and an Abort from a custom leaf
+// ---------------------------------------------------------------------------
+
+// A void body without an action yields the grammar's default node value and
+// writes no sparse event. A chain cannot take its action's start from the
+// operand's first event: that event may be the following operator, or absent.
+struct PEG_GRAMMAR(ChainDefaultBase, int)
+{
+    using Token = Tok;
+    static constexpr auto the(int id)
+    {
+        return tok_is<Tok, int>{id};
+    }
+    static constexpr auto op(int id)
+    {
+        return tok(tok_is<Tok, int>{id});
+    }
+    static int value(peg::Span sp, std::size_t count)
+    {
+        return static_cast<int>(sp.start * 1000 + sp.end * 10 + count);
+    }
+    RULE(atom, int) { return the(tk_name); };
+    RULE(mul, int) { return atom >> *(op('*') >> atom); };
+    ACT(mul) = [](auto& c, peg::Span sp, int, std::vector<std::tuple<Tok, int>> rest) -> int {
+        note(c, "mul", sp, rest.size());
+        return value(sp, rest.size());
+    };
+    RULE(add, int) { return mul >> *((op('+') | op('-')) >> mul); };
+    ACT(add) = [](auto& c, peg::Span sp, int, std::vector<std::tuple<Tok, int>> rest) -> int {
+        note(c, "add", sp, rest.size());
+        return value(sp, rest.size());
+    };
+    RULE(cat, int) { return add >> -(op(tk_cat) >> cat); };
+    ACT(cat) = [](auto& c, peg::Span sp, int, std::optional<std::tuple<Tok, int>> rest) -> int {
+        note(c, "cat", sp, rest ? 1u : 0u);
+        return value(sp, rest ? 1u : 0u);
+    };
+    RULE(program, int) { return cat >> eof; };
+    PEG_START(program);
+};
+
+static_assert(peg::detail::capture_sparse_v<ChainDefaultBase, ChainDefaultBase::cat_tag>);
+static_assert(peg::detail::capture_chain_v<ChainDefaultBase, ChainDefaultBase::cat_tag, true>);
+static_assert(peg::detail::capture_chain<ChainDefaultBase, ChainDefaultBase::cat_tag, true>::count == 3);
+
+TEST_CASE("operator chain: an eventless default-valued operand keeps every action's span")
+{
+    using G = ChainDefaultBase;
+    for (const auto& input : {tokens({tk_name}),
+                              tokens({tk_name, '*', tk_name}),
+                              tokens({tk_name, '*', tk_name, '+', tk_name}),
+                              tokens({tk_name, '+', tk_name, tk_cat, tk_name, tk_cat, tk_name}),
+                              tokens({tk_name, '*', tk_name, tk_cat, tk_name, '+', tk_name})}) {
+        check_alike<G, G::cat_tag>(input);
+        check_alike<G, G::program_tag>(input);
+    }
+    const auto single = run_capture<G, G::cat_tag, peg::diag_single>(tokens({tk_name}));
+    REQUIRE(single.matched);
+    CHECK(single.value == "10");
+}
+
+// Custom expressions implement the same ParseResult protocol as the built-in
+// ones, so one may return Abort even though the static chain analysis does not
+// know the expression. Such an operand is a capability barrier. The runtime
+// chain also propagates Abort explicitly, rather than treating it as an
+// ordinary mismatch that admits a fallback or ends a repetition.
+struct AbortOnName
+{
+    using is_peg = void;
+    template<class Ctx>
+    using result_type = void;
+    template<class Ctx>
+    static constexpr bool produces_node = false;
+
+    template<class Ctx>
+    peg::detail::ParseResult parse(Ctx& ctx) const
+    {
+        const bool abort = ctx.mark() != 0 && ctx.at(ctx.mark() - 1).id == tk_name;
+        return {!abort, nullptr, abort};
+    }
+};
+inline constexpr AbortOnName abort_on_name{};
+
+struct PEG_GRAMMAR(ChainAbort, int)
+{
+    using Token = Tok;
+    static constexpr auto the(int id)
+    {
+        return tok_is<Tok, int>{id};
+    }
+    static constexpr auto op(int id)
+    {
+        return tok(tok_is<Tok, int>{id});
+    }
+    RULE(atom, int) { return (the(tk_number) | the(tk_name)) >> abort_on_name; };
+    ACT(atom) = [](auto&, peg::Span) -> int { return 1; };
+    RULE(sum, int) { return atom >> *(op('+') >> atom); };
+    ACT(sum) = [](auto&, peg::Span, int, std::vector<std::tuple<Tok, int>> rest) -> int {
+        return 3 + static_cast<int>(rest.size());
+    };
+    RULE(fallback, int) { return the(tk_name); };
+    ACT(fallback) = [](auto&, peg::Span) -> int { return 7; };
+    RULE(root, int) { return sum | fallback; };
+    PEG_START(root);
+};
+
+static_assert(!peg::detail::capture_chain_v<ChainAbort, ChainAbort::sum_tag, true>);
+
+TEST_CASE("operator chain: a custom operand's Abort is never a fallback or repetition end")
+{
+    using G = ChainAbort;
+    // The first operand aborts after its token.
+    check_alike<G, G::root_tag>(tokens({tk_name}));
+    // The operand after the operator aborts; the operator cannot be rolled
+    // back as though the repetition had merely ended.
+    check_alike<G, G::root_tag>(tokens({tk_number, '+', tk_name}));
+    for (const auto& input : {tokens({tk_number}), tokens({tk_number, '+', tk_number}),
+                              tokens({tk_number, '+', tk_number, '+', tk_name})}) {
+        check_alike<G, G::root_tag>(input);
+    }
+    const auto aborted = run_capture<G, G::root_tag, peg::diag_single>(tokens({tk_name}));
+    CHECK(!aborted.matched);
+    CHECK(aborted.value.empty());
+
+    // Exercise the runtime propagation too, independently of the capability
+    // barrier that keeps this custom operand off the public chain fast path.
+    const auto direct = []<class Diag>(const std::vector<Tok>& input) {
+        peg::Context<Tok, Trace, Diag> context{input, Trace{}};
+        context.begin_parse();
+        peg::detail::CaptureContext<decltype(context), true> capture{context};
+        const auto result =
+            peg::detail::capture_chain_run<G, G::sum_tag, true, decltype(context), true, 0>(capture);
+        CHECK(!result.success);
+        CHECK(result.aborted);
+        CHECK(context.mark() == 0);
+        CHECK(capture.log.size() == 0);
+    };
+    for (const auto& input : {tokens({tk_name}), tokens({tk_number, '+', tk_name})}) {
+        direct.template operator()<peg::diag_full>(input);
+        direct.template operator()<peg::diag_single>(input);
+    }
+}
+
+// ---------------------------------------------------------------------------
 // What keeps the chain off
 // ---------------------------------------------------------------------------
 

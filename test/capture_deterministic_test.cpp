@@ -43,6 +43,28 @@ struct Never
     }
 };
 
+// FIRST classification is allowed to be a superset. The repetition's actual
+// consumption must still use the predicate itself.
+struct OnlyA
+{
+    static constexpr bool classified = true;
+
+    static constexpr bool contains(char c) noexcept
+    {
+        return c == 'a' || c == 'b';
+    }
+    constexpr bool operator()(char c) const noexcept
+    {
+        return c == 'a';
+    }
+};
+
+struct PEG_GRAMMAR(CapturePredicateSuperset, int)
+{
+    RULE(run) { return +pred(OnlyA{}) >> eof; };
+    PEG_START(run);
+};
+
 template<class G, class Tag>
 using body_of = peg::detail::bind_t<G, decltype(Tag::template body<G>()), true>;
 
@@ -562,4 +584,15 @@ TEST_CASE("capture FIRST table: what the chain answers for each of the 256 value
     check_first_table_like_chain<CaptureFirstShapes, CaptureFirstShapes::through_nullable_tag>();
     check_first_table_like_chain<CaptureFirstShapes, CaptureFirstShapes::via_rule_tag>();
     check_first_table_like_chain<CaptureFirstShapes, CaptureFirstShapes::with_unknown_tag>();
+}
+
+TEST_CASE("capture scan: a predicate's FIRST superset never consumes for it")
+{
+    using G = CapturePredicateSuperset;
+    for (const auto* input : {"", "a", "aa", "b", "ab", "ba", "aab", "aaba"}) {
+        check_alike<G, G::run_tag>(input);
+    }
+    const auto rejected = run_capture<G, G::run_tag, peg::diag_single>("b");
+    CHECK(!rejected.matched);
+    CHECK(rejected.consumed == 0);
 }
