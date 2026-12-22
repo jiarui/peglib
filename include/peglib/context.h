@@ -252,8 +252,9 @@ private:
 template<class CharT, class UserData = void, class Diag = diag_full>
 class Context
 {
-    static_assert(std::same_as<Diag, diag_full> || std::same_as<Diag, diag_single>,
-                  "peglib: the diagnostic policy must be diag_full or diag_single");
+    static_assert(std::same_as<Diag, diag_full> || std::same_as<Diag, diag_single> ||
+                      std::same_as<Diag, diag_none>,
+                  "peglib: the diagnostic policy must be diag_full, diag_single or diag_none");
 
 public:
     using value_type = CharT;
@@ -261,6 +262,7 @@ public:
     using user_type = UserData;
     using diagnostic_type = Diag;
     static constexpr bool full_diagnostics = std::same_as<Diag, diag_full>;
+    static constexpr bool diagnostics_enabled = !std::same_as<Diag, diag_none>;
     using TreeNode = peg::TreeNode;
     using Entity = detail::RuleEntity<Context>;
 
@@ -361,13 +363,27 @@ public:
         FailureSummary summary;
     };
 
+    // The active rule's diagnostic working summary. Capture rules that cannot
+    // left-recurse need only this frame; LRFrame extends it with recursion and
+    // cut state. The diagnostic stack follows both kinds of rule.
+    struct DiagnosticFrame
+    {
+        FailureSummary working;
+        DiagnosticFrame* diagnostic_next = nullptr;
+        bool quiet_call = false;
+    };
+
     // Transient left-recursion control state, one per rule currently on the
     // call stack at a position. Stores NO parse answers (those live in the
     // memo); `last_pos` is the grow-loop progress marker. Lifetime is the C++
     // call - pushed at first-time entry, popped on return (ScopeGuard, so an
     // exception pops it too); zero heap allocation.
-    struct LRFrame
+    struct LRFrame : DiagnosticFrame
     {
+        LRFrame(const Entity* rule_, std::size_t start, bool head, LRFrame* parent)
+            : rule{rule_}, pos{start}, last_pos{start}, is_head{head}, next{parent}
+        {}
+
         const Entity* rule;
         std::size_t pos;
         std::size_t last_pos;
@@ -376,13 +392,9 @@ public:
         // depth belongs to the caller and is invisible to the rule body.
         std::uint32_t cut_depth = 0;
         LRFrame* next;
-        // Failures of the current body evaluation and the completed LR rounds.
-        // Only history is published; working is never exposed through memo.
-        FailureSummary working;
+        // Completed LR rounds. Only history is published; the inherited
+        // working summary belongs to the current body evaluation.
         FailureSummary history;
-        // The caller's quiet state: a rule asked for inside !e keeps its
-        // summary to itself.
-        bool quiet_call = false;
     };
 
     // What an open scope can still rewind to (DESIGN.md I9). Sequences rewind
@@ -638,10 +650,29 @@ public:
     // Left-recursion invocation stack + active-head index (transient)
     // -----------------------------------------------------------------------
 
+    void diagnostic_push(DiagnosticFrame* frame) noexcept
+    {
+        (void)frame;
+        if constexpr (diagnostics_enabled) {
+            frame->diagnostic_next = m_diagnostic_stack;
+            m_diagnostic_stack = frame;
+        }
+    }
+
+    void diagnostic_pop(DiagnosticFrame* frame) noexcept
+    {
+        (void)frame;
+        if constexpr (diagnostics_enabled) {
+            assert(m_diagnostic_stack == frame && "diagnostic_pop out of order");
+            m_diagnostic_stack = frame->diagnostic_next;
+        }
+    }
+
     // Frame positions never decrease from the bottom of the stack to the top
     // (a rule's body only ever reads at or after the rule's own start).
     void lr_push(LRFrame* frame) noexcept
     {
+        diagnostic_push(frame);
         frame->next = m_lr_stack;
         m_lr_stack = frame;
     }
@@ -652,6 +683,7 @@ public:
     void lr_pop(LRFrame* frame) noexcept
     {
         assert(m_lr_stack == frame && "lr_pop out of order");
+        diagnostic_pop(frame);
         assert((!frame->next || frame->next->pos <= frame->pos) &&
                "LR frame positions must not decrease up the stack");
         if (frame->is_head) {
@@ -846,8 +878,18 @@ public:
     //   - `&e` is not quiet: what its operand tried is what was expected.
     // The report of a parse is the root rule's summary, worded when the root
     // rule returns. There is no second pass and nothing is run again.
-    void quiet_failures() noexcept { ++m_quiet; }
-    void unquiet_failures() noexcept { --m_quiet; }
+    void quiet_failures() noexcept
+    {
+        if constexpr (diagnostics_enabled) {
+            ++m_quiet;
+        }
+    }
+    void unquiet_failures() noexcept
+    {
+        if constexpr (diagnostics_enabled) {
+            --m_quiet;
+        }
+    }
 
     void begin_parse()
     {
@@ -864,33 +906,36 @@ public:
         m_diagnostics.clear();
     }
 
-    // A failure inside the current rule (the rule on top of the LR stack):
-    // kept when it is at that rule's furthest failure so far, whatever the
-    // rest of the parse has reached. Outside any rule (a leaf parsed on its
-    // own) it goes into the report itself.
+    // A failure inside the current rule (the top diagnostic frame): kept when
+    // it is at that rule's furthest failure so far, whatever the rest of the
+    // parse has reached. Outside any rule it goes into the report itself.
     void record_failure(std::size_t pos, detail::Expectation item)
     {
-        if (!records_failure_at(pos)) {
-            return;
-        }
-        if (m_lr_stack == nullptr) {
-            report_item(pos, item);
-            return;
-        }
-        FailureSummary& into = m_lr_stack->working;
-        if constexpr (full_diagnostics) {
-            if (pos < into.pos) {
+        (void)pos;
+        (void)item;
+        if constexpr (diagnostics_enabled) {
+            if (!records_failure_at(pos)) {
                 return;
             }
-        }
-        if (pos > into.pos) {
-            into = {};
-        }
-        into.pos = pos;
-        if constexpr (full_diagnostics) {
-            into.set.value = extended(into.set.value, item);
-        } else if (!into.has()) {
-            into.set.value = item;
+            if (m_diagnostic_stack == nullptr) {
+                report_item(pos, item);
+                return;
+            }
+            FailureSummary& into = m_diagnostic_stack->working;
+            if constexpr (full_diagnostics) {
+                if (pos < into.pos) {
+                    return;
+                }
+            }
+            if (pos > into.pos) {
+                into = {};
+            }
+            into.pos = pos;
+            if constexpr (full_diagnostics) {
+                into.set.value = extended(into.set.value, item);
+            } else if (!into.has()) {
+                into.set.value = item;
+            }
         }
     }
 
@@ -898,24 +943,28 @@ public:
     // for the Context. The built-in leaves record unworded ones.
     void record_failure(std::size_t pos, ExpectedItem item)
     {
-        if (!records_failure_at(pos)) {
-            return;
+        (void)pos;
+        (void)item;
+        if constexpr (diagnostics_enabled) {
+            if (!records_failure_at(pos)) {
+                return;
+            }
+            if (m_diagnostic_stack == nullptr) {
+                report_item(pos, std::move(item));
+                return;
+            }
+            // Intern the string object, not just its character buffer: an owned
+            // Expectation points at the stable std::string in m_owned.
+            const std::string_view text{item.text};
+            auto found = m_owned_text.find(text);
+            if (found == m_owned_text.end()) {
+                m_owned.push_back(std::move(item.text));
+                const std::string* owned = &m_owned.back();
+                found = m_owned_text.emplace(std::string_view{*owned}, owned).first;
+            }
+            record_failure(pos,
+                           detail::Expectation{item.kind, detail::Form::owned, 0, 0, found->second});
         }
-        if (m_lr_stack == nullptr) {
-            report_item(pos, std::move(item));
-            return;
-        }
-        // Intern the string object, not just its character buffer: an owned
-        // Expectation points at the stable std::string in m_owned.
-        const std::string_view text{item.text};
-        auto found = m_owned_text.find(text);
-        if (found == m_owned_text.end()) {
-            m_owned.push_back(std::move(item.text));
-            const std::string* owned = &m_owned.back();
-            found = m_owned_text.emplace(std::string_view{*owned}, owned).first;
-        }
-        record_failure(pos,
-                       detail::Expectation{item.kind, detail::Form::owned, 0, 0, found->second});
     }
 
     template<class Producer>
@@ -923,8 +972,12 @@ public:
                  std::convertible_to<std::invoke_result_t<Producer&>, detail::Expectation>
     void record_failure_lazy(std::size_t pos, Producer producer)
     {
-        if (records_failure_at(pos)) {
-            record_failure(pos, producer());
+        (void)pos;
+        (void)producer;
+        if constexpr (diagnostics_enabled) {
+            if (records_failure_at(pos)) {
+                record_failure(pos, producer());
+            }
         }
     }
 
@@ -933,8 +986,12 @@ public:
                  std::convertible_to<std::invoke_result_t<Producer&>, ExpectedItem>
     void record_failure_lazy(std::size_t pos, Producer producer)
     {
-        if (records_failure_at(pos)) {
-            record_failure(pos, producer());
+        (void)pos;
+        (void)producer;
+        if constexpr (diagnostics_enabled) {
+            if (records_failure_at(pos)) {
+                record_failure(pos, producer());
+            }
         }
     }
 
@@ -953,37 +1010,55 @@ public:
     // the caller's quiet depth, which the rule gives back when it returns.
     [[nodiscard]] std::uint32_t open_rule(bool& quiet_call) noexcept
     {
-        quiet_call = m_quiet != 0;
-        return std::exchange(m_quiet, 0);
+        if constexpr (diagnostics_enabled) {
+            quiet_call = m_quiet != 0;
+            return std::exchange(m_quiet, 0);
+        } else {
+            quiet_call = false;
+            return 0;
+        }
     }
-    void restore_quiet(std::uint32_t quiet) noexcept { m_quiet = quiet; }
+    void restore_quiet(std::uint32_t quiet) noexcept
+    {
+        (void)quiet;
+        if constexpr (diagnostics_enabled) {
+            m_quiet = quiet;
+        }
+    }
 
     void merge_failure(FailureSummary& into, const FailureSummary& from)
     {
-        if (!from.has() || from.pos < into.pos) {
-            return;
-        }
-        if (from.pos > into.pos) {
-            into = from;
-        } else if constexpr (full_diagnostics) {
-            into.set.value = united(into.set.value, from.set.value);
-        } else if (!into.has()) {
-            into = from;
+        (void)into;
+        (void)from;
+        if constexpr (diagnostics_enabled) {
+            if (!from.has() || from.pos < into.pos) {
+                return;
+            }
+            if (from.pos > into.pos) {
+                into = from;
+            } else if constexpr (full_diagnostics) {
+                into.set.value = united(into.set.value, from.set.value);
+            } else if (!into.has()) {
+                into = from;
+            }
         }
     }
 
     // A summary goes to whoever asked for its rule: the caller rule (its
-    // frame is on top of the LR stack again), or the parse's report when no
-    // rule did. Not when the rule was asked for inside !e or by the skipper.
+    // diagnostic frame is on top again), or the parse's report when no rule
+    // did. Not when the rule was asked for inside !e or by the skipper.
     void absorb(const FailureSummary& from)
     {
-        if (m_quiet != 0) {
-            return;
-        }
-        if (m_lr_stack == nullptr) {
-            report_summary(from);
-        } else {
-            merge_failure(m_lr_stack->working, from);
+        (void)from;
+        if constexpr (diagnostics_enabled) {
+            if (m_quiet != 0) {
+                return;
+            }
+            if (m_diagnostic_stack == nullptr) {
+                report_summary(from);
+            } else {
+                merge_failure(m_diagnostic_stack->working, from);
+            }
         }
     }
 
@@ -1167,10 +1242,10 @@ private:
         }
     }
 
-    // Reclaim expectations unreachable from memo or active LR frames. Full
-    // rebuilds the extension index because its keys contain base-set addresses;
-    // single scans the one owned-text pointer in each summary. Neither moves a
-    // live ExpectSet or string object.
+    // Reclaim expectations unreachable from memo or active diagnostic/LR
+    // frames. Full rebuilds the extension index because its keys contain
+    // base-set addresses; single scans the one owned-text pointer in each
+    // summary. Neither moves a live ExpectSet or string object.
     void collect_expectations()
     {
         if constexpr (full_diagnostics) {
@@ -1181,8 +1256,11 @@ private:
                     mark_summary(state.summary, live);
                 }
             }
-            for (const LRFrame* frame = m_lr_stack; frame != nullptr; frame = frame->next) {
+            for (const DiagnosticFrame* frame = m_diagnostic_stack; frame != nullptr;
+                 frame = frame->diagnostic_next) {
                 mark_summary(frame->working, live);
+            }
+            for (const LRFrame* frame = m_lr_stack; frame != nullptr; frame = frame->next) {
                 mark_summary(frame->history, live);
             }
 
@@ -1229,7 +1307,7 @@ private:
             std::erase_if(m_full.set_store,
                           [&live](const auto& set) { return !live.contains(set.get()); });
             m_full.sets_at_last_gc = m_full.set_store.size();
-        } else {
+        } else if constexpr (diagnostics_enabled) {
             std::unordered_set<const std::string*> live_text;
             const auto mark = [&live_text](const FailureSummary& summary) {
                 if (summary.has() && summary.set.value.form == detail::Form::owned) {
@@ -1241,8 +1319,11 @@ private:
                     mark(state.summary);
                 }
             }
-            for (const LRFrame* frame = m_lr_stack; frame != nullptr; frame = frame->next) {
+            for (const DiagnosticFrame* frame = m_diagnostic_stack; frame != nullptr;
+                 frame = frame->diagnostic_next) {
                 mark(frame->working);
+            }
+            for (const LRFrame* frame = m_lr_stack; frame != nullptr; frame = frame->next) {
                 mark(frame->history);
             }
             for (auto it = m_owned.begin(); it != m_owned.end();) {
@@ -1263,23 +1344,30 @@ private:
             if (m_full.set_store.size() >= 2 * m_full.sets_at_last_gc + 64) {
                 collect_expectations();
             }
-        } else if (m_owned.size() >= 2 * m_owned_at_last_gc + 64) {
-            collect_expectations();
+        } else if constexpr (diagnostics_enabled) {
+            if (m_owned.size() >= 2 * m_owned_at_last_gc + 64) {
+                collect_expectations();
+            }
         }
     }
 
     [[nodiscard]] bool records_failure_at(std::size_t pos) const noexcept
     {
-        if (m_quiet != 0) {
+        if constexpr (!diagnostics_enabled) {
+            (void)pos;
             return false;
-        }
-        if constexpr (full_diagnostics) {
-            return true;
-        } else if (m_lr_stack == nullptr) {
-            return !m_has_error || pos > m_furthest_failure_pos;
         } else {
-            const FailureSummary& into = m_lr_stack->working;
-            return pos > into.pos || (pos == into.pos && !into.has());
+            if (m_quiet != 0) {
+                return false;
+            }
+            if constexpr (full_diagnostics) {
+                return true;
+            } else if (m_diagnostic_stack == nullptr) {
+                return !m_has_error || pos > m_furthest_failure_pos;
+            } else {
+                const FailureSummary& into = m_diagnostic_stack->working;
+                return pos > into.pos || (pos == into.pos && !into.has());
+            }
         }
     }
 
@@ -1605,6 +1693,7 @@ private:
     std::size_t m_limit_swept = 0;
     std::vector<CutRecord> m_cut;
 
+    DiagnosticFrame* m_diagnostic_stack = nullptr;
     LRFrame* m_lr_stack = nullptr;
 
     // The left-recursive heads being evaluated (lr_head): how many frames
@@ -1843,13 +1932,7 @@ detail::ParseResult RuleEntity<Ctx>::match(Ctx& ctx) const
     // guard pops the frame and lowers the entry's in_progress flag on every
     // exit, including exceptions thrown out of the body (I5). It allocates
     // nothing: it runs while an exception may be on its way out.
-    typename Ctx::LRFrame frame{.rule = this,
-                                .pos = start_pos,
-                                .last_pos = start_pos,
-                                .is_head = false,
-                                .next = ctx.lr_top(),
-                                .working = {},
-                                .history = {}};
+    typename Ctx::LRFrame frame{this, start_pos, false, ctx.lr_top()};
     frame.cut_depth = static_cast<std::uint32_t>(ctx.cut_depth());
     const std::uint32_t quiet = ctx.open_rule(frame.quiet_call);
     ctx.lr_push(&frame);

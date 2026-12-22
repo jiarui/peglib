@@ -36,8 +36,10 @@ namespace ys
         };
 
         // The diagnostic policy is a type parameter: BasicParser<peg::diag_single>
-        // keeps one expectation at the furthest failure. Both policies' tree and
-        // capture entries are instantiated separately in parser_*_*.cpp.
+        // keeps one expectation at the furthest failure. Capture first recognizes
+        // with diag_none; a failed or incomplete parse is recognized again with
+        // the requested policy, without a second AST fold. Tree/capture entries
+        // are instantiated separately in parser_*_*.cpp.
         template<class Diag = peg::diag_full>
         class BasicParser {
         public:

@@ -651,9 +651,9 @@ foreach ($item in $script:calibrations) {
 
 Write-PairedTable "End to end" $abSingle $abFull $controlSingle $controlFull
 Write-MicroTable $microAb $microControl
-$corpusShown = @("lex_norecord_single_ms", "lex_capture_single_ms", "lex_events_norecord_single_ms", "lex_events_single_ms",
+$corpusShown = @("lex_norecord_single_ms", "lex_capture_single_ms", "lex_events_norecord_single_ms", "lex_events_norecord_none_ms", "lex_events_single_ms",
     "lex_events_fold_ms", "lex_capture_ms", "lex_events_ms", "parse_norecord_single_ms", "parse_capture_single_ms",
-    "parse_events_norecord_single_ms", "parse_events_single_ms", "parse_capture_ms", "parse_events_ms",
+    "parse_events_norecord_single_ms", "parse_events_norecord_none_ms", "parse_events_single_ms", "parse_capture_ms", "parse_events_ms",
     "ast_fold_ms", "ast_event_fold_ms", "parse_capture_destroy_ms", "parse_events_destroy_ms")
 Add-PhaseTable "corpus" @("corpus") $corpusShown
 $microShown = @("lex_capture_single_ms", "lex_events_single_ms", "lex_events_fold_ms",

@@ -460,7 +460,7 @@ auto tokens = Lex::parse_ast(ctx);          // std::optional<std::vector<Token>>
 | 表达式类型 | seq/alt/star/... 叶子 | 不含 Context，全是字面类型，可携带数据 |
 | 规则引用 | `rule_ref<Tag>` | Tag 是语法类里 `RULE` 生成的 `name_tag`；结果类型 = 规则的结果类型 |
 | 语法类型 | `struct Name : peg::grammar<Name, NodeType>` | 每条规则一个 `name_tag`、一个句柄、一个 `name_body()`，以及可选的 `name_act` / `name_label` / `name_recover` |
-| 规则实体 | `detail::RuleEntity<Ctx>` | 每组 (语法, tag, Context, 跳过模式) 一个函数局部 static（4.4） |
+| 规则实体 | `detail::RuleEntity<Ctx>` | 每组 (语法, tag, Context, 跳过模式) 一个实体；常量无 recovery 规则用 `inline const`，其余用函数局部 static（4.4） |
 | Context | memo / LR / cut / arena / 诊断 | 从 v1 移植 |
 | 输入 | SpanSource / FileSource | 从 v1 移植。分页读取不变；`FileSource` 的定位改成了 64 位偏移（4.5） |
 
@@ -634,6 +634,13 @@ body 没有 ACT 的规则值是默认构造的，都无事可记。回溯是截�
 事先未知，所以被共用的各分支对“是否有 ACT”必须一致；一致时在共享前缀之前写一个规则事件给胜出的
 那个，否则回到原顺序路径。
 
+规则诊断帧与 LR 控制帧共享一个 `DiagnosticFrame` 基类。非 LR、cut-free 的 full/single 规则只把一份
+`working` 摘要压入诊断栈，退出时恢复 quiet 并一次性 `absorb`，不再建立 LR 身份、cut 深度和
+`working/history` 传输。LR/tracked 路径保留完整 `LRFrame`；full 的 GC 扫描诊断栈中的 working 和
+LR 栈中的 history。显式 `diag_none` 进一步选择 bare rule 包装，不记录 expectation、不执行 lazy
+producer，也不进入诊断帧或 quiet 协议。`recognize_capture` 提供相同的纯识别入口，不 fold、
+不执行 ACT，供能够声明识别可重放的前端在失败时重算诊断。
+
 fold 是 `fold_event<E>(ctx, cursor)`：游标只前进，按静态类型读。sequence 依次 fold 产生值的子项；
 alternation 读 winner，只实例化对应的分支；repetition 读计数；`-e` 读 0 或 1；带 ACT 的规则先读
 事件得到范围，fold body 后以该范围调用动作；透明规则和 `commit` / `attempt` 直接转发；值叶子以
@@ -649,7 +656,10 @@ throw 的动作内联之后，会把其后任何语句报成 C4702（`/WX` 下�
 `compile_source(..., ParserMode::capture)` 使用该实验入口；完整 capture 编译同时覆盖词法与语法，
 默认 `ParserMode::tree` / `LexerMode::tree` 保持原路径。诊断策略是这三个入口的类型参数：
 `BasicTokenizer<Diag>`、`BasicParser<Diag>`、`compile_source<Diag>`，`Tokenizer`、`Parser` 和
-`compile_source` 是默认 `diag_full` 的别名。词法的两种策略都在 `lex.cpp` 实例化；parser 的
+`compile_source` 是默认 `diag_full` 的别名。capture 第一遍使用 `diag_none`；识别成功时按原时点 fold，
+识别失败或未到 EOS 时用 fresh Context 和请求的 Diag 做第二遍纯识别，不重复 ACT。第二遍 full
+重建完整期望集合，single 重建单项期望，错误位置和消费位置与一遍路径一致。词法的两种策略都在
+`lex.cpp` 实例化；parser 的
 tree/capture 入口在 `parser_{tree,capture}_{full,single}.cpp` 分四种组合显式实例化，
 `compile_source` 的两种策略分别在 `compile.cpp` 和 `compile_single.cpp` 实例化。普通构建通过
 `peglib_yueshi_frontend` OBJECT 库在所有可执行文件间共享这些对象。`ParserMode` 定义在 `parser.h`。
@@ -707,9 +717,12 @@ single 的诊断，以及分页输入上的 capture；FIRST 表对 256 个值逐
 ### 4.4 规则实体与 memo
 
 - `template <class G, class Tag, class Ctx, bool Skip = true> const RuleEntity<Ctx>&
-  rule_entity()`：函数局部 static，首次使用时把 `Tag::body<G>()` 绑定成 `bind_t<G, Expr, Skip>`
-  （`bind_expr<G, Skip>`）并构造 body holder。值不走指针：fold 是按表达式类型静态派发的
-  （4.3），实体里没有 fold 指针。
+  rule_entity()`：常量表达式 body 且没有 recovery 的规则使用命名空间作用域的 `inline const`
+  实体，避免每次规则应用都检查函数局部 static 的初始化守卫。动态 body 和带 recovery 的实体保留
+  函数局部 static、首次使用时构造；recovery 的类型错误因此仍在 parse 时报告。两种路径都把
+  `Tag::body<G>()` 绑定成 `bind_t<G, Expr, Skip>`（`bind_expr<G, Skip>`）并构造 body holder。
+  capture 与普通实体通过同一个 `constexpr_rule_body_v` 探测常量 body。值不走指针：fold 是按表达式
+  类型静态派发的（4.3），实体里没有 fold 指针。
 - **跳过模式是绑定后的类型的参数，不是 Context 的状态。** 有接缝的容器（`seq`、`star`、
   `plus`、`opt`、`times`）带一个前导的 `bool Skip`，决定接缝处（序列的相邻子项之间、重复的
   各轮之间）是否调用 skipper。参数包之后不能再跟参数，所以它在最前面（`seq<true, A...>`）。

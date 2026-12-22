@@ -856,6 +856,19 @@ struct CutOperationContext : peg::Context<char, void, Diag>
 
     std::size_t scopes = 0;
     std::size_t floor_updates = 0;
+    std::size_t diagnostic_pushes = 0;
+    std::size_t lr_pushes = 0;
+
+    void diagnostic_push(typename Base::DiagnosticFrame* frame) noexcept
+    {
+        ++diagnostic_pushes;
+        Base::diagnostic_push(frame);
+    }
+    void lr_push(typename Base::LRFrame* frame) noexcept
+    {
+        ++lr_pushes;
+        Base::lr_push(frame);
+    }
 
     void init_cut(typename Base::Scope scope = Base::Scope::alt)
     {
@@ -903,8 +916,9 @@ TEST_CASE("capture: scalar loops preserve values, backtracking and diagnostics")
     check_both(CaptureScalarLoop::backtrack, "123");
 }
 
-TEST_CASE("capture: a cut-free entry runs no cut or floor operations")
+TEST_CASE("capture: a cut-free entry runs no cut, floor or LR operations")
 {
+    static_assert(sizeof(peg::Context<char>::DiagnosticFrame) < sizeof(peg::Context<char>::LRFrame));
     const auto check_free = []<class Diag> {
         const std::string input{"123"};
         CutOperationContext<Diag> ctx{input};
@@ -912,10 +926,20 @@ TEST_CASE("capture: a cut-free entry runs no cut or floor operations")
         REQUIRE(result.has_value());
         CHECK(ctx.scopes == 0);
         CHECK(ctx.floor_updates == 0);
+        CHECK(ctx.lr_pushes == 0);
+        CHECK(ctx.diagnostic_pushes != 0);
         CHECK(ctx.cut_depth() == 0);
     };
     check_free.operator()<peg::diag_full>();
     check_free.operator()<peg::diag_single>();
+
+    const std::string input{"123"};
+    CutOperationContext<peg::diag_none> none{input};
+    REQUIRE(CaptureScalarLoop::parse_ast_capture(CaptureScalarLoop::backtrack, none).has_value());
+    CHECK(none.scopes == 0);
+    CHECK(none.floor_updates == 0);
+    CHECK(none.lr_pushes == 0);
+    CHECK(none.diagnostic_pushes == 0);
 
     const auto check_tracked = []<class Diag> {
         const std::string input{"+123"};
@@ -923,6 +947,7 @@ TEST_CASE("capture: a cut-free entry runs no cut or floor operations")
         const auto result = CaptureLoopFirst::parse_ast_capture(CaptureLoopFirst::committed, ctx);
         REQUIRE(result.has_value());
         CHECK(ctx.scopes != 0);
+        CHECK(ctx.lr_pushes != 0);
         CHECK(ctx.cut_depth() == 0);
     };
     check_tracked.operator()<peg::diag_full>();
@@ -1130,6 +1155,69 @@ TEST_CASE("capture: an action exception unwinds the execution frames")
     CHECK_THROWS_AS(static_cast<void>(CaptureActions::parse_ast_capture(CaptureActions::throwing, ctx)),
                     const std::runtime_error&);
     CHECK(ctx.user().throws == 2);
+}
+
+TEST_CASE("capture: diag_none preserves recognition and fold without recording expectations")
+{
+    const std::string input{"aa"};
+    peg::Context<char, Events, peg::diag_none> ctx{input, Events{}};
+    const auto result = CaptureActions::parse_ast_capture(ctx);
+    REQUIRE(result.has_value());
+    CHECK(*result == 3);
+    CHECK(ctx.user().actions == std::vector<char>{'a', 'a', 'p', 'r'});
+    CHECK(ctx.mark() == input.size());
+    CHECK_FALSE(ctx.has_error());
+    CHECK(ctx.expected().empty());
+    CHECK_FALSE(ctx.take_error().has_value());
+    CHECK_FALSE(ctx.keeps_failure_at(0));
+
+    int produced = 0;
+    ctx.record_failure_lazy(0, [&]() -> peg::ExpectedItem {
+        ++produced;
+        return {peg::ExpectedKind::Literal, "x"};
+    });
+    CHECK(produced == 0);
+
+    const std::string invalid{"a"};
+    peg::Context<char, Events, peg::diag_none> failed{invalid, Events{}};
+    CHECK_FALSE(CaptureActions::parse_ast_capture(failed).has_value());
+    CHECK(failed.user().actions.empty());
+    CHECK_FALSE(failed.has_error());
+    CHECK(failed.expected().empty());
+}
+
+TEST_CASE("capture: recognition-only parsing preserves diagnostics and runs no action")
+{
+    const std::string input{"aa"};
+    peg::Context<char, Events> ctx{input, Events{}};
+    CHECK(CaptureActions::recognize_capture(ctx));
+    CHECK(ctx.mark() == input.size());
+    CHECK(ctx.user().actions.empty());
+    ctx.reset(0);
+    const auto result = CaptureActions::parse_ast_capture(ctx);
+    REQUIRE(result.has_value());
+    CHECK(*result == 3);
+    CHECK(ctx.user().actions == std::vector<char>{'a', 'a', 'p', 'r'});
+
+    const auto check_failure = []<class Diag> {
+        const std::string invalid{"a"};
+        peg::Context<char, Events, Diag> ordinary{invalid, Events{}};
+        peg::Context<char, Events, Diag> capture{invalid, Events{}};
+        const bool expected = CaptureActions::parse(ordinary);
+        const bool actual = CaptureActions::recognize_capture(capture);
+        CHECK(actual == expected);
+        CHECK(capture.mark() == ordinary.mark());
+        CHECK(capture.user().actions.empty());
+        const auto reference = ordinary.take_error();
+        const auto error = capture.take_error();
+        REQUIRE(reference.has_value() == error.has_value());
+        if (reference) {
+            CHECK(error->position() == reference->position());
+            CHECK(std::ranges::equal(error->expected(), reference->expected()));
+        }
+    };
+    check_failure.operator()<peg::diag_full>();
+    check_failure.operator()<peg::diag_single>();
 }
 
 struct PEG_GRAMMAR(CaptureFactoredChoice, int)

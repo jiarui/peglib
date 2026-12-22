@@ -415,6 +415,27 @@ void check_first_table_like_chain()
 
 } // namespace
 
+TEST_CASE("capture: diag_none agrees on continuous, paged and tree recognition")
+{
+    for (const std::string input : {std::string{"x"}, std::string{"q"}}) {
+        const v2test::TmpFile file{"deterministic-none-" + input + ".tmp", input};
+        const auto expected = run_capture<CaptureFirstShapes, CaptureFirstShapes::wide_tag,
+                                          peg::diag_single>(input);
+        const auto capture = run_capture<CaptureFirstShapes, CaptureFirstShapes::wide_tag,
+                                         peg::diag_none>(input);
+        const auto tree = run_tree<CaptureFirstShapes, CaptureFirstShapes::wide_tag,
+                                   peg::diag_none>(input);
+        const auto paged = run_paged<CaptureFirstShapes, CaptureFirstShapes::wide_tag,
+                                     peg::diag_none>(file.path);
+        for (const auto* actual : {&capture, &tree, &paged}) {
+            CHECK(actual->matched == expected.matched);
+            CHECK(actual->consumed == expected.consumed);
+            CHECK(actual->expected.empty());
+            CHECK(actual->position == 0);
+        }
+    }
+}
+
 TEST_CASE("capture trie: the first literal in the grammar's order wins, not the longest")
 {
     using G = CaptureTrie;

@@ -49,10 +49,12 @@ struct ExpectedItem
     }
 };
 
-// Context's diagnostic policy: one expectation at the furthest position, or
-// the complete set. This does not change recognition or summary replay.
+// Context's diagnostic policy: one expectation at the furthest position, the
+// complete set, or no expectation recording. diag_none is an explicit
+// recognition policy; it does not change parser control flow or semantic fold.
 struct diag_single {};
 struct diag_full {};
+struct diag_none {};
 
 // What was expected, before it is worded. It is worded when a summary enters
 // the public report; a rule's published summary holds these values.
@@ -150,6 +152,12 @@ struct FailureSet<diag_single>
     Expectation value{static_cast<ExpectedKind>(-1), Form::char1};
 
     [[nodiscard]] bool has() const noexcept { return value.kind != static_cast<ExpectedKind>(-1); }
+};
+
+template<>
+struct FailureSet<diag_none>
+{
+    [[nodiscard]] bool has() const noexcept { return false; }
 };
 
 } // namespace detail

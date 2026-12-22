@@ -357,9 +357,19 @@ ys::lua::TokenStream ys::lua::BasicTokenizer<Diag>::lex_stream()
     }
 
     try {
-        auto tokens = m_mode == LexerMode::capture
-                          ? lexconv::LuaLexer::parse_ast_capture(m_context)
-                          : lexconv::LuaLexer::parse_ast(m_context);
+        std::optional<std::vector<StreamToken>> tokens;
+        if (m_mode == LexerMode::capture) {
+            peg::Context<char, TextStore*, peg::diag_none> fast{m_text->source, m_text.get()};
+            fast.reset(m_context.mark());
+            tokens = lexconv::LuaLexer::parse_ast_capture(fast);
+            if (!fast.ended()) {
+                (void)lexconv::LuaLexer::recognize_capture(m_context);
+            } else {
+                m_context.reset(fast.mark());
+            }
+        } else {
+            tokens = lexconv::LuaLexer::parse_ast(m_context);
+        }
         if (tokens) {
             out = std::move(*tokens);
         }

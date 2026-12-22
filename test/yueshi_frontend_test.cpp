@@ -281,3 +281,24 @@ TEST_CASE("the single diagnostic policy lexes, parses and fails where the defaul
         }
     }
 }
+
+TEST_CASE("capture diagnostic retry matches one-pass diagnostics")
+{
+    const std::string broken[] = {
+        "local = 1\n",
+        "return 1 2",
+        "local text = \"unterminated",
+        "return \"\\999\"",
+        "return @",
+    };
+    const auto check = [&broken]<class Diag> {
+        for (const auto& source : broken) {
+            auto reference = compile_source<Diag>(source, "retry", ParserMode::tree);
+            auto actual = compile_source<Diag>(source, "retry", ParserMode::capture);
+            CHECK(actual.ast.has_value() == reference.ast.has_value());
+            CHECK(actual.errors == reference.errors);
+        }
+    };
+    check.operator()<peg::diag_full>();
+    check.operator()<peg::diag_single>();
+}

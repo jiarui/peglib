@@ -146,6 +146,16 @@ struct PEG_GRAMMAR(MvPairs, void)
 
 } // namespace
 
+TEST_CASE("context-literal-rule-entities-have-stable-namespace-storage")
+{
+    using Ctx = peg::Context<char>;
+    static_assert(peg::detail::constexpr_rule_body_v<MvPairs, MvPairs::pairs_tag, true>);
+    const auto& entity = peg::detail::rule_entity<MvPairs, MvPairs::pairs_tag, Ctx>();
+    CHECK(&entity == &peg::detail::rule_entity_storage<MvPairs, MvPairs::pairs_tag, Ctx, true>);
+    CHECK(&entity == &peg::detail::rule_entity<MvPairs, MvPairs::pairs_tag, Ctx>());
+    CHECK(entity.name() == MvPairs::pairs_tag::name);
+}
+
 TEST_CASE("context-move-hands-a-parsed-memo-over-whichever-goes-first")
 {
     const std::string input = "ab,cd,ef";

@@ -226,9 +226,8 @@ namespace detail
 // PEG_SKIPPER's static_assert checks that its argument is a rule handle; a
 // handle of another grammar fails in rule_entity (see there). The entity is
 // the one bound to skip nothing: the skipper does not skip inside itself,
-// whatever its body, and needs no guard against it. It is built on the first
-// call and its constructor can throw, so this is not noexcept: the exception
-// reaches the caller as a rule entity's does.
+// whatever its body, and needs no guard against it. Dynamic and recovery
+// entities keep lazy construction, so their exceptions reach the parse caller.
 template<class G, class Ctx>
 const RuleEntity<Ctx>* skipper_of()
 {
@@ -570,6 +569,15 @@ struct grammar
     // and void expressions record nothing. Any other rule keeps the linked
     // graph, whose seed graph grows left recursion. The entry definitions are
     // provided by peglib/capture.h; the full peglib.h includes it.
+    // Recognition-only counterpart of parse_ast_capture: runs the same capture
+    // executor and records diagnostics, but never folds the result and therefore
+    // never invokes an ACT. The Context's mark reports the consumed position.
+    template<class Tag, class Ctx>
+    [[nodiscard]] static bool recognize_capture(rule_ref<Tag> rule, Ctx& ctx);
+
+    template<class Ctx>
+    [[nodiscard]] static bool recognize_capture(Ctx& ctx);
+
     template<class Tag, class Ctx>
     [[nodiscard]] static std::optional<detail::rule_result<NodeType, Tag>>
     parse_ast_capture(rule_ref<Tag> rule,

@@ -49,8 +49,10 @@ using peglib_bench::frontend::require;
 // so those are what LexerMode::capture and ParserMode::capture run. The
 // no-record columns are the same control flow keeping nothing, and the
 // difference is what writing the output costs. The event columns come after
-// the graph's, so the first sixteen keep their meaning. The last one is the
-// Token fold from the events, what the lexer's actions cost on their own.
+// the graph's, so the first sixteen keep their meaning. `lex_events_fold` is
+// the Token fold from the events, what the lexer's actions cost on their own.
+// The last two columns repeat sparse no-record recognition with diag_none,
+// making the remaining diagnostic and rule-frame cost comparable with single.
 enum Phase
 {
     lex_norecord,
@@ -79,6 +81,8 @@ enum Phase
     ast_event_fold,
     parse_events_destroy,
     lex_events_fold,
+    lex_events_norecord_none,
+    parse_events_norecord_none,
     phase_count
 };
 
@@ -95,7 +99,8 @@ constexpr std::string_view phase_names[phase_count] = {
     "lex_events_single_ms",            "lex_events_destroy_ms",
     "parse_events_norecord_single_ms", "parse_events_ms",
     "parse_events_single_ms",            "ast_event_fold_ms",
-    "parse_events_destroy_ms",           "lex_events_fold_ms"};
+    "parse_events_destroy_ms",           "lex_events_fold_ms",
+    "lex_events_norecord_none_ms",       "parse_events_norecord_none_ms"};
 static_assert(std::size(phase_names) == phase_count);
 
 struct Phases
@@ -161,7 +166,10 @@ Prepared prepare(const Workload& workload)
 // is kept: CaptureRecognitionContext keeps none. `Sparse` selects the log:
 // false the linked graph, true the semantic events.
 template<class Input, bool Sparse = false>
-using Capture = peg::detail::CaptureContext<Input, Sparse>;
+using Capture = peg::detail::CaptureContext<
+    Input,
+    Sparse,
+    std::conditional_t<Sparse, peg::detail::CaptureCutFree, peg::detail::CaptureCutTracked>>;
 template<class Ctx>
 using NoRecords = peg::detail::CaptureRecognitionContext<Ctx>;
 
@@ -326,8 +334,10 @@ Phases measure(const Workload& workload, int iterations)
     const auto expected = prepare(workload);
     using LexFull = peg::Context<char, TextStore*>;
     using LexSingle = peg::Context<char, TextStore*, peg::diag_single>;
+    using LexNone = peg::Context<char, TextStore*, peg::diag_none>;
     using ParseFull = peg::Context<StreamToken, ParserUser>;
     using ParseSingle = peg::Context<StreamToken, ParserUser, peg::diag_single>;
+    using ParseNone = peg::Context<StreamToken, ParserUser, peg::diag_none>;
     Phases result;
     for (int i = 0; i <= iterations; ++i) {
         Phases current;
@@ -375,6 +385,12 @@ Phases measure(const Workload& workload, int iterations)
         current[Phase::parse_events_destroy] = parse_events.destroy;
         current[Phase::parse_events_single] =
             parse_recognition<false, ParseSingle, true>(expected, current, nullptr, nullptr)
+                .run;
+        current[Phase::lex_events_norecord_none] =
+            lex_recognition<NoRecords<LexNone>, true>(workload, store, nullptr).run;
+        current[Phase::parse_events_norecord_none] =
+            parse_recognition<false, NoRecords<ParseNone>, true>(
+                expected, current, nullptr, nullptr)
                 .run;
         lex_events_fold_phase(workload, expected, current);
         if (i != 0) {

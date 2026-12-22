@@ -2416,3 +2416,211 @@ The semantic event counts and AST output are unchanged. This is a time and
 allocation-call optimization; it does not reduce AST retained size or the live
 high-water mark materially. The private-peak figure is this run's process
 sample, while the working-set peaks are effectively unchanged.
+
+
+## Static rule bodies and entities (2026-12-22)
+
+The first step after cut-free capture reused `constexpr_rule_body_v` in the
+capture executor and the ordinary rule entity. A constant body without recovery
+uses namespace-scope `inline const` entity storage; a dynamic body or recovery
+keeps lazy function-local initialization. Capture's generic body paths now use
+`capture_body()` as well. Recovery exceptions therefore remain parse-time
+errors. `peglib_test` passed 289 cases and 106,425 assertions, and all 351
+semantic/diagnostic fingerprint rows agreed with `648e0b6`.
+
+The comparison used the independently built baseline under
+`build-perf-msvc/baseline-648e0b6`, the working-tree binaries saved under
+`build-perf-msvc/step1-static`, and `frontend_pinned.ps1` with eight pinned
+AB/BA rounds of 20 iterations on logical processor 0. The complete samples are
+under `build-perf-msvc/static-pinned`.
+
+| workload | full policy: base -> new ms | change | control | single policy: base -> new ms | change | control |
+|---|---:|---:|---:|---:|---:|---:|
+| lex/corpus | 114.059 -> 114.842 | +0.7% | -5.5% | 23.471 -> 23.481 | 0.0% | -0.9% |
+| parse/corpus | 53.605 -> 53.660 | +0.1% | -4.9% | 39.443 -> 37.488 | -5.0% | 1.1% |
+| full/corpus | 171.926 -> 170.824 | -0.6% | -4.1% | 64.700 -> 60.923 | -5.8% | 0.7% |
+| lex/micro | 20.626 -> 18.997 | -7.9% | -2.1% | 5.079 -> 4.928 | -3.0% | -2.0% |
+| parse/micro | 10.221 -> 9.115 | -10.8% | -2.0% | 6.792 -> 6.416 | -5.5% | -1.0% |
+| full/micro | 31.821 -> 29.428 | -7.5% | -2.0% | 11.872 -> 11.846 | -0.2% | -0.2% |
+
+| directed, single | base -> new ms | change | control |
+|---|---:|---:|---:|
+| lex-scan | 1.414 -> 1.526 | +7.9% | 1.4% |
+| expr-dense | 4.234 -> 4.138 | -2.3% | 1.1% |
+| stat-dispatch | 7.205 -> 6.688 | -7.2% | -1.1% |
+
+The single corpus `full` result supports keeping the static initialization.
+The full-policy corpus difference is within this run's noise. The directed
+loads do not all improve: in particular, lex-scan regresses while corpus lex is
+unchanged and micro full is effectively unchanged. These are recorded as
+workload/layout trade-offs rather than additional speedups. Calibration moved
+with machine activity during this run, so its absolute times are not joined to
+the quieter cut-free run above.
+
+
+## Lightweight diagnostic frames (2026-12-22)
+
+`DiagnosticFrame` separates the active failure summary from LR control state.
+A non-LR, cut-free rule under full/single pushes only this frame, restores its
+quiet boundary and absorbs one working summary. It no longer creates an LR
+identity/cut frame or merges working/history. LR/tracked entries retain their
+protocol, and full/single expectation GC scans both lightweight working frames
+and LR history. The independently saved source was under
+`build-perf-msvc/step2-light-src`; binaries compared with the static step are
+under `build-perf-msvc/step2-light-bin`.
+
+`peglib_test` passed 289 cases and 106,431 assertions. The new operation-count
+checks observe no LR push on a cut-free entry and retain LR pushes on a tracked
+entry. All 351 semantic and diagnostic fingerprint rows agreed with the static
+step. Eight pinned AB/BA rounds of 20 iterations on logical processor 0 gave:
+
+| workload | full policy: static -> light ms | change | control | single policy: static -> light ms | change | control |
+|---|---:|---:|---:|---:|---:|---:|
+| lex/corpus | 118.178 -> 113.532 | -3.9% | -0.1% | 23.950 -> 20.847 | -13.0% | 1.6% |
+| parse/corpus | 55.069 -> 51.305 | -6.8% | 0.1% | 38.112 -> 35.722 | -6.3% | 0.4% |
+| full/corpus | 174.778 -> 170.331 | -2.5% | -0.9% | 62.406 -> 56.640 | -9.2% | 2.5% |
+| lex/micro | 19.607 -> 19.252 | -1.8% | -1.8% | 5.108 -> 4.489 | -12.1% | 1.1% |
+| parse/micro | 9.755 -> 9.270 | -5.0% | -2.1% | 6.509 -> 6.070 | -6.7% | 1.6% |
+| full/micro | 30.396 -> 29.711 | -2.3% | -1.3% | 11.932 -> 10.900 | -8.6% | -2.4% |
+| recover/core-recovery | 0.313 -> 0.312 | -0.3% | 0.2% | 0.329 -> 0.349 | +6.1% | 2.0% |
+
+| directed, single | static -> light ms | change | control |
+|---|---:|---:|---:|
+| lex-scan | 1.557 -> 1.385 | -11.0% | -2.3% |
+| expr-dense | 4.705 -> 4.182 | -11.1% | -3.0% |
+| stat-dispatch | 7.427 -> 6.883 | -7.3% | 0.3% |
+
+The main single corpus result exceeds its same-binary control. The full-policy
+corpus gain is smaller, as expected while complete expectation sets still
+dominate. The tiny recovery workload moves in the other direction under single;
+its absolute values and control are retained rather than folded into a general
+claim. Raw samples and calibrations are under `build-perf-msvc/light-pinned`.
+
+
+## `diag_none` success paths and diagnostic retry (2026-12-22)
+
+### Implementation and correctness
+
+The final step added the explicit `diag_none` policy, bare non-LR/cut-free rule
+execution and `recognize_capture()`. Failure recording, lazy producers, quiet
+transitions and summary transfer are compiled out for that policy. The new
+recognition entry never folds and never invokes ACT.
+
+yueshi's capture lexer/parser first recognizes with `diag_none`, folding a PEG
+success at the original point. A failure or incomplete parse is recognized
+again with the requested policy: full restores the complete expectation set,
+single restores one expectation. The second pass does not fold. An
+`EscapeError` or another action exception from the first fold propagates
+without a retry. The independent `parse` bench still calls
+`parse_ast_capture` directly and therefore measures the library's one-pass
+full/single path; `compile_source` uses the retrying BasicParser. These timing
+paths are not added together.
+
+`ALL_BUILD` passed and CTest passed 34/34. `peglib_test` passed 292 cases and
+106,491 assertions; `peglib_yueshi_frontend_test` passed 10 cases and 167
+assertions. Tests include continuous, paged and tree `diag_none` recognition,
+zero lazy-producer/action calls where required, frame counts, recovery's lazy
+exception behavior, and exact tree-versus-retry diagnostics for syntax errors,
+incomplete input, unterminated strings, invalid characters and `EscapeError`.
+All 351 semantic and diagnostic fingerprint rows agreed with `648e0b6`.
+
+### End to end
+
+Eight pinned AB/BA rounds of 20 iterations on logical processor 0, with the
+independent `648e0b6` baseline and the final working-tree binaries. Raw data is
+under `build-perf-msvc/d1-pinned`.
+
+| workload | full policy: base -> new ms | change | control | single policy: base -> new ms | change | control |
+|---|---:|---:|---:|---:|---:|---:|
+| lex/corpus | 108.153 -> 8.862 | -91.8% | -0.6% | 20.639 -> 8.884 | -57.0% | -0.4% |
+| parse/corpus | 51.137 -> 47.780 | -6.6% | -1.0% | 35.601 -> 32.287 | -9.3% | 0.8% |
+| full/corpus | 161.465 -> 32.363 | -80.0% | -0.2% | 57.258 -> 32.540 | -43.2% | 1.0% |
+| lex/micro | 18.988 -> 1.788 | -90.6% | 0.8% | 4.462 -> 1.771 | -60.3% | 1.1% |
+| parse/micro | 9.109 -> 8.427 | -7.5% | -0.3% | 6.168 -> 5.532 | -10.3% | 0.1% |
+| full/micro | 28.640 -> 5.902 | -79.4% | -0.1% | 10.937 -> 5.757 | -47.4% | 0.3% |
+| recover/core-recovery | 0.289 -> 0.299 | +3.5% | 5.6% | 0.286 -> 0.305 | +6.8% | 0.7% |
+
+| directed, single | base -> new ms | change | control |
+|---|---:|---:|---:|
+| lex-scan | 1.379 -> 0.850 | -38.4% | 1.7% |
+| expr-dense | 3.967 -> 2.369 | -40.3% | 0.5% |
+| stat-dispatch | 6.958 -> 3.912 | -43.8% | 0.6% |
+
+The recovery workload remains on the tree executor and is not a D1 result.
+The corpus same-binary controls are within 1.0%. Full and single successful
+compiles converge because both now avoid expectation recording until an error
+is known to have occurred.
+
+The new no-record recognition columns (read from `phases-corpus.tsv`) show the
+library-level increment independently of Token/AST fold:
+
+| sparse recognition | single ms | none ms | change |
+|---|---:|---:|---:|
+| lexer, no output storage | 13.294 | 4.440 | -66.6% |
+| parser, no output storage | 16.447 | 7.799 | -52.6% |
+
+The first 200-iteration error run had double-digit same-binary noise on the
+43-byte lexical error, so it was discarded for the decision. The following
+table uses 2000 iterations, eight pinned AB/BA rounds and a same-binary control
+for each row. Absolute times are compared only within this run.
+
+| error workload | full policy: base -> new ms | change | control | single policy: base -> new ms | change | control |
+|---|---:|---:|---:|---:|---:|---:|
+| error-syntax | 0.704 -> 0.257 | -63.6% | 2.2% | 0.279 -> 0.233 | -16.5% | 0.0% |
+| error-lex | 0.082 -> 0.088 | +8.6% | -4.0% | 0.018 -> 0.029 | +58.3% | 1.8% |
+
+The second recognition is observable on the short lexical error. The larger
+syntax error remains faster in both policies because the first pass avoids the
+old diagnostic work and the engine's other reductions also apply.
+
+### Memory, single policy
+
+Corpus, independent allocation and uninstrumented Windows process runs:
+
+| measurement | lex | parse | full |
+|---|---:|---:|---:|
+| allocated bytes | 14,424,929 -> 15,181,817 (+5.2%) | 21,329,315 -> 21,329,315 (0.0%) | 35,751,572 -> 37,265,348 (+4.2%) |
+| allocation calls | 3,028 -> 3,292 (+8.7%) | 68,698 -> 68,698 (0.0%) | 71,660 -> 72,188 (+0.7%) |
+| live peak bytes | 1,176,070 -> 1,199,006 (+2.0%) | 1,637,762 -> 1,637,762 (0.0%) | 2,015,941 -> 2,038,877 (+1.1%) |
+| retained bytes | 4,434,744 -> 4,434,744 (0.0%) | 4,789,640 -> 4,789,640 (0.0%) | 5,246,033 -> 5,246,033 (0.0%) |
+| peak working set bytes | 6,287,360 -> 6,516,736 (+3.6%) | 11,792,384 -> 11,780,096 (-0.1%) | 7,794,688 -> 7,651,328 (-1.8%) |
+| peak private bytes | 3,203,072 -> 3,293,184 (+2.8%) | 7,974,912 -> 7,987,200 (+0.2%) | 4,079,616 -> 4,378,624 (+7.3%) |
+
+The lex increment is exactly 22,936 bytes and eight allocation calls per file;
+the full increment is exactly twice that, 45,872 bytes and 16 calls. The live
+peak also increases by 22,936 bytes in lex and full. This is the fixed cost of
+the additional fast Context per stage, not AST or diagnostic-set growth. Lazy
+initialization of Context-owned default containers is the next candidate for
+this cost.
+
+### Memory, full policy
+
+The separate full-policy corpus runs are in `memory-full-corpus-{base,new}.tsv`.
+
+| measurement | lex | parse | full |
+|---|---:|---:|---:|
+| allocated bytes | 36,016,384 -> 15,182,345 (-57.9%) | 24,779,062 -> 24,658,698 (-0.5%) | 60,792,774 -> 37,266,404 (-38.7%) |
+| allocation calls | 46,183 -> 3,325 (-92.8%) | 82,477 -> 81,280 (-1.5%) | 128,594 -> 72,254 (-43.8%) |
+| live peak bytes | 1,616,949 -> 1,199,022 (-25.8%) | 1,706,041 -> 1,704,889 (-0.1%) | 2,084,220 -> 2,038,893 (-2.2%) |
+| retained bytes | 4,434,744 -> 4,434,744 (0.0%) | 4,789,640 -> 4,789,640 (0.0%) | 5,246,033 -> 5,246,033 (0.0%) |
+| peak working set bytes | 7,090,176 -> 6,500,352 (-8.3%) | 11,669,504 -> 11,730,944 (+0.5%) | 8,036,352 -> 7,729,152 (-3.8%) |
+| peak private bytes | 3,964,928 -> 3,280,896 (-17.3%) | 7,839,744 -> 7,925,760 (+1.1%) | 4,259,840 -> 4,096,000 (-3.9%) |
+
+Avoiding full expectation construction outweighs the fast Context's fixed
+allocation. Retained Token/AST size is unchanged in both policies.
+
+### Memory, error workloads
+
+The single and full all-suite runs also sampled the two error inputs. Retained
+bytes are unchanged in every row.
+
+| policy / workload | allocated bytes | allocation calls | live peak bytes |
+|---|---:|---:|---:|
+| single, error-syntax | 248,415 -> 368,606 (+48.4%) | 531 -> 563 (+6.0%) | 160,286 -> 183,222 (+14.3%) |
+| single, error-lex | 67,623 -> 130,053 (+92.3%) | 63 -> 85 (+34.9%) | 35,713 -> 58,689 (+64.3%) |
+| full, error-syntax | 420,396 -> 380,604 (-9.5%) | 977 -> 602 (-38.4%) | 207,751 -> 192,205 (-7.5%) |
+| full, error-lex | 253,213 -> 312,499 (+23.4%) | 636 -> 622 (-2.2%) | 115,862 -> 137,838 (+19.0%) |
+
+These figures are the memory counterpart of the retry trade-off: successful
+single/full compiles and full-policy allocation improve substantially, while
+short lexical failures pay for two Contexts and two recognition passes.

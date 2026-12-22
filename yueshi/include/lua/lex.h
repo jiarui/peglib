@@ -350,7 +350,9 @@ namespace ys
 
         // The diagnostic policy is a type parameter: BasicTokenizer<peg::diag_single>
         // keeps one expectation at the furthest failure. Tokenizer is the default
-        // policy. Both are instantiated in lex.cpp.
+        // policy. Capture recognizes with diag_none first and, only on a lexical
+        // failure, recomputes the requested policy without folding actions again.
+        // Both requested policies are instantiated in lex.cpp.
         template<class Diag = peg::diag_full>
         class BasicTokenizer {
         public:

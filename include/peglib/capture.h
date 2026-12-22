@@ -2005,13 +2005,12 @@ void record_capture_input_failure(Ctx& input, std::size_t start)
                                          label.data()});
         return;
     }
-    const auto& ordinary = rule_entity<G, Tag, typename CaptureBase<Ctx>::type, Skip>();
     input.record_failure(start,
                          Expectation{ExpectedKind::RuleName,
                                      Form::rule_name,
-                                     static_cast<std::uint32_t>(ordinary.name().size()),
+                                     static_cast<std::uint32_t>(Tag::name.size()),
                                      0,
-                                     ordinary.name().data()});
+                                     Tag::name.data()});
 }
 
 template<class G, class Tag, bool Skip, class Ctx, bool Sparse, class Cut>
@@ -2107,7 +2106,7 @@ CaptureResult capture_loop_rule(CaptureContext<Ctx, Sparse, Cut>& ctx)
     const std::size_t start = input.mark();
     const auto log_mark = ctx.log.mark();
     using Body = bind_t<G, decltype(Tag::template body<G>()), Skip>;
-    static const Body body = bind_expr<G, Skip>(Tag::template body<G>());
+    const auto& body = capture_body<G, Tag, Skip>();
     auto result = capture_expr(ctx, body);
     if (!result.success) {
         input.reset(start);
@@ -2187,6 +2186,72 @@ template<class G, class Tag, bool Skip, class Ctx, bool Sparse, class Cut>
 CaptureResult capture_planned_rule_body(CaptureContext<Ctx, Sparse, Cut>& ctx);
 
 template<class G, class Tag, bool Skip, class Ctx, bool Sparse, class Cut>
+CaptureResult capture_light_rule(CaptureContext<Ctx, Sparse, Cut>& ctx)
+{
+    static_assert(!Cut::track_cut);
+    if constexpr (Tag::template has_recover<G>()) {
+        throw std::logic_error{"peglib: parse_ast_capture does not support recovery yet"};
+    }
+#if defined(PEGLIB_CAPTURE_STATS)
+    ctx.log.note(CaptureCounter::rule_evaluation);
+    ctx.log.note(CaptureCounter::simple_rule_frame);
+#endif
+    auto& input = *ctx.input;
+    const std::size_t start = input.mark();
+    const auto log_mark = ctx.log.mark();
+    const auto event = capture_open_rule_event<G, Tag>(ctx, start);
+    typename Ctx::DiagnosticFrame frame;
+    const std::uint32_t quiet = input.open_rule(frame.quiet_call);
+    input.diagnostic_push(&frame);
+    CaptureResult result;
+    {
+        const ScopeGuard pop_frame{[&input, &frame, quiet] {
+            input.restore_quiet(quiet);
+            input.diagnostic_pop(&frame);
+        }};
+        result = capture_planned_rule_body<G, Tag, Skip>(ctx);
+        if (!result.success) {
+            input.reset(start);
+            record_capture_failure<G, Tag, Skip>(ctx, start);
+        }
+    }
+    if (!frame.quiet_call) {
+        input.absorb(frame.working);
+    }
+    if (!result.success) {
+        ctx.log.rewind(log_mark);
+        return result;
+    }
+    capture_close_rule_event(ctx, event);
+    return finish_simple_capture_rule<G, Tag, Skip>(ctx, start, result);
+}
+
+template<class G, class Tag, bool Skip, class Ctx, bool Sparse, class Cut>
+CaptureResult capture_bare_rule(CaptureContext<Ctx, Sparse, Cut>& ctx)
+{
+    static_assert(!Cut::track_cut && !Ctx::diagnostics_enabled);
+    if constexpr (Tag::template has_recover<G>()) {
+        throw std::logic_error{"peglib: parse_ast_capture does not support recovery yet"};
+    }
+#if defined(PEGLIB_CAPTURE_STATS)
+    ctx.log.note(CaptureCounter::rule_evaluation);
+    ctx.log.note(CaptureCounter::simple_rule_frame);
+#endif
+    auto& input = *ctx.input;
+    const std::size_t start = input.mark();
+    const auto log_mark = ctx.log.mark();
+    const auto event = capture_open_rule_event<G, Tag>(ctx, start);
+    auto result = capture_planned_rule_body<G, Tag, Skip>(ctx);
+    if (!result.success) {
+        input.reset(start);
+        ctx.log.rewind(log_mark);
+        return result;
+    }
+    capture_close_rule_event(ctx, event);
+    return finish_simple_capture_rule<G, Tag, Skip>(ctx, start, result);
+}
+
+template<class G, class Tag, bool Skip, class Ctx, bool Sparse, class Cut>
 CaptureResult capture_simple_rule(CaptureContext<Ctx, Sparse, Cut>& ctx)
 {
     if constexpr (Tag::template has_recover<G>()) {
@@ -2201,13 +2266,7 @@ CaptureResult capture_simple_rule(CaptureContext<Ctx, Sparse, Cut>& ctx)
     const auto log_mark = ctx.log.mark();
     const auto event = capture_open_rule_event<G, Tag>(ctx, start);
     const auto& lr_identity = rule_entity<G, Tag, typename CaptureBase<Ctx>::type, Skip>();
-    typename Ctx::LRFrame frame{.rule = &lr_identity,
-                                .pos = start,
-                                .last_pos = start,
-                                .is_head = false,
-                                .next = input.lr_top(),
-                                .working = {},
-                                .history = {}};
+    typename Ctx::LRFrame frame{&lr_identity, start, false, input.lr_top()};
     frame.cut_depth = static_cast<std::uint32_t>(input.cut_depth());
     const std::uint32_t quiet = input.open_rule(frame.quiet_call);
     input.lr_push(&frame);
@@ -2297,13 +2356,7 @@ CaptureResult capture_generic_rule(CaptureContext<Ctx, Sparse, Cut>& ctx)
         ctx.log.note(CaptureCounter::lr_head_frame);
     }
 #endif
-    typename Ctx::LRFrame frame{.rule = &lr_identity,
-                                .pos = start,
-                                .last_pos = start,
-                                .is_head = has_loop,
-                                .next = input.lr_top(),
-                                .working = {},
-                                .history = {}};
+    typename Ctx::LRFrame frame{&lr_identity, start, has_loop, input.lr_top()};
     frame.cut_depth = static_cast<std::uint32_t>(input.cut_depth());
     CaptureRuleState<Ctx> state{.frame = &frame, .result = {}, .next = ctx.rules};
     const std::uint32_t quiet = input.open_rule(frame.quiet_call);
@@ -2325,7 +2378,7 @@ CaptureResult capture_generic_rule(CaptureContext<Ctx, Sparse, Cut>& ctx)
             input.restore_quiet(quiet);
             input.lr_pop(&frame);
         }};
-        static const Body body = bind_expr<G, Skip>(Tag::template body<G>());
+        const auto& body = capture_body<G, Tag, Skip>();
         bool seed = true;
         while (true) {
             input.reset(start);
@@ -2399,17 +2452,21 @@ CaptureResult capture_rule(CaptureContext<Ctx, Sparse, Cut>& ctx)
     using Body = bind_t<G, decltype(Tag::template body<G>()), Skip>;
     constexpr bool has_loop = capture_lr_plan<G, Tag, Skip, Body>::value;
     CaptureResult result;
-    // A sparse log never gets here for a rule that may left-recurse
-    // (capture_sparse_v), so it always takes the simple frame.
-    if constexpr (Sparse ||
-                  (!has_loop && !capture_may_left_recurse_v<G, Tag, Skip, Body>)) {
+    // A sparse log never reaches left recursion (capture_sparse_v). Its
+    // cut-free entries use only a diagnostic frame; tracked entries keep the
+    // simple LR/cut frame. Linked non-LR rules use the same simple frame.
+    if constexpr (!Cut::track_cut && !Ctx::diagnostics_enabled) {
+        result = capture_bare_rule<G, Tag, Skip>(ctx);
+    } else if constexpr (!Cut::track_cut) {
+        result = capture_light_rule<G, Tag, Skip>(ctx);
+    } else if constexpr (Sparse ||
+                         (!has_loop && !capture_may_left_recurse_v<G, Tag, Skip, Body>)) {
         result = capture_simple_rule<G, Tag, Skip>(ctx);
     } else {
         result = capture_generic_rule<G, Tag, Skip>(ctx);
     }
 #if defined(PEGLIB_CAPTURE_STATS)
-    ctx.log.note_rule(rule_entity<G, Tag, typename CaptureBase<Ctx>::type, Skip>().name(),
-                      result.success);
+    ctx.log.note_rule(Tag::name, result.success);
 #endif
     return result;
 }
@@ -2799,14 +2856,8 @@ constexpr auto capture_body_value()
     return bind_expr<G, Skip>(Tag::template body<G>());
 }
 
-template<class G, class Tag, bool Skip, class = void>
-inline constexpr bool capture_constexpr_body_v = false;
 template<class G, class Tag, bool Skip>
-inline constexpr bool capture_constexpr_body_v<
-    G,
-    Tag,
-    Skip,
-    std::void_t<std::integral_constant<int, (capture_body_value<G, Tag, Skip>(), 0)>>> = true;
+inline constexpr bool capture_constexpr_body_v = constexpr_rule_body_v<G, Tag, Skip>;
 
 template<class G, class Tag, bool Skip>
 struct CaptureBodyValue
@@ -4023,13 +4074,7 @@ CaptureResult capture_factored_rule(CaptureContext<Ctx, Sparse, Cut>& ctx,
 #endif
     auto& input = *ctx.input;
     const auto& lr_identity = rule_entity<G, Tag, typename CaptureBase<Ctx>::type, Skip>();
-    typename Ctx::LRFrame frame{.rule = &lr_identity,
-                                .pos = start,
-                                .last_pos = start,
-                                .is_head = false,
-                                .next = input.lr_top(),
-                                .working = {},
-                                .history = {}};
+    typename Ctx::LRFrame frame{&lr_identity, start, false, input.lr_top()};
     frame.cut_depth = static_cast<std::uint32_t>(input.cut_depth());
     const std::uint32_t quiet = input.open_rule(frame.quiet_call);
     input.lr_push(&frame);
@@ -4041,7 +4086,7 @@ CaptureResult capture_factored_rule(CaptureContext<Ctx, Sparse, Cut>& ctx,
         }};
         using Body = bind_t<G, decltype(Tag::template body<G>()), Skip>;
         using Shape = capture_body_prefix<Body, Skip>;
-        static const Body body = bind_expr<G, Skip>(Tag::template body<G>());
+        const auto& body = capture_body<G, Tag, Skip>();
         input.reset(prefix_end);
         frame.working = {};
         if constexpr (Shape::whole) {
@@ -5457,7 +5502,7 @@ CaptureResult capture_planned_rule_body(CaptureContext<Ctx, Sparse, Cut>& ctx)
             return plan.run(ctx);
         }
     } else {
-        static const Body body = bind_expr<G, Skip>(Tag::template body<G>());
+        const auto& body = capture_body<G, Tag, Skip>();
         return capture_expr(ctx, body);
     }
 }
@@ -5993,6 +6038,30 @@ CaptureResult run_capture(CaptureContext<Ctx, Sparse, Cut>& capture)
 
 namespace peg
 {
+
+template<class Derived, class NodeType>
+template<class Tag, class Ctx>
+bool grammar<Derived, NodeType>::recognize_capture(rule_ref<Tag> /*rule*/, Ctx& ctx)
+{
+    if constexpr (detail::capture_sparse_v<Derived, Tag>) {
+        using Capture = std::conditional_t<
+            detail::capture_cut_free_v<Derived, Tag>,
+            detail::CaptureContext<Ctx, true, detail::CaptureCutFree>,
+            detail::CaptureContext<Ctx, true>>;
+        Capture capture{ctx};
+        return detail::run_capture<Derived, Tag>(capture).success;
+    } else {
+        detail::CaptureContext<Ctx> capture{ctx};
+        return detail::run_capture<Derived, Tag>(capture).success;
+    }
+}
+
+template<class Derived, class NodeType>
+template<class Ctx>
+bool grammar<Derived, NodeType>::recognize_capture(Ctx& ctx)
+{
+    return recognize_capture(Derived::_peg_start, ctx);
+}
 
 template<class Derived, class NodeType>
 template<class Tag, class Ctx>

@@ -265,12 +265,13 @@ LR 所需条目必须保留。纯识别、公开树和 AST 对节点身份与 ma
 - 诊断状态不参与识别控制流，但它是公开结果的一部分，而不只是调试日志。
   `test/error_test.cpp` 的 quiet + memo 用例先在 `!e` 中求值，再在非 quiet 环境命中同一 memo；
   后一次仍须得到期望。跨公开入口的 memo 重用也要求再次报告。
-- 因而 single 模式仍要保存并回放**一个**摘要，`working/history`、quiet 屏障和 LR 发布协议
-  不能仅凭集合大小为 1 就删除。只有另行显式选择、不承诺错误内容的 `diag_none` 才能移除
+- 因而 single 模式在需要 memo/quiet/LR 回放的通用路径仍要保存并回放**一个**摘要，
+  `working/history`、quiet 屏障和 LR 发布协议不能仅凭集合大小为 1 就删除。无 memo、无 LR 的
+  capture 区域可以另行静态证明并简化帧。只有另行显式选择、不承诺错误内容的 `diag_none` 才能移除
   `RuleState::summary` 及相关帧状态；它不能与 single 混为一谈。
 - 当前 64 位布局中 `FailureSummary{size_t, ExpectSet*}` 为 16 字节，`RuleState` 为 48 字节，
-  `LRFrame` 为 80 字节。直接内嵌 24 字节 `Expectation` 会把摘要变成 32 字节，估算 memo 项
-  增至 64、LR 帧增至 112 字节。帧中再内嵌 `std::string` 更大，并引入移动和拷贝成本。
+  `LRFrame` 为 88 字节。直接内嵌 24 字节 `Expectation` 会把摘要变成 32 字节，single 的 memo 项
+  增至 64、LR 帧增至 120 字节。帧中再内嵌 `std::string` 更大，并引入移动和拷贝成本。
   所以“减少集合工作”和“缩小每条 memo/每帧”是两个目标，不能用同一份未经测量的字节表替代。
 - 内建期望的文字通常有文法静态生命周期，自定义 `ExpectedItem` 则需要稳定的 Context 所有权，
   不能存指向摘要自身 string 的指针。后续可给内建期望分配静态 ID，使单值摘要保持
@@ -290,15 +291,18 @@ single 的摘要直接保存一个原始 `Expectation`，用 `ExpectedKind` 之�
 
 当前 inline value 的实测大小（MSVC x64 Release）为：
 
-| 策略 | FailureSummary | RuleState | LRFrame | Context<char> |
-|---|---:|---:|---:|---:|
-| full | 16 | 48 | 80 | 536 |
-| single | 32 | 64 | 112 | 464 |
+| 策略 | FailureSummary | DiagnosticFrame | RuleState | LRFrame | Context<char> |
+|---|---:|---:|---:|---:|---:|
+| full | 16 | 32 | 48 | 88 | 544 |
+| single | 32 | 48 | 64 | 120 | 472 |
+
+轻量帧只用于已证明无 LR 的 capture 区域；`diag_none` 的普通 bare 规则不建立它。诊断栈有独立链接，
+因此 Context 与完整 LRFrame 各比原布局多一个指针。
 
 因此它删除集合热路径、缩小 Context，却增大每条 memo 和每层规则帧，不能宣称同时缩小了所有内存。
 通用 `peglib_bench` / `peglib_bench_single` 以两份编译期实例化比较相同负载，没有运行期策略分支；
 `--sizes` 输出上表。静态 expectation ID 仍是可能恢复 16 字节摘要的后续实验，需要测量其注册/查找
-成本。`diag_none` 若实现，只作为显式识别入口的另一项选择。恢复诊断仍来自最终结果，不属于
+成本。`diag_none` 已作为显式识别策略落地。恢复诊断仍来自最终结果，不属于
 这套期望集合裁剪。
 
 found 可在读取诊断时由该位置输入生成，当前 Lua 的 `near '<token>'` 已经这样处理。对非字符
@@ -306,19 +310,19 @@ Token 的显示仍可能调用用户的 `to_display`，分页输入还受页面�
 绝对零成本。未使用的 `failures_quiet()` 观察接口已清理；`m_quiet` 本身仍参与失败记录与 memo
 回放，不能随该接口一起删除。此前只把集合改为链表或小数组的实验不再作为主线。
 
-**显式 `diag_none` 与 yueshi 失败重算**保留为 D1 候选，目标是删除成功路径的整段诊断传输，而非仅把
-集合缩成一项。当前阶段先完成 D2/D4，不让 D1 阻塞主线：
+**显式 `diag_none` 与 yueshi 失败重算**已在 D1 落地，目标是删除成功路径的整段诊断传输，而非仅把
+集合缩成一项：
 
 - `diag_none` 是单独的能力级别，不承诺 `expected()` / `take_error()` 内容。capture 的
   `record_failure`、FIRST 跳过后的 `First::fail`、摘要 merge/absorb/replay 和相应帧状态通过类型策略
   编译移除；cut、位置回溯和识别控制流保持原样。full/single 入口及默认行为不变。
-- yueshi 的词法或语法识别失败、或语法结果未消费到 EOS 时，用 fresh Context 和 `diag_full` 做第二次
-  纯识别，维持现有完整错误集合和错误指纹。第一次成功后才 fold AST，第二次不执行 ACT；EscapeError 等
-  动作异常仍按原路径处理。
+- yueshi 的词法或语法识别失败、或语法结果未消费到 EOS 时，用 fresh Context 和请求的 Diag 做第二次
+  纯识别。默认 full 重建完整期望集合，显式 single 重建单项期望；第一次成功后才 fold AST，第二次
+  不执行 ACT，EscapeError 等动作异常仍按原路径处理。
 - 成功输入只支付一次无摘要识别。失败输入会增加一次识别，单独报告其时间和诊断；这是显式的吞吐/
   错误延迟取舍。普通库入口不自动重试，因为任意 matcher/predicate 可能有调用次数约束。yueshi 当前
   matcher 只读输入，可由前端自行声明可重试。
-- 该实验若保留，成功 AST、Token 和消费位置不变，失败诊断也由 full 重算保持一致；它不改变 recovery
+- 成功 AST、Token 和消费位置不变，失败诊断由对应策略的重算保持一致；它不改变 recovery
   诊断，capture 尚未支持的 skipper/recovery 边界不变。
 
 ### 4.5 自动利用确定性和优先级结构
@@ -595,9 +599,34 @@ FRONTEND_BENCH_ARGS="--capture --diag-single --full-only --suite corpus --iterat
   -2.8%、-2.0%；corpus 同二进制对照不超过 0.4%，351 行语义与诊断指纹一致。single micro full -9.6%，
   lex-scan/expr-dense/stat-dispatch 分别 -12.1%/-10.0%/-8.8%。full 累计分配仅 -0.3%、分配调用
   -0.7%、retained 不变，工作集峰值基本不变；本轮私有提交峰值 -7.0%。详细口径见前端 baseline。
-  下一步转到 D1/轻量规则帧和 `rule_entity` 的剩余成本。
-- 两项都有效后，再评估 D1 和 LR 图的局部 sparse 适配。按上限，D1 比 single 最多再多约 9% 的 full 时间；
-  除非 D2、D4b 之后仍需要这部分，否则保持暂缓。
+  随后进入静态 Body/RuleEntity、轻量规则帧和 D1。
+- 常量 Body/RuleEntity 的第一步已落地：常量且无 recovery 的实体改用命名空间 `inline const`，动态
+  body/recovery 保留按需初始化，capture 的通用 Body 路径复用同一个常量探测。相对 `648e0b6` 的固定核
+  8 轮 AB/BA、20 次迭代中，single corpus full 64.700 → 60.923 ms（-5.8%），parse -5.0%，lex 0.0%，
+  同二进制 corpus 对照在 1.1% 内；full 策略 corpus full -0.6%，处于本轮噪声范围。定向负载并不一致：
+  lex-scan +7.9%、expr-dense -2.3%、stat-dispatch -7.2%，micro full -0.2%，因此收益按 corpus 主负载
+  记录，不把 full 策略或每个微负载都宣称为提速。351 行语义与诊断指纹一致，核心 289 个测试通过。
+  原始数据在 `build-perf-msvc/static-pinned/summary.md`。
+- 轻量 `DiagnosticFrame` 的第二步已完成。非 LR、cut-free 的 full/single 规则只保存一份工作摘要和 quiet
+  状态，不再进入 LR 栈或合并 working/history；LR/tracked 保留原协议，诊断 GC 同时覆盖轻量工作帧与
+  LR history。相对上述静态阶段的固定核 8 轮 AB/BA、20 次迭代中，single corpus lex/parse/full 分别
+  -13.0%/-6.3%/-9.2%（full 62.406 → 56.640 ms），corpus 对照最大 2.5%；full 策略 full -2.5%
+  （对照 -0.9%）。single micro full -8.6%，lex-scan/expr-dense/stat-dispatch 分别
+  -11.0%/-11.1%/-7.3%。核心 289 个测试、351 行指纹一致。原始数据在
+  `build-perf-msvc/light-pinned/summary.md`。
+- D1 的 `diag_none` 与 yueshi 失败重算已落地。相对 `648e0b6` 的同协议对照中，single corpus
+  lex/parse/full 分别 -57.0%/-9.3%/-43.2%（full 57.258 → 32.540 ms），full 策略三者分别
+  -91.8%/-6.6%/-80.0%（full 161.465 → 32.363 ms）；corpus 同二进制对照不超过 1.0%。single
+  micro full -47.4%，full 策略 -79.4%；三个定向负载在 single 下分别 -38.4%/-40.3%/-43.8%。
+  库级无存储识别 single → none 在词法为 13.294 → 4.440 ms，语法为 16.447 → 7.799 ms。
+  2000 次迭代的错误负载对照中，error-syntax 在 single/full 下分别 -16.5%/-63.6%，短小的
+  error-lex 则分别 +58.3%/+8.6%（0.018 → 0.029、0.082 → 0.088 ms），第二次识别的边界清楚。
+  single full 累计分配 +4.2%，full 策略累计分配 -38.7%，retained 均不变；single 的额外
+  Context 固定成本为每文件 22,936 字节、8 次分配，是后续延迟初始化候选。ALL_BUILD、CTest 34/34、
+  核心 292 个测试和 351 行指纹全部通过。完整数据在 `build-perf-msvc/d1-pinned/summary.md`
+  及前端 baseline。下一步优先评估 Context 构造分配的延迟化，先去掉 capture 不需要的默认容器成本。
+- D1 已在两项之后落地，见下文及前端 baseline；后续再依据新的成本分解评估 LR 图的局部 sparse
+  适配，不沿用旧探针的 9% 上限。
 
 每次交付先通过 `ALL_BUILD`、完整 CTest，以及 tree、capture、capture+diag-single 的 corpus/micro/error/
 recovery 语义和各自诊断指纹。正确性包括消费位置、full/single 期望、动作最终路径执行和预期失败，而不只
@@ -697,7 +726,7 @@ AST arena/index 输出主要依据 fold、分配次数、retained 和缓存行�
 每个阶段使用相同 Token/AST/诊断指纹验收。先把 corpus full 降到 100 ms 内，再冲击 25–30 ms；
 严格同输出比较仍另建同 Token、同 AST 的手写参照。
 
-### D. 下一阶段执行顺序
+### D. 已完成的执行顺序
 
 第一轮 Token/扫描实验给出了明确的成本边界：删除约 23 万次 lexer rewind 没有产生可见 full 收益；
 消费 fold 只移除 965 次 AST 文本分配，新增的长文本 Token 对象分配又抵消了总调用次数的下降；parser
@@ -705,7 +734,7 @@ AST arena/index 输出主要依据 fold、分配次数、retained 和缓存行�
 corpus 仍有 657,570 次规则求值和 2,563,599 次 alternation 失败，约每 Token 6.2 次规则求值、24 次分支
 失败。后续按以下顺序处理，不再扩大局部叶子预检或微调 Token 内联布局。
 
-本阶段定义为“确定性识别 + 稀疏语义输出”。D3 已落地（见第 7 节），D1 暂缓，执行顺序为：
+本阶段定义为“确定性识别 + 稀疏语义输出”。D3 已落地（见第 7 节），D1 最初暂缓，执行顺序为：
 
 ```text
 共用静态分析
@@ -713,6 +742,9 @@ corpus 仍有 657,570 次规则求值和 2,563,599 次 alternation 失败，约�
   → D2：非 LR 区域的稀疏事件与游标 fold
   → D4b：literal/trie、正规扫描和静态 lexicon
 ```
+
+上述顺序完成后，又依次落地 cut-free 入口、静态 Body/RuleEntity、轻量诊断帧和 D1。D1 的失败重算
+只用于 yueshi 明确选择的 capture 路径，普通库入口不自动重试。
 
 本阶段继续保持单遍识别和现有 full/single 诊断契约。Lua 的词法和语法 RULE、ACT 保持原样：trivia 规则、
 `token` 的分支顺序和 `+token` 循环都不为性能改写，它们的成本由引擎的确定性分派和稀疏事件消除。手工
@@ -722,27 +754,39 @@ full/single 语义与诊断指纹。D2 已在此之后落地：非 LR 文法的�
 
 以下各节按编号排列，不代表执行顺序。
 
-#### D1. 无诊断成功路径，失败时重算 full（暂缓）
+#### D1. 无诊断成功路径，失败时重算诊断（已落地）
 
-D4a 与 D2 都满足 5.1 的继续条件后再评估，不阻塞主线。
+静态初始化和轻量帧之后，D1 已按原能力边界落地。2026-12-19 的丢弃式探针只保留为历史依据：
+当时 full → none 的词法/语法识别上限分别为 80.3%/32.3%，single 已取得其中 76.1%/26.3%；这些数字
+不再用于估算新引擎的收益。新探针在 cut-free sparse、轻量帧下直接比较 single 与 none 的无存储识别，
+并分别测量完整前端的 single/full 成功路径和失败重算路径。
 
-2026-12-19 的丢弃式探针给出了它的上限（5.1）：不记任何诊断时，词法识别最多比 full 快 80.3%，语法最多
-32.3%；`diag_single` 已经拿到其中 76.1% 和 26.3%。也就是说删除摘要传输比现有 single 策略最多再多约
-10 ms（single 配置下 corpus full 116 ms 的 9%），其中 4.5 ms 是 simple rule 的 LR 帧。这是把它排在 D2 和
-D4b 之后的依据。
+实现分为三层：
 
-先补 `record_failure`、摘要 merge/absorb/replay 的独立插桩，确认分支失败对应的实际诊断调用量；随后
-实现 4.4 的 capture `diag_none`，先在独立入口验证，再由 yueshi 组合“成功快路径、失败 full 重算”。
+- `diag_none` 是显式 Context 策略，不承诺 `expected()` / `take_error()` 内容。失败记录、lazy producer、
+  quiet、摘要 merge/absorb 通过类型策略编译移除；cut、位置回溯、matcher 和识别控制流不变。
+- 非 LR、cut-free 的普通规则在 none 下使用 bare 包装，不建立诊断帧或 LR 帧。full/single 使用上一步的轻量 `DiagnosticFrame`。tracked/LR 和专用回退保留各自能力边界。`recognize_capture` 提供
+  不 fold、不执行 ACT 的纯识别入口，现有 `parse_ast_capture` 和 full/single 默认策略保持可用。
+- yueshi 的 capture 词法与语法第一遍使用 `diag_none`，PEG 成功时按原时点 fold Token/AST，再检查 EOS。
+  识别失败或未消费到 EOS 时，用 fresh Context 和请求的 Diag 做第二遍纯识别：默认 full 重建完整期望
+  集合，显式 single 重建单项期望。库不对任意文法自动重试；yueshi 只在其 matcher/predicate 可重放的
+  边界内采用该策略。Lua 的 RULE/ACT 未修改。
+
+第一遍 fold 中的 `EscapeError` 和其他动作异常直接走原异常路径，不触发重算；第二遍不 fold，因此
+不会重复 ACT、AST 分配或动作异常。有效输入的 Token/AST/消费位置一致，错误输入的 full/single 诊断由
+对应策略的第二遍恢复，recovery 诊断不属于这条快路径。
 
 验收要求：
 
-- full/single 原入口、cut/Abort、LR、quiet 和 matcher 成功路径调用语义不变；
-- 有效输入的 Token/AST/消费位置一致，错误输入的 full 诊断经第二次识别保持一致；
-- ACT 至多执行一次，诊断重算不重复动作，动作异常和 EscapeError 不重复；
-- 使用 5.1 的 8 轮 AB/BA、20 次迭代及同二进制噪声对照，同时报告错误输入的额外成本。
-
-若无摘要路径仍没有稳定 full 收益，则不提升为 yueshi 默认；该结果将否定“诊断传输是当前首要瓶颈”的
-假设，而不是用更多局部诊断微调延续实验。
+- full/single 原入口、cut/Abort、LR、quiet、matcher 成功路径调用语义不变；
+- none 在连续、分页和 tree/capture 识别中保持结果与消费位置，且不生成期望或执行 lazy producer；
+- 纯识别与 tree 的 full/single 诊断一致、动作计数为零；yueshi 重算与 tree 一遍诊断逐字一致；
+- 使用固定核 8 轮 AB/BA、20 次迭代及同二进制噪声对照，分别报告成功 corpus、micro、错误输入的
+  额外成本、分配和进程内存。端到端结果见前端 baseline 的 D1 记录。独立 `lex` 基准经过
+  `BasicTokenizer`，因此包含 D1；独立 `parse` 基准直接调用 `parse_ast_capture`，保留库级单遍
+  full/single 作为对照。`compile_source` 的 `full` 经过 `BasicParser`，使用 none 成功路径与失败
+  重算；phases 的 none 识别列提供同库入口的 parser 增量。`full` 与这些独立阶段不是同一调用路径，
+  不把它们的绝对时间简单相加。
 
 #### D2. 稀疏语义 capture，减少最终图和 fold 遍历（已落地）
 

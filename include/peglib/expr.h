@@ -1514,14 +1514,43 @@ constexpr bool action_fits()
     }
 }
 
-// One rule entity per (grammar, rule, Context type, skip mode): a
-// function-local static, built on first use from the rule's body, bound in
-// that mode. Building it instantiates the body's parse code, which
-// instantiates the entities of the rules it references in the same mode - so
-// every check below runs for each rule reachable from the entry, and mutual
-// recursion is just mutually recursive function templates. A rule used in
-// both modes has two entities and one rule number (detail::rule_number), so
-// a node is known for its rule whichever of the two parsed it.
+// Whether binding this rule body is a constant expression. The capture
+// executor and the ordinary rule entity use the same probe so literal bodies
+// can have namespace-scope storage while dynamic bodies keep lazy initialization.
+template<class G, class Tag, bool Skip, class = void>
+inline constexpr bool constexpr_rule_body_v = false;
+template<class G, class Tag, bool Skip>
+inline constexpr bool constexpr_rule_body_v<
+    G,
+    Tag,
+    Skip,
+    std::void_t<std::integral_constant<int, (bind_expr<G, Skip>(Tag::template body<G>()), 0)>>> =
+    true;
+
+// Namespace-scope storage avoids a thread-safety initialization guard on every
+// rule application. A dynamic body or recovery specification retains the lazy
+// path below: constructing a recovery entity can report a type mismatch as a
+// parse-time exception, which must not move to program initialization.
+template<class G, class Tag, class Ctx, bool Skip>
+    requires(constexpr_rule_body_v<G, Tag, Skip> && !Tag::template has_recover<G>())
+inline const RuleEntity<Ctx> rule_entity_storage{
+    Tag::name,
+    label_of<G, Tag>(),
+    recover_of<G, Tag>(),
+    bind_t<G, decltype(Tag::template body<G>()), Skip>::template produces_node<Ctx>,
+    !std::is_void_v<rule_result<typename G::node_type, Tag>>,
+    rule_number<Tag>(),
+    bind_expr<G, Skip>(Tag::template body<G>())};
+
+// One rule entity per (grammar, rule, Context type, skip mode). Literal bodies
+// without recovery use rule_entity_storage; the other entities are function-
+// local statics, built on first use from the rule's body, bound in that mode.
+// Building one instantiates the body's parse code, which instantiates the
+// entities of the rules it references in the same mode - so every check below
+// runs for each rule reachable from the entry, and mutual recursion is just
+// mutually recursive function templates. A rule used in both modes has two
+// entities and one rule number (detail::rule_number), so a node is known for
+// its rule whichever of the two parsed it.
 //
 // `Tag` must be a rule of `G`. A handle of another grammar (G::parse(H::r, ctx),
 // PEG_START(H::r)) fails here, naming H's body function, which is not a member
@@ -1576,14 +1605,18 @@ const RuleEntity<Ctx>& rule_entity()
                   "peglib: ACT(name): the action must be callable as Result(Context&, Span, "
                   "<the rule body's results>...) and return the rule's result type; the "
                   "Context and Span parameters may be omitted");
-    static const RuleEntity<Ctx> entity{Tag::name,
-                                        label_of<G, Tag>(),
-                                        recover_of<G, Tag>(),
-                                        Body::template produces_node<Ctx>,
-                                        !std::is_void_v<Result>,
-                                        rule_number<Tag>(),
-                                        bind_expr<G, Skip>(Tag::template body<G>())};
-    return entity;
+    if constexpr (constexpr_rule_body_v<G, Tag, Skip> && !Tag::template has_recover<G>()) {
+        return rule_entity_storage<G, Tag, Ctx, Skip>;
+    } else {
+        static const RuleEntity<Ctx> entity{Tag::name,
+                                            label_of<G, Tag>(),
+                                            recover_of<G, Tag>(),
+                                            Body::template produces_node<Ctx>,
+                                            !std::is_void_v<Result>,
+                                            rule_number<Tag>(),
+                                            bind_expr<G, Skip>(Tag::template body<G>())};
+        return entity;
+    }
 }
 
 } // namespace detail

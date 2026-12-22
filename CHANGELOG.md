@@ -6,6 +6,36 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added — static rule initialization, lightweight capture frames and `diag_none`
+
+- **Constant rule bodies and ordinary entities no longer pay an initialization guard on every evaluation.**
+  `constexpr_rule_body_v` is shared by capture and `rule_entity`. A constant body without recovery has a
+  namespace-scope `inline const` entity; dynamic bodies and recovery specifications keep lazy function-local
+  initialization, including their parse-time exceptions. Capture's generic, loop, factored and fallback body
+  paths all reuse `capture_body()`.
+- **Non-LR, cut-free capture rules use a diagnostic-only frame.** `DiagnosticFrame` holds the one working
+  summary and quiet state needed by full/single diagnostics; LR frames extend it with recursion, history and
+  cut state. The lightweight rule path no longer pushes an LR frame or merges working/history. Tracked and
+  left-recursive entries retain their existing protocol, and diagnostic GC covers both frame kinds.
+- **Explicit `diag_none` removes expectation recording.** Lazy expectation producers, quiet transitions,
+  summary transfer and the ordinary bare-rule diagnostic frame are compiled out without changing recognition,
+  events or fold. `recognize_capture` exposes the same capture recognition without folding or invoking ACT;
+  existing full/single defaults and `parse_ast_capture` remain available.
+- **yueshi uses a `diag_none` success path and recomputes errors.** Lexer/parser capture first recognizes with
+  `diag_none` and folds a successful result at the original point. A failed or incomplete parse is recognized
+  again in a fresh requested-diagnostic Context without folding. Full rebuilds the complete expectation set,
+  single rebuilds one expectation, and actions (including `EscapeError`) execute at most once. The Lua RULE
+  and ACT definitions are unchanged.
+
+Measured against `648e0b6` with eight pinned AB/BA rounds of 20 iterations, single corpus `full` fell
+57.258 → 32.540 ms (-43.2%) and full-policy corpus `full` fell 161.465 → 32.363 ms (-80.0%); the
+corpus controls were within 1.0%, and all 351 semantic/diagnostic fingerprint rows agreed. Single
+cumulative allocated bytes increased 4.2% because each additional Context has a fixed allocation cost,
+while full-policy allocated bytes fell 38.7%; retained AST bytes were unchanged. The short lexical-error
+workload pays for the second recognition, and its time and allocation costs are recorded separately.
+`ALL_BUILD`, all 34 CTest tests, 292 core test cases and the frontend differential tests passed. The full
+measurement record is in `test/perf/FRONTEND_BASELINE.md`.
+
 ### Changed — cut-free sparse capture entries
 
 - **`parse_ast_capture` proves cut effects over the whole reachable grammar.** The analysis walks every
