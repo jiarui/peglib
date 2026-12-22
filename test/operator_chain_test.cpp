@@ -213,6 +213,9 @@ struct PEG_GRAMMAR(ChainExpr, std::string)
     PEG_START(exp);
 };
 
+static_assert(peg::detail::capture_cut_free_v<ChainExpr, ChainExpr::exp_tag>);
+static_assert(peg::detail::capture_sparse_v<ChainExpr, ChainExpr::exp_tag>);
+
 // The chain from the entry: the six levels, and primary as the operand.
 static_assert(peg::detail::capture_chain_v<ChainExpr, ChainExpr::or_exp_tag, true>);
 static_assert(peg::detail::capture_chain<ChainExpr, ChainExpr::or_exp_tag, true>::count == 6);

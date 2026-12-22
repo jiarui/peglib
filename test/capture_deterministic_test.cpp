@@ -67,6 +67,27 @@ struct PEG_GRAMMAR(CapturePredicateSuperset, int)
     PEG_START(run);
 };
 
+struct PEG_GRAMMAR(CaptureCutFreeShapes, int)
+{
+    RULE(backtrack) { return (*digit >> ch('!')) | *digit; };
+    RULE(predicate) { return !(*digit >> ch('!')) >> +digit; };
+    RULE(right) { return digit >> -(ch(',') >> right); };
+    ACT(right) = [](std::optional<int> next) -> int { return next.value_or(0); };
+    RULE(committed) { return commit(*digit >> cut >> ch('!')) | *digit; };
+    RULE(attempted) { return attempt(*digit >> ch('!')) | *digit; };
+    PEG_START(backtrack);
+};
+
+static_assert(peg::detail::capture_cut_free_v<CaptureCutFreeShapes, CaptureCutFreeShapes::backtrack_tag>);
+static_assert(peg::detail::capture_cut_free_v<CaptureCutFreeShapes, CaptureCutFreeShapes::predicate_tag>);
+static_assert(peg::detail::capture_cut_free_v<CaptureCutFreeShapes, CaptureCutFreeShapes::right_tag>);
+static_assert(!peg::detail::capture_cut_free_v<CaptureCutFreeShapes, CaptureCutFreeShapes::committed_tag>);
+static_assert(!peg::detail::capture_cut_free_v<CaptureCutFreeShapes, CaptureCutFreeShapes::attempted_tag>);
+static_assert((static_cast<unsigned>(peg::detail::capture_rule_scope_effects_v<
+                   CaptureCutFreeShapes, CaptureCutFreeShapes::backtrack_tag>) &
+               static_cast<unsigned>(peg::detail::CaptureScopeEffect::floor)) != 0);
+static_assert(peg::detail::capture_sparse_v<CaptureCutFreeShapes, CaptureCutFreeShapes::right_tag>);
+
 template<class G, class Tag>
 using body_of = peg::detail::bind_t<G, decltype(Tag::template body<G>()), true>;
 
@@ -597,4 +618,27 @@ TEST_CASE("capture scan: a predicate's FIRST superset never consumes for it")
     const auto rejected = run_capture<G, G::run_tag, peg::diag_single>("b");
     CHECK(!rejected.matched);
     CHECK(rejected.consumed == 0);
+}
+
+TEST_CASE("capture cut-free scopes preserve backtracking, predicates and paged input")
+{
+    using G = CaptureCutFreeShapes;
+    for (const auto* input : {"", "1", "123", "123!", "12x", "!", "12345678901234567890"}) {
+        check_alike<G, G::backtrack_tag>(input);
+    }
+    for (const auto* input : {"", "1", "123", "123!", "12345678901234567890"}) {
+        check_alike<G, G::predicate_tag>(input);
+    }
+    for (const auto* input : {"", "1", "1,2", "1,2,3", "1,", "1,2,3,4,5,6,7,8,9"}) {
+        check_alike<G, G::right_tag>(input);
+    }
+}
+
+TEST_CASE("capture scope analysis keeps commit and attempt on the tracked path")
+{
+    using G = CaptureCutFreeShapes;
+    for (const auto* input : {"", "1", "123", "123!", "12x", "12345678901234567890"}) {
+        check_alike<G, G::committed_tag>(input);
+        check_alike<G, G::attempted_tag>(input);
+    }
 }

@@ -1106,10 +1106,21 @@ inline constexpr bool store_captures_v<Ctx, std::void_t<decltype(Ctx::store_capt
 // graph (CaptureLog), or semantic events in the order the fold reads them
 // (EventLog), which has no seed graph. parse_ast_capture chooses by the rule
 // it starts from (capture_sparse_v): a rule that reaches no left recursion
-// records events, any other keeps the graph.
-template<class Ctx, bool Sparse = false>
+// records events, any other keeps the graph. `Cut` selects the tracked
+// backtrack/cut protocol or the entry-proven cut-free protocol.
+struct CaptureCutTracked
+{
+    static constexpr bool track_cut = true;
+};
+struct CaptureCutFree
+{
+    static constexpr bool track_cut = false;
+};
+
+template<class Ctx, bool Sparse = false, class Cut = CaptureCutTracked>
 struct CaptureContext
 {
+    static constexpr bool track_cut = Cut::track_cut;
 #if defined(PEGLIB_CAPTURE_STATS)
     explicit CaptureContext(Ctx& input_, CaptureStats* stats = nullptr) : input{&input_}, log{stats}
     {}
@@ -1176,8 +1187,8 @@ template<class F>
 inline constexpr bool capture_matcher_zero_width_v<F, std::void_t<decltype(F::zero_width)>> =
     F::zero_width;
 
-template<class Ctx, bool Sparse, class F>
-CaptureResult capture_expr(CaptureContext<Ctx, Sparse>& ctx, const pred_t<F>& e)
+template<class Ctx, bool Sparse, class Cut, class F>
+CaptureResult capture_expr(CaptureContext<Ctx, Sparse, Cut>& ctx, const pred_t<F>& e)
 {
     if constexpr (!capture_first_pred_v<F>) {
         if (ctx.prefix_probe) {
@@ -1275,8 +1286,8 @@ struct OutputPlan<opt<Skip, A>, Ctx>
                                                                    : CaptureOutput::none>
 {};
 
-template<class Ctx, bool Sparse, class E>
-CaptureResult capture_expr(CaptureContext<Ctx, Sparse>& ctx, const E& e)
+template<class Ctx, bool Sparse, class Cut, class E>
+CaptureResult capture_expr(CaptureContext<Ctx, Sparse, Cut>& ctx, const E& e)
 {
     if constexpr (!capture_plain_leaf_v<E>) {
         if (ctx.prefix_probe) {
@@ -1293,8 +1304,8 @@ CaptureResult capture_expr(CaptureContext<Ctx, Sparse>& ctx, const E& e)
 // `end`: its record, or in a sparse log its event. The capture is what a
 // parent links, or nothing to link: the record's index there, in a sparse
 // log the index after the event.
-template<class Ctx, bool Sparse>
-CaptureResult capture_value_leaf(CaptureContext<Ctx, Sparse>& ctx, std::size_t start, std::size_t end)
+template<class Ctx, bool Sparse, class Cut>
+CaptureResult capture_value_leaf(CaptureContext<Ctx, Sparse, Cut>& ctx, std::size_t start, std::size_t end)
 {
     if constexpr (Sparse) {
         return {true, ctx.log.leaf(start, end)};
@@ -1305,8 +1316,8 @@ CaptureResult capture_value_leaf(CaptureContext<Ctx, Sparse>& ctx, std::size_t s
     }
 }
 
-template<class Ctx, bool Sparse, class E>
-CaptureResult capture_expr(CaptureContext<Ctx, Sparse>& ctx, const tok_t<E>& e)
+template<class Ctx, bool Sparse, class Cut, class E>
+CaptureResult capture_expr(CaptureContext<Ctx, Sparse, Cut>& ctx, const tok_t<E>& e)
 {
     const std::size_t start = ctx.input->mark();
     auto result = capture_expr(ctx, e.inner);
@@ -1316,8 +1327,8 @@ CaptureResult capture_expr(CaptureContext<Ctx, Sparse>& ctx, const tok_t<E>& e)
     return capture_value_leaf(ctx, start, ctx.input->mark());
 }
 
-template<class Ctx, bool Sparse, std::size_t N>
-CaptureResult capture_expr(CaptureContext<Ctx, Sparse>& ctx, const tok_lit_t<N>& e)
+template<class Ctx, bool Sparse, class Cut, std::size_t N>
+CaptureResult capture_expr(CaptureContext<Ctx, Sparse, Cut>& ctx, const tok_lit_t<N>& e)
 {
     const std::size_t start = ctx.input->mark();
     auto result = lit_t<N>{e.text}.parse(*ctx.input);
@@ -1327,8 +1338,8 @@ CaptureResult capture_expr(CaptureContext<Ctx, Sparse>& ctx, const tok_lit_t<N>&
     return capture_value_leaf(ctx, start, ctx.input->mark());
 }
 
-template<class Ctx, bool Sparse, class F>
-CaptureResult capture_expr(CaptureContext<Ctx, Sparse>& ctx, const matcher_t<F>& e)
+template<class Ctx, bool Sparse, class Cut, class F>
+CaptureResult capture_expr(CaptureContext<Ctx, Sparse, Cut>& ctx, const matcher_t<F>& e)
 {
     if (ctx.prefix_probe) {
         throw CapturePrefixUnsupported{};
@@ -1372,6 +1383,132 @@ template<>
 inline constexpr bool capture_lr_leaf_v<eps_t> = true;
 template<>
 inline constexpr bool capture_lr_leaf_v<cut_t> = true;
+
+enum class CaptureScopeEffect : unsigned
+{
+    none = 0,
+    cut = 1,
+    floor = 2,
+    unknown = 4
+};
+
+constexpr CaptureScopeEffect operator|(CaptureScopeEffect a, CaptureScopeEffect b) noexcept
+{
+    return static_cast<CaptureScopeEffect>(static_cast<unsigned>(a) | static_cast<unsigned>(b));
+}
+
+template<class E>
+struct capture_local_scope_effects
+    : std::integral_constant<CaptureScopeEffect, CaptureScopeEffect::unknown>
+{};
+template<class F>
+struct capture_local_scope_effects<pred_t<F>>
+    : std::integral_constant<CaptureScopeEffect, CaptureScopeEffect::none>
+{};
+template<>
+struct capture_local_scope_effects<any_t>
+    : std::integral_constant<CaptureScopeEffect, CaptureScopeEffect::none>
+{};
+template<>
+struct capture_local_scope_effects<eof_t>
+    : std::integral_constant<CaptureScopeEffect, CaptureScopeEffect::none>
+{};
+template<>
+struct capture_local_scope_effects<eol_t>
+    : std::integral_constant<CaptureScopeEffect, CaptureScopeEffect::none>
+{};
+template<class V>
+struct capture_local_scope_effects<ch<V>>
+    : std::integral_constant<CaptureScopeEffect, CaptureScopeEffect::none>
+{};
+template<class V>
+struct capture_local_scope_effects<rng_t<V>>
+    : std::integral_constant<CaptureScopeEffect, CaptureScopeEffect::none>
+{};
+template<std::size_t N>
+struct capture_local_scope_effects<set_t<N>>
+    : std::integral_constant<CaptureScopeEffect, CaptureScopeEffect::none>
+{};
+template<std::size_t N>
+struct capture_local_scope_effects<lit_t<N>>
+    : std::integral_constant<CaptureScopeEffect, CaptureScopeEffect::none>
+{};
+template<class T, class V>
+struct capture_local_scope_effects<tok_is<T, V>>
+    : std::integral_constant<CaptureScopeEffect, CaptureScopeEffect::none>
+{};
+template<std::size_t N>
+struct capture_local_scope_effects<tok_lit_t<N>>
+    : std::integral_constant<CaptureScopeEffect, CaptureScopeEffect::none>
+{};
+template<>
+struct capture_local_scope_effects<eps_t>
+    : std::integral_constant<CaptureScopeEffect, CaptureScopeEffect::none>
+{};
+template<>
+struct capture_local_scope_effects<cut_t>
+    : std::integral_constant<CaptureScopeEffect, CaptureScopeEffect::cut>
+{};
+template<class F>
+struct capture_local_scope_effects<matcher_t<F>>
+    : std::integral_constant<CaptureScopeEffect,
+                             capture_matcher_classified_v<F> ? CaptureScopeEffect::none
+                                                            : CaptureScopeEffect::unknown>
+{};
+template<class E>
+struct capture_local_scope_effects<tok_t<E>> : capture_local_scope_effects<E>
+{};
+template<bool Skip, class... A>
+struct capture_local_scope_effects<seq<Skip, A...>>
+{
+    static constexpr CaptureScopeEffect value =
+        (CaptureScopeEffect::none | ... | capture_local_scope_effects<A>::value);
+};
+template<class... A>
+struct capture_local_scope_effects<alt<A...>>
+{
+    static constexpr CaptureScopeEffect value =
+        (CaptureScopeEffect::none | ... | capture_local_scope_effects<A>::value);
+};
+template<bool Skip, class A>
+struct capture_local_scope_effects<star<Skip, A>>
+{
+    static constexpr CaptureScopeEffect value =
+        CaptureScopeEffect::floor | capture_local_scope_effects<A>::value;
+};
+template<bool Skip, class A>
+struct capture_local_scope_effects<plus<Skip, A>>
+{
+    static constexpr CaptureScopeEffect value =
+        CaptureScopeEffect::floor | capture_local_scope_effects<A>::value;
+};
+template<bool Skip, class A>
+struct capture_local_scope_effects<opt<Skip, A>> : capture_local_scope_effects<A>
+{};
+template<bool Skip, class A>
+struct capture_local_scope_effects<times<Skip, A>> : capture_local_scope_effects<A>
+{};
+template<class A>
+struct capture_local_scope_effects<not_<A>> : capture_local_scope_effects<A>
+{};
+template<class A>
+struct capture_local_scope_effects<and_<A>> : capture_local_scope_effects<A>
+{};
+template<class A>
+struct capture_local_scope_effects<lexeme<A>> : capture_local_scope_effects<A>
+{};
+template<class A>
+struct capture_local_scope_effects<commit<A>>
+{
+    static constexpr CaptureScopeEffect value =
+        CaptureScopeEffect::cut | capture_local_scope_effects<A>::value;
+};
+template<class A>
+struct capture_local_scope_effects<attempt<A>>
+{
+    static constexpr CaptureScopeEffect value =
+        CaptureScopeEffect::cut | capture_local_scope_effects<A>::value;
+};
 
 template<class E, class Seen = typelist<>>
 struct capture_requires_cut_scope : std::true_type
@@ -1456,10 +1593,10 @@ template<class A, class Seen>
 struct capture_requires_cut_scope<attempt<A>, Seen> : capture_requires_cut_scope<A, Seen>
 {};
 
-template<class E, class Ctx, bool Active = capture_requires_cut_scope<E>::value>
+template<class E, class Ctx, class Cut, bool Active = Cut::track_cut && capture_requires_cut_scope<E>::value>
 class CaptureCutScope;
-template<class E, class Ctx>
-class CaptureCutScope<E, Ctx, true>
+template<class E, class Ctx, class Cut>
+class CaptureCutScope<E, Ctx, Cut, true>
 {
 public:
     CaptureCutScope(Ctx& input, typename Ctx::Scope scope) : m_input{input}
@@ -1471,11 +1608,33 @@ public:
 private:
     Ctx& m_input;
 };
-template<class E, class Ctx>
-class CaptureCutScope<E, Ctx, false>
+template<class E, class Ctx, class Cut>
+class CaptureCutScope<E, Ctx, Cut, false>
 {
 public:
     CaptureCutScope(Ctx&, typename Ctx::Scope) {}
+};
+
+template<class Ctx, class Cut, bool Active = Cut::track_cut>
+class CaptureCutProtocolScope;
+template<class Ctx, class Cut>
+class CaptureCutProtocolScope<Ctx, Cut, true>
+{
+public:
+    CaptureCutProtocolScope(Ctx& input, typename Ctx::Scope scope) : m_input{input}
+    {
+        m_input.init_cut(scope);
+    }
+    ~CaptureCutProtocolScope() { m_input.remove_cut(); }
+
+private:
+    Ctx& m_input;
+};
+template<class Ctx, class Cut>
+class CaptureCutProtocolScope<Ctx, Cut, false>
+{
+public:
+    CaptureCutProtocolScope(Ctx&, typename Ctx::Scope) {}
 };
 
 template<class E, class Seen = typelist<>>
@@ -1637,44 +1796,66 @@ template<class G, class Tag, bool Skip, class Body>
 inline constexpr bool capture_may_left_recurse_v =
     capture_left_reentry<G, Tag, Body, typelist<Tag>>::value;
 
-// Whether left recursion is reachable from a rule: the rule may left-recurse
-// itself, or a rule its body references does, at any depth. A rule on the
-// path is not looked through again. This is what decides the executor
-// (capture_sparse_v): the sparse log has no seed graph, so a parse whose
-// start rule reaches a left-recursive rule keeps the linked one. Unlike the
-// left-edge walks above it follows every reference, so its instantiations
-// are one per (expression, path of rules): fine for a grammar the size of a
-// language's front end, and the reason not to run it per rule.
+// One walk over all rule references selects the executor and proves its cut
+// capability. A rule on the path adds neither left recursion nor a scope
+// effect; concrete effects always have a finite path without that repetition.
+// The walk is instantiated once per (expression, path of rules), at the entry.
 template<class G, class E, class Seen = typelist<>>
-struct capture_reaches_lr : std::false_type // a leaf references no rule
-{};
-template<class G, class Tag, bool Skip, class... Seen>
-struct capture_reaches_lr<G, bound_rule<G, Tag, Skip>, typelist<Seen...>>
+struct capture_reaches_lr : std::false_type
+{
+    static constexpr CaptureScopeEffect scope_effects = capture_local_scope_effects<E>::value;
+};
+template<class G, class Tag, bool Skip, class Path, bool OnPath, bool Recover>
+struct capture_rule_reachability;
+template<class G, class Tag, bool Skip, class... Seen, bool Recover>
+struct capture_rule_reachability<G, Tag, Skip, typelist<Seen...>, true, Recover> : std::false_type
+{
+    static constexpr CaptureScopeEffect scope_effects = CaptureScopeEffect::none;
+};
+template<class G, class Tag, bool Skip, class... Seen, bool Recover>
+struct capture_rule_reachability<G, Tag, Skip, typelist<Seen...>, false, Recover>
 {
     using Body = bind_t<G, decltype(Tag::template body<G>()), Skip>;
-    static constexpr bool value = [] {
-        if constexpr ((std::is_same_v<Tag, Seen> || ...)) {
-            return false;
-        } else {
-            return capture_may_left_recurse_v<G, Tag, Skip, Body> ||
-                   capture_reaches_lr<G, Body, typelist<Seen..., Tag>>::value;
-        }
-    }();
+    using Next = capture_reaches_lr<G, Body, typelist<Seen..., Tag>>;
+    static constexpr bool value = capture_may_left_recurse_v<G, Tag, Skip, Body> || Next::value;
+    static constexpr CaptureScopeEffect scope_effects =
+        Recover ? CaptureScopeEffect::unknown : Next::scope_effects;
 };
+template<class G, class Tag, bool Skip, class... Seen>
+struct capture_reaches_lr<G, bound_rule<G, Tag, Skip>, typelist<Seen...>>
+    : capture_rule_reachability<G,
+                                Tag,
+                                Skip,
+                                typelist<Seen...>,
+                                (std::is_same_v<Tag, Seen> || ...),
+                                Tag::template has_recover<G>()>
+{};
 template<class G, bool Skip, class... A, class Seen>
 struct capture_reaches_lr<G, seq<Skip, A...>, Seen>
     : std::bool_constant<(capture_reaches_lr<G, A, Seen>::value || ...)>
-{};
+{
+    static constexpr CaptureScopeEffect scope_effects =
+        (CaptureScopeEffect::none | ... | capture_reaches_lr<G, A, Seen>::scope_effects);
+};
 template<class G, class... A, class Seen>
 struct capture_reaches_lr<G, alt<A...>, Seen>
     : std::bool_constant<(capture_reaches_lr<G, A, Seen>::value || ...)>
-{};
+{
+    static constexpr CaptureScopeEffect scope_effects =
+        (CaptureScopeEffect::none | ... | capture_reaches_lr<G, A, Seen>::scope_effects);
+};
 template<class G, bool Skip, class A, class Seen>
 struct capture_reaches_lr<G, star<Skip, A>, Seen> : capture_reaches_lr<G, A, Seen>
-{};
+{
+    static constexpr CaptureScopeEffect scope_effects =
+        CaptureScopeEffect::floor | capture_reaches_lr<G, A, Seen>::scope_effects;
+};
 template<class G, bool Skip, class A, class Seen>
 struct capture_reaches_lr<G, plus<Skip, A>, Seen> : capture_reaches_lr<G, A, Seen>
-{};
+{
+    static constexpr CaptureScopeEffect scope_effects =
+        CaptureScopeEffect::floor | capture_reaches_lr<G, A, Seen>::scope_effects;
+};
 template<class G, bool Skip, class A, class Seen>
 struct capture_reaches_lr<G, opt<Skip, A>, Seen> : capture_reaches_lr<G, A, Seen>
 {};
@@ -1692,16 +1873,32 @@ struct capture_reaches_lr<G, lexeme<A>, Seen> : capture_reaches_lr<G, A, Seen>
 {};
 template<class G, class A, class Seen>
 struct capture_reaches_lr<G, commit<A>, Seen> : capture_reaches_lr<G, A, Seen>
-{};
+{
+    static constexpr CaptureScopeEffect scope_effects =
+        CaptureScopeEffect::cut | capture_reaches_lr<G, A, Seen>::scope_effects;
+};
 template<class G, class A, class Seen>
 struct capture_reaches_lr<G, attempt<A>, Seen> : capture_reaches_lr<G, A, Seen>
-{};
+{
+    static constexpr CaptureScopeEffect scope_effects =
+        CaptureScopeEffect::cut | capture_reaches_lr<G, A, Seen>::scope_effects;
+};
 
 // Whether parse_ast_capture runs the sparse event executor from a rule: it
 // does unless left recursion is reachable from it.
 template<class G, class Tag, bool Skip = true>
 inline constexpr bool capture_sparse_v =
     !capture_reaches_lr<G, bound_rule<G, Tag, Skip>>::value;
+
+template<class G, class Tag>
+inline constexpr CaptureScopeEffect capture_rule_scope_effects_v =
+    capture_reaches_lr<G, bound_rule<G, Tag, true>>::scope_effects;
+
+template<class G, class Tag>
+inline constexpr bool capture_cut_free_v =
+    (static_cast<unsigned>(capture_rule_scope_effects_v<G, Tag>) &
+     (static_cast<unsigned>(CaptureScopeEffect::cut) |
+      static_cast<unsigned>(CaptureScopeEffect::unknown))) == 0;
 
 // A rule that may left-recurse is a shared subgraph. Otherwise a rule with
 // an action is a rule boundary; one without an action forwards its body when
@@ -1817,14 +2014,14 @@ void record_capture_input_failure(Ctx& input, std::size_t start)
                                      ordinary.name().data()});
 }
 
-template<class G, class Tag, bool Skip, class Ctx, bool Sparse>
-void record_capture_failure(CaptureContext<Ctx, Sparse>& ctx, std::size_t start)
+template<class G, class Tag, bool Skip, class Ctx, bool Sparse, class Cut>
+void record_capture_failure(CaptureContext<Ctx, Sparse, Cut>& ctx, std::size_t start)
 {
     record_capture_input_failure<G, Tag, Skip>(*ctx.input, start);
 }
 
-template<class G, class Tag, bool Skip, class Ctx, bool Sparse>
-CaptureResult finish_capture_rule(CaptureContext<Ctx, Sparse>& ctx, std::size_t start, CaptureResult result)
+template<class G, class Tag, bool Skip, class Ctx, bool Sparse, class Cut>
+CaptureResult finish_capture_rule(CaptureContext<Ctx, Sparse, Cut>& ctx, std::size_t start, CaptureResult result)
 {
     auto& input = *ctx.input;
     const auto capture = ctx.log.open(start);
@@ -1848,8 +2045,8 @@ CaptureResult finish_capture_rule(CaptureContext<Ctx, Sparse>& ctx, std::size_t 
     return {true, capture};
 }
 
-template<class G, class Tag, bool Skip, class Ctx, bool Sparse>
-CaptureResult finish_simple_capture_rule(CaptureContext<Ctx, Sparse>& ctx,
+template<class G, class Tag, bool Skip, class Ctx, bool Sparse, class Cut>
+CaptureResult finish_simple_capture_rule(CaptureContext<Ctx, Sparse, Cut>& ctx,
                                          std::size_t start,
                                          CaptureResult result)
 {
@@ -1874,8 +2071,8 @@ CaptureResult finish_simple_capture_rule(CaptureContext<Ctx, Sparse>& ctx,
 // before its body runs, so that the body's events follow it. A rule without
 // an action writes none, whether it forwards its body's value or, for a
 // void body, yields a default one: neither has anything to say.
-template<class G, class Tag, class Ctx, bool Sparse>
-[[nodiscard]] std::uint32_t capture_open_rule_event(CaptureContext<Ctx, Sparse>& ctx, std::size_t start)
+template<class G, class Tag, class Ctx, bool Sparse, class Cut>
+[[nodiscard]] std::uint32_t capture_open_rule_event(CaptureContext<Ctx, Sparse, Cut>& ctx, std::size_t start)
 {
     if constexpr (Sparse && Tag::template has_action<G>()) {
         return ctx.log.open(EventKind::rule, start);
@@ -1885,8 +2082,8 @@ template<class G, class Tag, class Ctx, bool Sparse>
     }
 }
 
-template<class Ctx, bool Sparse>
-void capture_close_rule_event(CaptureContext<Ctx, Sparse>& ctx, std::uint32_t event)
+template<class Ctx, bool Sparse, class Cut>
+void capture_close_rule_event(CaptureContext<Ctx, Sparse, Cut>& ctx, std::uint32_t event)
 {
     if constexpr (Sparse) {
         if (event != no_capture) {
@@ -1897,8 +2094,8 @@ void capture_close_rule_event(CaptureContext<Ctx, Sparse>& ctx, std::uint32_t ev
     }
 }
 
-template<class G, class Tag, bool Skip, class Ctx, bool Sparse>
-CaptureResult capture_loop_rule(CaptureContext<Ctx, Sparse>& ctx)
+template<class G, class Tag, bool Skip, class Ctx, bool Sparse, class Cut>
+CaptureResult capture_loop_rule(CaptureContext<Ctx, Sparse, Cut>& ctx)
 {
     if constexpr (Tag::template has_recover<G>()) {
         throw std::logic_error{"peglib: parse_ast_capture does not support recovery yet"};
@@ -1921,8 +2118,8 @@ CaptureResult capture_loop_rule(CaptureContext<Ctx, Sparse>& ctx)
     return finish_capture_rule<G, Tag, Skip>(ctx, start, result);
 }
 
-template<class Body, std::size_t Winner, class Ctx, bool Sparse>
-CaptureResult capture_loop_winner(CaptureContext<Ctx, Sparse>& ctx, std::size_t start, CaptureResult result)
+template<class Body, std::size_t Winner, class Ctx, bool Sparse, class Cut>
+CaptureResult capture_loop_winner(CaptureContext<Ctx, Sparse, Cut>& ctx, std::size_t start, CaptureResult result)
 {
     if constexpr (OutputPlan<Body, Ctx>::produces_node) {
         const auto parent = ctx.log.open(start);
@@ -1940,15 +2137,15 @@ CaptureResult capture_loop_winner(CaptureContext<Ctx, Sparse>& ctx, std::size_t 
     }
 }
 
-template<class G, class Tail, bool Skip, class Base, class Ctx, bool Sparse>
-CaptureResult capture_loop_body(CaptureContext<Ctx, Sparse>& ctx,
+template<class G, class Tail, bool Skip, class Base, class Ctx, bool Sparse, class Cut>
+CaptureResult capture_loop_body(CaptureContext<Ctx, Sparse, Cut>& ctx,
                                 const alt<bound_rule<G, Tail, Skip>, Base>& body,
                                 std::size_t start,
                                 bool seed)
 {
     using Body = alt<bound_rule<G, Tail, Skip>, Base>;
     auto& input = *ctx.input;
-    const CaptureCutScope<Body, Ctx> cut_scope{input, Ctx::Scope::alt};
+    const CaptureCutScope<Body, Ctx, Cut> cut_scope{input, Ctx::Scope::alt};
     const auto log_mark = ctx.log.mark();
     CaptureResult result;
     if (seed) {
@@ -1986,11 +2183,11 @@ CaptureResult capture_loop_body(CaptureContext<Ctx, Sparse>& ctx,
     return result;
 }
 
-template<class G, class Tag, bool Skip, class Ctx, bool Sparse>
-CaptureResult capture_planned_rule_body(CaptureContext<Ctx, Sparse>& ctx);
+template<class G, class Tag, bool Skip, class Ctx, bool Sparse, class Cut>
+CaptureResult capture_planned_rule_body(CaptureContext<Ctx, Sparse, Cut>& ctx);
 
-template<class G, class Tag, bool Skip, class Ctx, bool Sparse>
-CaptureResult capture_simple_rule(CaptureContext<Ctx, Sparse>& ctx)
+template<class G, class Tag, bool Skip, class Ctx, bool Sparse, class Cut>
+CaptureResult capture_simple_rule(CaptureContext<Ctx, Sparse, Cut>& ctx)
 {
     if constexpr (Tag::template has_recover<G>()) {
         throw std::logic_error{"peglib: parse_ast_capture does not support recovery yet"};
@@ -2043,8 +2240,8 @@ CaptureResult capture_simple_rule(CaptureContext<Ctx, Sparse>& ctx)
     return finish_simple_capture_rule<G, Tag, Skip>(ctx, start, result);
 }
 
-template<class G, class Tag, bool Skip, class Ctx, bool Sparse>
-CaptureResult capture_generic_rule(CaptureContext<Ctx, Sparse>& ctx)
+template<class G, class Tag, bool Skip, class Ctx, bool Sparse, class Cut>
+CaptureResult capture_generic_rule(CaptureContext<Ctx, Sparse, Cut>& ctx)
 {
     static_assert(!Sparse,
                   "peglib: the sparse event executor does not grow left recursion: it needs the "
@@ -2196,8 +2393,8 @@ CaptureResult capture_generic_rule(CaptureContext<Ctx, Sparse>& ctx)
     return finish_capture_rule<G, Tag, Skip>(ctx, start, result);
 }
 
-template<class G, class Tag, bool Skip, class Ctx, bool Sparse>
-CaptureResult capture_rule(CaptureContext<Ctx, Sparse>& ctx)
+template<class G, class Tag, bool Skip, class Ctx, bool Sparse, class Cut>
+CaptureResult capture_rule(CaptureContext<Ctx, Sparse, Cut>& ctx)
 {
     using Body = bind_t<G, decltype(Tag::template body<G>()), Skip>;
     constexpr bool has_loop = capture_lr_plan<G, Tag, Skip, Body>::value;
@@ -2217,8 +2414,8 @@ CaptureResult capture_rule(CaptureContext<Ctx, Sparse>& ctx)
     return result;
 }
 
-template<class G, class Tag, bool Skip, class Ctx, bool Sparse>
-CaptureResult capture_expr(CaptureContext<Ctx, Sparse>& ctx, const bound_rule<G, Tag, Skip>&)
+template<class G, class Tag, bool Skip, class Ctx, bool Sparse, class Cut>
+CaptureResult capture_expr(CaptureContext<Ctx, Sparse, Cut>& ctx, const bound_rule<G, Tag, Skip>&)
 {
     return capture_rule<G, Tag, Skip>(ctx);
 }
@@ -2226,8 +2423,8 @@ CaptureResult capture_expr(CaptureContext<Ctx, Sparse>& ctx, const bound_rule<G,
 // A sequence's children in order. In a linked log the parent takes each one
 // that produced a record; a sequence has no event of its own in a sparse
 // log, where the children's events simply follow one another.
-template<std::size_t I = 0, bool Skip, class... A, class Ctx, bool Sparse>
-CaptureResult capture_seq(CaptureContext<Ctx, Sparse>& ctx,
+template<std::size_t I = 0, bool Skip, class... A, class Ctx, bool Sparse, class Cut>
+CaptureResult capture_seq(CaptureContext<Ctx, Sparse, Cut>& ctx,
                           const seq<Skip, A...>& e,
                           std::size_t start,
                           std::uint32_t parent)
@@ -2262,8 +2459,8 @@ CaptureResult capture_seq(CaptureContext<Ctx, Sparse>& ctx,
     }
 }
 
-template<bool Skip, class... A, class Ctx, bool Sparse>
-CaptureResult capture_expr(CaptureContext<Ctx, Sparse>& ctx, const seq<Skip, A...>& e)
+template<bool Skip, class... A, class Ctx, bool Sparse, class Cut>
+CaptureResult capture_expr(CaptureContext<Ctx, Sparse, Cut>& ctx, const seq<Skip, A...>& e)
 {
     const std::size_t start = ctx.input->mark();
     const auto log_mark = ctx.log.mark();
@@ -3810,8 +4007,8 @@ struct capture_prefix_node<bound_rule<G, Tag, Skip>, Ctx>
 {
 };
 
-template<class G, class Tag, bool Skip, class Prefix, class Ctx, bool Sparse>
-CaptureResult capture_factored_rule(CaptureContext<Ctx, Sparse>& ctx,
+template<class G, class Tag, bool Skip, class Prefix, class Ctx, bool Sparse, class Cut>
+CaptureResult capture_factored_rule(CaptureContext<Ctx, Sparse, Cut>& ctx,
                                     std::size_t start,
                                     std::size_t prefix_end,
                                     CaptureResult prefix,
@@ -3888,8 +4085,8 @@ CaptureResult capture_factored_rule(CaptureContext<Ctx, Sparse>& ctx,
     return result;
 }
 
-template<class Prefix, class G, class Tag, bool Skip, class Ctx, bool Sparse>
-CaptureResult capture_factored_rule_for(CaptureContext<Ctx, Sparse>& ctx,
+template<class Prefix, class G, class Tag, bool Skip, class Ctx, bool Sparse, class Cut>
+CaptureResult capture_factored_rule_for(CaptureContext<Ctx, Sparse, Cut>& ctx,
                                         const bound_rule<G, Tag, Skip>&,
                                         std::size_t start,
                                         std::size_t prefix_end,
@@ -3899,8 +4096,8 @@ CaptureResult capture_factored_rule_for(CaptureContext<Ctx, Sparse>& ctx,
     return capture_factored_rule<G, Tag, Skip, Prefix>(ctx, start, prefix_end, prefix, event);
 }
 
-template<std::size_t I = 0, bool Factor = true, class... A, class Ctx, bool Sparse>
-CaptureResult capture_alt(CaptureContext<Ctx, Sparse>& ctx,
+template<std::size_t I = 0, bool Factor = true, class... A, class Ctx, bool Sparse, class Cut>
+CaptureResult capture_alt(CaptureContext<Ctx, Sparse, Cut>& ctx,
                           const alt<A...>& e,
                           std::size_t start,
                           std::uint32_t event);
@@ -3909,8 +4106,8 @@ CaptureResult capture_alt(CaptureContext<Ctx, Sparse>& ctx,
 // alternation's record here, around the winner's. A sparse log opened its
 // event before the first branch ran (capture_alt_eval): the winner goes on
 // that, and the capture is the index after the winner's events.
-template<std::size_t I, class... A, class Ctx, bool Sparse>
-CaptureResult capture_alt_success(CaptureContext<Ctx, Sparse>& ctx,
+template<std::size_t I, class... A, class Ctx, bool Sparse, class Cut>
+CaptureResult capture_alt_success(CaptureContext<Ctx, Sparse, Cut>& ctx,
                                   const alt<A...>&,
                                   std::size_t start,
                                   CaptureResult result,
@@ -3940,8 +4137,8 @@ CaptureResult capture_alt_success(CaptureContext<Ctx, Sparse>& ctx,
     }
 }
 
-template<std::size_t I, std::size_t End, class Prefix, class... A, class Ctx, bool Sparse>
-CaptureResult capture_factored_branches(CaptureContext<Ctx, Sparse>& ctx,
+template<std::size_t I, std::size_t End, class Prefix, class... A, class Ctx, bool Sparse, class Cut>
+CaptureResult capture_factored_branches(CaptureContext<Ctx, Sparse, Cut>& ctx,
                                         const alt<A...>& e,
                                         std::size_t start,
                                         std::size_t prefix_end,
@@ -3985,8 +4182,8 @@ CaptureResult capture_factored_branches(CaptureContext<Ctx, Sparse>& ctx,
     }
 }
 
-template<std::size_t I, class Prefix, std::size_t Count, class... A, class Ctx, bool Sparse>
-CaptureResult capture_factored_alt(CaptureContext<Ctx, Sparse>& ctx,
+template<std::size_t I, class Prefix, std::size_t Count, class... A, class Ctx, bool Sparse, class Cut>
+CaptureResult capture_factored_alt(CaptureContext<Ctx, Sparse, Cut>& ctx,
                                    const alt<A...>& e,
                                    std::size_t start,
                                    std::uint32_t event)
@@ -4029,8 +4226,8 @@ CaptureResult capture_factored_alt(CaptureContext<Ctx, Sparse>& ctx,
 
 // One branch after another. A branch whose deciding element is known and is
 // not the current one records what it would record on failure and is not run.
-template<std::size_t I, bool Factor, class... A, class Ctx, bool Sparse>
-CaptureResult capture_alt(CaptureContext<Ctx, Sparse>& ctx,
+template<std::size_t I, bool Factor, class... A, class Ctx, bool Sparse, class Cut>
+CaptureResult capture_alt(CaptureContext<Ctx, Sparse, Cut>& ctx,
                           const alt<A...>& e,
                           std::size_t start,
                           std::uint32_t event)
@@ -4089,8 +4286,8 @@ CaptureResult capture_alt(CaptureContext<Ctx, Sparse>& ctx,
 
 // The branches a choice table skipped: each records what it would record on
 // failure, in order, so the diagnostics are those of the ordered path.
-template<std::size_t I, class... A, class Ctx, bool Sparse>
-void capture_alt_skipped_before(CaptureContext<Ctx, Sparse>& ctx, const alt<A...>& e, std::size_t first)
+template<std::size_t I, class... A, class Ctx, bool Sparse, class Cut>
+void capture_alt_skipped_before(CaptureContext<Ctx, Sparse, Cut>& ctx, const alt<A...>& e, std::size_t first)
 {
     if constexpr (I < sizeof...(A)) {
         if (I == first) {
@@ -4124,8 +4321,8 @@ void capture_alt_skipped_before(CaptureContext<Ctx, Sparse>& ctx, const alt<A...
 // Continue the ordered path at the branch the table named. The branch's own
 // element is looked at again there: that is one comparison, against a second
 // instantiation of every branch.
-template<class... A, class Ctx, bool Sparse, std::size_t... I>
-CaptureResult capture_alt_run(CaptureContext<Ctx, Sparse>& ctx,
+template<class... A, class Ctx, bool Sparse, class Cut, std::size_t... I>
+CaptureResult capture_alt_run(CaptureContext<Ctx, Sparse, Cut>& ctx,
                               const alt<A...>& e,
                               std::size_t start,
                               std::uint32_t first,
@@ -4172,12 +4369,12 @@ CaptureResult capture_alt_run(CaptureContext<Ctx, Sparse>& ctx,
         assert(false);
         return {};
     } else {
-        using Runner = CaptureResult (*)(CaptureContext<Ctx, Sparse>&,
+        using Runner = CaptureResult (*)(CaptureContext<Ctx, Sparse, Cut>&,
                                          const alt<A...>&,
                                          std::size_t,
                                          std::uint32_t);
         static constexpr Runner runners[] = {
-            [](CaptureContext<Ctx, Sparse>& c, const alt<A...>& value, std::size_t position, std::uint32_t event) {
+            [](CaptureContext<Ctx, Sparse, Cut>& c, const alt<A...>& value, std::size_t position, std::uint32_t event) {
                 return capture_alt<I>(c, value, position, event);
             }...};
         return runners[first](ctx, e, start, event);
@@ -4191,8 +4388,8 @@ CaptureResult capture_alt_run(CaptureContext<Ctx, Sparse>& ctx,
 // alternation's event before the first branch runs, so that the winner's
 // events follow it; when every branch fails the event goes with them. A
 // linked log opens nothing here: its record is opened around the winner.
-template<class... A, class Ctx, bool Sparse>
-CaptureResult capture_alt_eval(CaptureContext<Ctx, Sparse>& ctx,
+template<class... A, class Ctx, bool Sparse, class Cut>
+CaptureResult capture_alt_eval(CaptureContext<Ctx, Sparse, Cut>& ctx,
                                const alt<A...>& e,
                                std::size_t start,
                                std::uint32_t first)
@@ -4219,12 +4416,12 @@ CaptureResult capture_alt_eval(CaptureContext<Ctx, Sparse>& ctx,
 // The choice of one alternation, decided by its table. The branches before
 // the first candidate are skipped; from there the ordered path runs with its
 // fallbacks and diagnostics, so the winner and the events are the same.
-template<class... A, class Ctx, bool Sparse>
-CaptureResult capture_expr(CaptureContext<Ctx, Sparse>& ctx,
+template<class... A, class Ctx, bool Sparse, class Cut>
+CaptureResult capture_expr(CaptureContext<Ctx, Sparse, Cut>& ctx,
                            const alt<A...>& e,
                            const CaptureChoicePlan<alt<A...>, Ctx>& plan)
 {
-    const CaptureCutScope<alt<A...>, Ctx> cut_scope{*ctx.input, Ctx::Scope::alt};
+    const CaptureCutScope<alt<A...>, Ctx, Cut> cut_scope{*ctx.input, Ctx::Scope::alt};
     const auto start = ctx.input->mark();
     auto choice = plan.choose(*ctx.input);
     // Nothing is skipped when the first candidate is the first branch.
@@ -4256,10 +4453,10 @@ CaptureResult capture_expr(CaptureContext<Ctx, Sparse>& ctx,
     return capture_alt_eval(ctx, e, start, choice.first);
 }
 
-template<class... A, class Ctx, bool Sparse>
-CaptureResult capture_expr(CaptureContext<Ctx, Sparse>& ctx, const alt<A...>& e)
+template<class... A, class Ctx, bool Sparse, class Cut>
+CaptureResult capture_expr(CaptureContext<Ctx, Sparse, Cut>& ctx, const alt<A...>& e)
 {
-    const CaptureCutScope<alt<A...>, Ctx> cut_scope{*ctx.input, Ctx::Scope::alt};
+    const CaptureCutScope<alt<A...>, Ctx, Cut> cut_scope{*ctx.input, Ctx::Scope::alt};
     return capture_alt_eval(ctx, e, ctx.input->mark(), 0);
 }
 
@@ -4282,8 +4479,8 @@ public:
     {
     }
 
-    template<bool Sparse>
-    CaptureResult run(CaptureContext<Ctx, Sparse>& ctx) const
+    template<bool Sparse, class Cut>
+    CaptureResult run(CaptureContext<Ctx, Sparse, Cut>& ctx) const
     {
         return capture_expr(ctx, body, choice);
     }
@@ -4823,8 +5020,8 @@ std::uint32_t capture_chain_token_level(const Ctx& input)
 
 // One operand of level I: the level above it, or, past the last level, the
 // operand every level takes, evaluated as the rule it is.
-template<class G, class Tag, bool Skip, class Ctx, bool Sparse, std::size_t I>
-CaptureResult capture_chain_operand(CaptureContext<Ctx, Sparse>& ctx);
+template<class G, class Tag, bool Skip, class Ctx, bool Sparse, std::size_t I, class Cut>
+CaptureResult capture_chain_operand(CaptureContext<Ctx, Sparse, Cut>& ctx);
 
 // Level I of the chain at the input's position: what the level's rule does
 // without its frame and its event. The operand; then, for as long as the next
@@ -4837,8 +5034,8 @@ CaptureResult capture_chain_operand(CaptureContext<Ctx, Sparse>& ctx);
 // that ends because the next token starts none of its operators records what
 // that probe records; one that ends because the operand after an operator
 // failed records nothing and leaves the operator unconsumed.
-template<class G, class Tag, bool Skip, class Ctx, bool Sparse, std::size_t I>
-CaptureResult capture_chain_run(CaptureContext<Ctx, Sparse>& ctx)
+template<class G, class Tag, bool Skip, class Ctx, bool Sparse, std::size_t I, class Cut>
+CaptureResult capture_chain_run(CaptureContext<Ctx, Sparse, Cut>& ctx)
 {
     using LevelTag = capture_chain_level_tag<G, Tag, Skip, I>;
     using Level = capture_chain_level<G, LevelTag, Skip>;
@@ -4881,8 +5078,8 @@ CaptureResult capture_chain_run(CaptureContext<Ctx, Sparse>& ctx)
     return {true, no_capture};
 }
 
-template<class G, class Tag, bool Skip, class Ctx, bool Sparse, std::size_t I>
-CaptureResult capture_chain_operand(CaptureContext<Ctx, Sparse>& ctx)
+template<class G, class Tag, bool Skip, class Ctx, bool Sparse, std::size_t I, class Cut>
+CaptureResult capture_chain_operand(CaptureContext<Ctx, Sparse, Cut>& ctx)
 {
     if constexpr (I == capture_chain<G, Tag, Skip>::count) {
         return capture_rule<G, typename capture_chain<G, Tag, Skip>::Base, Skip>(ctx);
@@ -5185,8 +5382,8 @@ void capture_trie_record_pass(std::index_sequence<I...>,
     ((keep = capture_trie_record_step<I>(keep, limit, trie, depth, path, input, body, start)), ...);
 }
 
-template<class... A, class Ctx, bool Sparse>
-CaptureResult capture_trie_run(CaptureContext<Ctx, Sparse>& ctx,
+template<class... A, class Ctx, bool Sparse, class Cut>
+CaptureResult capture_trie_run(CaptureContext<Ctx, Sparse, Cut>& ctx,
                                const CaptureLiteralTrie<A...>& trie,
                                const alt<A...>& body)
 {
@@ -5233,16 +5430,16 @@ CaptureResult capture_trie_run(CaptureContext<Ctx, Sparse>& ctx,
     return {true, no_capture};
 }
 
-template<class G, class Tag, bool Skip, class Ctx, bool Sparse>
-CaptureResult capture_trie_rule(CaptureContext<Ctx, Sparse>& ctx)
+template<class G, class Tag, bool Skip, class Ctx, bool Sparse, class Cut>
+CaptureResult capture_trie_rule(CaptureContext<Ctx, Sparse, Cut>& ctx)
 {
     static constexpr auto trie = capture_trie_value(capture_body_value<G, Tag, Skip>());
     const auto& body = capture_body<G, Tag, Skip>();
     return capture_trie_run(ctx, trie, body);
 }
 
-template<class G, class Tag, bool Skip, class Ctx, bool Sparse>
-CaptureResult capture_planned_rule_body(CaptureContext<Ctx, Sparse>& ctx)
+template<class G, class Tag, bool Skip, class Ctx, bool Sparse, class Cut>
+CaptureResult capture_planned_rule_body(CaptureContext<Ctx, Sparse, Cut>& ctx)
 {
     using Body = bind_t<G, decltype(Tag::template body<G>()), Skip>;
     if constexpr (Sparse && capture_chain_v<G, Tag, Skip>) {
@@ -5472,8 +5669,8 @@ std::size_t capture_tail_scan(Ctx& input, const alt<A...>& e)
 // minimum is met, and admits fewer matches for a bounded one. Abort always
 // propagates. An outer armed commit turns a real repetition failure into
 // Abort, but does not turn normal successful termination into one.
-template<bool Skip, bool NodeOut, class Ctx, bool Sparse, class E, class Child>
-CaptureResult capture_repeat(CaptureContext<Ctx, Sparse>& ctx,
+template<bool Skip, bool NodeOut, class Ctx, bool Sparse, class Cut, class E, class Child>
+CaptureResult capture_repeat(CaptureContext<Ctx, Sparse, Cut>& ctx,
                              const E& e,
                              Child&& child,
                              std::size_t min_rep,
@@ -5482,8 +5679,8 @@ CaptureResult capture_repeat(CaptureContext<Ctx, Sparse>& ctx,
     using Scope = typename Ctx::Scope;
     auto& input = *ctx.input;
     const bool unbounded = max_rep < 0;
-    input.init_cut(unbounded ? Scope::rep : Scope::bounded);
-    const ScopeGuard close_scope{[&input] { input.remove_cut(); }};
+    const CaptureCutProtocolScope<Ctx, Cut> cut_scope{
+        input, unbounded ? Scope::rep : Scope::bounded};
     const std::size_t initial = input.mark();
     const auto initial_log = ctx.log.mark();
     std::uint32_t parent = no_capture;
@@ -5512,7 +5709,9 @@ CaptureResult capture_repeat(CaptureContext<Ctx, Sparse>& ctx,
                 if (run != 0) {
                     count += run;
                     last_success = input.mark();
-                    input.iteration_matched(last_success);
+                    if constexpr (Cut::track_cut) {
+                        input.iteration_matched(last_success);
+                    }
                 }
             }
         }
@@ -5546,7 +5745,9 @@ CaptureResult capture_repeat(CaptureContext<Ctx, Sparse>& ctx,
         ++count;
         last_success = input.mark();
         if (unbounded) {
-            input.iteration_matched(last_success);
+            if constexpr (Cut::track_cut) {
+                input.iteration_matched(last_success);
+            }
         }
         if constexpr (!Sparse) {
             if (result.capture != no_capture) {
@@ -5588,13 +5789,12 @@ CaptureResult capture_repeat(CaptureContext<Ctx, Sparse>& ctx,
     }
 }
 
-template<class A, class Ctx, bool Sparse>
-CaptureResult capture_scalar_repeat(CaptureContext<Ctx, Sparse>& ctx, const A& e, std::size_t min_rep)
+template<class A, class Ctx, bool Sparse, class Cut>
+CaptureResult capture_scalar_repeat(CaptureContext<Ctx, Sparse, Cut>& ctx, const A& e, std::size_t min_rep)
 {
     auto& input = *ctx.input;
     const std::size_t initial = input.mark();
-    input.init_cut(Ctx::Scope::rep);
-    const ScopeGuard close_scope{[&input] { input.remove_cut(); }};
+    const CaptureCutProtocolScope<Ctx, Cut> cut_scope{input, Ctx::Scope::rep};
     std::size_t count = 0;
     using First = capture_first<A>;
     if constexpr (!First::known) {
@@ -5635,13 +5835,15 @@ CaptureResult capture_scalar_repeat(CaptureContext<Ctx, Sparse>& ctx, const A& e
         return {};
     }
     if (count != 0) {
-        input.iteration_matched(input.mark());
+        if constexpr (Cut::track_cut) {
+            input.iteration_matched(input.mark());
+        }
     }
     return {true, no_capture};
 }
 
-template<bool Skip, class A, class Ctx, bool Sparse>
-CaptureResult capture_expr(CaptureContext<Ctx, Sparse>& ctx, const star<Skip, A>& e)
+template<bool Skip, class A, class Ctx, bool Sparse, class Cut>
+CaptureResult capture_expr(CaptureContext<Ctx, Sparse, Cut>& ctx, const star<Skip, A>& e)
 {
     constexpr bool node_out = OutputPlan<star<Skip, A>, Ctx>::produces_node;
     if constexpr (capture_scalar_leaf_v<A> && !node_out) {
@@ -5656,8 +5858,8 @@ CaptureResult capture_expr(CaptureContext<Ctx, Sparse>& ctx, const star<Skip, A>
     }
 }
 
-template<bool Skip, class A, class Ctx, bool Sparse>
-CaptureResult capture_expr(CaptureContext<Ctx, Sparse>& ctx, const plus<Skip, A>& e)
+template<bool Skip, class A, class Ctx, bool Sparse, class Cut>
+CaptureResult capture_expr(CaptureContext<Ctx, Sparse, Cut>& ctx, const plus<Skip, A>& e)
 {
     constexpr bool node_out = OutputPlan<plus<Skip, A>, Ctx>::produces_node;
     if constexpr (capture_scalar_leaf_v<A> && !node_out) {
@@ -5672,8 +5874,8 @@ CaptureResult capture_expr(CaptureContext<Ctx, Sparse>& ctx, const plus<Skip, A>
     }
 }
 
-template<bool Skip, class A, class Ctx, bool Sparse>
-CaptureResult capture_expr(CaptureContext<Ctx, Sparse>& ctx, const times<Skip, A>& e)
+template<bool Skip, class A, class Ctx, bool Sparse, class Cut>
+CaptureResult capture_expr(CaptureContext<Ctx, Sparse, Cut>& ctx, const times<Skip, A>& e)
 {
     return capture_repeat<Skip, OutputPlan<times<Skip, A>, Ctx>::produces_node>(
         ctx,
@@ -5683,8 +5885,8 @@ CaptureResult capture_expr(CaptureContext<Ctx, Sparse>& ctx, const times<Skip, A
         static_cast<std::int64_t>(e.n));
 }
 
-template<bool Skip, class A, class Ctx, bool Sparse>
-CaptureResult capture_expr(CaptureContext<Ctx, Sparse>& ctx, const opt<Skip, A>& e)
+template<bool Skip, class A, class Ctx, bool Sparse, class Cut>
+CaptureResult capture_expr(CaptureContext<Ctx, Sparse, Cut>& ctx, const opt<Skip, A>& e)
 {
     return capture_repeat<Skip, OutputPlan<opt<Skip, A>, Ctx>::produces_node>(
         ctx,
@@ -5694,11 +5896,11 @@ CaptureResult capture_expr(CaptureContext<Ctx, Sparse>& ctx, const opt<Skip, A>&
         1);
 }
 
-template<class E, class Ctx, bool Sparse, class Child>
-CaptureResult capture_predicate(CaptureContext<Ctx, Sparse>& ctx, Child&& child, bool negate)
+template<class E, class Ctx, bool Sparse, class Cut, class Child>
+CaptureResult capture_predicate(CaptureContext<Ctx, Sparse, Cut>& ctx, Child&& child, bool negate)
 {
     auto& input = *ctx.input;
-    const CaptureCutScope<E, Ctx> cut_scope{input, Ctx::Scope::pred};
+    const CaptureCutScope<E, Ctx, Cut> cut_scope{input, Ctx::Scope::pred};
     const std::size_t start = input.mark();
     const auto log_mark = ctx.log.mark();
     if (negate) {
@@ -5721,23 +5923,24 @@ CaptureResult capture_predicate(CaptureContext<Ctx, Sparse>& ctx, Child&& child,
     return {result.success, no_capture};
 }
 
-template<class A, class Ctx, bool Sparse>
-CaptureResult capture_expr(CaptureContext<Ctx, Sparse>& ctx, const not_<A>& e)
+template<class A, class Ctx, bool Sparse, class Cut>
+CaptureResult capture_expr(CaptureContext<Ctx, Sparse, Cut>& ctx, const not_<A>& e)
 {
     return capture_predicate<A>(
         ctx, [&](auto& c) { return capture_expr(c, e.kid); }, true);
 }
 
-template<class A, class Ctx, bool Sparse>
-CaptureResult capture_expr(CaptureContext<Ctx, Sparse>& ctx, const and_<A>& e)
+template<class A, class Ctx, bool Sparse, class Cut>
+CaptureResult capture_expr(CaptureContext<Ctx, Sparse, Cut>& ctx, const and_<A>& e)
 {
     return capture_predicate<A>(
         ctx, [&](auto& c) { return capture_expr(c, e.kid); }, false);
 }
 
-template<class A, class Ctx, bool Sparse>
-CaptureResult capture_expr(CaptureContext<Ctx, Sparse>& ctx, const commit<A>& e)
+template<class A, class Ctx, bool Sparse, class Cut>
+CaptureResult capture_expr(CaptureContext<Ctx, Sparse, Cut>& ctx, const commit<A>& e)
 {
+    static_assert(Cut::track_cut, "peglib: a commit region requires cut tracking");
     if (ctx.prefix_probe) {
         throw CapturePrefixUnsupported{};
     }
@@ -5750,9 +5953,10 @@ CaptureResult capture_expr(CaptureContext<Ctx, Sparse>& ctx, const commit<A>& e)
     return result;
 }
 
-template<class A, class Ctx, bool Sparse>
-CaptureResult capture_expr(CaptureContext<Ctx, Sparse>& ctx, const attempt<A>& e)
+template<class A, class Ctx, bool Sparse, class Cut>
+CaptureResult capture_expr(CaptureContext<Ctx, Sparse, Cut>& ctx, const attempt<A>& e)
 {
+    static_assert(Cut::track_cut, "peglib: an attempt region requires cut tracking");
     const std::size_t start = ctx.input->mark();
     const auto log_mark = ctx.log.mark();
     ctx.input->init_cut(Ctx::Scope::attempt);
@@ -5766,9 +5970,11 @@ CaptureResult capture_expr(CaptureContext<Ctx, Sparse>& ctx, const attempt<A>& e
     return result;
 }
 
-template<class G, class Tag, class Ctx, bool Sparse>
-CaptureResult run_capture(CaptureContext<Ctx, Sparse>& capture)
+template<class G, class Tag, class Ctx, bool Sparse, class Cut>
+CaptureResult run_capture(CaptureContext<Ctx, Sparse, Cut>& capture)
 {
+    static_assert(Cut::track_cut || (Sparse && capture_cut_free_v<G, Tag>),
+                  "peglib: CaptureCutFree requires a sparse entry with no cut or unknown capability");
     static_assert(
         !requires { G::_peg_skipper; }, "peglib: parse_ast_capture does not support skippers yet");
     auto& input = *capture.input;
@@ -5800,10 +6006,14 @@ grammar<Derived, NodeType>::parse_ast_capture(rule_ref<Tag> /*rule*/,
 )
 {
     if constexpr (detail::capture_sparse_v<Derived, Tag>) {
+        using Capture = std::conditional_t<
+            detail::capture_cut_free_v<Derived, Tag>,
+            detail::CaptureContext<Ctx, true, detail::CaptureCutFree>,
+            detail::CaptureContext<Ctx, true>>;
 #if defined(PEGLIB_CAPTURE_STATS)
-        detail::CaptureContext<Ctx, true> capture{ctx, stats};
+        Capture capture{ctx, stats};
 #else
-        detail::CaptureContext<Ctx, true> capture{ctx};
+        Capture capture{ctx};
 #endif
         const auto r = detail::run_capture<Derived, Tag>(capture);
 #if defined(PEGLIB_CAPTURE_STATS)

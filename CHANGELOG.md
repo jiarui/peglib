@@ -6,6 +6,27 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed — cut-free sparse capture entries
+
+- **`parse_ast_capture` proves cut effects over the whole reachable grammar.** The analysis walks every
+  bound rule, treats a recursive back-edge as adding no effect, and keeps unknown leaves, unclassified
+  matchers, recovery and cut/commit/attempt on the tracked path. A non-left-recursive entry with no cut
+  or unknown capability uses `CaptureCutFree`: alternation, predicate and repetition scopes, and their
+  `iteration_matched()` floor updates, are removed at compile time. This is valid because capture has no
+  completed-rule memo sweep and only `Context::cut()` releases paged input during recognition.
+- **The tracked protocol remains the default for every other entry.** Its existing local scope elision,
+  cut/Abort behavior and diagnostics are unchanged. Tests cover direct and indirect recursion, outer-choice
+  backtracking over an inner repetition, predicates, commit/attempt, both diagnostic policies and paged input;
+  a counting Context also checks that cut-free entries perform no scope or floor operations.
+
+Measured against `2dd7df3` with eight pinned AB/BA rounds of 20 iterations, the single policy's corpus
+`lex` / `parse` / `full` improved by 12.3% / 4.3% / 7.6% (`full` 56.991 → 52.677 ms); the full policy's
+corpus `full` improved by 2.0%. The same-binary corpus controls were within 0.4%, and all 351 semantic and
+diagnostic fingerprint rows agreed. The single micro `full` improved by 9.6%. Full cumulative allocated
+bytes fell by 0.3%, allocation calls by 0.7%, retained bytes were unchanged, and private peak bytes fell by
+7.0% in this run. `ALL_BUILD` and all 34 CTest tests passed. The complete record is in
+`test/perf/FRONTEND_BASELINE.md`.
+
 ### Added — deterministic plans in the capture executor: a literal trie, a FIRST table, scans and operator chains; a static lexicon
 
 - **An alternation of literals runs a trie.** A rule whose body is `lit("...")` and single

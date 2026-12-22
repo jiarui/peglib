@@ -2337,3 +2337,82 @@ of the first section above. Under that policy the pass records twice for
 every evaluation of `ops`, the first failed literal and the one that ends the
 pass, and the loop, its closure and the chain around the two were a seventh of
 the lexer's recognition.
+
+## Cut-free sparse capture entries (2026-12-22)
+
+The comparison is `2dd7df3` against the cut-free working tree. Both sets of
+binaries were built from their recorded sources with MSVC Release. The old
+source was checked out separately under `build-perf-msvc/baseline-2dd7df3-src`;
+the raw samples and `summary.md` are under `build-perf-msvc/cut-free-pinned`.
+
+### Execution plan and correctness
+
+`capture_reaches_lr` now carries the scope effects of the same reachable
+expression graph that selects the sparse executor. A rule back-edge adds no
+effect; an unknown leaf or unclassified matcher is unknown. A non-LR entry
+with no cut, commit, attempt, recovery or unknown capability selects
+`CaptureCutFree`, which removes alternation, predicate and repetition scopes
+and all `iteration_matched()` calls at compile time. Every other entry keeps
+the tracked protocol.
+
+The first separate graph walk reached `C1202` and the 1000-level MSVC
+template limit on the Lua grammar. Sharing the LR walk and making each rule
+node a plain template specialization removed the recursive lambda dependency
+context. `tok_t` keeps the old LR boundary: a rule reference inside it is
+unknown for cut capability rather than another deep graph walk.
+
+`ALL_BUILD` passed and CTest passed 34/34. The focused suite covered direct
+and indirect recursion, backtracking over an inner repetition, predicates,
+commit/attempt and paged input under both diagnostic policies. A counting
+Context observed zero scope/floor operations on the cut-free path and nonzero
+scope operations on a committed path. All 351 per-file semantic and diagnostic
+fingerprint rows agreed between the two benches (`tree`, `capture`, and
+`capture + diag_single`).
+
+### Time
+
+Eight pinned AB/BA rounds of 20 timed iterations on the i5-1340P, logical
+processor 0, using `frontend_pinned.ps1`. The corpus same-binary controls were
+within 0.4%; the micro `full` control was 0.9%. The three directed controls
+were -2.4%, -0.3% and 0.5%, respectively. Calibrations bracketing the corpus
+A/B sections were stable; later absolute calibration drift is retained in the
+raw summary and is not mixed into these ratios.
+
+| workload | full policy: base -> new ms | change | control | single policy: base -> new ms | change | control |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| lex/corpus | 101.058 -> 99.153 | -1.9% | 0.1% | 22.308 -> 19.560 | -12.3% | 0.4% |
+| parse/corpus | 47.406 -> 46.064 | -2.8% | 0.4% | 33.772 -> 32.320 | -4.3% | 0.0% |
+| full/corpus | 150.466 -> 147.437 | -2.0% | 0.3% | 56.991 -> 52.677 | -7.6% | 0.1% |
+| lex/micro | 17.659 -> 17.308 | -2.0% | 0.2% | 4.879 -> 4.235 | -13.2% | 0.0% |
+| parse/micro | 8.689 -> 8.299 | -4.5% | -0.4% | 6.131 -> 5.713 | -6.8% | 0.0% |
+| full/micro | 27.195 -> 26.483 | -2.6% | 0.3% | 11.338 -> 10.245 | -9.6% | 0.9% |
+
+| directed, single | base -> new ms | change | control |
+|---|---:|---:|---:|
+| lex-scan | 1.495 -> 1.314 | -12.1% | -2.4% |
+| expr-dense | 4.207 -> 3.785 | -10.0% | -0.3% |
+| stat-dispatch | 7.652 -> 6.975 | -8.8% | 0.5% |
+
+The single corpus `full` improvement is 4.314 ms. This is below the 6.64 ms
+sampling attribution above, as expected: that number is an instruction-cost
+upper bound from an older binary, not a predicted end-to-end delta. The full
+policy retains its expectation-set work, so its end-to-end gain is smaller.
+
+### Memory
+
+Corpus, capture and the single policy, independent allocation and uninstrumented
+Windows process measurements:
+
+| measurement | lex | parse | full |
+|---|---:|---:|---:|
+| allocated bytes | 14,443,217 -> 14,424,929 (-0.1%) | 21,404,699 -> 21,329,315 (-0.4%) | 35,845,244 -> 35,751,572 (-0.3%) |
+| allocation calls | 3,219 -> 3,028 (-5.9%) | 69,002 -> 68,698 (-0.4%) | 72,155 -> 71,660 (-0.7%) |
+| live peak bytes | 1,176,286 -> 1,176,070 (0.0%) | 1,638,770 -> 1,637,762 (-0.1%) | 2,016,949 -> 2,015,941 (0.0%) |
+| retained bytes | 4,434,744 -> 4,434,744 (0.0%) | 4,789,640 -> 4,789,640 (0.0%) | 5,246,033 -> 5,246,033 (0.0%) |
+| peak working set bytes | 6,545,408 -> 6,549,504 (0.1%) | 11,972,608 -> 11,984,896 (0.1%) | 8,101,888 -> 8,056,832 (-0.6%) |
+| peak private bytes | 3,194,880 -> 3,215,360 (0.6%) | 7,831,552 -> 7,868,416 (0.5%) | 4,349,952 -> 4,046,848 (-7.0%) |
+
+The semantic event counts and AST output are unchanged. This is a time and
+allocation-call optimization; it does not reduce AST retained size or the live
+high-water mark materially. The private-peak figure is this run's process
+sample, while the working-set peaks are effectively unchanged.

@@ -496,6 +496,8 @@ static_assert(peg::detail::StaticInfo<peg::matcher_t<bracket_fn>>::dispatchable)
 // A matcher that may match empty is nullable on every element.
 static_assert(peg::detail::StaticInfo<peg::matcher_t<always_fn>>::may_be_nullable);
 static_assert(!peg::detail::StaticInfo<peg::matcher_t<always_fn>>::dispatchable);
+static_assert(peg::detail::capture_cut_free_v<CaptureClassified, CaptureClassified::mroot_tag>);
+static_assert(!peg::detail::capture_cut_free_v<CaptureClassified, CaptureClassified::uroot_tag>);
 
 TEST_CASE("capture: a classified predicate or matcher is not called outside its class")
 {
@@ -842,6 +844,30 @@ struct PEG_GRAMMAR(CaptureScalarLoop, std::string)
 static_assert(peg::detail::capture_scalar_leaf_v<peg::pred_t<peg::detail::alnum_fn>>);
 static_assert(!peg::detail::capture_scalar_leaf_v<peg::tok_t<peg::ch<char>>>);
 static_assert(!peg::detail::capture_scalar_leaf_v<peg::lit_t<2>>);
+static_assert(peg::detail::capture_cut_free_v<CaptureScalarLoop, CaptureScalarLoop::backtrack_tag>);
+static_assert(!peg::detail::capture_cut_free_v<CaptureLoopFirst, CaptureLoopFirst::committed_tag>);
+
+template<class Diag>
+struct CutOperationContext : peg::Context<char, void, Diag>
+{
+    using Base = peg::Context<char, void, Diag>;
+    using Base::Base;
+    using capture_base = Base;
+
+    std::size_t scopes = 0;
+    std::size_t floor_updates = 0;
+
+    void init_cut(typename Base::Scope scope = Base::Scope::alt)
+    {
+        ++scopes;
+        Base::init_cut(scope);
+    }
+    void iteration_matched(std::size_t end) noexcept
+    {
+        ++floor_updates;
+        Base::iteration_matched(end);
+    }
+};
 
 TEST_CASE("capture: scalar loops preserve values, backtracking and diagnostics")
 {
@@ -875,6 +901,32 @@ TEST_CASE("capture: scalar loops preserve values, backtracking and diagnostics")
     check_both(CaptureScalarLoop::custom, "xxx!");
     check_both(CaptureScalarLoop::custom, "!");
     check_both(CaptureScalarLoop::backtrack, "123");
+}
+
+TEST_CASE("capture: a cut-free entry runs no cut or floor operations")
+{
+    const auto check_free = []<class Diag> {
+        const std::string input{"123"};
+        CutOperationContext<Diag> ctx{input};
+        const auto result = CaptureScalarLoop::parse_ast_capture(CaptureScalarLoop::backtrack, ctx);
+        REQUIRE(result.has_value());
+        CHECK(ctx.scopes == 0);
+        CHECK(ctx.floor_updates == 0);
+        CHECK(ctx.cut_depth() == 0);
+    };
+    check_free.operator()<peg::diag_full>();
+    check_free.operator()<peg::diag_single>();
+
+    const auto check_tracked = []<class Diag> {
+        const std::string input{"+123"};
+        CutOperationContext<Diag> ctx{input};
+        const auto result = CaptureLoopFirst::parse_ast_capture(CaptureLoopFirst::committed, ctx);
+        REQUIRE(result.has_value());
+        CHECK(ctx.scopes != 0);
+        CHECK(ctx.cut_depth() == 0);
+    };
+    check_tracked.operator()<peg::diag_full>();
+    check_tracked.operator()<peg::diag_single>();
 }
 
 struct PEG_GRAMMAR(CaptureMatcher, int)

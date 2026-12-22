@@ -97,10 +97,11 @@ D3 最终一轮三次迭代分解为：无记录词法识别 121.231 ms、parser
   短字符串的 body 按类扫描，事件数不变。`explist`、
   `namelist` 这类 `x >> *(sep >> x)` 的分隔符不产生值，不是操作符链的形状，仍是通用 repetition；
   `+token` 每一轮的帧与循环协议也还在。四个计划的形状条件见 DESIGN 4.3.3。
-- **无 cut 不等于所有 Context 状态都可删除。** alternation/predicate 的作用域只在子树静态不含 cut、
-  也不含可能推进 floor 的无界 repetition 时省略，matcher 和无法分析的边界必须保守处理。这是因为外层
-  选择/谓词自身还会回退位置，内部 repetition 的 `iteration_matched()` 不能越过该回退点释放输入/memo。
-  repetition 自身的作用域也保留；capture 无完成规则 memo 不能推出分页输入不需要该协议。
+- **cut 协议按入口能力分两层。** tracked 路径只在子树静态不含 cut、也不含可能推进 floor 的无界
+  repetition 时省略 alternation/predicate 作用域，repetition 自身保留协议。sparse 入口另做完整可达图
+  分析；若无 cut/commit/attempt 和未知能力，选择 `CaptureCutFree`，删除所有作用域与 floor 更新。
+  capture 无完成规则 memo 和相应 sweep，识别期只有 `Context::cut()` 直接释放分页输入，所以此时
+  floor 不可观察。未知 matcher、自定义叶子和可达 LR 保守回退。
 - **输入引用与输出复制要分开。** 通用 `tok_is` 只检查 id，普通 fold 复制当前 Token；显式 consuming
   入口仍可移动输入值。当前 Lua 使用 24 字节 `StreamToken` 和 `Context<StreamToken, ParserUser>`，AST
   文本为 `AstText` 视图；返回的 `AstDocument` 持有共享 `TextStore`，因此源码引用的生命周期完整。
@@ -587,6 +588,14 @@ FRONTEND_BENCH_ARGS="--capture --diag-single --full-only --suite corpus --iterat
   和 18%。按大小，下一步依次是：文法到不了 cut 时不开 cut 作用域（上限 6.6 ms）；D1 在 single 侧的
   做法（上限 9.1 ms，探针要在新引擎上重测）；`rule_entity` 改成常量初始化或命名空间作用域的
   `inline const`（上限 3.4 ms）。
+- 入口级 `CaptureCutFree` 已于 2026-12-22 落地。cut 效应与 `capture_reaches_lr` 共用一次可达图遍历，
+  规则节点使用纯模板特化，避免第二次全图分析和递归 lambda 在 Lua 上造成 `C1202`/模板深度超限；
+  `tok` 内若有规则引用则保守回退。以 `2dd7df3` 为基线的固定核 8 轮 AB/BA、20 次迭代中，single 的
+  corpus lex -12.3%、parse -4.3%、full 56.991 → 52.677 ms（-7.6%），full 策略三者分别为 -1.9%、
+  -2.8%、-2.0%；corpus 同二进制对照不超过 0.4%，351 行语义与诊断指纹一致。single micro full -9.6%，
+  lex-scan/expr-dense/stat-dispatch 分别 -12.1%/-10.0%/-8.8%。full 累计分配仅 -0.3%、分配调用
+  -0.7%、retained 不变，工作集峰值基本不变；本轮私有提交峰值 -7.0%。详细口径见前端 baseline。
+  下一步转到 D1/轻量规则帧和 `rule_entity` 的剩余成本。
 - 两项都有效后，再评估 D1 和 LR 图的局部 sparse 适配。按上限，D1 比 single 最多再多约 9% 的 full 时间；
   除非 D2、D4b 之后仍需要这部分，否则保持暂缓。
 
@@ -648,7 +657,11 @@ ops 时进入后缀。跨层 precedence climbing 是独立实验，不能因 Lua
 
 无 cut 且内部没有无界 repetition 的 alternation/predicate 通过 `if constexpr` 删除作用域建立和清理；
 matcher 默认视为能力未知，规则引用只展开当前一层，嵌套与递归边界保守保留。内部 repetition
-可能推进 floor，而外层选择/谓词仍需回退到自身起点，因此这种组合必须保留外层作用域。诊断 full/single、cut/Abort、matcher 调用次数、
+可能推进 floor，而外层选择/谓词仍需回退到自身起点，因此这种组合必须保留外层作用域。
+sparse 入口再做一次完整可达图分析：无 cut/commit/attempt 和未知能力时选择 `CaptureCutFree`，
+连 repetition 作用域与 `iteration_matched()` 也编译移除。capture 没有完成规则 memo 和相应 sweep，
+识别期只有 `Context::cut()` 会直接释放分页输入，因此该模式下 floor 不可观察；含未知能力或可达 LR
+的入口保留 tracked 协议。诊断 full/single、cut/Abort、matcher 调用次数、
 分页输入和成功后可观察错误状态都必须对照。
 
 ### C. Token 所有权、词法扫描与稀疏输出
@@ -995,3 +1008,10 @@ AOT 用于展开已经验证的规则计划，不直接实现机器码后端。�
   `816ca63` 为 -5.1% 至 -6.0%，full -9.3% 至 -10.0%，single 配置下 lex -25.1%、full -24.8% 至 -25.6%。
   trie 的第一次形态（33 个字面量逐个传参、不内联，补记遍历全部字面量）在 single 配置下 lex 只有 -5.0%、
   expr-dense +4.9%，改成走 next 表并按下标提前停止后重测，记录里的数字都是重测的。
+- 入口级 `CaptureCutFree`（2026-12-22）复用 `capture_reaches_lr` 的可达图遍历计算 cut/floor/未知效应，
+  非 LR 且无 cut/未知能力的入口删除全部 cut 作用域和 floor 更新，其他入口保留 tracked。相对 `2dd7df3`
+  的固定核 8 轮 AB/BA、20 次迭代中，single corpus lex -12.3%、parse -4.3%、full 56.991 → 52.677 ms
+  （-7.6%），full 策略 corpus full 150.466 → 147.437 ms（-2.0%）；同二进制 corpus 对照不超过 0.4%，
+  351 行语义与诊断指纹一致。single micro full -9.6%，三个 directed 负载 -8.8% 至 -12.1%。内存方面，
+  full 累计分配 -0.3%、分配调用 -0.7%、retained 不变，工作集峰值基本不变，本轮私有提交峰值 -7.0%。
+  `ALL_BUILD` 与 CTest 34/34 通过。

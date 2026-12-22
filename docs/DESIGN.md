@@ -571,13 +571,19 @@ tuple/vector/optional 形状和 move-only 值与 `parse_ast` 一致。fold 的 `
   补记期望并结束，不再建立随后必定回滚的一轮 sequence/alternation 记录；预检通过后仍执行原表达式，
   因此成功路径的 capture、ACT 参数和 fold 顺序不变。其他重复形状保留原协议。
 - `*` / `+` 直接包裹不产生值的单元素叶子时，词法扫描计划用一个循环完成消费。字符、范围、集合、
-  元素谓词、`tok_is` 和 `any` 复用 FIRST 叶子的匹配/失败记录；循环结束仍记录同一次终止期望，
-  repetition 的 cut/backtrack floor 保留。字面量、产生 capture 的 `tok(...)`、matcher、规则与复合表达式
-  继续走通用路径，skipper 仍在 capture 入口编译期拒绝。
-- 类型级作用域需求分析覆盖内建叶子和容器，规则引用只展开当前一层，未知自定义叶子、matcher、嵌套与
-  递归规则边界保守保留。静态无 cut、内部也没有无界 repetition 的 alternation/predicate 不建立 Context cut 作用域；含
-  `commit` / cut、无界重复或能力未知的子树保持原路径。内部 repetition 的 `iteration_matched()` 会推进
+  元素谓词、`tok_is` 和 `any` 复用 FIRST 叶子的匹配/失败记录；循环结束仍记录同一次终止期望。
+  字面量、产生 capture 的 `tok(...)`、matcher、规则与复合表达式继续走通用路径，skipper 仍在 capture
+  入口编译期拒绝。
+- 类型级作用域需求分析分两层。tracked 路径覆盖内建叶子和容器，规则引用只展开当前一层，未知自定义
+  叶子、matcher、嵌套与递归规则边界保守保留；静态无 cut、内部也没有无界 repetition 的
+  alternation/predicate 不建立 Context cut 作用域。内部 repetition 的 `iteration_matched()` 会推进
   backtrack floor，不能越过外层选择/谓词自身的回退点释放分页输入或 memo。
+- sparse 入口另做一次完整可达图的效应分析，识别 cut/commit/attempt、无界 repetition 和未知能力。
+  递归回边不新增效应，只有未知自定义叶子、未分类 matcher 或 recovery 使结果未知。若整个入口不含
+  cut 或未知能力，选择 `CaptureCutFree`：alternation、predicate 和 repetition 都不建立 Context cut
+  作用域，也不调用 `iteration_matched()`。capture 没有完成规则 memo 和相应 sweep，识别期只有
+  `Context::cut()` 会直接释放分页输入，因此此时 floor 不可观察。含 cut、Abort 能力未知或可达 LR 的
+  入口继续使用 tracked 协议。
 - 连续规则分支若共享同一个非左递归规则前缀，先保留一次 prefix capture，再从 `prefix_end` 按原顺序执行
   各分支后缀；失败只回滚后缀，胜出后把前缀接回该分支原有序列节点。共享期间实际遇到 matcher、非标准
   谓词、未知自定义叶子、commit 或 LR 时，在其副作用发生前退出专用计划并执行原路径。动作仍只在最终
