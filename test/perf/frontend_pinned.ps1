@@ -23,8 +23,8 @@
 #   control, single  the new binary against itself, the same arguments: the noise
 #   A/B, full        baseline against new, --capture, AB/BA
 #   control, full    the new binary against itself
-#   micro loads      lex-scan, expr-dense and stat-dispatch on their own, end
-#                    to end under the single policy: A/B, and the control
+#   micro loads      the five directed workloads on their own, end to end under
+#                    the single policy: A/B, and the control
 #   phases           the new yueshi_frontend_phases: both logs of the capture
 #                    executor, per-column medians over -PhaseRounds runs
 #   stats            the new yueshi_frontend_stats: records and events by kind
@@ -363,7 +363,7 @@ function Write-PairedTable([string]$title, $single, $full, $singleControl, $full
 }
 
 # -------------------------------------------------------------- Phases ------
-# The three directed loads, each against the baseline and against itself.
+# The directed loads, each against the baseline and against itself.
 function Write-MicroTable($ab, $control) {
     [void]$body.AppendLine("")
     [void]$body.AppendLine("### Micro workloads")
@@ -589,8 +589,8 @@ Wait-Settled "control, full"
 $controlFull = Invoke-Paired $newBench $newBench "control-full" $full
 $null = Invoke-Calibration "after control, full"
 
-# The three directed loads on their own, end to end, single policy.
-$microLoads = @("lex-scan", "expr-dense", "stat-dispatch")
+# The directed loads on their own, end to end, single policy.
+$microLoads = @("lex-scan", "expr-dense", "stat-dispatch", "list-dense", "numeral-dense")
 $microAb = [ordered]@{}
 $microControl = [ordered]@{}
 foreach ($load in $microLoads) {

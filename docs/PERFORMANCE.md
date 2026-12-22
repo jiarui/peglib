@@ -500,8 +500,9 @@ FRONTEND_BENCH_ARGS="--capture --diag-single --full-only --suite corpus --iterat
 
 - corpus 是 Lua 5.4.8 的 33 个根级文件、446,121 字节；`full` 包括词法、Token、语法、AST、所选诊断和析构。
   修改词法或 parser 时另报同策略的 `lex` / `parse`，但不以独立阶段替代 full 验收。
-- 每个定向负载 `lex-scan`、`expr-dense`、`stat-dispatch` 使用 `--suite micro --workload NAME
-  --full-only --iterations 20`，同样运行 8 轮 AB/BA。需要逐文件数据时加 `--per-file`。
+- 每个定向负载 `lex-scan`、`expr-dense`、`stat-dispatch`、`list-dense`、`numeral-dense` 使用
+  `--suite micro --workload NAME --full-only --iterations 20`，同样运行 8 轮 AB/BA。需要逐文件数据时加
+  `--per-file`。后两者分别覆盖长参数/表达式/字段列表和密集十进制、十六进制数字。
 - 错误路径不混入成功 corpus 的比值。`error-syntax`、`error-lex` 分别报告，并增加缺失 `end`、意外 Token、
   非法字符、未完成字符串/转义、未闭合长括号和经过回溯后的失败样例。现有 `error-lex` 只有未结束的短
   字符串，非法字符一类的词法诊断文本不在指纹里。微秒级输入使用固定内层 batch 或足够迭代，让每轮计时
@@ -624,9 +625,38 @@ FRONTEND_BENCH_ARGS="--capture --diag-single --full-only --suite corpus --iterat
   single full 累计分配 +4.2%，full 策略累计分配 -38.7%，retained 均不变；single 的额外
   Context 固定成本为每文件 22,936 字节、8 次分配，是后续延迟初始化候选。ALL_BUILD、CTest 34/34、
   核心 292 个测试和 351 行指纹全部通过。完整数据在 `build-perf-msvc/d1-pinned/summary.md`
-  及前端 baseline。下一步优先评估 Context 构造分配的延迟化，先去掉 capture 不需要的默认容器成本。
-- D1 已在两项之后落地，见下文及前端 baseline；后续再依据新的成本分解评估 LR 图的局部 sparse
-  适配，不沿用旧探针的 9% 上限。
+  及前端 baseline。Context 构造分配的延迟化仍作为独立候选，随后先完成下述静态循环计划。
+- 静态循环扩展（2026-12-22）按 `SeparatedListPlan → RuleLoopPlan → RegularScanPlan` 落地，不改
+  RULE/ACT。分隔列表与 fold 共用 `SeparatedListShape`，rest 预留首元素槽位并由 `list_of` 复用；
+  规则循环复用共享 cut-free 规则体和 `CaptureRulePlan`；整体正规扫描只用于一字节连续输入、无
+  skipper、常量 void 规则体的 cut-free sparse `diag_none`，full/single 保持通用诊断路径。设计边界
+  见 DESIGN 4.3.3。核心 294 个测试、107,216 条断言，前端 10 个测试、兼容/corpus 81 个测试，
+  ALL_BUILD 与 CTest 34/34 通过；新增 `list-dense`、`numeral-dense` 后，369 行语义与诊断指纹
+  全部一致。原始数据在 `build-perf-msvc/static-loops-pinned/summary.md`。
+- 上述静态循环的固定核 8 轮 AB/BA、20 次迭代结果（基线是 `3030f70` 加同一份负载定义）：
+
+  | single 配置 | base → new ms | 变化 | 同二进制对照 |
+  |---|---:|---:|---:|
+  | corpus lex | 8.707 → 8.243 | -5.3% | +0.6% |
+  | corpus parse | 30.035 → 29.637 | -1.3% | +0.1% |
+  | corpus full | 30.684 → 29.885 | -2.6% | +1.3% |
+  | `stat-dispatch` full | 4.076 → 3.829 | -6.1% | -0.9% |
+  | `list-dense` full | 3.334 → 3.344 | +0.3% | -0.5% |
+  | `numeral-dense` full | 1.159 → 1.057 | -8.8% | +2.2% |
+
+  full 策略 corpus lex 同样 -5.3%（对照 -1.9%），full 30.856 → 29.782 ms（-3.5%）但同二进制
+  对照为 -3.0%，所以 full 策略总时间收益记为未证实。`lex-scan`/`expr-dense` 分别为 -1.5%/-0.8%，
+  也在各自噪声范围内。分隔列表没有可辨认的时间收益，保留它是因为下述确定的临时分配减少；
+  不继续扩大其形状或压缩单条事件。新一轮 corpus phases 的 none 识别为词法 3.899 ms、语法
+  7.263 ms，AST event fold 12.867 ms，后续时间优化仍以语法执行与 fold 为主。
+- 静态循环的独立分配采样确认列表复用是内存优化：`list-dense` 累计分配 4,657,964 →
+  4,593,452 字节（-64,512），调用 1,721 → 1,657（-64），恰好对应 32 组参数/表达式列表；
+  实时高水位、retained 661,686 和 AST 列表容量 304,128 均不变。corpus single 累计分配
+  37,265,348 → 37,172,692 字节、调用 72,188 → 68,479，full 策略也减少同样的 92,656 字节和
+  3,709 次调用；两侧 retained 都是 5,246,033，实时高水位不变。`numeral-dense` 的分配指标
+  不变，说明正规扫描是时间优化。进程峰值只作独立样本，不把波动归因于这些计划。
+- 后续按上述成本分解评估 AST fold/AstList、24 字节事件及 LR 图的局部 sparse 适配，不沿用旧探针的
+  9% 上限。
 
 每次交付先通过 `ALL_BUILD`、完整 CTest，以及 tree、capture、capture+diag-single 的 corpus/micro/error/
 recovery 语义和各自诊断指纹。正确性包括消费位置、full/single 期望、动作最终路径执行和预期失败，而不只
@@ -856,7 +886,7 @@ DESIGN 4.3.3）：
 - FIRST 表：只给 8 位字符的长链（`token` 47 个叶子、`ops` 33 个、`lexer`）；TokenID 的 alternation
   最多 6 个分支，留在比较链。
 - 正规扫描：单叶子 `*` / `+` 的指针循环，以及 `*(A… | S)` 对只有尾分支匹配的元素的扫描（短字符串
-  的 body）。`numeral` 不做。
+  的 body）。初版不做整个 `numeral` 的扫描，后续 `RegularScanPlan` 扩展见 DESIGN 4.3.3。
 - 操作符循环：单层与跨层是同一个计划，yueshi 的 `or_exp` 起十级合成一个循环。
 - 静态 lexicon：`name_token()` / `operator_token()` 不再查 `std::map`；它是语义转换优化，在链式
   对照里单独占一步。

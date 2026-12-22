@@ -71,8 +71,9 @@ Options:
 
 - `--suite corpus` selects the 33 root-level `.lua` files in the checked-in
   official Lua 5.4.8 corpus, sorted by path.
-- `--suite micro` selects three valid generated Lua inputs, syntax and lexical
-  errors, and a separate peglib recovery workload.
+- `--suite micro` selects five valid generated Lua inputs (`lex-scan`,
+  `expr-dense`, `stat-dispatch`, `list-dense`, `numeral-dense`), syntax and
+  lexical errors, and a separate peglib recovery workload.
 - `--suite all` is the default. Positional `.lua` paths instead select custom
   successful inputs.
 - `--capture` uses `parse_ast_capture` for the Lua lexer and parser in `lex`,
@@ -131,7 +132,7 @@ FRONTEND_BENCH_ARGS="--capture --full-only --suite corpus --iterations 20" \
                                     <new>/yueshi_frontend_bench.exe 8
 ```
 
-Run the three directed micro workloads with the same round/iteration counts.
+Run the five directed micro workloads with the same round/iteration counts.
 `--quick` is a correctness smoke check only. Effects within the same-executable
 noise range are reported as unproven. The full protocol, phase/counter targets and
 correctness gates are summarized in `docs/PERFORMANCE.md` section 5.1.
@@ -358,8 +359,8 @@ sh test/perf/frontend_paired.sh \
     build-perf-msvc/test/Release/yueshi_frontend_bench.exe \
     build-perf-msvc/test/Release/yueshi_official_bench.exe 7
 
-# Use --suite micro --workload expr-dense (or stat-dispatch,
-# error-syntax, error-lex) for a directed comparison.
+# Use --suite micro --workload expr-dense (or stat-dispatch, list-dense,
+# numeral-dense, error-syntax, error-lex) for a directed comparison.
 ```
 
 Seven alternating runs used the same MSVC Release toolchain, logical processor
@@ -2624,3 +2625,100 @@ bytes are unchanged in every row.
 These figures are the memory counterpart of the retry trade-off: successful
 single/full compiles and full-policy allocation improve substantially, while
 short lexical failures pay for two Contexts and two recognition passes.
+
+
+## Separated lists, rule loops and regular scanning (2026-12-22)
+
+### Implementation and correctness
+
+This stage added three static capture plans without changing RULE or ACT:
+
+- `SeparatedListPlan` handles `x >> *(sep >> x)` and `x >> +(sep >> x)` for
+  cut-free sparse inputs when the item types coincide, the separator has no
+  value and its FIRST is known and non-null. FIRST only rejects an iteration;
+  the original separator performs the consuming test. The fold shares
+  `SeparatedListShape`, reserves one extra tail slot and lets `list_of` reuse
+  that buffer for the first element.
+- `RuleLoopPlan` repeats a constant, choice-planned bound rule. Ordinary rules
+  and loop iterations share `capture_cut_free_rule_body()` and
+  `capture_rule_plan()`. Full/single retain their diagnostic frames and rule
+  events; none stays bare.
+- `RegularScanPlan` scans a constant void character rule body only on
+  contiguous one-byte input without a skipper, in cut-free sparse `diag_none`.
+  It preserves ordered choice, greedy repetition, zero-width termination and
+  literal rollback. Predicates consume through their actual functor. Full,
+  single, paged, dynamic and unsupported expressions use the generic path.
+
+`ALL_BUILD` and CTest 34/34 passed. The core had 294 cases and 107,216
+assertions; the frontend had 10 cases and 167 assertions, and the compatibility
+and corpus suite had 81 cases and 1,884 assertions. The two new directed loads,
+`list-dense` and `numeral-dense`, bring the complete tree/capture/single
+fingerprint matrix to 369 rows, all agreeing with the baseline. Directed static
+assertions cover plan selection, the separated fold, values, consumption,
+full/single diagnostics and the paged fallback.
+
+The independent baseline source was `3030f70` with only the new workload
+definitions added, under `build-perf-msvc/static-loops-base-src`. Its executables
+were built separately in `static-loops-base-build`. The complete pinned run is
+under `build-perf-msvc/static-loops-pinned`.
+
+### Time
+
+Eight pinned AB/BA rounds of 20 iterations on logical processor 0:
+
+| workload | full policy: base -> new ms | change | control | single policy: base -> new ms | change | control |
+|---|---:|---:|---:|---:|---:|---:|
+| lex/corpus | 8.712 -> 8.248 | -5.3% | -1.9% | 8.707 -> 8.243 | -5.3% | +0.6% |
+| parse/corpus | 45.222 -> 44.819 | -0.9% | -3.5% | 30.035 -> 29.637 | -1.3% | +0.1% |
+| full/corpus | 30.856 -> 29.782 | -3.5% | -3.0% | 30.684 -> 29.885 | -2.6% | +1.3% |
+| lex/micro | 3.031 -> 2.947 | -2.8% | -1.0% | 3.039 -> 2.918 | -4.0% | -0.6% |
+| parse/micro | 13.719 -> 13.363 | -2.6% | -1.1% | 8.666 -> 8.826 | +1.8% | -4.5% |
+| full/micro | 9.306 -> 9.117 | -2.0% | -2.0% | 9.185 -> 9.076 | -1.2% | -6.1% |
+
+| directed, single | base -> new ms | change | control |
+|---|---:|---:|---:|
+| lex-scan | 0.943 -> 0.929 | -1.5% | +2.6% |
+| expr-dense | 2.293 -> 2.274 | -0.8% | -4.1% |
+| stat-dispatch | 4.076 -> 3.829 | -6.1% | -0.9% |
+| list-dense | 3.334 -> 3.344 | +0.3% | -0.5% |
+| numeral-dense | 1.159 -> 1.057 | -8.8% | +2.2% |
+
+The lex improvement is visible in both policies and exceeds its controls, as
+does the numeral-directed gain. The single corpus full change is small but
+exceeds its control. The full-policy corpus full change is approximately the
+same as its control and is therefore not independent evidence of a speedup.
+Micro parse/full controls are too large for a general micro claim. In
+particular, the separated-list workload is time-neutral; it is retained for its
+deterministic allocation reduction below, not for a claimed throughput gain.
+
+The new corpus phases report 3.899 ms of lexer recognition with no output
+storage under none, 7.263 ms for the corresponding parser column, and 12.867 ms
+for AST event fold. Corpus and micro algorithm counters, including final event
+counts and event kinds, are identical to the baseline. These plans remove
+execution protocol rather than semantic events.
+
+### Memory
+
+Independent allocation-instrumented processes used the same `--capture`
+configuration. Retained bytes and live peaks are measured separately from
+process working-set/private peaks.
+
+| policy / workload | allocated bytes | allocation calls | live peak bytes | retained bytes |
+|---|---:|---:|---:|---:|
+| single, list-dense | 4,657,964 -> 4,593,452 (-64,512) | 1,721 -> 1,657 (-64) | 2,873,225 -> 2,873,225 | 661,686 -> 661,686 |
+| single, corpus full | 37,265,348 -> 37,172,692 (-92,656) | 72,188 -> 68,479 (-3,709) | 2,038,877 -> 2,038,877 | 5,246,033 -> 5,246,033 |
+| full, corpus full | 37,266,404 -> 37,173,748 (-92,656) | 72,254 -> 68,545 (-3,709) | 2,038,893 -> 2,038,893 | 5,246,033 -> 5,246,033 |
+
+The list-dense reduction is exactly 64 calls and 64 x 1,008 bytes, corresponding
+to the parameter and expression lists in the 32 generated functions. Its AST
+list capacity remains 304,128 bytes and its AST node count remains 7,458.
+`numeral-dense` is unchanged at 1,774,347 allocated bytes, 2,009 calls,
+977,566 live-peak bytes and 217,526 retained bytes. Process peak samples vary
+independently and are not attributed to these plans.
+
+The separated-list work is therefore an allocation optimization with neutral
+directed time. Further expansion of that shape or compression of individual
+events is not justified by this run. The none-only regular scanner and the rule
+loop are the lexer-side changes; this combined comparison does not isolate their
+individual time contributions. Parser execution and AST fold remain the larger
+corpus costs.

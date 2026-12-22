@@ -1286,6 +1286,13 @@ struct OutputPlan<opt<Skip, A>, Ctx>
                                                                    : CaptureOutput::none>
 {};
 
+template<class E, class Ctx, bool Sparse, class Cut>
+struct SeparatedListPlan : std::false_type
+{};
+
+template<class E, class Ctx, bool Sparse, class Cut>
+CaptureResult capture_separated_list(CaptureContext<Ctx, Sparse, Cut>& ctx, const E& e);
+
 template<class Ctx, bool Sparse, class Cut, class E>
 CaptureResult capture_expr(CaptureContext<Ctx, Sparse, Cut>& ctx, const E& e)
 {
@@ -2182,11 +2189,21 @@ CaptureResult capture_loop_body(CaptureContext<Ctx, Sparse, Cut>& ctx,
     return result;
 }
 
+template<class E, class Ctx>
+struct RegularScanPlan : std::false_type
+{};
+
+template<class G, class Tag, bool Skip, class Ctx, bool Sparse, class Cut>
+CaptureResult capture_regular_scan_rule(CaptureContext<Ctx, Sparse, Cut>& ctx);
+
 template<class G, class Tag, bool Skip, class Ctx, bool Sparse, class Cut>
 CaptureResult capture_planned_rule_body(CaptureContext<Ctx, Sparse, Cut>& ctx);
 
-template<class G, class Tag, bool Skip, class Ctx, bool Sparse, class Cut>
-CaptureResult capture_light_rule(CaptureContext<Ctx, Sparse, Cut>& ctx)
+// One cut-free rule evaluation around an already selected body plan. Ordinary
+// rules pass capture_planned_rule_body; a rule loop passes its cached choice
+// plan. Both retain exactly the same event, rollback and diagnostic protocol.
+template<class G, class Tag, bool Skip, class Ctx, bool Sparse, class Cut, class Body>
+CaptureResult capture_cut_free_rule_body(CaptureContext<Ctx, Sparse, Cut>& ctx, Body&& body)
 {
     static_assert(!Cut::track_cut);
     if constexpr (Tag::template has_recover<G>()) {
@@ -2200,23 +2217,30 @@ CaptureResult capture_light_rule(CaptureContext<Ctx, Sparse, Cut>& ctx)
     const std::size_t start = input.mark();
     const auto log_mark = ctx.log.mark();
     const auto event = capture_open_rule_event<G, Tag>(ctx, start);
-    typename Ctx::DiagnosticFrame frame;
-    const std::uint32_t quiet = input.open_rule(frame.quiet_call);
-    input.diagnostic_push(&frame);
     CaptureResult result;
-    {
-        const ScopeGuard pop_frame{[&input, &frame, quiet] {
-            input.restore_quiet(quiet);
-            input.diagnostic_pop(&frame);
-        }};
-        result = capture_planned_rule_body<G, Tag, Skip>(ctx);
+    if constexpr (Ctx::diagnostics_enabled) {
+        typename Ctx::DiagnosticFrame frame;
+        const std::uint32_t quiet = input.open_rule(frame.quiet_call);
+        input.diagnostic_push(&frame);
+        {
+            const ScopeGuard pop_frame{[&input, &frame, quiet] {
+                input.restore_quiet(quiet);
+                input.diagnostic_pop(&frame);
+            }};
+            result = body(ctx);
+            if (!result.success) {
+                input.reset(start);
+                record_capture_failure<G, Tag, Skip>(ctx, start);
+            }
+        }
+        if (!frame.quiet_call) {
+            input.absorb(frame.working);
+        }
+    } else {
+        result = body(ctx);
         if (!result.success) {
             input.reset(start);
-            record_capture_failure<G, Tag, Skip>(ctx, start);
         }
-    }
-    if (!frame.quiet_call) {
-        input.absorb(frame.working);
     }
     if (!result.success) {
         ctx.log.rewind(log_mark);
@@ -2227,28 +2251,19 @@ CaptureResult capture_light_rule(CaptureContext<Ctx, Sparse, Cut>& ctx)
 }
 
 template<class G, class Tag, bool Skip, class Ctx, bool Sparse, class Cut>
+CaptureResult capture_light_rule(CaptureContext<Ctx, Sparse, Cut>& ctx)
+{
+    return capture_cut_free_rule_body<G, Tag, Skip>(ctx, [](auto& c) {
+        return capture_planned_rule_body<G, Tag, Skip>(c);
+    });
+}
+
+template<class G, class Tag, bool Skip, class Ctx, bool Sparse, class Cut>
 CaptureResult capture_bare_rule(CaptureContext<Ctx, Sparse, Cut>& ctx)
 {
-    static_assert(!Cut::track_cut && !Ctx::diagnostics_enabled);
-    if constexpr (Tag::template has_recover<G>()) {
-        throw std::logic_error{"peglib: parse_ast_capture does not support recovery yet"};
-    }
-#if defined(PEGLIB_CAPTURE_STATS)
-    ctx.log.note(CaptureCounter::rule_evaluation);
-    ctx.log.note(CaptureCounter::simple_rule_frame);
-#endif
-    auto& input = *ctx.input;
-    const std::size_t start = input.mark();
-    const auto log_mark = ctx.log.mark();
-    const auto event = capture_open_rule_event<G, Tag>(ctx, start);
-    auto result = capture_planned_rule_body<G, Tag, Skip>(ctx);
-    if (!result.success) {
-        input.reset(start);
-        ctx.log.rewind(log_mark);
-        return result;
-    }
-    capture_close_rule_event(ctx, event);
-    return finish_simple_capture_rule<G, Tag, Skip>(ctx, start, result);
+    return capture_cut_free_rule_body<G, Tag, Skip>(ctx, [](auto& c) {
+        return capture_planned_rule_body<G, Tag, Skip>(c);
+    });
 }
 
 template<class G, class Tag, bool Skip, class Ctx, bool Sparse, class Cut>
@@ -2519,24 +2534,28 @@ CaptureResult capture_seq(CaptureContext<Ctx, Sparse, Cut>& ctx,
 template<bool Skip, class... A, class Ctx, bool Sparse, class Cut>
 CaptureResult capture_expr(CaptureContext<Ctx, Sparse, Cut>& ctx, const seq<Skip, A...>& e)
 {
-    const std::size_t start = ctx.input->mark();
-    const auto log_mark = ctx.log.mark();
-    std::uint32_t parent = no_capture;
-    if constexpr (!Sparse && OutputPlan<seq<Skip, A...>, Ctx>::produces_node) {
-        parent = ctx.log.open(start);
-    }
-    auto result = capture_seq(ctx, e, start, parent);
-    if (!result.success) {
-        ctx.input->reset(start);
-        ctx.log.rewind(log_mark);
+    if constexpr (SeparatedListPlan<seq<Skip, A...>, Ctx, Sparse, Cut>::value) {
+        return capture_separated_list(ctx, e);
+    } else {
+        const std::size_t start = ctx.input->mark();
+        const auto log_mark = ctx.log.mark();
+        std::uint32_t parent = no_capture;
+        if constexpr (!Sparse && OutputPlan<seq<Skip, A...>, Ctx>::produces_node) {
+            parent = ctx.log.open(start);
+        }
+        auto result = capture_seq(ctx, e, start, parent);
+        if (!result.success) {
+            ctx.input->reset(start);
+            ctx.log.rewind(log_mark);
+            return result;
+        }
+        if constexpr (!Sparse) {
+            if (parent != no_capture) {
+                ctx.log.finish(parent, ctx.input->mark());
+            }
+        }
         return result;
     }
-    if constexpr (!Sparse) {
-        if (parent != no_capture) {
-            ctx.log.finish(parent, ctx.input->mark());
-        }
-    }
-    return result;
 }
 
 enum class CaptureKeyKind : unsigned char
@@ -3576,6 +3595,126 @@ struct StaticInfo
     }
 };
 
+template<class E, class Ctx, bool Sparse, class Cut, bool Shape = SeparatedListShape<E>::value>
+struct SeparatedListPlanFor : std::false_type
+{};
+
+template<class E, class Ctx, bool Sparse, class Cut>
+struct SeparatedListPlanFor<E, Ctx, Sparse, Cut, true>
+{
+    using Shape = SeparatedListShape<E>;
+    using Item = typename Shape::ItemType;
+    using Separator = typename Shape::Separator;
+    using SeparatorInfo = StaticInfo<Separator>;
+    static constexpr bool value =
+        Sparse && !Cut::track_cut && SeparatorInfo::first_known &&
+        !SeparatorInfo::may_be_nullable && OutputPlan<Item, Ctx>::produces_node &&
+        !OutputPlan<Separator, Ctx>::produces_node;
+};
+
+template<bool Skip, class Item, bool TailSkip, class Sep, class TailItem,
+         class Ctx, bool Sparse, class Cut>
+struct SeparatedListPlan<seq<Skip, Item, star<TailSkip, seq<Skip, Sep, TailItem>>>,
+                         Ctx, Sparse, Cut>
+    : std::bool_constant<SeparatedListPlanFor<
+          seq<Skip, Item, star<TailSkip, seq<Skip, Sep, TailItem>>>, Ctx, Sparse, Cut>::value>
+{};
+
+template<bool Skip, class Item, bool TailSkip, class Sep, class TailItem,
+         class Ctx, bool Sparse, class Cut>
+struct SeparatedListPlan<seq<Skip, Item, plus<TailSkip, seq<Skip, Sep, TailItem>>>,
+                         Ctx, Sparse, Cut>
+    : std::bool_constant<SeparatedListPlanFor<
+          seq<Skip, Item, plus<TailSkip, seq<Skip, Sep, TailItem>>>, Ctx, Sparse, Cut>::value>
+{};
+
+// The two children of a separated list are evaluated under the repetition's
+// own protocol, without constructing and dispatching each suffix sequence.
+// The separator's FIRST only rejects an iteration; actual consumption still
+// goes through the original expression, which matters for predicate classes
+// that are strict supersets of their consuming predicates.
+template<class E, class Ctx, bool Sparse, class Cut>
+CaptureResult capture_separated_list(CaptureContext<Ctx, Sparse, Cut>& ctx, const E& e)
+{
+    using Shape = SeparatedListShape<E>;
+    using Separator = typename Shape::Separator;
+    using First = StaticInfo<Separator>;
+    static_assert(SeparatedListPlan<E, Ctx, Sparse, Cut>::value);
+    auto& input = *ctx.input;
+    const std::size_t initial = input.mark();
+    const auto initial_log = ctx.log.mark();
+    auto first = capture_expr(ctx, get<0>(e.kids));
+    if (!first.success) {
+        input.reset(initial);
+        ctx.log.rewind(initial_log);
+        return first;
+    }
+    if constexpr (Shape::skip) {
+        input.run_skipper();
+    }
+    const auto& suffix = get<1>(e.kids).kid;
+    const auto& separator = get<0>(suffix.kids);
+    const auto& item = get<1>(suffix.kids);
+    const std::size_t repetition_start = input.mark();
+    const auto parent = ctx.log.open(EventKind::repetition, repetition_start);
+    std::size_t count = 0;
+    std::size_t last_success = repetition_start;
+    bool failed = false;
+    while (true) {
+        if constexpr (Shape::skip) {
+            if (count > 0) {
+                input.run_skipper();
+            }
+        }
+        const std::size_t before = input.mark();
+        const auto before_log = ctx.log.mark();
+        if (!First::matches(input, separator)) {
+            First::fail(input, separator);
+#if defined(PEGLIB_CAPTURE_STATS)
+            ctx.log.note(CaptureCounter::repetition_failure);
+#endif
+            failed = true;
+            break;
+        }
+        auto separator_result = capture_expr(ctx, separator);
+        if (separator_result.success) {
+            if constexpr (Shape::skip) {
+                input.run_skipper();
+            }
+            separator_result = capture_expr(ctx, item);
+        }
+        if (!separator_result.success) {
+#if defined(PEGLIB_CAPTURE_STATS)
+            ctx.log.note(CaptureCounter::repetition_failure);
+#endif
+            ctx.log.rewind(before_log);
+            if (separator_result.aborted) {
+                input.reset(initial);
+                ctx.log.rewind(initial_log);
+                return {false, no_capture, true};
+            }
+            failed = true;
+            break;
+        }
+        ++count;
+        last_success = input.mark();
+        if (input.mark() == before) {
+            break;
+        }
+    }
+    if (count < Shape::minimum) {
+        input.reset(initial);
+        ctx.log.rewind(initial_log);
+        return {};
+    }
+    if (failed) {
+        input.reset(last_success);
+    }
+    ctx.log.set_count(parent, count);
+    ctx.log.close(parent, input.mark());
+    return {true, static_cast<std::uint32_t>(ctx.log.size())};
+}
+
 template<class Body, class Ctx>
 class CaptureChoicePlan;
 
@@ -4542,6 +4681,53 @@ private:
 template<class G, class Tag, bool Skip, class Ctx, class Body, class = void>
 inline constexpr bool capture_constexpr_plan_v = capture_constexpr_body_v<G, Tag, Skip>;
 
+template<class G, class Tag, bool Skip, class Ctx,
+         class Body = bind_t<G, decltype(Tag::template body<G>()), Skip>>
+const CaptureRulePlan<G, Tag, Skip, Ctx, Body, true>& capture_rule_plan()
+{
+    if constexpr (capture_constexpr_plan_v<G, Tag, Skip, Ctx, Body>) {
+        static constexpr CaptureRulePlan<G, Tag, Skip, Ctx, Body, true> plan{};
+        return plan;
+    } else {
+        static const CaptureRulePlan<G, Tag, Skip, Ctx, Body, true> plan{};
+        return plan;
+    }
+}
+
+template<bool OuterSkip, class Rule, class Ctx, bool Sparse, class Cut>
+struct RuleLoopPlanFor : std::false_type
+{};
+
+template<bool OuterSkip, class G, class Tag, bool RuleSkip, class Ctx, bool Sparse, class Cut>
+struct RuleLoopPlanFor<OuterSkip, bound_rule<G, Tag, RuleSkip>, Ctx, Sparse, Cut>
+{
+    using Grammar = G;
+    using RuleTag = Tag;
+    using Rule = bound_rule<G, Tag, RuleSkip>;
+    using Body = bind_t<G, decltype(Tag::template body<G>()), RuleSkip>;
+    static constexpr bool outer_skip = OuterSkip;
+    static constexpr bool rule_skip = RuleSkip;
+    static constexpr bool value =
+        Sparse && !Cut::track_cut && OuterSkip == RuleSkip &&
+        !Tag::template has_recover<G>() && OutputPlan<Rule, Ctx>::produces_node &&
+        !capture_reaches_lr<G, Rule>::value && capture_choice_supported<Body, Ctx>() &&
+        capture_constexpr_plan_v<G, Tag, RuleSkip, Ctx, Body>;
+};
+
+template<class E, class Ctx, bool Sparse, class Cut>
+struct RuleLoopPlan : std::false_type
+{};
+
+template<bool Skip, class Rule, class Ctx, bool Sparse, class Cut>
+struct RuleLoopPlan<star<Skip, Rule>, Ctx, Sparse, Cut>
+    : RuleLoopPlanFor<Skip, Rule, Ctx, Sparse, Cut>
+{};
+
+template<bool Skip, class Rule, class Ctx, bool Sparse, class Cut>
+struct RuleLoopPlan<plus<Skip, Rule>, Ctx, Sparse, Cut>
+    : RuleLoopPlanFor<Skip, Rule, Ctx, Sparse, Cut>
+{};
+
 // ---------------------------------------------------------------------------
 // Operator chains
 // ---------------------------------------------------------------------------
@@ -5493,14 +5679,13 @@ CaptureResult capture_planned_rule_body(CaptureContext<Ctx, Sparse, Cut>& ctx)
         return capture_chain_run<G, Tag, Skip, Ctx, Sparse, 0>(ctx);
     } else if constexpr (sizeof(typename Ctx::value_type) == 1 && capture_trie_rule_v<G, Tag, Skip>) {
         return capture_trie_rule<G, Tag, Skip>(ctx);
+    } else if constexpr (Sparse && !Cut::track_cut && !Ctx::diagnostics_enabled &&
+                         sizeof(typename Ctx::value_type) == 1 &&
+                         capture_constexpr_body_v<G, Tag, Skip> &&
+                         RegularScanPlan<Body, Ctx>::value) {
+        return capture_regular_scan_rule<G, Tag, Skip>(ctx);
     } else if constexpr (capture_choice_supported<Body, Ctx>()) {
-        if constexpr (capture_constexpr_plan_v<G, Tag, Skip, Ctx, Body>) {
-            static constexpr CaptureRulePlan<G, Tag, Skip, Ctx, Body, true> plan{};
-            return plan.run(ctx);
-        } else {
-            static const CaptureRulePlan<G, Tag, Skip, Ctx, Body, true> plan{};
-            return plan.run(ctx);
-        }
+        return capture_rule_plan<G, Tag, Skip, Ctx, Body>().run(ctx);
     } else {
         const auto& body = capture_body<G, Tag, Skip>();
         return capture_expr(ctx, body);
@@ -5537,6 +5722,237 @@ template<class Ctx, class F>
 constexpr bool capture_leaf_matches_exact(Ctx& input, const pred_t<F>& e)
 {
     return !input.ended() && e.f(input.current());
+}
+
+template<class E>
+inline constexpr bool capture_regular_scalar_v = false;
+template<class F>
+inline constexpr bool capture_regular_scalar_v<pred_t<F>> = true;
+template<class V>
+inline constexpr bool capture_regular_scalar_v<ch<V>> = true;
+template<class V>
+inline constexpr bool capture_regular_scalar_v<rng_t<V>> = true;
+template<std::size_t N>
+inline constexpr bool capture_regular_scalar_v<set_t<N>> = true;
+
+template<class F, class Ctx>
+struct RegularScanPlan<pred_t<F>, Ctx> : std::bool_constant<capture_first_pred_v<F>>
+{};
+template<class V, class Ctx>
+struct RegularScanPlan<ch<V>, Ctx> : std::true_type
+{};
+template<class V, class Ctx>
+struct RegularScanPlan<rng_t<V>, Ctx> : std::true_type
+{};
+template<std::size_t N, class Ctx>
+struct RegularScanPlan<set_t<N>, Ctx> : std::true_type
+{};
+template<std::size_t N, class Ctx>
+struct RegularScanPlan<lit_t<N>, Ctx> : std::true_type
+{};
+template<bool Skip, class... A, class Ctx>
+struct RegularScanPlan<seq<Skip, A...>, Ctx> : std::conjunction<RegularScanPlan<A, Ctx>...>
+{};
+template<class... A, class Ctx>
+struct RegularScanPlan<alt<A...>, Ctx> : std::conjunction<RegularScanPlan<A, Ctx>...>
+{};
+template<bool Skip, class A, class Ctx>
+struct RegularScanPlan<star<Skip, A>, Ctx> : RegularScanPlan<A, Ctx>
+{};
+template<bool Skip, class A, class Ctx>
+struct RegularScanPlan<plus<Skip, A>, Ctx> : RegularScanPlan<A, Ctx>
+{};
+template<bool Skip, class A, class Ctx>
+struct RegularScanPlan<times<Skip, A>, Ctx> : RegularScanPlan<A, Ctx>
+{};
+template<bool Skip, class A, class Ctx>
+struct RegularScanPlan<opt<Skip, A>, Ctx> : RegularScanPlan<A, Ctx>
+{};
+
+template<class E>
+struct RegularScanner
+{
+    static_assert(capture_regular_scalar_v<E>, "peglib: internal: a regular scalar leaf");
+
+    template<class Element>
+    static bool run(const E& e, const Element* data, std::size_t size, std::size_t& position)
+    {
+        if (position == size) {
+            return false;
+        }
+        const CaptureElementProbe<const Element> probe{data + position};
+        if (!capture_leaf_matches_exact(probe, e)) {
+            return false;
+        }
+        ++position;
+        return true;
+    }
+};
+
+template<std::size_t N>
+struct RegularScanner<lit_t<N>>
+{
+    template<class Element>
+    static bool run(const lit_t<N>& e, const Element* data, std::size_t size, std::size_t& position)
+    {
+        const std::size_t start = position;
+        for (char c : e.text) {
+            if (position == size || !elem_eq(data[position], c)) {
+                position = start;
+                return false;
+            }
+            ++position;
+        }
+        return true;
+    }
+};
+
+template<bool Skip, class... A>
+struct RegularScanner<seq<Skip, A...>>
+{
+    template<class Element>
+    static bool run(const seq<Skip, A...>& e, const Element* data, std::size_t size,
+                    std::size_t& position)
+    {
+        const std::size_t start = position;
+        const bool matched = e.map_children([&](const auto&... child) {
+            return (RegularScanner<std::remove_cvref_t<decltype(child)>>::run(
+                        child, data, size, position) && ...);
+        });
+        if (!matched) {
+            position = start;
+        }
+        return matched;
+    }
+};
+
+template<class... A>
+struct RegularScanner<alt<A...>>
+{
+    template<std::size_t I = 0, class Element>
+    static bool branch(const alt<A...>& e, const Element* data, std::size_t size,
+                       std::size_t& position, std::size_t start)
+    {
+        if constexpr (I == sizeof...(A)) {
+            return false;
+        } else {
+            position = start;
+            using Branch = child_type_t<I, child_list<A...>>;
+            if (RegularScanner<Branch>::run(get<I>(e.kids), data, size, position)) {
+                return true;
+            }
+            return branch<I + 1>(e, data, size, position, start);
+        }
+    }
+
+    template<class Element>
+    static bool run(const alt<A...>& e, const Element* data, std::size_t size,
+                    std::size_t& position)
+    {
+        const std::size_t start = position;
+        const bool matched = branch(e, data, size, position, start);
+        if (!matched) {
+            position = start;
+        }
+        return matched;
+    }
+};
+
+template<class A, class Element>
+bool capture_regular_repeat(const A& e, const Element* data, std::size_t size,
+                            std::size_t& position, std::size_t min_rep, std::int64_t max_rep)
+{
+    const std::size_t initial = position;
+    std::size_t last_success = initial;
+    std::size_t count = 0;
+    bool failed = false;
+    while (max_rep < 0 || count < static_cast<std::size_t>(max_rep)) {
+        const std::size_t before = position;
+        if (!RegularScanner<A>::run(e, data, size, position)) {
+            failed = true;
+            break;
+        }
+        ++count;
+        last_success = position;
+        if (position == before) {
+            break;
+        }
+    }
+    if (count < min_rep) {
+        position = initial;
+        return false;
+    }
+    if (failed) {
+        position = last_success;
+    }
+    return true;
+}
+
+template<bool Skip, class A>
+struct RegularScanner<star<Skip, A>>
+{
+    template<class Element>
+    static bool run(const star<Skip, A>& e, const Element* data, std::size_t size,
+                    std::size_t& position)
+    {
+        return capture_regular_repeat(e.kid, data, size, position, 0, -1);
+    }
+};
+
+template<bool Skip, class A>
+struct RegularScanner<plus<Skip, A>>
+{
+    template<class Element>
+    static bool run(const plus<Skip, A>& e, const Element* data, std::size_t size,
+                    std::size_t& position)
+    {
+        return capture_regular_repeat(e.kid, data, size, position, 1, -1);
+    }
+};
+
+template<bool Skip, class A>
+struct RegularScanner<times<Skip, A>>
+{
+    template<class Element>
+    static bool run(const times<Skip, A>& e, const Element* data, std::size_t size,
+                    std::size_t& position)
+    {
+        return capture_regular_repeat(e.kid, data, size, position, e.n,
+                                      static_cast<std::int64_t>(e.n));
+    }
+};
+
+template<bool Skip, class A>
+struct RegularScanner<opt<Skip, A>>
+{
+    template<class Element>
+    static bool run(const opt<Skip, A>& e, const Element* data, std::size_t size,
+                    std::size_t& position)
+    {
+        return capture_regular_repeat(e.kid, data, size, position, 0, 1);
+    }
+};
+
+template<class G, class Tag, bool Skip, class Ctx, bool Sparse, class Cut>
+CaptureResult capture_regular_scan_rule(CaptureContext<Ctx, Sparse, Cut>& ctx)
+{
+    using Body = bind_t<G, decltype(Tag::template body<G>()), Skip>;
+    static_assert(Sparse && !Cut::track_cut && !Ctx::diagnostics_enabled &&
+                  RegularScanPlan<Body, Ctx>::value);
+    const auto& body = capture_body<G, Tag, Skip>();
+    auto& input = *ctx.input;
+    const auto* data = input.contiguous_data();
+    if (data == nullptr || input.has_skipper()) {
+        return capture_expr(ctx, body);
+    }
+    const std::size_t start = input.mark();
+    std::size_t position = start;
+    if (!RegularScanner<Body>::run(body, data, input.input_size(), position)) {
+        input.reset(start);
+        return {};
+    }
+    input.reset(position);
+    return {true, no_capture};
 }
 
 // Whether evaluating an expression can end in Abort: it holds a cut, a commit
@@ -5834,6 +6250,34 @@ CaptureResult capture_repeat(CaptureContext<Ctx, Sparse, Cut>& ctx,
     }
 }
 
+// A +/* repetition of one constant, choice-planned rule. The plan is selected
+// once outside the loop; each iteration goes through the shared cut-free rule
+// wrapper, so its semantic event and full/single diagnostic frame are intact.
+template<class Repetition, class Ctx, bool Sparse, class Cut>
+CaptureResult capture_rule_loop(CaptureContext<Ctx, Sparse, Cut>& ctx,
+                                const Repetition& e,
+                                std::size_t min_rep)
+{
+    using Loop = RuleLoopPlan<Repetition, Ctx, Sparse, Cut>;
+    using G = typename Loop::Grammar;
+    using Tag = typename Loop::RuleTag;
+    static_assert(Loop::value);
+    const auto& plan = capture_rule_plan<G, Tag, Loop::rule_skip, Ctx>();
+    return capture_repeat<Loop::outer_skip, true>(
+        ctx,
+        e.kid,
+        [&plan](auto& c) {
+            auto result = capture_cut_free_rule_body<G, Tag, Loop::rule_skip>(
+                c, [&plan](auto& body_ctx) { return plan.run(body_ctx); });
+#if defined(PEGLIB_CAPTURE_STATS)
+            c.log.note_rule(Tag::name, result.success);
+#endif
+            return result;
+        },
+        min_rep,
+        -1);
+}
+
 template<class A, class Ctx, bool Sparse, class Cut>
 CaptureResult capture_scalar_repeat(CaptureContext<Ctx, Sparse, Cut>& ctx, const A& e, std::size_t min_rep)
 {
@@ -5891,7 +6335,9 @@ template<bool Skip, class A, class Ctx, bool Sparse, class Cut>
 CaptureResult capture_expr(CaptureContext<Ctx, Sparse, Cut>& ctx, const star<Skip, A>& e)
 {
     constexpr bool node_out = OutputPlan<star<Skip, A>, Ctx>::produces_node;
-    if constexpr (capture_scalar_leaf_v<A> && !node_out) {
+    if constexpr (RuleLoopPlan<star<Skip, A>, Ctx, Sparse, Cut>::value) {
+        return capture_rule_loop(ctx, e, 0);
+    } else if constexpr (capture_scalar_leaf_v<A> && !node_out) {
         return capture_scalar_repeat(ctx, e.kid, 0);
     } else {
         return capture_repeat<Skip, node_out>(
@@ -5907,7 +6353,9 @@ template<bool Skip, class A, class Ctx, bool Sparse, class Cut>
 CaptureResult capture_expr(CaptureContext<Ctx, Sparse, Cut>& ctx, const plus<Skip, A>& e)
 {
     constexpr bool node_out = OutputPlan<plus<Skip, A>, Ctx>::produces_node;
-    if constexpr (capture_scalar_leaf_v<A> && !node_out) {
+    if constexpr (RuleLoopPlan<plus<Skip, A>, Ctx, Sparse, Cut>::value) {
+        return capture_rule_loop(ctx, e, 1);
+    } else if constexpr (capture_scalar_leaf_v<A> && !node_out) {
         return capture_scalar_repeat(ctx, e.kid, 1);
     } else {
         return capture_repeat<Skip, node_out>(

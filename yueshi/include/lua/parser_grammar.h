@@ -121,11 +121,9 @@ namespace ys
         template<class T>
         std::vector<T> list_of(T first, std::vector<T> rest)
         {
-            std::vector<T> values;
-            values.reserve(rest.size() + 1);
-            values.emplace_back(std::move(first));
-            for (auto& value : rest) values.emplace_back(std::move(value));
-            return values;
+            if (rest.capacity() < rest.size() + 1) rest.reserve(rest.size() + 1);
+            rest.insert(rest.begin(), std::move(first));
+            return rest;
         }
 
         // One or more unary operators applied to an operand: one UnOp node

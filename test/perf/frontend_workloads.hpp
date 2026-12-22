@@ -110,6 +110,54 @@ inline std::string statement_input()
     return source;
 }
 
+inline std::string list_input()
+{
+    std::string source;
+    for (int i = 0; i < 32; ++i) {
+        source += "local function target";
+        source += std::to_string(i);
+        source += "(";
+        for (int j = 0; j < 64; ++j) {
+            if (j) source += ", ";
+            source += "parameter_" + std::to_string(j);
+        }
+        source += ")\nreturn target" + std::to_string(i) + "(";
+        for (int j = 0; j < 64; ++j) {
+            if (j) source += ", ";
+            source += "parameter_" + std::to_string(j);
+        }
+        source += ")\nend\nlocal table_" + std::to_string(i) + " = {";
+        for (int j = 0; j < 64; ++j) {
+            if (j) source += ", ";
+            if (j % 2 == 0) {
+                source += "parameter_" + std::to_string(j);
+            } else {
+                source += "key_" + std::to_string(j) + " = parameter_" + std::to_string(j);
+            }
+        }
+        source += "}\n";
+    }
+    return source;
+}
+
+inline std::string numeral_input()
+{
+    static constexpr std::string_view forms[] = {
+        "0", "42", ".5", "1.", "1.25", "1e+2", "2E-3", "0xFF",
+        "0X.8p+2", "0x.0p-3", "0x1.fp3", "1234567890", "7e0", "0xA23p-4",
+        "3.1415926535", "0XDEADBEEF"};
+    std::string source;
+    for (int i = 0; i < 128; ++i) {
+        source += "local number_" + std::to_string(i) + " = ";
+        for (std::size_t j = 0; j < std::size(forms); ++j) {
+            if (j) source += " + ";
+            source += forms[j];
+        }
+        source += '\n';
+    }
+    return source;
+}
+
 inline std::vector<Workload> micro()
 {
     std::string syntax_error;
@@ -120,6 +168,8 @@ inline std::vector<Workload> micro()
     return {{"lex-scan", lexical_input()},
             {"expr-dense", expression_input()},
             {"stat-dispatch", statement_input()},
+            {"list-dense", list_input()},
+            {"numeral-dense", numeral_input()},
             {"error-syntax", std::move(syntax_error), false},
             {"error-lex", "local before = 1\nlocal text = \"unterminated", false}};
 }

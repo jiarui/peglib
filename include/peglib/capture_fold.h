@@ -199,9 +199,62 @@ auto fold_event_range(Ctx& ctx, auto& cursor, std::size_t winner)
     }
 }
 
+// The common shape of x >> *(sep >> x) and x >> +(sep >> x). Recognition
+// adds its semantic restrictions in capture.h; the fold uses this same shape
+// to reserve the first element's slot in the tail vector.
+template<class E>
+struct SeparatedListShape
+{
+    static constexpr bool value = false;
+};
+
+template<bool Skip, class Item, bool TailSkip, class Tail>
+struct SeparatedListTailShape
+{
+    static constexpr bool value = false;
+};
+
+template<bool Skip, class Item, bool TailSkip, class Sep, class TailItem>
+struct SeparatedListTailShape<Skip, Item, TailSkip, star<TailSkip, seq<Skip, Sep, TailItem>>>
+{
+    static constexpr bool value = TailSkip == Skip && std::is_same_v<Item, TailItem>;
+    static constexpr bool skip = Skip;
+    using ItemType = Item;
+    using Separator = Sep;
+    using Suffix = seq<Skip, Sep, TailItem>;
+    static constexpr std::size_t minimum = 0;
+};
+
+template<bool Skip, class Item, bool TailSkip, class Sep, class TailItem>
+struct SeparatedListTailShape<Skip, Item, TailSkip, plus<TailSkip, seq<Skip, Sep, TailItem>>>
+{
+    static constexpr bool value = TailSkip == Skip && std::is_same_v<Item, TailItem>;
+    static constexpr bool skip = Skip;
+    using ItemType = Item;
+    using Separator = Sep;
+    using Suffix = seq<Skip, Sep, TailItem>;
+    static constexpr std::size_t minimum = 1;
+};
+
+template<bool Skip, class Item, class Tail>
+struct SeparatedListShape<seq<Skip, Item, Tail>>
+    : SeparatedListTailShape<Skip, Item, Skip, Tail>
+{};
+
+template<class E, class Ctx, bool Shape = SeparatedListShape<E>::value>
+struct SeparatedListFold : std::false_type
+{};
+
+template<class E, class Ctx>
+struct SeparatedListFold<E, Ctx, true>
+    : std::bool_constant<
+          std::is_void_v<expr_result_t<Ctx, typename SeparatedListShape<E>::Separator>> &&
+          !std::is_void_v<expr_result_t<Ctx, typename SeparatedListShape<E>::ItemType>>>
+{};
+
 // *, + and n*: as many children as the event counts, in order.
 template<class A, class Ctx>
-auto fold_event_rep(Ctx& ctx, auto& cursor)
+auto fold_event_rep(Ctx& ctx, auto& cursor, std::size_t extra_capacity = 0)
 {
     using R = expr_result_t<Ctx, A>;
     const auto& event = *cursor;
@@ -210,12 +263,23 @@ auto fold_event_rep(Ctx& ctx, auto& cursor)
     PEGLIB_DETAIL_EVENT_CHECK(event.kind == static_cast<std::uint32_t>(EventKind::repetition));
     ++cursor;
     std::vector<R> out;
-    out.reserve(count);
+    out.reserve(static_cast<std::size_t>(count) + extra_capacity);
     for (std::uint32_t iteration = 0; iteration < count; ++iteration) {
         out.push_back(fold_event<A>(ctx, cursor));
     }
     PEGLIB_DETAIL_EVENT_CHECK(cursor.index() == end);
     return out;
+}
+
+template<class E, class Ctx>
+auto fold_event_separated_list(Ctx& ctx, auto& cursor)
+{
+    using Shape = SeparatedListShape<E>;
+    using Item = typename Shape::ItemType;
+    using Suffix = typename Shape::Suffix;
+    using R = expr_result_t<Ctx, Item>;
+    return std::tuple<R, std::vector<R>>{fold_event<Item>(ctx, cursor),
+                                        fold_event_rep<Suffix>(ctx, cursor, 1)};
 }
 
 template<bool Skip, class... A, class Ctx>
@@ -224,7 +288,12 @@ struct event_folder<seq<Skip, A...>, Ctx>
     static expr_result_t<Ctx, seq<Skip, A...>> run(Ctx& ctx, auto& cursor)
     {
         using Producers = typename node_children<Ctx, typelist<>, A...>::type;
-        return fold_event_seq<Ctx, Producers>::run(ctx, cursor);
+        using Sequence = seq<Skip, A...>;
+        if constexpr (SeparatedListFold<Sequence, Ctx>::value) {
+            return fold_event_separated_list<Sequence>(ctx, cursor);
+        } else {
+            return fold_event_seq<Ctx, Producers>::run(ctx, cursor);
+        }
     }
 };
 

@@ -664,11 +664,12 @@ tree/capture 入口在 `parser_{tree,capture}_{full,single}.cpp` 分四种组合
 `compile_source` 的两种策略分别在 `compile.cpp` 和 `compile_single.cpp` 实例化。普通构建通过
 `peglib_yueshi_frontend` OBJECT 库在所有可执行文件间共享这些对象。`ParserMode` 定义在 `parser.h`。
 
-### 4.3.3 确定性计划：字面量 trie、FIRST 表、正规扫描与操作符链
+### 4.3.3 确定性计划：分派、正规扫描与静态循环
 
-4.3.1 的分派对每个 alternation 逐分支探测，每条规则逐层求值。下面四个计划由编译期的形状判定
+4.3.1 的分派对每个 alternation 逐分支探测，每条规则逐层求值。下面的计划由编译期的形状判定
 启用，任何条件不成立就回到原路径；判定全是类型上的是非题，没有运行期开关，文法作者也不需要
-标注。它们不引入新的输出种类：trie、FIRST 表和扫描在两种日志上都生效，操作符链只在稀疏日志上。
+标注。它们不引入新的输出种类：trie、FIRST 表和局部标量扫描在两种日志上都生效，操作符链、
+分隔列表和规则循环在 cut-free sparse 日志上，整个规则体的正规扫描只用于 `diag_none`。
 
 - **字面量 trie。** 规则体是全由 `lit("...")` 和单字符组成、且是常量表达式的 alternation 时
   （yueshi 的 `ops`、`linebreak`），编译期按拼写建一棵 trie。沿输入走到 trie 能走到的最深处，胜出者
@@ -707,12 +708,32 @@ tree/capture 入口在 `parser_{tree,capture}_{full,single}.cpp` 分四种组合
   的叶子和后面的操作数，最后以（首操作数的起点，本级结束处）为 span 调用本级的 ACT，参数是
   `(first, rest)`，右结合是 `(first, optional)`。这和原阶梯对每条规则的调用逐个相同，顺序也相同。
   `capture_fold.h` 只留一个钩子：`rule_event_plan<G, Tag, Ctx>` 默认为空，capture.h 对链上的规则给出特化。
+- **分隔列表。** `SeparatedListPlan` 识别 `x >> *(sep >> x)` 和 `x >> +(sep >> x)`：首元素与
+  后缀元素的绑定类型相同，分隔符无值且 FIRST 已知、非空，整个入口是 cut-free sparse。FIRST 只
+  排除不可能的分隔符；通过预检后仍由原分隔符表达式精确消费。后缀元素失败时，该轮连同分隔符一起
+  回滚，但诊断保留。规则、元素和 repetition count 事件与通用路径完全相同，减少的是每层 suffix
+  sequence 的调度。带其他尾项的序列不在首版形状内。`SeparatedListFold` 与识别共用
+  `SeparatedListShape`，为 rest 多预留一个元素；yueshi 的 `list_of` 复用这块缓冲区插入 first，
+  ACT 参数和列表值不变。
+- **规则循环。** `RuleLoopPlan` 用于 `*` / `+` 一个产生值、无 recovery、非 LR 的绑定规则，
+  要求接缝模式一致、规则体是可建 `ChoicePlan` 的常量 alternation。`capture_rule_plan()` 在循环外
+  取得同一份计划，每轮通过共享的 `capture_cut_free_rule_body()` 执行；普通规则也使用这两个辅助
+  函数。`diag_none` 不建帧，full/single 仍保留轻量 `DiagnosticFrame`、规则期望和逐轮规则事件。
+- **整个规则体的正规扫描。** `RegularScanPlan` 接受常量、void 的字符规则体，叶子限内建字符/
+  范围/集合/字面量和有分类的谓词；matcher、规则引用、值叶子、cut 和未知表达式都回退。执行器只在
+  一字节连续输入、无 skipper、cut-free sparse、`diag_none` 下运行。`RegularScanner<E>` 按原类型树
+  执行：sequence 失败回退到起点，alternation 按文法顺序逐支尝试，repetition 保持贪婪和零宽停止，
+  字面量部分匹配不消费；谓词由实际 functor 判定，FIRST 超集不参与消费。只有规则体结束后才写回
+  Context，外层规则事件、span 和 ACT 时点不变。full/single 永远走通用诊断路径；分页输入和动态
+  body 也回退。`numeral` 与其他满足相同子集的词法规则共用这一计划，没有 Lua 名称特判。
 
 每个计划都有差分测试（`capture_deterministic_test.cpp`、`operator_chain_test.cpp`）：同一个文法
 走 `parse_ast`（tree 执行器，不含任何计划）和 `parse_ast_capture`，比较结果、消费位置、full 与
-single 的诊断，以及分页输入上的 capture；FIRST 表对 256 个值逐一与链比较；操作符链再比较每个动作
-的调用（规则名、span、`rest` 的长度），输入是 3000 组随机 token 序列，文法里还有只 throw 的动作，
-用来确认 `/O2 /WX` 下能编译。yueshi 的 351 个语义与诊断指纹是 corpus 和错误路径上的闸门。
+single 的诊断，以及分页输入上的 capture；`diag_none` 另比较 AST 值和分页回退。静态断言确认
+SeparatedListPlan、RuleLoopPlan、RegularScanPlan 及对应 fold 确实命中。FIRST 表对 256 个值逐一
+与链比较；操作符链再比较每个动作的调用（规则名、span、`rest` 的长度），输入是 3000 组随机
+token 序列，文法里还有只 throw 的动作，用来确认 `/O2 /WX` 下能编译。yueshi 的语义与诊断指纹是
+corpus 和错误路径上的闸门；`list-dense` 与 `numeral-dense` 是两类新定向性能负载。
 
 ### 4.4 规则实体与 memo
 

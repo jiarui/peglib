@@ -291,6 +291,73 @@ struct PEG_GRAMMAR(CaptureFirstTokens, int)
 static_assert(!first_table_of<CaptureFirstTokens, CaptureFirstTokens::any_of_tag, IdToken>::value);
 
 // ---------------------------------------------------------------------------
+// Static loops
+// ---------------------------------------------------------------------------
+
+struct PEG_GRAMMAR(CaptureStaticLoops, std::vector<int>)
+{
+    RULE(digit, int) { return tok('0') | tok('1') | tok('2') | tok('3'); };
+    ACT(digit) = [](auto&, peg::Span, char value) -> int { return value - '0'; };
+    RULE(tokens) { return +digit; };
+    RULE(number, int) { return lexeme(+tok(peg::digit)); };
+    ACT(number) = [](auto&, peg::Span, std::vector<char> digits) -> int {
+        int value = 0;
+        for (char element : digits) value = value * 10 + element - '0';
+        return value;
+    };
+    RULE(list) { return number >> *(ch(',') >> number); };
+    ACT(list) = [](int first, std::vector<int> rest) -> std::vector<int> {
+        rest.insert(rest.begin(), first);
+        return rest;
+    };
+    RULE(required) { return number >> +(ch(',') >> number); };
+    ACT(required) = [](int first, std::vector<int> rest) -> std::vector<int> {
+        rest.insert(rest.begin(), first);
+        return rest;
+    };
+    RULE(root) { return tokens >> eof; };
+    PEG_START(root);
+};
+
+using CaptureTokenLoop = body_of<CaptureStaticLoops, CaptureStaticLoops::tokens_tag>;
+using CaptureSeparatedList = body_of<CaptureStaticLoops, CaptureStaticLoops::list_tag>;
+using CaptureRequiredList = body_of<CaptureStaticLoops, CaptureStaticLoops::required_tag>;
+static_assert(peg::detail::RuleLoopPlan<CaptureTokenLoop, peg::Context<char>, true,
+                                        peg::detail::CaptureCutFree>::value);
+static_assert(peg::detail::SeparatedListPlan<CaptureSeparatedList, peg::Context<char>, true,
+                                             peg::detail::CaptureCutFree>::value);
+static_assert(peg::detail::SeparatedListPlan<CaptureRequiredList, peg::Context<char>, true,
+                                             peg::detail::CaptureCutFree>::value);
+static_assert(peg::detail::SeparatedListFold<CaptureSeparatedList, peg::Context<char>>::value);
+static_assert(peg::detail::SeparatedListFold<CaptureRequiredList, peg::Context<char>>::value);
+
+struct PEG_GRAMMAR(CaptureRegularNumeral, std::string)
+{
+    static constexpr auto decimal() { return +digit; }
+    static constexpr auto fractional()
+    {
+        return (*digit >> ch('.') >> +digit) | (+digit >> ch('.') >> *digit);
+    }
+    static constexpr auto signed_decimal() { return -(ch('+') | ch('-')) >> decimal(); }
+    static constexpr auto hexadecimal()
+    {
+        return ch('0') >> (ch('x') | ch('X')) >>
+               ((+xdigit >> -(ch('.') >> *xdigit)) | (ch('.') >> +xdigit)) >>
+               -((ch('p') | ch('P')) >> +signed_decimal());
+    }
+    RULE(numeral)
+    {
+        return hexadecimal() |
+               ((fractional() | decimal()) >> -((ch('e') | 'E') >> -signed_decimal()));
+    };
+    ACT(numeral) = [](auto& c, peg::Span sp) -> std::string { return std::string{c.slice(sp)}; };
+    PEG_START(numeral);
+};
+
+using CaptureRegularBody = body_of<CaptureRegularNumeral, CaptureRegularNumeral::numeral_tag>;
+static_assert(peg::detail::RegularScanPlan<CaptureRegularBody, peg::Context<char>>::value);
+
+// ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
 
@@ -661,5 +728,62 @@ TEST_CASE("capture scope analysis keeps commit and attempt on the tracked path")
     for (const auto* input : {"", "1", "123", "123!", "12x", "12345678901234567890"}) {
         check_alike<G, G::committed_tag>(input);
         check_alike<G, G::attempted_tag>(input);
+    }
+}
+
+TEST_CASE("capture static loops: rule repetitions and separated lists agree in every policy")
+{
+    const auto none = []<class G, class Tag>(peg::rule_ref<Tag> rule, const std::string& input) {
+        peg::Context<char, void, peg::diag_none> tree{input};
+        peg::Context<char, void, peg::diag_none> capture{input};
+        const auto expected = G::template parse_ast(rule, tree);
+        const auto actual = G::template parse_ast_capture(rule, capture);
+        REQUIRE(expected.has_value() == actual.has_value());
+        if (expected) {
+            CHECK(*actual == *expected);
+        }
+        CHECK(capture.mark() == tree.mark());
+    };
+    for (const std::string input : {std::string{""}, std::string{"0"}, std::string{"0123"},
+                                    std::string{"012x"}, std::string{"4"}}) {
+        check_alike<CaptureStaticLoops, CaptureStaticLoops::tokens_tag>(input);
+        none.operator()<CaptureStaticLoops>(CaptureStaticLoops::tokens, input);
+    }
+    for (const std::string input : {std::string{""}, std::string{"1"}, std::string{"1,2,33"},
+                                    std::string{"1,"}, std::string{"1,x"}, std::string{",1"},
+                                    std::string{"12,3,4,5,6"}}) {
+        check_alike<CaptureStaticLoops, CaptureStaticLoops::list_tag>(input);
+        check_alike<CaptureStaticLoops, CaptureStaticLoops::required_tag>(input);
+        none.operator()<CaptureStaticLoops>(CaptureStaticLoops::list, input);
+        none.operator()<CaptureStaticLoops>(CaptureStaticLoops::required, input);
+    }
+}
+
+TEST_CASE("capture regular scan: ordered numeral recognition, values and paged fallback")
+{
+    static int serial = 0;
+    for (const std::string input : {std::string{""}, std::string{"0"}, std::string{"42"},
+                                    std::string{".5"}, std::string{"1."}, std::string{"1.25"},
+                                    std::string{"1e"}, std::string{"1e+"}, std::string{"1e+2"},
+                                    std::string{"0x"}, std::string{"0x."}, std::string{"0xFF"},
+                                    std::string{"0X.8"}, std::string{"0x.0p-3"},
+                                    std::string{"0x1p"}, std::string{"0x1p+4"},
+                                    std::string{"123xyz"}}) {
+        check_alike<CaptureRegularNumeral, CaptureRegularNumeral::numeral_tag>(input);
+        peg::Context<char, void, peg::diag_none> tree{input};
+        peg::Context<char, void, peg::diag_none> capture{input};
+        const auto expected = CaptureRegularNumeral::parse_ast(tree);
+        const auto actual = CaptureRegularNumeral::parse_ast_capture(capture);
+        REQUIRE(expected.has_value() == actual.has_value());
+        if (expected) {
+            CHECK(*actual == *expected);
+        }
+        CHECK(capture.mark() == tree.mark());
+        const v2test::TmpFile file{"regular-none-" + std::to_string(serial++) + ".tmp", input};
+        const auto paged = run_paged<CaptureRegularNumeral, CaptureRegularNumeral::numeral_tag,
+                                     peg::diag_none>(file.path);
+        CHECK(paged.matched == expected.has_value());
+        CHECK(paged.consumed == tree.mark());
+        CHECK(paged.expected.empty());
     }
 }
