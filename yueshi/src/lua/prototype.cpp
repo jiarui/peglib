@@ -506,7 +506,7 @@ namespace ys
             };
 
             switch (op) {
-            case OpCode::MOVE: touch(a); touch(b); break;
+            case OpCode::MOVE: case OpCode::MOVEOPEN: touch(a); touch(b); break;
             case OpCode::LOADK: case OpCode::LOADKX: case OpCode::LOADBOOL:
             case OpCode::GETUPVAL: case OpCode::NEWTABLE: case OpCode::CLOSURE:
             case OpCode::CLOSE: case OpCode::TBC: case OpCode::TEST:
@@ -810,16 +810,17 @@ namespace ys
                         return fail_pc(pc, "bad SETFIELD operands");
                     break;
                 case OpCode::SETLIST:
-                    if (!reg_ok(a) || k) return fail_pc(pc, "bad SETLIST A or k");
+                    if (!reg_ok(a)) return fail_pc(pc, "bad SETLIST A");
+                    if (k && c != 0) return fail_pc(pc, "SETLIST k=1 requires C=0");
                     if (b != 0) {
                         if (static_cast<std::uint64_t>(a) + b >= max_stack)
                             return fail_pc(pc, "SETLIST registers out of range");
                     }
-                    if (c == 0) {
+                    if (c == 0 || k) {
                         if (!next_is_extraarg())
-                            return fail_pc(pc, "SETLIST C=0 requires EXTRAARG");
+                            return fail_pc(pc, "SETLIST C=0 or k=1 requires EXTRAARG");
                         if (get_ax(p.code[pc + 1]) == 0)
-                            return fail_pc(pc, "SETLIST block index must be non-zero");
+                            return fail_pc(pc, "SETLIST block/start key must be non-zero");
                     }
                     break;
                 case OpCode::SELF:
@@ -857,6 +858,10 @@ namespace ys
                 case OpCode::TBC:
                     if (!reg_ok(a) || b != 0 || c != 0 || k)
                         return fail_pc(pc, "bad TBC operands");
+                    break;
+                case OpCode::MOVEOPEN:
+                    if (!reg_ok(a) || !reg_ok(b) || c != 0 || k)
+                        return fail_pc(pc, "bad MOVEOPEN operands");
                     break;
                 case OpCode::TEST:
                     if (!reg_ok(a) || b != 0 || c != 0)

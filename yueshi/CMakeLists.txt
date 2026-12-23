@@ -28,6 +28,10 @@ set(yueshi_runtime_sources
     src/lua/heap.cpp
     src/lua/prototype.cpp
     src/lua/vm.cpp
+    src/lua/bytecode_compiler.cpp
+    src/lua/bytecode_expr.cpp
+    src/lua/bytecode_stmt.cpp
+    src/lua/bytecode_entry.cpp
     src/lua/platform.cpp
     src/lua/fiber_backend.cpp)
 

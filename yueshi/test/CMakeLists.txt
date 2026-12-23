@@ -222,3 +222,6 @@ yueshi_eval_test(yueshi_lua_platform_test platform_test.cpp)
 # Register VM and Prototype tests built from hand-written ProtoBuilder code
 # (no parser invocation).
 yueshi_eval_test(yueshi_lua_vm_test vm_test.cpp WITHOUT_STATE)
+
+# M5 bytecode lowering tests: compile_bytecode + semantic fold vs tree-walker.
+yueshi_eval_test(yueshi_lua_bytecode_compiler_test bytecode_compiler_test.cpp WITHOUT_STATE)

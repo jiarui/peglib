@@ -19,7 +19,7 @@ iAx:   [           Ax (25 bits, unsigned)                     ][ op (7)     ]
 isJ:   [           sJ (25 bits two's complement)              ][ op (7)     ]
 ```
 
-- `opcode`：7 位，范围 `0..60`（`OpCode::COUNT = 61`）。所有格式中 `opcode` 都在 bits `[6:0]`。
+- `opcode`：7 位，范围 `0..61`（`OpCode::COUNT = 62`）。所有格式中 `opcode` 都在 bits `[6:0]`。
 - `iABC`：`A` 在 bits `[14:7]`，`k` 在 bit `15`，`B` 在 bits `[23:16]`，`C` 在 bits `[31:24]`。
   `k` 的含义按每条指令单独规定（没有全局默认的“k 就翻转一切”规则）。
 - `iABx`：`Bx` 无符号 17 位，`0..131071`（`kMaxBx`）。
@@ -119,13 +119,16 @@ upvalue；`RK(C)` 表示 `k == true ? K(C) : R(C)`（仅在表中注明 `RK` 处
 
 `SETLIST` 批次规则：
 
-- 令 `block = (C != 0) ? C : EXTRAARG.Ax`；当 `C == 0` 时下一条必须是 `EXTRAARG`，且 `block != 0`。
-- 令 `base_index = (block - 1) * kSetListBatchSize`（`kSetListBatchSize = 50`）。
+- `k = 0`（块模式）：令 `block = (C != 0) ? C : EXTRAARG.Ax`；当 `C == 0` 时下一条必须是 `EXTRAARG`，
+  且 `block != 0`。令 `base_index = (block - 1) * kSetListBatchSize`（`kSetListBatchSize = 50`）。
+- `k = 1`（显式起始键模式）：要求 `C == 0` 且下一条是 `EXTRAARG`，`EXTRAARG.Ax` 直接是 **1 起始的
+  整数起始键** `start_key`（必须 `!= 0`），`base_index = start_key - 1`。用于最后多值数组字段在任意
+  非 50 对齐位置的连续写入。
 - 元素个数 `count`：`B != 0` 时 `count = B`，取 `R(A+1)..R(A+B)`；`B == 0` 时
   `count = frame.top - (base + A + 1)`（动态 multret 计数，`count` 必须 `>= 0`）。
-- 第 `i` 个元素（`1 <= i <= count`）写入整数键 `base_index + i`，值为 `R(A+i)`。
-- 编译器通常把数组字段放在 `R(A+1)...`，表本身在 `R(A)`；`B` 最大 `255`，更大批次由多条
-  `SETLIST` 顺序完成。写表不调用 `__newindex`（与 Lua 表构造器一致，直接写原始槽位）。
+- 第 `i` 个元素（`1 <= i <= count`）写入整数键 `base_index + i`，值为 `R(A+i)`；值为 `nil` 时不插入
+  或删除已有键（与 Lua 表构造器一致）。
+- 编译器通常把数组字段放在 `R(A+1)...`，表本身在 `R(A)`；写表不调用 `__newindex`（直接写原始槽位）。
 
 闭包创建时按 `children[Bx]->upvalues` 的顺序物化 `c->upvalues`：
 
@@ -170,13 +173,14 @@ upvalue；`RK(C)` 表示 `k == true ? K(C) : R(C)`（仅在表中注明 `RK` 处
    并复位 `frame.top`；`C == 0` 写全部 vararg 到 `R(A)...` 并设 `frame.top = base + A + n`。
 5. `SETTOP`（`A = 0`）：`frame.top = base + Bx`，verifier 要求 `A == 0` 且 `Bx <= max_stack`。
    用于手写代码或编译器显式截断/设定动态结果窗口。
-6. **编译器不变量**：任何 `B == 0` 的 `CALL`/`TAILCALL`/`SETLIST` 或 `B == 0` 的 `RETURN`，其
-   动态输入都必须恰好来自**紧邻的前一条产生 multret 的指令**（`CALL C=0` 或 `VARARG C=0`），
-   且中间不插入会覆盖该区间或改变 `frame.top` 的指令。因此 `CALL C=0` 写入的动态结果区不会
-   与后续固定表达式冲突：编译器只在表达式列表的最后一个可扩展位置使用 multret，并保证
-   `R(A)` 到该动态区间末尾位于本帧为当前语句预留的临时寄存器水位内。VM 在写 `C=0` 结果时若
-   超出 `base + max_stack`，会扩展 `stack` 容量并把超出部分纳入临时扩展区，直到下一条指令
-   消费后立即把 `VMState.top` 收回到正常窗口，确保 GC 不会扫描悬空槽位（详见第 6 节栈扩展规则）。
+6. **编译器不变量**：任何 `B == 0` 的 `CALL`/`TAILCALL`/`SETLIST` 或 `B == 0` 的 `RETURN` 都以
+   `frame.top` 为动态输入末尾。编译器在发射消费者前通过 `CALL C=0`、`VARARG C=0`、`MOVEOPEN`
+   或 `SETTOP` 把序列摆到连续寄存器区间并设好 `frame.top`；消费者之前若需摆放前缀值/函数引用，
+   只能使用不修改 `frame.top`、且不写入 `[R(seq_base), frame.top)` 序列区间的纯寄存器指令
+   （如 `MOVE`），随后立即发射 `B == 0` 消费者。`MOVEOPEN` 的重叠安全复制使编译器能把早期发出的
+   `CALL C=0` 结果先搬到独立序列末尾，再安全补齐前缀槽位。VM 在写 `C=0` 结果时若超出
+   `base + max_stack`，会扩展 `stack` 容量并把超出部分纳入临时扩展区，直到消费后由
+   `recompute_vm_top` 把 `VMState.top` 收回到正常窗口（详见第 6 节栈扩展规则）。
 
 调用参数约定（`CALL` 和 `TAILCALL` 共用）：
 
@@ -289,8 +293,9 @@ R(A+3) = 用户可见循环变量（外部 local；body 内修改它不影响后
 | 56 | `FORLOOP` | AsBx | 推进内部索引一个 `step`；若按 limit/step 符号规则仍有下一次迭代，则更新 `R(A)` 与 `R(A+3)` 并跳转 `pc := pc + 1 + sBx`（指回循环体首条指令）；否则 `pc += 1` 顺序走出循环。`sBx` 为负偏移 |
 | 57 | `TFORCALL` | ABC | `R(A)`=iterator、`R(A+1)`=state、`R(A+2)`=control、`R(A+3)`=closing value（泛型 for 的 closing 槽位，非 `<close>` 或普通闭包值由编译器布局决定）；`R(A+4)..R(A+3+C) := R(A)(R(A+1), R(A+2))`，`C` 为循环变量个数且 `C >= 1`。verifier 要求 `A+3+C < max_stack` |
 | 58 | `TFORLOOP` | AsBx | 若 `R(A+4) ~= nil`，则 `R(A+2) := R(A+4)` 并跳转 `pc := pc + 1 + sBx`（回循环体）；否则 `pc += 1`。注意这里 `A` 与 `TFORCALL` 同为**内部 4 槽起点**，用户第一个变量在 `R(A+4)` |
-| 59 | `EXTRAARG` | Ax | 仅供前一条 `LOADKX` 或 `SETLIST(C=0)` 读取的 `Ax` 载荷；不能直接作为执行流入口或被跳入（verifier 拒绝指向它的跳转，也拒绝孤立的 `EXTRAARG`） |
+| 59 | `EXTRAARG` | Ax | 仅供前一条 `LOADKX` 或 `SETLIST(C=0)`（含 `k=1, C=0` 显式起始键模式）读取的 `Ax` 载荷；不能直接作为执行流入口或被跳入（verifier 拒绝指向它的跳转，也拒绝孤立的 `EXTRAARG`） |
 | 60 | `TBC` | ABC | 把寄存器 `base + A` 登记为本帧活动的 `<close>` 槽位（追加到 `frame.tbc_slots` 并保持升序）；`B=C=0, k=0`，verifier 要求 `A < max_stack`。该槽位已登记时 VM 抛内部错误 `duplicate <close> register` |
+| 61 | `MOVEOPEN` | ABC | 多值开放序列移动：`n = max(0, frame.top - (base + B))`，按 memmove 重叠语义把 `[base+B, base+B+n)` 复制到 `R(A)` 起，再令 `frame.top = base + A + n`；`C=0, k=0`，verifier 要求 `A, B < max_stack`。编译器用它把 `CALL C=0`/`VARARG C=0` 的多值结果搬到目标位置后立即接 `B=0` 消费者 |
 
 Numeric for 与 generic for 的规范布局（编译器与 VM 共同遵守）：
 

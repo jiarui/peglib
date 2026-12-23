@@ -607,6 +607,25 @@ namespace ys
                         case OpCode::MOVE:
                             reg(a) = reg(b);
                             break;
+                        case OpCode::MOVEOPEN: {
+                            const std::size_t bslot = static_cast<std::size_t>(base) + b;
+                            const std::size_t ftop = vm.frames[fi].top;
+                            const std::size_t count = ftop > bslot ? ftop - bslot : 0u;
+                            const std::size_t dst_abs = static_cast<std::size_t>(base) + a;
+                            if (count > 0) {
+                                ensure_stack(vm, dst_abs + count);
+                                if (dst_abs > bslot && dst_abs < bslot + count) {
+                                    for (std::size_t i = count; i-- > 0;)
+                                        vm.stack[dst_abs + i] = vm.stack[bslot + i];
+                                } else {
+                                    for (std::size_t i = 0; i < count; ++i)
+                                        vm.stack[dst_abs + i] = vm.stack[bslot + i];
+                                }
+                            }
+                            vm.frames[fi].top = static_cast<std::uint32_t>(dst_abs + count);
+                            recompute_vm_top(vm);
+                            break;
+                        }
                         case OpCode::LOADK:
                             reg(a) = kconst(get_bx(ins));
                             break;
@@ -698,14 +717,15 @@ namespace ys
                         case OpCode::SETLIST: {
                             std::uint32_t block = c;
                             std::uint32_t next_after = next_pc;
-                            if (c == 0) {
+                            const bool explicit_start = k;
+                            if (c == 0 || explicit_start) {
                                 if (pc + 1 >= proto->code.size() ||
                                     to_opcode(get_op(proto->code[pc + 1])) != OpCode::EXTRAARG)
                                     throw LuaError("SETLIST without EXTRAARG", off);
                                 block = get_ax(proto->code[pc + 1]);
                                 next_after = pc + 2;
                             }
-                            if (block == 0) throw LuaError("SETLIST block is zero", off);
+                            if (block == 0) throw LuaError("SETLIST block/start is zero", off);
                             const LuaValue tv = reg(a);
                             if (!tv.is_table())
                                 throw LuaError("SETLIST target is not a table", off);
@@ -719,9 +739,10 @@ namespace ys
                                     static_cast<std::int64_t>(static_cast<std::uint64_t>(base) + a + 1);
                                 count = n > 0 ? static_cast<std::uint64_t>(n) : 0;
                             }
-                            const std::uint64_t base_index =
-                                (static_cast<std::uint64_t>(block) - 1) *
-                                static_cast<std::uint64_t>(kSetListBatchSize);
+                            const std::uint64_t base_index = explicit_start
+                                ? (static_cast<std::uint64_t>(block) - 1)
+                                : ((static_cast<std::uint64_t>(block) - 1) *
+                                   static_cast<std::uint64_t>(kSetListBatchSize));
                             for (std::uint64_t i = 1; i <= count; ++i) {
                                 const std::uint64_t key_idx = base_index + i;
                                 const long long lk = key_idx > 0x7FFFFFFFFFFFFFFFll

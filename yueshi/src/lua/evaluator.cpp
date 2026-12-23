@@ -1267,7 +1267,9 @@ namespace ys
                         // Base name.
                         LuaValue base = lookup(env, nm.fields[0].view());
                         // Intermediate table fields.
-                        for (std::size_t i = 1; i + 1 < nm.fields.size(); ++i) {
+                        const std::size_t walk_end = nm.method
+                            ? nm.fields.size() : nm.fields.size() - 1;
+                        for (std::size_t i = 1; i < walk_end; ++i) {
                             base = index_get(base, nm.fields[i].view(), node.start());
                         }
                         if (nm.fields.size() == 1 && !nm.method) {

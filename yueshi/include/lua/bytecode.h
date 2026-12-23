@@ -90,6 +90,7 @@ namespace ys
             TFORLOOP,
             EXTRAARG,
             TBC,
+            MOVEOPEN,
             COUNT
         };
 
@@ -218,6 +219,7 @@ namespace ys
             case OpCode::TFORLOOP:  return "TFORLOOP";
             case OpCode::EXTRAARG:  return "EXTRAARG";
             case OpCode::TBC:       return "TBC";
+            case OpCode::MOVEOPEN:  return "MOVEOPEN";
             case OpCode::COUNT:     break;
             }
             return "?";
