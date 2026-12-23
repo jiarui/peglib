@@ -676,6 +676,10 @@ they were taken, and what the grammars cost to compile are in
 [yueshi_frontend_bench](test/perf/FRONTEND_BASELINE.md) measures lexing, pre-lexed
 parsing and `compile_source`, with Token/AST/diagnostic fingerprints. The
 grammar-preserving optimization plan is in [docs/PERFORMANCE.md](docs/PERFORMANCE.md).
+The design and feasibility study for eager typed semantic values, transactional
+AST construction and deferred branch exceptions is in
+[docs/EAGER_SEMANTICS.md](docs/EAGER_SEMANTICS.md); it is a proposal, not a
+current execution mode.
 
 ### Nesting depth and the C++ stack
 
@@ -769,6 +773,8 @@ test/
                       peglib added to another project
 yueshi/               a Lua 5.4 frontend: lexer, parser, evaluator, its tests
 docs/DESIGN.md        what and why, the limits, the migration table from the previous API
+docs/PERFORMANCE.md   measured optimization plan and retained experiment results
+docs/EAGER_SEMANTICS.md proposed eager values, output transactions and deferred exceptions
 CHANGELOG.md
 ```
 

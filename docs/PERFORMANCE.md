@@ -655,8 +655,8 @@ FRONTEND_BENCH_ARGS="--capture --diag-single --full-only --suite corpus --iterat
   37,265,348 → 37,172,692 字节、调用 72,188 → 68,479，full 策略也减少同样的 92,656 字节和
   3,709 次调用；两侧 retained 都是 5,246,033，实时高水位不变。`numeral-dense` 的分配指标
   不变，说明正规扫描是时间优化。进程峰值只作独立样本，不把波动归因于这些计划。
-- 后续按上述成本分解评估 AST fold/AstList、24 字节事件及 LR 图的局部 sparse 适配，不沿用旧探针的
-  9% 上限。
+- 后续按上述成本分解评估 AST fold/AstList、热事件压缩及 LR 图的局部 sparse 适配，不沿用旧探针的
+  9% 上限。热事件的当前候选是 checked 32 位位置加静态 kind/flags 移除后的 16 字节布局，见 E 节。
 - 静态 ACT continuation 的 capture-only 实验已验证并保留。普通 sequence（含 `SeparatedListFold`）的
   多值 ACT 改为逐项 fold、值留在当前栈帧、最终直接调用 ACT，不再先物化参数 tuple；其他 tuple、chain、
   tree fold 和全部容器/AST 类型不变。相对独立构建的 `18984d4`，固定核 8 轮 AB/BA、20 次迭代中，
@@ -693,8 +693,9 @@ FRONTEND_BENCH_ARGS="--capture --diag-single --full-only --suite corpus --iterat
   内嵌头没有重复计为列表块开销。原始结果在 `build-perf-msvc/list-fold-pinned`、`list-fold-extra`
   和 `list-fold-ownership`。核心 299 个测试、107,645 条断言，前端 10 个测试、173 条断言，
   兼容/corpus 81 个测试、1,884 条断言，ALL_BUILD、CTest 34/34 和 369 行指纹全部通过。
-- fold 的下一阶段不再扩张 tuple 模板。剩余的识别与语义融合需要显式 pure-action 能力，才能保持
-  回溯分支不执行 ACT、post-order 和异常语义；当前直接生成限于已经确定的最终事件与容器。操作符链
+- fold 的下一阶段不再扩张 tuple 模板。识别与语义融合的候选是显式 pure BUILD、输出事务和
+  分支延迟异常；普通 ACT 仍只服务最终接受路径，详细设计见
+  [EAGER_SEMANTICS.md](EAGER_SEMANTICS.md)。当前已实现的直接生成限于最终事件与容器。操作符链
   Rest 若需精确预留，应先证明其成本超过新增计数或预扫描，不借用本轮列表结果外推。
 
 每次交付先通过 `ALL_BUILD`、完整 CTest，以及 tree、capture、capture+diag-single 的 corpus/micro/error/
@@ -728,7 +729,7 @@ full 的时间与内存仍单独记录；若某优化用 full 成本换取 singl
 
 ## 6. 分阶段实施
 
-A–C 已完成第一轮实验，D 是当前执行顺序，E 保留长期能力迁移。前面的 capture、LR 和诊断原型仍是
+A–C 已完成第一轮实验，D 是已经完成的执行顺序，E 给出下一阶段候选，F 保留长期能力迁移。前面的 capture、LR 和诊断原型仍是
 后续工作的基础；局部轻量帧、FIRST 和标量循环的结果由 full 时间及内存共同判断。
 
 ### A. 分解不可压缩成本与算法计数
@@ -936,7 +937,34 @@ additive trait，未标注谓词保守回退。AOT 与 SIMD 只展开这些已�
 
 D4b 已实现（2026-12-20），数据见 5.1 与前端 baseline。
 
-### E. 默认策略、完整能力、AOT 与 SIMD
+### E. 下一阶段：紧凑事件与即时语义值（设计，未实施）
+
+详细设计、正确性论证和停止门槛见 [即时语义值与延迟副作用](EAGER_SEMANTICS.md)。后续不再扩张
+局部 FIRST 预检、tuple continuation 或列表类型，按以下顺序验证：
+
+1. **严格参照与成本分解**：补同 StreamToken、同 AstDocument 的手写 Lua parser，区分事件遍历、
+   ACT 实际工作和 arena 分配。最新 single corpus full 27.555 ms 已进入原 25–30 ms 工程区间，
+   新结构必须由稳定配对收益证明，不能只用事件数或官方 Lua 的不同输出比值判断。
+2. **16 字节热事件**：release fold 已由静态类型决定 kind，flags 当前恒零；研究 checked 32 位
+   source span、移除热路径 kind/flags，保留 `subtree_end` 和 chain 所需位置。Debug/Stats 用
+   sidecar 或独立布局，超过 32 位位置的输入选择 64 位日志。按现有最终事件量，有效载荷写入可
+   减少 parser 3,429,192 字节、lexer 2,243,336 字节；容量、峰值和累计分配另行实测，不影响
+   AST retained，也不预先承诺提速。
+3. **即时语义值**：只给显式 pure BUILD 开放，配套输出事务和分支延迟异常。公共前缀 P 在
+   suffix 试探期间保持不消费，胜出后才移动给 ACT；operator chain 携带各层 first/rest。首版
+   限于非 LR、cut-free、只读连续输入、diag_none 和全图支持，full/single 沿用 capture 或失败
+   重算。先小型差分，再 `ParserMode::eager`，没有 corpus 稳定收益就停止。
+4. **AstArena 快路径**：把当前 `vector<vector<T>>` 的 block 选择与内层 emplace 和原始 slab
+   指针推进做独立对照。该改动作用于 ACT 的真实工作，也可为即时值提供逆序撤销；与语义融合
+   分开计时，避免收益归因混合。
+5. **即时 lexer**：parser 路线成立后再让 `+token` 直接形成 Token vector，TextStore 纳入事务，
+   EscapeError 走分支延迟异常，独立验收词法时间和内存。
+
+即时值不引入 `std::any`、运行时 value arena 或第二套 FIRST/文法判定。首版不做 eager/event
+混合边界，不把 LR、skipper、recovery、ConsumingFold 纳入实验。AOT/SIMD 仍只展开已验证的
+静态计划。
+
+### F. 默认策略、完整能力、AOT 与 SIMD
 
 在语义覆盖和收益稳定后决定哪些场景可以默认使用快速计划，并逐项覆盖 recovery、skipper、流式输入
 与公开树物化。未覆盖组合保留兼容入口，默认行为迁移与实验入口分开处理。AOT 推荐路线仍是：
