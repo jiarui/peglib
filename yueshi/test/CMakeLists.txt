@@ -218,3 +218,7 @@ add_test(NAME yueshi_lua_bytecode_test COMMAND yueshi_lua_bytecode_test)
 
 # Cross-platform fiber, io and os tests.
 yueshi_eval_test(yueshi_lua_platform_test platform_test.cpp)
+
+# Register VM and Prototype tests built from hand-written ProtoBuilder code
+# (no parser invocation).
+yueshi_eval_test(yueshi_lua_vm_test vm_test.cpp WITHOUT_STATE)

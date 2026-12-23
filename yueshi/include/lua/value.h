@@ -32,7 +32,8 @@ namespace ys
         // reference Lua's choice for GC'd objects).
         // -------------------------------------------------------------------
         enum class ObjType : std::uint8_t {
-            String, Table, Closure, Builtin, Env, Userdata, UpVal, Thread
+            String, Table, Closure, Builtin, Env, Userdata, UpVal, Thread,
+            Prototype
         };
 
         struct GCObject {
@@ -56,6 +57,10 @@ namespace ys
         struct Userdata;
         struct UpValCell;
         struct Thread;
+        struct Prototype;
+        struct VMState;
+
+        inline constexpr std::uint32_t kClosedUpvalueIndex = 0xFFFFFFFFu;
 
         // -------------------------------------------------------------------
         // LuaValue: the by-value tagged union. Holds NO ownership — object
@@ -230,24 +235,22 @@ namespace ys
         };
 
         struct Closure : GCObject {
-            const FuncBody* body;   // non-owning pointer into chunk->document
+            const FuncBody* body;   // non-owning; null for bytecode closures
             std::shared_ptr<ChunkOwner> chunk;
-            Environment*    env;    // non-owning; the Heap owns it
-            Table*          env_table;   // _ENV upvalue (captured globals table)
+            Environment*    env;    // non-owning; null for bytecode closures
+            Table*          env_table;   // tree _ENV; bytecode uses _ENV upvalue
             bool            is_vararg;
-            // Per-closure metatable. Seldom used but supported (Lua allows
-            // __call on functions via the per-type function metatable; we model
-            // it per-value for uniformity with tables).
             Table*          metatable{nullptr};
-            // Upvalue cells: materialized lazily by the debug library
-            // (getupvalue/setupvalue/upvalueid/upvaluejoin). Empty until first
-            // access. Index 0 = _ENV (if globals referenced); subsequent entries
-            // correspond to the free-variable names from upvalue_info().
+            // Upvalue cells: materialized at closure birth for bytecode
+            // closures (and for tree closures on debug access). Index 0 = _ENV
+            // when present.
             std::vector<UpValCell*> upvalues;
+            Prototype*      proto{nullptr}; // non-null selects bytecode backend
             Closure(const FuncBody* b, Environment* e, Table* et, bool v,
                     std::shared_ptr<ChunkOwner> c)
                 : GCObject{}, body(b), chunk(std::move(c)), env(e),
                   env_table(et), is_vararg(v) {}
+            explicit Closure(Prototype* p);
         };
 
         struct Builtin : GCObject {
@@ -278,8 +281,10 @@ namespace ys
         // an env var; closed = holds its own value. GC traces the held value.
         struct UpValCell : GCObject {
             LuaValue value;                 // the current value (closed)
-            Environment* open_env{nullptr}; // if open: the env holding the var
-            std::string  open_name;         // if open: the var's name
+            Environment* open_env{nullptr}; // tree open: env holding the var
+            std::string  open_name;         // tree open: the var's name
+            Thread*      open_thread{nullptr}; // VM open: thread owning stack
+            std::uint32_t open_index{kClosedUpvalueIndex}; // VM abs stack index
             // Cached identity wrapper for debug.upvalueid (a Userdata whose
             // payload is this cell's pointer). Created once on first id
             // request so equal cells yield equal ids. GC-traced via the cell.
@@ -341,7 +346,11 @@ namespace ys
             void*         resumer_ctx{nullptr};
             bool          fiber_started{false};
             Evaluator*    owner_ev{nullptr};
-            Thread() : GCObject{} {}
+            // Register VM state (stack/frames/varargs/open upvalues). Created
+            // lazily on first bytecode call on this thread; complete type in
+            // lua/vm.h, destroyed in Thread::~Thread() (heap.cpp).
+            std::unique_ptr<VMState> vm;
+            Thread();
             ~Thread();
         };
 
@@ -410,6 +419,7 @@ namespace ys
             case ObjType::Thread:    return LuaValue::thread(static_cast<Thread*>(o));
             case ObjType::Env:       return LuaValue::nil();  // not a first-class value
             case ObjType::UpVal:     return LuaValue::nil();  // not a first-class value
+            case ObjType::Prototype: return LuaValue::nil();  // not a first-class value
             }
             return LuaValue::nil();
         }

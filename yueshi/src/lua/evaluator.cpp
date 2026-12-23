@@ -226,7 +226,8 @@ namespace ys
                     else
                         idx = 0;   // clamp to root chunk
                     const auto& fr = frames[idx];
-                    std::size_t line = (fr.source_text && !fr.source_text->empty())
+                    std::size_t line = fr.proto ? fr.cur_line :
+                        (fr.source_text && !fr.source_text->empty())
                         ? line_of(fr.cur_off, fr.source_text)
                         : ev.offset_to_line(fr.cur_off);
                     if (line == 0) line = 1;
@@ -1396,166 +1397,11 @@ namespace ys
                             return eval_scalar(*x.rhs, env);
                         }
                         LuaValue rhs = eval_scalar(*x.rhs, env);
-                        std::size_t off = x.start;
-                        using K = BinOpKind;
-                        switch (x.op) {
-                        // --- arithmetic: raw when both numbers, else metamethod ---
-                        case K::Add: case K::Sub: case K::Mul:
-                        case K::Div: case K::FloorDiv:
-                        case K::Mod: case K::Pow: {
-                            // Lua 5.4 §3.4.3: numeric strings are coerced to
-                            // numbers for arithmetic — UNLESS the string carries
-                            // a metamethod for this event (then the metamethod
-                            // path below handles it, per bwcoercion.lua).
-                            const char* ev =
-                                x.op==K::Add ? "__add" :
-                                x.op==K::Sub ? "__sub" :
-                                x.op==K::Mul ? "__mul" :
-                                x.op==K::Div ? "__div" :
-                                x.op==K::FloorDiv ? "__idiv" :
-                                x.op==K::Mod  ? "__mod" : "__pow";
-                            if (auto c = coerce_str_number(lhs, ev)) lhs = *c;
-                            if (auto c = coerce_str_number(rhs, ev)) rhs = *c;
-                            if (both_numbers(lhs, rhs)) {
-                                switch (x.op) {
-                                case K::Add:     return arith_add(lhs, rhs, off);
-                                case K::Sub:     return arith_sub(lhs, rhs, off);
-                                case K::Mul:     return arith_mul(lhs, rhs, off);
-                                case K::Div:     return arith_div(lhs, rhs, off);
-                                case K::FloorDiv:return arith_idiv(lhs, rhs, off);
-                                case K::Mod:     return arith_mod(lhs, rhs, off);
-                                case K::Pow:     return arith_pow(lhs, rhs, off);
-                                default: break;
-                                }
-                            }
-                            LuaValue mm = getmetamethod_bin(lhs, rhs, ev);
-                            if (!mm.is_nil())
-                                return call_metamethod(mm, {lhs, rhs}, off);
-                            throw LuaError("attempt to perform arithmetic on a " +
-                                           type_name_meta(
-                                               lhs.is_number() ? rhs : lhs) +
-                                           " value", off);
-                        }
-                        // --- bitwise: raw when both ints (or integral floats),
-                        // else metamethod ---
-                        case K::BAnd: case K::BOr: case K::BXor:
-                        case K::Shl: case K::Shr: {
-                            // Lua 5.4: bitwise ops accept integers and
-                            // integral floats (coerced). Strings are NOT
-                            // auto-coerced (bwcoercion.lua handles that via
-                            // the string metatable).
-                            auto to_int = [](const LuaValue& v,
-                                             long long* out) -> bool {
-                                if (v.is_int()) { *out = v.as_int(); return true; }
-                                if (v.is_flt()) {
-                                    double f = v.as_flt();
-                                    long long i = static_cast<long long>(f);
-                                    if (static_cast<double>(i) == f) {
-                                        *out = i;
-                                        return true;
-                                    }
-                                }
-                                return false;
-                            };
-                            long long li, ri;
-                            if (to_int(lhs, &li) && to_int(rhs, &ri)) {
-                                LuaValue L = LuaValue::integer(li);
-                                LuaValue R = LuaValue::integer(ri);
-                                switch (x.op) {
-                                case K::BAnd: return arith_band(L, R, off);
-                                case K::BOr:  return arith_bor (L, R, off);
-                                case K::BXor: return arith_bxor(L, R, off);
-                                case K::Shl:  return arith_shl (L, R, off);
-                                case K::Shr:  return arith_shr (L, R, off);
-                                default: break;
-                                }
-                            }
-                            const char* ev =
-                                x.op==K::BAnd ? "__band" :
-                                x.op==K::BOr  ? "__bor"  :
-                                x.op==K::BXor ? "__bxor" :
-                                x.op==K::Shl  ? "__shl"  : "__shr";
-                            LuaValue mm = getmetamethod_bin(lhs, rhs, ev);
-                            if (!mm.is_nil())
-                                return call_metamethod(mm, {lhs, rhs}, off);
-                            throw LuaError("attempt to perform bitwise operation "
-                                           "on a " +
-                                           type_name_meta(
-                                               lhs.is_number() ? rhs : lhs) +
-                                           " value", off);
-                        }
-                        // --- concatenation ---
-                        case K::Concat: {
-                            if (concat_ok(lhs) && concat_ok(rhs)) {
-                                std::string s = concat_part(lhs) +
-                                                concat_part(rhs);
-                                return LuaValue::str(
-                                    m_heap.make_string(std::move(s)));
-                            }
-                            LuaValue mm = getmetamethod_bin(lhs, rhs, "__concat");
-                            if (!mm.is_nil())
-                                return call_metamethod(mm, {lhs, rhs}, off);
-                            const LuaValue& bad = !concat_ok(lhs) ? lhs : rhs;
-                            throw LuaError(
-                                std::string("attempt to concatenate a ") +
-                                type_name_meta(bad) + " value", off);
-                        }
-                        // --- equality (a>b derived as b<a, etc.) ---
-                        case K::Eq: return LuaValue::boolean(eq_meta(lhs, rhs, off));
-                        case K::Ne: return LuaValue::boolean(!eq_meta(lhs, rhs, off));
-                        case K::Lt: return LuaValue::boolean(lt_meta(lhs, rhs, off));
-                        case K::Le: return LuaValue::boolean(le_meta(lhs, rhs, off));
-                        case K::Gt: return LuaValue::boolean(lt_meta(rhs, lhs, off));
-                        case K::Ge: return LuaValue::boolean(le_meta(rhs, lhs, off));
-                        }
-                        throw LuaError("unknown binary operator", off);
+                        return rt_binop(x.op, lhs, rhs, x.start);
                     }
                     else if constexpr (std::is_same_v<T, UnOp>) {
                         LuaValue operand = eval_scalar(*x.operand, env);
-                        std::size_t off = x.start;
-                        using U = UnOpKind;
-                        switch (x.op) {
-                        case U::Neg: {
-                            // §3.4.3: numeric strings coerce for unary minus
-                            // (unless a __unm metamethod is present).
-                            if (auto c = coerce_str_number(operand, "__unm"))
-                                operand = *c;
-                            if (operand.is_number())
-                                return arith_unm(operand, off);
-                            LuaValue mm = getmetamethod(operand, "__unm");
-                            if (!mm.is_nil())
-                                return call_metamethod(mm, {operand, operand}, off);
-                            throw LuaError("attempt to perform arithmetic on a " +
-                                           type_name_meta(operand) +
-                                           " value", off);
-                        }
-                        case U::BNot: {
-                            if (operand.is_int())
-                                return arith_bnot(operand, off);
-                            LuaValue mm = getmetamethod(operand, "__bnot");
-                            if (!mm.is_nil())
-                                return call_metamethod(mm, {operand, operand}, off);
-                            throw LuaError("attempt to perform bitwise operation "
-                                           "on a " +
-                                           type_name_meta(operand) +
-                                           " value", off);
-                        }
-                        case U::Len: {
-                            // Strings: raw length. Tables: __len wins if present, else raw border.
-                            if (operand.is_str())
-                                return arith_len(operand, off);
-                            LuaValue mm = getmetamethod(operand, "__len");
-                            if (!mm.is_nil())
-                                return call_metamethod(mm, {operand}, off);
-                            if (operand.is_table())
-                                return arith_len(operand, off);
-                            throw LuaError("attempt to get length of a " +
-                                           type_name_meta(operand) +
-                                           " value", off);
-                        }
-                        case U::Not: return arith_not(operand);
-                        }
-                        throw LuaError("unknown unary operator", off);
+                        return rt_unop(x.op, operand, x.start);
                     }
                     else if constexpr (std::is_same_v<T, Paren>) {
                         // Parenthesized expression. As a SCALAR it is just its
@@ -1670,6 +1516,156 @@ namespace ys
         // -------------------------------------------------------------------
         // explist evaluation (multires-aware)
         // -------------------------------------------------------------------
+        LuaValue Evaluator::rt_binop(BinOpKind op, const LuaValue& a,
+                                     const LuaValue& b, std::size_t off)
+        {
+            LuaValue lhs = a;
+            LuaValue rhs = b;
+            using K = BinOpKind;
+            switch (op) {
+            case K::And: return lhs.truthy() ? rhs : lhs;
+            case K::Or:  return lhs.truthy() ? lhs : rhs;
+            // --- arithmetic: raw when both numbers, else metamethod ---
+            case K::Add: case K::Sub: case K::Mul:
+            case K::Div: case K::FloorDiv:
+            case K::Mod: case K::Pow: {
+                const char* ev =
+                    op==K::Add ? "__add" :
+                    op==K::Sub ? "__sub" :
+                    op==K::Mul ? "__mul" :
+                    op==K::Div ? "__div" :
+                    op==K::FloorDiv ? "__idiv" :
+                    op==K::Mod  ? "__mod" : "__pow";
+                if (auto c = coerce_str_number(lhs, ev)) lhs = *c;
+                if (auto c = coerce_str_number(rhs, ev)) rhs = *c;
+                if (both_numbers(lhs, rhs)) {
+                    switch (op) {
+                    case K::Add:     return arith_add(lhs, rhs, off);
+                    case K::Sub:     return arith_sub(lhs, rhs, off);
+                    case K::Mul:     return arith_mul(lhs, rhs, off);
+                    case K::Div:     return arith_div(lhs, rhs, off);
+                    case K::FloorDiv:return arith_idiv(lhs, rhs, off);
+                    case K::Mod:     return arith_mod(lhs, rhs, off);
+                    case K::Pow:     return arith_pow(lhs, rhs, off);
+                    default: break;
+                    }
+                }
+                LuaValue mm = getmetamethod_bin(lhs, rhs, ev);
+                if (!mm.is_nil())
+                    return call_metamethod(mm, {lhs, rhs}, off);
+                throw LuaError("attempt to perform arithmetic on a " +
+                               type_name_meta(lhs.is_number() ? rhs : lhs) +
+                               " value", off);
+            }
+            case K::BAnd: case K::BOr: case K::BXor:
+            case K::Shl: case K::Shr: {
+                auto to_int = [](const LuaValue& v, long long* out) -> bool {
+                    if (v.is_int()) { *out = v.as_int(); return true; }
+                    if (v.is_flt()) {
+                        double f = v.as_flt();
+                        long long i = static_cast<long long>(f);
+                        if (static_cast<double>(i) == f) {
+                            *out = i;
+                            return true;
+                        }
+                    }
+                    return false;
+                };
+                long long li = 0, ri = 0;
+                if (to_int(lhs, &li) && to_int(rhs, &ri)) {
+                    LuaValue L = LuaValue::integer(li);
+                    LuaValue R = LuaValue::integer(ri);
+                    switch (op) {
+                    case K::BAnd: return arith_band(L, R, off);
+                    case K::BOr:  return arith_bor (L, R, off);
+                    case K::BXor: return arith_bxor(L, R, off);
+                    case K::Shl:  return arith_shl (L, R, off);
+                    case K::Shr:  return arith_shr (L, R, off);
+                    default: break;
+                    }
+                }
+                const char* ev =
+                    op==K::BAnd ? "__band" :
+                    op==K::BOr  ? "__bor"  :
+                    op==K::BXor ? "__bxor" :
+                    op==K::Shl  ? "__shl"  : "__shr";
+                LuaValue mm = getmetamethod_bin(lhs, rhs, ev);
+                if (!mm.is_nil())
+                    return call_metamethod(mm, {lhs, rhs}, off);
+                throw LuaError("attempt to perform bitwise operation on a " +
+                               type_name_meta(lhs.is_number() ? rhs : lhs) +
+                               " value", off);
+            }
+            case K::Concat: {
+                if (concat_ok(lhs) && concat_ok(rhs)) {
+                    std::string s = concat_part(lhs) + concat_part(rhs);
+                    return LuaValue::str(m_heap.make_string(std::move(s)));
+                }
+                LuaValue mm = getmetamethod_bin(lhs, rhs, "__concat");
+                if (!mm.is_nil())
+                    return call_metamethod(mm, {lhs, rhs}, off);
+                const LuaValue& bad = !concat_ok(lhs) ? lhs : rhs;
+                throw LuaError(std::string("attempt to concatenate a ") +
+                               type_name_meta(bad) + " value", off);
+            }
+            case K::Eq: return LuaValue::boolean(eq_meta(lhs, rhs, off));
+            case K::Ne: return LuaValue::boolean(!eq_meta(lhs, rhs, off));
+            case K::Lt: return LuaValue::boolean(lt_meta(lhs, rhs, off));
+            case K::Le: return LuaValue::boolean(le_meta(lhs, rhs, off));
+            case K::Gt: return LuaValue::boolean(lt_meta(rhs, lhs, off));
+            case K::Ge: return LuaValue::boolean(le_meta(rhs, lhs, off));
+            }
+            throw LuaError("unknown binary operator", off);
+        }
+
+        LuaValue Evaluator::rt_unop(UnOpKind op, const LuaValue& operand_in,
+                                    std::size_t off)
+        {
+            LuaValue operand = operand_in;
+            using U = UnOpKind;
+            switch (op) {
+            case U::Neg: {
+                if (auto c = coerce_str_number(operand, "__unm")) operand = *c;
+                if (operand.is_number()) return arith_unm(operand, off);
+                LuaValue mm = getmetamethod(operand, "__unm");
+                if (!mm.is_nil())
+                    return call_metamethod(mm, {operand, operand}, off);
+                throw LuaError("attempt to perform arithmetic on a " +
+                               type_name_meta(operand) + " value", off);
+            }
+            case U::BNot: {
+                if (operand.is_int()) return arith_bnot(operand, off);
+                LuaValue mm = getmetamethod(operand, "__bnot");
+                if (!mm.is_nil())
+                    return call_metamethod(mm, {operand, operand}, off);
+                throw LuaError("attempt to perform bitwise operation on a " +
+                               type_name_meta(operand) + " value", off);
+            }
+            case U::Len: {
+                if (operand.is_str()) return arith_len(operand, off);
+                LuaValue mm = getmetamethod(operand, "__len");
+                if (!mm.is_nil()) return call_metamethod(mm, {operand}, off);
+                if (operand.is_table()) return arith_len(operand, off);
+                throw LuaError("attempt to get length of a " +
+                               type_name_meta(operand) + " value", off);
+            }
+            case U::Not: return arith_not(operand);
+            }
+            throw LuaError("unknown unary operator", off);
+        }
+
+        LuaValue Evaluator::rt_index_get(const LuaValue& obj,
+                                         const LuaValue& key, std::size_t off)
+        {
+            return index_get(obj, key, off);
+        }
+
+        void Evaluator::rt_index_set(const LuaValue& obj, const LuaValue& key,
+                                     LuaValue v, std::size_t off)
+        {
+            index_set(obj, key, std::move(v), off);
+        }
+
         ValueVec Evaluator::eval_explist(const std::vector<Box>& exprs,
                                          Environment* env)
         {
@@ -1780,6 +1776,8 @@ namespace ys
                 fire_hook("return");
                 return r;
             }
+            if (f.as_closure()->proto)
+                return call_bytecode(f, std::move(args), off, tail);
 
             // Closure call. Depth guard prevents C-stack overflow on runaway
             // recursion (keeps ASan from segfaulting).
@@ -1937,12 +1935,16 @@ namespace ys
             // No frames → can't resolve source. Return bare message.
             if (m_frames.empty()) return e.what();
             const auto& fr = m_frames.back();
+            std::string srcname = fr.source.empty() ? "?" : fr.source;
+            if (fr.proto) {
+                if (fr.cur_line == 0) return e.what();
+                return srcname + ":" + std::to_string(fr.cur_line) + ": " + e.what();
+            }
             const std::string* src =
                 (fr.source_text && !fr.source_text->empty())
                     ? fr.source_text : &m_source_text;
             std::size_t line = line_of(e.offset(), src);
             if (line == 0) return e.what();
-            std::string srcname = fr.source.empty() ? "?" : fr.source;
             return srcname + ":" + std::to_string(line) + ": " + e.what();
         }
 
@@ -2466,6 +2468,7 @@ namespace ys
 
         void Evaluator::materialize_upvalues(Closure* clo)
         {
+            if (!clo || clo->proto) return;     // bytecode cells already built
             if (!clo->upvalues.empty()) return;   // idempotent
             const UpvalueInfo* ui = upvalue_info(clo);
             bool has_env = !ui || ui->references_global;

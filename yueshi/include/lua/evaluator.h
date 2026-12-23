@@ -181,6 +181,20 @@ namespace ys
             // table.sort can use it for its default comparator.
             bool lt_meta(const LuaValue& a, const LuaValue& b, std::size_t off);
 
+            // Shared runtime operations used by both tree-walker and VM so
+            // arithmetic, metamethod, indexing and type semantics never drift.
+            LuaValue rt_binop(BinOpKind op, const LuaValue& a, const LuaValue& b,
+                              std::size_t off);
+            LuaValue rt_unop(UnOpKind op, const LuaValue& operand,
+                             std::size_t off);
+            LuaValue rt_index_get(const LuaValue& obj, const LuaValue& key,
+                                  std::size_t off);
+            void rt_index_set(const LuaValue& obj, const LuaValue& key,
+                              LuaValue v, std::size_t off);
+            std::string rt_type_name(const LuaValue& v) { return type_name_meta(v); }
+            LuaValue rt_getmetamethod(const LuaValue& v, std::string_view name)
+            { return getmetamethod(v, name); }
+
             // Per-type string metatable accessor. strlib installs
             // __index = string-lib-table so ("hi"):upper() works.
             Table*& string_metatable() noexcept { return m_string_mt; }
@@ -223,6 +237,9 @@ namespace ys
                 std::string  source;      // chunk source name (e.g. "filename" or "?")
                 const std::string* source_text{nullptr}; // chunk source text
                 bool         suppress_return{false}; // tail-call: no return hook
+                Prototype*   proto{nullptr}; // non-null for VM bytecode frames
+                std::size_t  cur_line{0};    // VM current line (proto->lines)
+                std::uint64_t vm_frame_id{0}; // matches VMFrame::id for VM frames
             };
             // Set the current chunk's source text + name (for currentline and
             // source/short_src in debug.getinfo). Called by State before run()
@@ -377,6 +394,10 @@ namespace ys
             Control  eval_stat(const AstNode&, Environment*);
             ValueVec eval_expr(const AstNode&, Environment*);          // multires
             LuaValue eval_scalar(const AstNode&, Environment*);        // one value
+            // VM entry loop (implemented in lua/vm.cpp); runs iteratively on
+            // current thread's VMState until its entry frame pops.
+            ValueVec call_bytecode(const LuaValue& f, ValueVec args,
+                                   std::size_t off, bool tail);
 
             // Evaluate an explist/arglist: all-but-last produce one value each;
             // the LAST expands via multires if it is a call/method/vararg.

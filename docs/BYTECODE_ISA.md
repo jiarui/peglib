@@ -292,6 +292,27 @@ R(A+3) = 用户可见循环变量（外部 local；body 内修改它不影响后
 | 59 | `EXTRAARG` | Ax | 仅供前一条 `LOADKX` 或 `SETLIST(C=0)` 读取的 `Ax` 载荷；不能直接作为执行流入口或被跳入（verifier 拒绝指向它的跳转，也拒绝孤立的 `EXTRAARG`） |
 | 60 | `TBC` | ABC | 把寄存器 `base + A` 登记为本帧活动的 `<close>` 槽位（追加到 `frame.tbc_slots` 并保持升序）；`B=C=0, k=0`，verifier 要求 `A < max_stack`。该槽位已登记时 VM 抛内部错误 `duplicate <close> register` |
 
+Numeric for 与 generic for 的规范布局（编译器与 VM 共同遵守）：
+
+```text
+; numeric for：R(A)=init, R(A+1)=limit, R(A+2)=step
+    FORPREP A sBx_end      ; sBx_end 指向 loop_pc 之后的下一条指令（pc + 1 + sBx_end = loop_pc + 1）
+body_start:
+    ...                    ; 使用 R(A+3) 用户变量；闭包捕获或 <close> 退出块时在回边前发射 CLOSE
+loop_pc:
+    FORLOOP A sBx_body     ; sBx_body 指向 body_start（负偏移）
+after_loop:
+
+; generic for：R(A..A+2) = iterator/state/control，R(A+3) = closing 槽位（可 TBC）
+    JMP tforcall_pc        ; 首次进入先调迭代器
+body_start_g:
+    ...                    ; 使用 R(A+4) 起的循环变量；块关闭/回边 CLOSE 在此处完成
+tforcall_pc:
+    TFORCALL A C           ; 结果写入 R(A+4)..R(A+3+C)
+    TFORLOOP A sBx_body_g  ; sBx_body_g 指向 body_start_g；R(A+4) == nil 时顺序落入 after_loop_g
+after_loop_g:
+```
+
 `TBC` 与 `CLOSE` 配合实现 `<close>`：编译器在 `<close>` 局部变量赋值进入寄存器后立即发射 `TBC A`，
 之后该局部变量按常量处理。`TBC` 本身不调用任何元方法；关闭统一由 `CLOSE` 或帧退出/异常展开执行。
 
@@ -410,8 +431,10 @@ tail-call 标记等位掩码，`uint32_t`）。
 - tree open：`open_thread == nullptr` 且 `open_env != nullptr`，沿用现有环境变量读写。
 - closed：`open_thread == nullptr` 且 `open_env == nullptr`，值在 `cell->value`。
 - 统一访问入口 `upvalue_get(UpValCell*)`、`upvalue_set(UpValCell*, LuaValue)`、
-  `upvalue_close(UpValCell*)`；`dblib` 的 `getupvalue`/`setupvalue`/`upvalueid`/`upvaluejoin`
-  在 M5.4 全部切到统一入口（M5.1 先建立 VM 使用的辅助函数）。
+  `upvalue_close(UpValCell*)`（声明于 `lua/vm.h`）。M5.1 已将 `dblib` 的
+  `upvalue_get`/`upvalue_set` 内部访问、`upvaluejoin` 源 cell 关闭和 bytecode upvalue 名称解析
+  切到统一入口；`debug.getlocal`/`setlocal` 的 `LocalDebug` 区间查找及完整 `getinfo`/`traceback`
+  适配在 M5.4 完成。
 - GC trace：VM open cell trace `open_thread`（`Thread`）；tree open cell trace `open_env`；
   closed cell（`open_thread == nullptr && open_env == nullptr`）trace `value`；`id_wrap` 始终
   trace。`open_upvalues` 列表里持有的也是这些 cell 指针，cell 自身 trace `open_thread` 形成
@@ -457,7 +480,7 @@ tail-call 标记等位掩码，`uint32_t`）。
   根为 `0`，根的 `children[i]` 为 `0.i`，`0.i` 的 `children[j]` 为 `0.i.j`。
 - `<name_escaped_or_->`：`name == kNoDebugName` 时输出 `-`，否则输出转义后的常量字符串（常量下标
   越界或非字符串也输出 `-`，供未 verify 的原型调试查看）；`<desc_index>` 是 `u.index`。
-- `<line_or_->`：`lines` 为空时输出 `-`，否则输出该指令对应的十进制行号。
+- `<line_or_->`：`lines` 为空或 `lines[pc] == 0`（无行信息）时输出 `-`，否则输出十进制行号。
 - `<operands_space_separated>`：严格按格式给出规范操作数个数：
   - `ABC`：四个空格分隔的 token，固定为 `A B C k=<0|1>`；
   - `ABx`：`A Bx`；`AsBx`：`A sBx`（打印有符号十进制偏移）；`Ax`：`Ax`；`J`：`sJ`。
@@ -482,8 +505,8 @@ tail-call 标记等位掩码，`uint32_t`）。
   （两位小写十六进制），可打印 ASCII 与 UTF-8 字节原样输出。
 - 常量 `tag` 与 `value`（`<annotation>` 中 `K<idx>=<value>` 的 `<value>` 也用同一 value 格式，
   不带 `tag`）：`nil` → tag `nil` + value `-`；`bool` → `bool` + `0`/`1`；`int` → `int` + 十进制
-  有符号整数；`flt` → `flt` + 标准 `std::hexfloat` 输出（位精确，如 `0x1p+0`、`0x1.8p+1`；
-  NaN/Inf 固定输出 `nan`/`inf`/`-inf`）；`str` → `str` + 转义后的字符串（无额外引号，靠 `\t` 分列）。
+  有符号整数；`flt` → `flt` + 标准 `std::hexfloat` 输出（位精确；具体尾数位数由运行库标准格式
+  决定，如 MSVC 输出 `0x1.8000000000000p+0`；NaN/Inf 固定输出 `nan`/`inf`/`-inf`）；`str` → `str` + 转义后的字符串（无额外引号，靠 `\t` 分列）。
 
 ## 8. Benchmark 命名与边界（M5 统一口径）
 

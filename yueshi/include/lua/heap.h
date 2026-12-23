@@ -53,6 +53,8 @@ namespace ys
             Closure*     make_closure(const FuncBody* body, Environment* env,
                                       Table* env_table, bool is_vararg,
                                       std::shared_ptr<ChunkOwner> chunk);
+            Closure*     make_bytecode_closure(Prototype* proto);
+            Prototype*   make_prototype();
             Builtin*     make_builtin(std::string name, BuiltinFn fn);
             Environment* make_env(Environment* parent);
             // Full userdata: opaque payload + per-object metatable (set by the

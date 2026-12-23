@@ -4,7 +4,9 @@
 #include <string_view>
 
 #include "lua/evaluator.h"
+#include "lua/prototype.h"
 #include "lua/value.h"
+#include "lua/vm.h"
 
 namespace ys
 {
@@ -90,9 +92,9 @@ namespace ys
                     set("what", LuaValue::str(
                         ev.heap().make_string(what_kind)));
                     set("linedefined", LuaValue::integer(
-                        funcval.is_closure() ? -1 : 0));
+                        funcval.is_closure() && !funcval.as_closure()->proto ? -1 : 0));
                     set("lastlinedefined", LuaValue::integer(
-                        funcval.is_closure() ? -1 : 0));
+                        funcval.is_closure() && !funcval.as_closure()->proto ? -1 : 0));
                     break;
                 }
                 case 'l':
@@ -103,13 +105,20 @@ namespace ys
                     // the call site's line). For a function value (no frame),
                     // -1.
                     if (fp)
-                        set("currentline", LuaValue::integer(
-                            static_cast<long long>(ev.offset_to_line(fp->cur_off))));
+                        set("currentline", LuaValue::integer(fp->proto
+                            ? static_cast<long long>(fp->cur_line)
+                            : static_cast<long long>(ev.offset_to_line(fp->cur_off))));
                     else
                         set("currentline", LuaValue::integer(-1));
                     break;
                 case 'u':
-                    if (funcval.is_closure()) {
+                    if (funcval.is_closure() && funcval.as_closure()->proto) {
+                        Prototype* bp = funcval.as_closure()->proto;
+                        set("nparams", LuaValue::integer(bp->param_count));
+                        set("isvararg", LuaValue::boolean(bp->is_vararg));
+                        set("nups", LuaValue::integer(static_cast<long long>(
+                            bp->upvalues.size())));
+                    } else if (funcval.is_closure() && funcval.as_closure()->body) {
                         const FuncBody& fb = *funcval.as_closure()->body;
                         std::size_t nparams = 0;
                         bool isva = false;
@@ -298,6 +307,8 @@ namespace ys
                 // aren't visible from a function value).
                 if (!args[0].is_closure())
                     return {LuaValue::nil(), LuaValue::nil()};  // C function
+                if (!args[0].as_closure()->body)
+                    return {LuaValue::nil(), LuaValue::nil()};  // bytecode: M5.4 LocalDebug
                 const FuncBody& fb = *args[0].as_closure()->body;
                 long long idx = args[1].as_int();
                 if (idx < 1) return {LuaValue::nil(), LuaValue::nil()};
@@ -318,6 +329,7 @@ namespace ys
             if (level < 1 || static_cast<std::size_t>(level) > frames.size())
                 return {LuaValue::nil(), LuaValue::nil()};
             const auto& fr = frames[frames.size() - static_cast<std::size_t>(level)];
+            if (!fr.env) return {LuaValue::nil(), LuaValue::nil()};
             // Negative index: varargs.
             if (idx < 0) {
                 if (!fr.env->has_varargs) return {LuaValue::nil()};
@@ -354,6 +366,7 @@ namespace ys
             if (level < 1 || static_cast<std::size_t>(level) > frames.size())
                 return {LuaValue::nil()};
             const auto& fr = frames[frames.size() - static_cast<std::size_t>(level)];
+            if (!fr.env) return {LuaValue::nil()};
             // Negative index: varargs.
             if (idx < 0) {
                 if (!fr.env->has_varargs) return {LuaValue::nil()};
@@ -379,20 +392,13 @@ namespace ys
         // Read an open cell's current value (from its env) or its closed value.
         static LuaValue upval_get(UpValCell* uv) noexcept
         {
-            if (uv->open_env) {
-                auto it = uv->open_env->vars.find(uv->open_name);
-                return it != uv->open_env->vars.end() ? it->second : LuaValue::nil();
-            }
-            return uv->value;
+            return upvalue_get(uv);
         }
 
-        // Write through an open cell (to its env) or its closed value.
-        static void upval_set(UpValCell* uv, LuaValue v) noexcept
+        // Write through an open cell (VM stack, env, or closed value).
+        static void upval_set(UpValCell* uv, LuaValue v)
         {
-            if (uv->open_env)
-                uv->open_env->vars[uv->open_name] = std::move(v);
-            else
-                uv->value = std::move(v);
+            upvalue_set(uv, std::move(v));
         }
 
         // The name of upvalue at index `idx` (1-based), or nullptr if OOR.
@@ -400,6 +406,17 @@ namespace ys
                                                const UpvalueInfo* ui,
                                                long long idx) noexcept
         {
+            if (clo && clo->proto) {
+                Prototype* bp = clo->proto;
+                if (idx < 1 || static_cast<std::size_t>(idx) > bp->upvalues.size())
+                    return nullptr;
+                const std::uint32_t ni =
+                    bp->upvalues[static_cast<std::size_t>(idx - 1)].name;
+                if (ni == kNoDebugName || ni >= bp->constants.size())
+                    return nullptr;
+                const LuaValue& cv = bp->constants[ni];
+                return cv.is_str() && cv.as_str() ? &cv.as_str()->data : nullptr;
+            }
             bool has_env = !ui || ui->references_global;
             long long effective = (has_env ? 1 : 0) +
                 (ui ? static_cast<long long>(ui->names.size()) : 0);
@@ -518,10 +535,8 @@ namespace ys
             // a clean shared slot, then redirect f1's slot to it. Keep
             // open_name so the evaluator's lookup can still map the closed
             // cell back to its variable name.
-            if (src->open_env) {
-                src->value = upval_get(src);
-                src->open_env = nullptr;
-            }
+            if (src->open_thread || src->open_env)
+                upvalue_close(src);
             clo1->upvalues[static_cast<std::size_t>(n1 - 1)] = src;
             return {};
         }

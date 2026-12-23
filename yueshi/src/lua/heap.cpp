@@ -4,11 +4,20 @@
 
 #include "lua/ast.h"   // FuncBody (Closure references it by pointer)
 #include "lua/fiber_backend.h"
+#include "lua/prototype.h"
+#include "lua/vm.h"
 
 namespace ys
 {
     namespace lua
     {
+        Thread::Thread() : GCObject{} {}
+
+        Closure::Closure(Prototype* p)
+            : GCObject{}, body(nullptr), chunk(nullptr), env(nullptr),
+              env_table(nullptr), is_vararg(p && p->is_vararg),
+              metatable(nullptr), proto(p) {}
+
         Thread::~Thread()
         {
             fiber_backend::destroy(*this);
@@ -45,6 +54,7 @@ namespace ys
             case ObjType::Userdata:  delete static_cast<Userdata*>(o);    break;
             case ObjType::UpVal:     delete static_cast<UpValCell*>(o);   break;
             case ObjType::Thread:    delete static_cast<Thread*>(o);     break;
+            case ObjType::Prototype: delete static_cast<Prototype*>(o);  break;
             }
         }
 
@@ -79,9 +89,25 @@ namespace ys
             case ObjType::Env:       return sizeof(Environment);
             case ObjType::Userdata:  return sizeof(Userdata);
             case ObjType::UpVal:     return sizeof(UpValCell);
+            case ObjType::Prototype: {
+                auto* p = static_cast<Prototype*>(o);
+                return sizeof(Prototype) +
+                       p->code.capacity() * sizeof(Instruction) +
+                       p->constants.capacity() * sizeof(LuaValue) +
+                       p->children.capacity() * sizeof(Prototype*) +
+                       p->upvalues.capacity() * sizeof(UpvalueDesc) +
+                       p->locals.capacity() * sizeof(LocalDebug) +
+                       p->lines.capacity() * sizeof(std::uint32_t);
+            }
             case ObjType::Thread: {
                 auto* th = static_cast<Thread*>(o);
-                return sizeof(Thread) + th->fiber_stack_size;
+                std::size_t vm_bytes = 0;
+                if (th->vm)
+                    vm_bytes = th->vm->stack.capacity() * sizeof(LuaValue) +
+                               th->vm->vararg_pool.capacity() * sizeof(LuaValue) +
+                               th->vm->frames.capacity() * sizeof(VMFrame) +
+                               th->vm->open_upvalues.capacity() * sizeof(UpValCell*);
+                return sizeof(Thread) + th->fiber_stack_size + vm_bytes;
             }
             }
             return sizeof(GCObject);
@@ -128,6 +154,22 @@ namespace ys
         {
             auto* o = new Closure(body, env, env_table, is_vararg, std::move(chunk));
             link(o, ObjType::Closure);
+            maybe_collect();
+            return o;
+        }
+
+        Closure* Heap::make_bytecode_closure(Prototype* proto)
+        {
+            auto* o = new Closure(proto);
+            link(o, ObjType::Closure);
+            maybe_collect();
+            return o;
+        }
+
+        Prototype* Heap::make_prototype()
+        {
+            auto* o = new Prototype();
+            link(o, ObjType::Prototype);
             maybe_collect();
             return o;
         }
@@ -367,6 +409,15 @@ namespace ys
             switch (o->type) {
             case ObjType::String:
                 break;   // leaf — no outgoing edges
+            case ObjType::Prototype: {
+                auto* p = static_cast<Prototype*>(o);
+                if (p->source) emit(static_cast<GCObject*>(p->source));
+                for (const LuaValue& v : p->constants)
+                    if (GCObject* c = v.as_gc()) emit(c);
+                for (Prototype* ch : p->children)
+                    if (ch) emit(static_cast<GCObject*>(ch));
+                break;
+            }
             case ObjType::Builtin:
                 // A leaf unless it holds references (coroutine.wrap's thread).
                 for (const LuaValue& r : static_cast<Builtin*>(o)->refs)
@@ -405,6 +456,7 @@ namespace ys
                     emit(static_cast<GCObject*>(c->metatable));
                 for (UpValCell* uv : c->upvalues)
                     if (uv) emit(static_cast<GCObject*>(uv));
+                if (c->proto) emit(static_cast<GCObject*>(c->proto));
                 break;
             }
             case ObjType::Env: {
@@ -426,7 +478,8 @@ namespace ys
             }
             case ObjType::UpVal: {
                 auto* uv = static_cast<UpValCell*>(o);
-                if (uv->open_env) emit(static_cast<GCObject*>(uv->open_env));
+                if (uv->open_thread) emit(static_cast<GCObject*>(uv->open_thread));
+                else if (uv->open_env) emit(static_cast<GCObject*>(uv->open_env));
                 else if (GCObject* c = uv->value.as_gc()) emit(c);
                 if (uv->id_wrap) emit(static_cast<GCObject*>(uv->id_wrap));
                 break;
@@ -441,6 +494,20 @@ namespace ys
                 for (const LuaValue& v : th->return_vals)
                     if (GCObject* c = v.as_gc()) emit(c);
                 if (GCObject* c = th->hook.func.as_gc()) emit(c);
+                if (th->vm) {
+                    const std::size_t n = th->vm->top < th->vm->stack.size()
+                        ? th->vm->top : th->vm->stack.size();
+                    for (std::size_t i = 0; i < n; ++i)
+                        if (GCObject* c = th->vm->stack[i].as_gc()) emit(c);
+                    for (const LuaValue& v : th->vm->vararg_pool)
+                        if (GCObject* c = v.as_gc()) emit(c);
+                    for (const VMFrame& f : th->vm->frames) {
+                        if (f.closure) emit(static_cast<GCObject*>(f.closure));
+                        if (f.proto) emit(static_cast<GCObject*>(f.proto));
+                    }
+                    for (UpValCell* uv : th->vm->open_upvalues)
+                        if (uv) emit(static_cast<GCObject*>(uv));
+                }
                 break;
             }
             }

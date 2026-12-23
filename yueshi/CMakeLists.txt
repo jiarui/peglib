@@ -26,6 +26,8 @@ set(yueshi_runtime_sources
     src/lua/pattern.cpp
     src/lua/numops.cpp
     src/lua/heap.cpp
+    src/lua/prototype.cpp
+    src/lua/vm.cpp
     src/lua/platform.cpp
     src/lua/fiber_backend.cpp)
 
