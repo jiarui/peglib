@@ -91,6 +91,7 @@ namespace ys
                 lv.start_pc = static_cast<std::uint32_t>(f.proto.code().size());
                 f.proto.locals()[dbg_idx].start_pc = lv.start_pc;
                 f.locals.push_back(lv);
+                ++f.nactvar;
                 lc.note_reg(slot);
                 f.next_reg = slot + 1;
                 nr.decl_reg = slot;
@@ -389,7 +390,11 @@ namespace ys
 
             lc.cur_line = span ? lc.line_for_tok(span->start) : lc.cur_line;
             lc.note_reg(0);
-            lc.emit_abc(OpCode::RETURN, 0, 1, 0, false); // fallback return 0 values
+            const std::uint32_t epilogue_pc =
+                static_cast<std::uint32_t>(child.proto.code().size());
+            lc.emit_abc(OpCode::RETURN, 0, 1, 0, false);
+            lc.resolve_function_gotos(child, epilogue_pc);
+            lc.emit_abc(OpCode::RETURN, 0, 1, 0, false);
             const std::uint32_t end_pc = static_cast<std::uint32_t>(child.proto.code().size());
             for (LocalVar& lv : child.locals)
                 child.proto.locals()[lv.debug_index].end_pc = end_pc;

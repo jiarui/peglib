@@ -225,3 +225,7 @@ yueshi_eval_test(yueshi_lua_vm_test vm_test.cpp WITHOUT_STATE)
 
 # M5 bytecode lowering tests: compile_bytecode + semantic fold vs tree-walker.
 yueshi_eval_test(yueshi_lua_bytecode_compiler_test bytecode_compiler_test.cpp WITHOUT_STATE)
+yueshi_eval_test(yueshi_lua_bytecode_stmt_test bytecode_stmt_test.cpp WITHOUT_STATE TIMEOUT 120)
+yueshi_eval_test(yueshi_lua_bytecode_corpus_test bytecode_corpus_test.cpp WITHOUT_STATE
+    CORPUS_DIR "${PROJECT_SOURCE_DIR}/test/corpus/lua-5.4.8-tests"
+    TIMEOUT 180)

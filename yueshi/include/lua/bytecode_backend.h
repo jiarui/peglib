@@ -106,6 +106,7 @@ namespace ys
             bool is_const{false};
             bool is_close{false};
             bool captured{false};
+            bool is_hidden{false};
             std::uint32_t start_pc{0};
             std::uint32_t debug_index{0};
         };
@@ -113,7 +114,39 @@ namespace ys
         struct BlockState {
             std::size_t first_local{0};
             std::uint32_t reg_base{0};
+            std::size_t base_nactvar{0};
+            std::size_t first_label{0};
+            std::size_t first_goto{0};
             bool needs_close{false};
+        };
+
+        struct LoopCtx {
+            std::int32_t break_jumps{kEmptyJumps};
+            std::uint32_t close_min_reg{kNoInstrPc};
+            bool needs_close{false};
+            std::size_t outer_block_count{0};
+        };
+
+        struct LabelInfo {
+            std::string name;
+            std::size_t nactvar{0};
+            std::size_t byte_off{0};
+            std::uint32_t target_pc{0};
+            std::uint32_t close_reg{0};
+        };
+
+        struct PendingGoto {
+            std::string name;
+            std::size_t nactvar{0};
+            std::size_t byte_off{0};
+            std::uint32_t line{1};
+            std::uint32_t jmp_pc{0};
+        };
+
+        struct ResolvedGoto {
+            std::uint32_t jmp_pc{0};
+            std::uint32_t target_pc{0};
+            std::uint32_t close_reg{0};
         };
 
         struct FunctionState {
@@ -123,10 +156,16 @@ namespace ys
             std::vector<BlockState> blocks;
             std::vector<LogicChainCtx> logic_stack;
             std::vector<std::uint32_t> chain_watermarks;
+            std::vector<LoopCtx> loop_stack;
+            std::vector<LabelInfo> labels;
+            std::vector<PendingGoto> pending_gotos;
+            std::vector<ResolvedGoto> resolved_gotos;
+            std::size_t nactvar{0};
             std::uint32_t next_reg{0};
             std::uint32_t max_reg{0};
             bool params_bound{false};
             bool method_self{false};
+            std::size_t repeat_defer_depth{0};
         };
 
         inline Instruction with_a_field(Instruction ins, std::uint32_t a) noexcept
@@ -177,6 +216,7 @@ namespace ys
             std::vector<StmtMark> stmt_marks;
             std::vector<TableBuildCtx> table_stack;
             std::uint32_t cur_line{1};
+            std::size_t cur_byte_off{0};
             Prototype* built_root{nullptr};
 
             bool pending_method_self{false};
@@ -237,6 +277,8 @@ namespace ys
             void link_jump(std::int32_t& head, std::int32_t pc);
             void patch_jump_list(std::int32_t head, std::uint64_t target_pc);
             void set_jmp_sj(std::uint32_t pc, std::int32_t sj);
+            std::uint32_t finish_loop_tail(std::int32_t exit_jumps, bool needs_fallthrough_skip);
+            void resolve_function_gotos(FunctionState& f, std::uint32_t epilogue_return_pc);
 
             ExprDesc emit_unop_expr(UnOpKind kind, const ExprDesc& operand,
                                     std::size_t src_off);
@@ -274,6 +316,8 @@ namespace ys
         public:
             using Grammar = parserconv::LuaParser;
             using InputCtx = peg::Context<StreamToken, ParserUser, peg::diag_none>;
+            using SemLog = typename peg::detail::CaptureContext<InputCtx, true>::Log;
+            using SemCursor = peg::detail::EventCursor<SemLog>;
             using value_type = SemValue;
 
             LoweringContext& lc;
@@ -298,13 +342,17 @@ namespace ys
             SemValue leaf(InputCtx& in, peg::Span sp)
             {
                 lc.cur_line = lc.line_for_tok(sp.start);
+                lc.cur_byte_off = lc.byte_of_tok(sp.start);
                 return SemValue{in.at(sp.start)};
             }
 
             template<class Tag>
             void rule_enter(InputCtx&, std::optional<peg::Span> span)
             {
-                if (span) lc.cur_line = lc.line_for_tok(span->start);
+                if (span) {
+                    lc.cur_line = lc.line_for_tok(span->start);
+                    lc.cur_byte_off = lc.byte_of_tok(span->start);
+                }
                 if constexpr (std::is_same_v<Tag, typename Grammar::funcbody_tag>) {
                     lc.push_function(lc.pending_method_self);
                     lc.pending_method_self = false;
@@ -330,7 +378,10 @@ namespace ys
                                const SemValue* args, std::size_t n)
             {
                 peg::Span sp = span_opt.value_or(peg::Span{0, 0});
-                if (span_opt) lc.cur_line = lc.line_for_tok(sp.start);
+                if (span_opt) {
+                    lc.cur_line = lc.line_for_tok(sp.start);
+                    lc.cur_byte_off = lc.byte_of_tok(sp.start);
+                }
                 if constexpr (std::is_same_v<Tag, typename Grammar::exp_tag>) {
                     if (lc.exp_rule_depth > 0) --lc.exp_rule_depth;
                 }
@@ -418,10 +469,16 @@ namespace ys
                 } else if constexpr (std::is_same_v<Tag, typename Grammar::stat_empty_tag> ||
                                      std::is_same_v<Tag, typename Grammar::stat_do_tag>) {
                     return SemValue{};
+                } else if constexpr (std::is_same_v<Tag, typename Grammar::stat_break_tag>) {
+                    return fold_stat_break(sp);
+                } else if constexpr (std::is_same_v<Tag, typename Grammar::stat_goto_tag>) {
+                    return fold_stat_goto(args, n, sp);
+                } else if constexpr (std::is_same_v<Tag, typename Grammar::stat_label_tag>) {
+                    return fold_stat_label(in, args, n, sp);
                 } else if constexpr (std::is_same_v<Tag, typename Grammar::chunk_tag>) {
                     return fold_chunk();
                 } else {
-                    throw LuaError("bytecode lowering: statement not enabled in M5.2",
+                    throw LuaError("bytecode lowering: unsupported rule in backend",
                                    lc.byte_of_tok(sp.start));
                 }
             }
@@ -440,6 +497,16 @@ namespace ys
                     return fold_assign_list_custom(in, log, cursor, span, false);
                 } else if constexpr (std::is_same_v<Tag, typename Grammar::stat_assign1_tag>) {
                     return fold_assign_list_custom(in, log, cursor, span, true);
+                } else if constexpr (std::is_same_v<Tag, typename Grammar::stat_if_tag>) {
+                    return fold_stat_if_custom(in, log, cursor, span, end);
+                } else if constexpr (std::is_same_v<Tag, typename Grammar::stat_while_tag>) {
+                    return fold_stat_while_custom(in, log, cursor, span, end);
+                } else if constexpr (std::is_same_v<Tag, typename Grammar::stat_repeat_tag>) {
+                    return fold_stat_repeat_custom(in, log, cursor, span, end);
+                } else if constexpr (std::is_same_v<Tag, typename Grammar::stat_numfor_tag>) {
+                    return fold_stat_numfor_custom(in, log, cursor, span, end);
+                } else if constexpr (std::is_same_v<Tag, typename Grammar::stat_genfor_tag>) {
+                    return fold_stat_genfor_custom(in, log, cursor, span, end);
                 } else {
                     (void)span; (void)end;
                     return SemValue{};
@@ -515,6 +582,21 @@ namespace ys
             SemValue fold_prefixexp_custom(InputCtx& in, const auto& log, auto& cursor);
             SemValue fold_assign_list_custom(InputCtx& in, const auto& log, auto& cursor,
                                              peg::Span span, bool single);
+
+            SemValue fold_stat_break(peg::Span sp);
+            SemValue fold_stat_goto(const SemValue* args, std::size_t n, peg::Span sp);
+            SemValue fold_stat_label(InputCtx& in, const SemValue* args, std::size_t n,
+                                     peg::Span sp);
+            SemValue fold_stat_if_custom(InputCtx& in, const SemLog& log, SemCursor& cursor,
+                                         peg::Span span, std::uint32_t end);
+            SemValue fold_stat_while_custom(InputCtx& in, const SemLog& log, SemCursor& cursor,
+                                            peg::Span span, std::uint32_t end);
+            SemValue fold_stat_repeat_custom(InputCtx& in, const SemLog& log, SemCursor& cursor,
+                                             peg::Span span, std::uint32_t end);
+            SemValue fold_stat_numfor_custom(InputCtx& in, const SemLog& log, SemCursor& cursor,
+                                             peg::Span span, std::uint32_t end);
+            SemValue fold_stat_genfor_custom(InputCtx& in, const SemLog& log, SemCursor& cursor,
+                                             peg::Span span, std::uint32_t end);
         };
 
         inline SemValue BytecodeBackend::fold_explist_custom(InputCtx& in,
@@ -564,6 +646,7 @@ namespace ys
                 return std::get<FieldSem>(sv.v);
             };
 
+            const std::uint32_t field_wm = lc.fs().next_reg;
             FieldSem first = fold_field_item();
             const auto& ev = *cursor;
             if (ev.kind != static_cast<std::uint32_t>(peg::detail::EventKind::repetition))
@@ -573,9 +656,11 @@ namespace ys
             ++cursor;
 
             emit_table_field_write(first, count == 0);
+            lc.fs().next_reg = field_wm;
             for (std::uint32_t i = 0; i < count; ++i) {
                 FieldSem f = fold_field_item();
                 emit_table_field_write(f, i + 1 == count);
+                lc.fs().next_reg = field_wm;
             }
             peg::detail::sem_expect_cursor(cursor.index(), rep_end);
             return SemValue{};
@@ -591,6 +676,16 @@ namespace ys
         struct BytecodeBackend::custom_rule<parserconv::LuaParser::stat_assign_tag> : std::true_type {};
         template<>
         struct BytecodeBackend::custom_rule<parserconv::LuaParser::stat_assign1_tag> : std::true_type {};
+        template<>
+        struct BytecodeBackend::custom_rule<parserconv::LuaParser::stat_if_tag> : std::true_type {};
+        template<>
+        struct BytecodeBackend::custom_rule<parserconv::LuaParser::stat_while_tag> : std::true_type {};
+        template<>
+        struct BytecodeBackend::custom_rule<parserconv::LuaParser::stat_repeat_tag> : std::true_type {};
+        template<>
+        struct BytecodeBackend::custom_rule<parserconv::LuaParser::stat_numfor_tag> : std::true_type {};
+        template<>
+        struct BytecodeBackend::custom_rule<parserconv::LuaParser::stat_genfor_tag> : std::true_type {};
 
         inline SemValue BytecodeBackend::fold_prefixexp_custom(InputCtx& in,
                                                                 const auto& log,

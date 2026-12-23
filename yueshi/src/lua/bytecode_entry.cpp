@@ -5,6 +5,7 @@
 #include <memory>
 #include <optional>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -106,6 +107,15 @@ namespace ys
             root_fs.proto.add_upvalue({env_name_idx, 0, false, false});
 
             BytecodeBackend backend{lc};
+            auto record_std_error = [&](const char* msg) {
+                const std::size_t off = lc.cur_byte_off;
+                std::size_t ln = 1;
+                for (std::size_t i = 0; i < off && i < source.size(); ++i)
+                    if (source[i] == '\n') ++ln;
+                result.errors.push_back(chunkname + ":" + std::to_string(ln) + ": " + msg);
+                result.proto = nullptr;
+                result.closure = nullptr;
+            };
             try {
                 peg::detail::EventCursor cursor{cap.log};
                 SemValue folded = peg::fold_semantic_rule<G, Tag>(
@@ -127,6 +137,18 @@ namespace ys
                 result.errors.push_back(std::move(msg));
                 result.proto = nullptr;
                 result.closure = nullptr;
+                return result;
+            } catch (const std::invalid_argument& e) {
+                fast.clear_memo();
+                record_std_error(e.what());
+                return result;
+            } catch (const std::length_error& e) {
+                fast.clear_memo();
+                record_std_error(e.what());
+                return result;
+            } catch (const std::out_of_range& e) {
+                fast.clear_memo();
+                record_std_error(e.what());
                 return result;
             } catch (...) {
                 fast.clear_memo();

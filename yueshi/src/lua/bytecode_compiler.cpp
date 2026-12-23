@@ -84,7 +84,7 @@ namespace ys
         void LoweringContext::note_reg(std::uint32_t r)
         {
             if (r >= kMaxStack)
-                throw LuaError("too many registers", 0);
+                throw LuaError("too many registers", cur_byte_off);
             fs().proto.touch_register(r);
             if (fs().max_reg < r + 1) fs().max_reg = r + 1;
         }
@@ -107,7 +107,7 @@ namespace ys
             const std::uint32_t base = fs().next_reg;
             if (n == 0) return base;
             if (static_cast<std::uint64_t>(base) + n > kMaxStack)
-                throw LuaError("too many registers", 0);
+                throw LuaError("too many registers", cur_byte_off);
             for (std::uint32_t i = 0; i < n; ++i) note_reg(base + i);
             fs().next_reg = base + n;
             return base;
@@ -129,7 +129,7 @@ namespace ys
             if (f.params_bound) return;
             const std::uint32_t offset = implicit_self ? 1u : 0u;
             const std::uint32_t fixed = pl.names.count + offset;
-            if (fixed > kMaxParams) throw LuaError("too many parameters", 0);
+            if (fixed > kMaxParams) throw LuaError("too many parameters", cur_byte_off);
 
             for (std::uint32_t i = 0; i < fixed; ++i) {
                 std::string_view pname{"self"};
@@ -148,6 +148,7 @@ namespace ys
                 f.locals.push_back(lv);
             }
             f.next_reg = fixed;
+            f.nactvar = fixed;
             if (f.max_reg < fixed) f.max_reg = fixed;
             f.proto.set_param_count(fixed);
             f.proto.set_vararg(pl.is_vararg);
@@ -159,9 +160,13 @@ namespace ys
             FunctionState& f = fs();
             if (!f.params_bound)
                 bind_function_params(ParamListSem{}, f.method_self);
+            release_to_local_watermark();
             BlockState b;
             b.first_local = f.locals.size();
             b.reg_base = f.next_reg;
+            b.base_nactvar = f.nactvar;
+            b.first_label = f.labels.size();
+            b.first_goto = f.pending_gotos.size();
             b.needs_close = false;
             f.blocks.push_back(b);
         }
@@ -171,14 +176,29 @@ namespace ys
             FunctionState& f = fs();
             if (f.blocks.empty()) return;
             const BlockState b = f.blocks.back();
-            f.blocks.pop_back();
-            if (b.needs_close)
+            if (b.needs_close) {
                 emit_abc(OpCode::CLOSE, b.reg_base, 0, 0, false);
+                const std::size_t leaving_idx = f.blocks.size() - 1;
+                for (LoopCtx& lp : f.loop_stack) {
+                    if (lp.outer_block_count <= leaving_idx) {
+                        lp.needs_close = true;
+                        lp.close_min_reg = std::min(lp.close_min_reg, b.reg_base);
+                    }
+                }
+            }
+            if (b.first_label <= f.labels.size())
+                f.labels.resize(b.first_label);
+            for (std::size_t i = b.first_goto; i < f.pending_gotos.size(); ++i) {
+                if (f.pending_gotos[i].nactvar > b.base_nactvar)
+                    f.pending_gotos[i].nactvar = b.base_nactvar;
+            }
             const std::uint32_t end_pc = static_cast<std::uint32_t>(f.proto.code().size());
             for (std::size_t i = b.first_local; i < f.locals.size(); ++i)
                 f.proto.locals()[f.locals[i].debug_index].end_pc = end_pc;
             f.locals.resize(b.first_local);
+            f.nactvar = b.base_nactvar;
             f.next_reg = static_cast<std::uint32_t>(b.first_local);
+            f.blocks.pop_back();
         }
 
         void LoweringContext::mark_block_captured(std::uint32_t local_reg)
@@ -575,6 +595,66 @@ namespace ys
             }
         }
 
+        std::uint32_t LoweringContext::finish_loop_tail(std::int32_t exit_jumps,
+                                                        bool needs_fallthrough_skip)
+        {
+            FunctionState& f = fs();
+            LoopCtx lp = f.loop_stack.back();
+            f.loop_stack.pop_back();
+
+            const bool has_breaks = (lp.break_jumps != kEmptyJumps);
+            const bool need_break_close = has_breaks && lp.needs_close;
+            std::int32_t all_end_jumps = exit_jumps;
+
+            if (need_break_close && needs_fallthrough_skip) {
+                const std::int32_t sj = emit_jump();
+                link_jump(all_end_jumps, sj);
+            }
+
+            std::uint32_t break_stub_pc = 0;
+            if (need_break_close) {
+                break_stub_pc = static_cast<std::uint32_t>(f.proto.code().size());
+                emit_abc(OpCode::CLOSE, lp.close_min_reg, 0, 0, false);
+                const std::int32_t b_end = emit_jump();
+                link_jump(all_end_jumps, b_end);
+            }
+
+            const std::uint32_t after_landing = static_cast<std::uint32_t>(f.proto.code().size());
+            emit_j(OpCode::JMP, 0);
+            patch_jump_list(all_end_jumps, after_landing);
+            if (has_breaks) {
+                patch_jump_list(lp.break_jumps,
+                                need_break_close ? break_stub_pc : after_landing);
+            }
+            return after_landing;
+        }
+
+        void LoweringContext::resolve_function_gotos(FunctionState& f,
+                                                     std::uint32_t epilogue_return_pc)
+        {
+            if (!f.pending_gotos.empty()) {
+                const PendingGoto& gd = f.pending_gotos.back();
+                throw LuaError("no visible label '" + gd.name +
+                               "' for <goto> at line " + std::to_string(gd.line),
+                               gd.byte_off);
+            }
+
+            const std::uint32_t body_end_pc = static_cast<std::uint32_t>(f.proto.code().size());
+            if (epilogue_return_pc >= body_end_pc)
+                throw std::logic_error("epilogue return must precede goto stubs");
+
+            for (const ResolvedGoto& rg : f.resolved_gotos) {
+                const std::uint32_t target =
+                    (rg.target_pc >= body_end_pc) ? epilogue_return_pc : rg.target_pc;
+                const std::uint32_t stub_pc = static_cast<std::uint32_t>(f.proto.code().size());
+                const std::uint32_t close_a = std::min(rg.close_reg, kMaxStack);
+                emit_abc(OpCode::CLOSE, close_a, 0, 0, false);
+                const std::uint32_t jmp_back = emit_j(OpCode::JMP, 0);
+                f.proto.patch_j(jmp_back, target);
+                f.proto.patch_j(rg.jmp_pc, stub_pc);
+            }
+        }
+
         // -------------------------------------------------------------------
         // Arithmetic / unary / comparison expressions
         // -------------------------------------------------------------------
@@ -754,6 +834,13 @@ namespace ys
                                              std::uint32_t want)
         {
             const std::uint32_t n = list.items.count;
+            if (n == 0) {
+                if (want > 0) {
+                    reserve_through(target_base + want);
+                    emit_load_nil_range(target_base, want);
+                }
+                return;
+            }
             if (want == 0) {
                 for (std::uint32_t i = 0; i < n; ++i) {
                     const ExprDesc& e = std::get<ExprDesc>(arena[list.items.begin + i].v);
@@ -761,16 +848,19 @@ namespace ys
                 }
                 return;
             }
-            if (want > 254) throw LuaError("too many values in list", 0);
+            if (want > 254) throw LuaError("too many values in list", cur_byte_off);
 
             reserve_through(target_base + want);
             const std::uint32_t tmp = alloc_contiguous(want);
 
-            std::uint32_t i = 0;
-            for (; i < want && i + 1 < n; ++i)
+            const std::uint32_t nonlast_keep = std::min(n - 1, want);
+            for (std::uint32_t i = 0; i < nonlast_keep; ++i)
                 exp2reg(std::get<ExprDesc>(arena[list.items.begin + i].v), tmp + i);
 
-            if (n > 0 && i == n - 1) {
+            if (n > want) {
+                for (std::uint32_t i = nonlast_keep; i < n; ++i)
+                    exp2reg(std::get<ExprDesc>(arena[list.items.begin + i].v), alloc_reg());
+            } else {
                 const ExprDesc& last = std::get<ExprDesc>(arena[list.items.begin + n - 1].v);
                 const std::uint32_t dst_last = tmp + (n - 1);
                 const std::uint32_t rem = want - (n - 1);
@@ -792,8 +882,6 @@ namespace ys
                     exp2reg(last, dst_last);
                     if (rem > 1) emit_load_nil_range(dst_last + 1, rem - 1);
                 }
-            } else if (n == 0) {
-                emit_load_nil_range(tmp, want);
             }
 
             for (std::uint32_t k = 0; k < want; ++k) {

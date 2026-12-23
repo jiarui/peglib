@@ -306,16 +306,19 @@ namespace ys
 
             struct LocalVecPin {
                 Evaluator& ev;
-                const ValueVec& vals;
-                LocalVecPin(Evaluator& e, const ValueVec& v) : ev(e), vals(v)
+                std::vector<const LuaValue*> pinned;
+                LocalVecPin(Evaluator& e, const ValueVec& v) : ev(e)
                 {
-                    for (const LuaValue& item : vals) ev.m_tmp_roots.push_back(&item);
+                    pinned.reserve(v.size());
+                    for (const LuaValue& item : v) {
+                        pinned.push_back(&item);
+                        ev.m_tmp_roots.push_back(&item);
+                    }
                 }
                 ~LocalVecPin()
                 {
                     auto& roots = ev.m_tmp_roots;
-                    for (const LuaValue& item : vals) {
-                        const LuaValue* ptr = &item;
+                    for (const LuaValue* ptr : pinned) {
                         for (std::size_t i = roots.size(); i-- > 0;) {
                             if (roots[i] == ptr) {
                                 roots.erase(roots.begin() +
