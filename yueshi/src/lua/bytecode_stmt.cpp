@@ -101,12 +101,8 @@ namespace ys
                 lv.is_hidden = is_hidden;
                 lv.start_pc = static_cast<std::uint32_t>(f.proto.code().size());
                 lv.debug_index = static_cast<std::uint32_t>(f.proto.locals().size());
-                if (is_hidden) {
-                    f.proto.add_local(kNoDebugName, lv.reg, lv.start_pc, lv.start_pc);
-                } else {
-                    const std::uint32_t name_const = f.proto.add_string(*lc.heap, name);
-                    f.proto.add_local(name_const, lv.reg, lv.start_pc, lv.start_pc);
-                }
+                const std::uint32_t name_const = f.proto.add_string(*lc.heap, name);
+                f.proto.add_local(name_const, lv.reg, lv.start_pc, lv.start_pc);
                 lc.note_reg(lv.reg);
                 f.locals.push_back(lv);
                 if (!is_hidden) ++f.nactvar;
@@ -235,7 +231,7 @@ namespace ys
                 LocalVar lv;
                 lv.name = names[i].text;
                 lv.reg = r_base + i;
-                lv.is_const = (at == Attrib::Const);
+                lv.is_const = (at == Attrib::Const || at == Attrib::Close);
                 lv.is_close = (at == Attrib::Close);
                 lv.start_pc = start_pc;
                 const std::uint32_t name_const = f.proto.add_string(*lc.heap, lv.name);
@@ -355,7 +351,11 @@ namespace ys
                     const ExprDesc& e =
                         std::get<ExprDesc>(lc.arena[list.items.begin].v);
                     auto& code = lc.fs().proto.code();
-                    if (e.kind == ExprDesc::Kind::Call && !e.parenthesized &&
+                    bool has_tbc = false;
+                    for (const LocalVar& lv : lc.fs().locals) {
+                        if (lv.is_close) { has_tbc = true; break; }
+                    }
+                    if (!has_tbc && e.kind == ExprDesc::Kind::Call && !e.parenthesized &&
                         e.a != kNoInstrPc && e.a < code.size() &&
                         to_opcode(get_op(code[e.a])) == OpCode::CALL) {
                         Instruction tail = (code[e.a] & ~static_cast<Instruction>(0x7Fu)) |
@@ -752,6 +752,7 @@ namespace ys
                 "(for iterator)", "(for state)", "(for control)", "(for closing)"};
             for (std::uint32_t i = 0; i < 4; ++i)
                 push_tracked_local(lc, hidden_names[i], false, true);
+            f.locals.back().is_close = true;
             lc.release_to_local_watermark();
 
             SemValue nlsv = peg::fold_semantic_rule<G, typename G::namelist_tag>(
@@ -765,8 +766,9 @@ namespace ys
                 *this, in, log, cursor);
             const ExprListSem exprs = std::get<ExprListSem>(exsv.v);
 
-            lc.emit_list_fixed(exprs, a_base, 3);
-            lc.emit_load_nil_range(a_base + 3, 1);
+            lc.emit_list_fixed(exprs, a_base, 4);
+            lc.emit_abc(OpCode::TBC, a_base + 3, 0, 0, false);
+            lc.mark_block_captured(a_base + 3);
             lc.release_to_local_watermark();
 
             for (const NameRefSem& nm : names)

@@ -1,6 +1,7 @@
 #include "lua/evaluator.h"
 
 #include <cstdlib>
+#include <cstdio>
 #include <cerrno>
 #include <cstring>
 #include <fstream>
@@ -11,6 +12,7 @@
 #include <variant>
 
 #include "lua/ast.h"
+#include "lua/bytecode_compiler.h"
 #include "lua/compile.h"
 #include "lua/dblib.h"
 #include "lua/corolib.h"
@@ -18,11 +20,13 @@
 #include "lua/iolib.h"
 #include "lua/numops.h"
 #include "lua/oslib.h"
+#include "lua/platform.h"
 #include "lua/strlib.h"
 #include "lua/tablib.h"
 #include "lua/mathlib.h"
 #include "lua/utf8lib.h"
 #include "lua/packagelib.h"
+#include "lua/vm.h"
 
 namespace ys
 {
@@ -50,7 +54,180 @@ namespace ys
             m_main_thread = m_heap.make_thread();
             m_main_thread->status = ThreadStatus::Running;
             m_main_thread->owner_ev = this;
+            m_main_thread->fiber_key = fiber_backend::current_fiber_key();
+            m_heap.set_thread_cleanup(this, &Evaluator::thread_cleanup_thunk);
+            std::string exec_env;
+            if (platform::get_env("YUESHI_EXECUTOR", exec_env)) {
+                if (exec_env == "vm" || exec_env == "bytecode")
+                    m_exec_backend = ExecBackend::Bytecode;
+                else if (exec_env == "tree")
+                    m_exec_backend = ExecBackend::Tree;
+            }
             install_builtins();
+            // Optional first-scene GC diagnostics (off by default; production
+            // and benchmark runs leave these unset).
+            std::string gc_q;
+            if (platform::get_env("YUESHI_GC_QUARANTINE", gc_q) && gc_q != "0")
+                m_heap.set_quarantine(true);
+            std::string gc_s;
+            if (platform::get_env("YUESHI_GC_STRESS", gc_s) && gc_s != "0") {
+                m_heap.set_quarantine(true);
+                std::size_t interval = static_cast<std::size_t>(std::strtoull(gc_s.c_str(), nullptr, 10));
+                m_heap.set_stress_interval(interval ? interval : 1);
+                m_heap.set_gc_stress(true);
+            }
+        }
+
+        Evaluator::~Evaluator()
+        {
+            m_heap.set_gc_stress(false);
+            m_heap.set_thread_cleanup(nullptr, nullptr);
+        }
+
+        void Evaluator::enter_c_call()
+        {
+            ++m_c_calls;
+            const bool in_handler = m_error_handler_depth > 0;
+            if ((!in_handler && m_c_calls >= 200) || (in_handler && m_c_calls >= 225)) {
+                --m_c_calls;
+                if (in_handler) {
+                    LuaError e("error in error handling", 0);
+                    e.err_err(true);
+                    e.obj(LuaValue::str(m_heap.make_string("error in error handling")));
+                    throw e;
+                }
+                throw LuaError("C stack overflow", 0);
+            }
+        }
+
+        void Evaluator::throw_vm_stack_overflow(std::size_t off)
+        {
+            if (m_error_handler_depth > 0) {
+                LuaError e("error in error handling", 0);
+                e.err_err(true);
+                e.obj(LuaValue::str(m_heap.make_string("error in error handling")));
+                throw e;
+            }
+            throw LuaError("stack overflow", off);
+        }
+
+        void Evaluator::thread_cleanup_thunk(void* ctx, Thread* th) noexcept
+        {
+            if (ctx) static_cast<Evaluator*>(ctx)->release_thread_roots(th);
+        }
+
+        std::uint64_t Evaluator::alloc_frame_info_id() noexcept
+        {
+            return ++m_next_info_id;
+        }
+
+        void Evaluator::erase_frame_info_id(std::uint64_t iid) noexcept
+        {
+            if (iid == 0) return;
+            for (auto it = m_frames.rbegin(); it != m_frames.rend(); ++it) {
+                if (it->info_id == iid) {
+                    m_frames.erase(std::next(it).base());
+                    return;
+                }
+            }
+        }
+
+        const Evaluator::FrameInfo* Evaluator::find_frame_info_id(
+            std::uint64_t iid) const noexcept
+        {
+            for (auto it = m_frames.rbegin(); it != m_frames.rend(); ++it)
+                if (it->info_id == iid) return &*it;
+            return nullptr;
+        }
+
+        void Evaluator::release_thread_roots(Thread* th) noexcept
+        {
+            if (!th) return;
+            // Physical-stack ownership: every guard on th's native stack tagged
+            // itself with GetCurrentFiber(), so cleanup matches exactly the
+            // guards that would have run destructors on that stack — never
+            // guards belonging to a live resumer or another coroutine.
+            if (th->fiber_key) {
+                for (std::size_t i = 0; i < m_root_slots.size(); ++i) {
+                    if (m_root_slots[i].used &&
+                        m_root_slots[i].fiber == th->fiber_key)
+                        release_root(static_cast<std::uint32_t>(i),
+                                     m_root_slots[i].gen);
+                }
+                auto& envs = m_env_stack;
+                std::size_t w = 0;
+                for (std::size_t r = 0; r < envs.size(); ++r) {
+                    if (envs[r].fiber != th->fiber_key) envs[w++] = envs[r];
+                }
+                envs.resize(w);
+            }
+
+            std::size_t w = 0;
+            for (std::size_t r = 0; r < m_frames.size(); ++r) {
+                if (m_frames[r].owner_thread != th) m_frames[w++] = std::move(m_frames[r]);
+            }
+            m_frames.resize(w);
+
+            m_suspended_frames.erase(th);
+        }
+
+        void Evaluator::coroutine_before_yield(Thread* th)
+        {
+            if (!th) return;
+            auto& parked = m_suspended_frames[th];
+            parked.clear();
+            std::vector<FrameInfo> keep;
+            keep.reserve(m_frames.size());
+            for (auto& fr : m_frames) {
+                if (fr.owner_thread == th) parked.push_back(std::move(fr));
+                else keep.push_back(std::move(fr));
+            }
+            m_frames = std::move(keep);
+        }
+
+        void Evaluator::coroutine_before_resume(Thread* th)
+        {
+            if (!th) return;
+            th->frame_stack_base = m_frames.size();
+            auto it = m_suspended_frames.find(th);
+            if (it != m_suspended_frames.end()) {
+                m_frames.reserve(m_frames.size() + it->second.size());
+                for (auto& fr : it->second) m_frames.push_back(std::move(fr));
+                m_suspended_frames.erase(it);
+            }
+        }
+
+        void Evaluator::coroutine_after_finish(Thread* th)
+        {
+            if (!th) return;
+            std::size_t w = 0;
+            for (std::size_t r = 0; r < m_frames.size(); ++r) {
+                if (m_frames[r].owner_thread != th)
+                    m_frames[w++] = std::move(m_frames[r]);
+            }
+            m_frames.resize(w);
+            m_suspended_frames.erase(th);
+        }
+
+        Closure* Evaluator::try_compile_bytecode_closure(
+            const std::string& source, const std::string& chunkname,
+            std::optional<LuaValue> env, std::string& error_out)
+        {
+            error_out.clear();
+            auto bc = compile_bytecode<peg::diag_full>(m_heap, source, chunkname);
+            if (!bc) {
+                for (std::size_t i = 0; i < bc.errors.size(); ++i) {
+                    if (i) error_out += '\n';
+                    error_out += bc.errors[i];
+                }
+                if (error_out.empty()) error_out = chunkname + ": syntax error";
+                return nullptr;
+            }
+            Closure* clo = make_root_closure(*this, bc.proto, env);
+            LuaValue anchor = LuaValue::closure(clo);
+            RootGuard pin(*this, anchor);
+            clo->chunk = nullptr;
+            return clo;
         }
 
         ValueVec Evaluator::run(AstDocument doc)
@@ -75,9 +252,12 @@ namespace ys
             frame.name = "?";
             frame.namewhat = "main";
             frame.source = owner->name;
+            frame.owner_thread = m_running;
             frame.source_text = &owner->document.text_store().source;
+            const std::uint64_t chunk_info_id = alloc_frame_info_id();
+            frame.info_id = chunk_info_id;
             m_frames.push_back(std::move(frame));
-            FrameGuard frame_pop{*this, /*with_depth=*/false};
+            FrameGuard frame_pop{*this, /*with_depth=*/false, chunk_info_id};
             Control c = eval_block_pinned(chunk.body, chunk_env);
             frame_pop.pop();
             if (c.flow == Flow::Return)
@@ -187,7 +367,8 @@ namespace ys
 
         ValueVec b_tonumber(Evaluator& ev, ValueVec args)
         {
-            if (args.empty()) return {LuaValue::nil()};
+            if (args.empty())
+                throw LuaError("bad argument #1 to 'tonumber' (value expected)", 0);
             const LuaValue& v = args[0];
             if (v.is_number()) return {v};
             if (v.is_str()) {
@@ -265,7 +446,15 @@ namespace ys
         {
             if (args.empty())
                 throw LuaError("bad argument #1 to 'pcall' (value expected)", 0);
+            Evaluator::VecRootGuard args_pin{ev, args};
             LuaValue f = args[0];
+            struct BoundaryScope {
+                Evaluator& ev;
+                const char* prev;
+                explicit BoundaryScope(Evaluator& e, const char* nm) noexcept
+                    : ev(e), prev(e.c_boundary_name_ref()) { e.c_boundary_name_ref() = nm; }
+                ~BoundaryScope() { ev.c_boundary_name_ref() = prev; }
+            } bscope(ev, "pcall");
             ValueVec call_args(args.begin() + 1, args.end());
             try {
                 ValueVec results = ev.call_value(f, std::move(call_args), 0);
@@ -275,6 +464,7 @@ namespace ys
                 return ret;
             }
             catch (const LuaError& e) {
+                if (e.err_err()) throw;
                 ValueVec ret;
                 ret.push_back(LuaValue::boolean(false));
                 // error() with nil/no args: return nil (not a string rendering).
@@ -290,18 +480,27 @@ namespace ys
         }
 
         // xpcall(f, handler, ...): like pcall, but on error invokes
-        // handler(err) first. Returns false, handler-result. If the handler
-        // itself errors, that error propagates (natural: the second
-        // call_value throws, escaping xpcall).
+        // handler(err) first. Returns false, handler-result. An ordinary error
+        // thrown by the handler propagates (matching existing tree contract);
+        // LUA_ERRERR ("error in error handling") during handler execution
+        // returns (false, "error in error handling") instead of recursing.
         ValueVec b_xpcall(Evaluator& ev, ValueVec args)
         {
             if (args.size() < 2)
                 throw LuaError("bad argument to 'xpcall' (expected 2 values)", 0);
+            Evaluator::VecRootGuard args_pin{ev, args};
             LuaValue f = args[0];
             LuaValue handler = args[1];
             // Pin the handler across the protected call: if f() allocates and
             // triggers gc_step, the handler (held only here) could be freed.
             Evaluator::RootGuard handler_pin{ev, handler};
+            struct BoundaryScope {
+                Evaluator& ev;
+                const char* prev;
+                explicit BoundaryScope(Evaluator& e, const char* nm) noexcept
+                    : ev(e), prev(e.c_boundary_name_ref()) { e.c_boundary_name_ref() = nm; }
+                ~BoundaryScope() { ev.c_boundary_name_ref() = prev; }
+            } bscope(ev, "xpcall");
             ValueVec call_args(args.begin() + 2, args.end());
             try {
                 ValueVec results = ev.call_value(f, std::move(call_args), 0);
@@ -317,12 +516,30 @@ namespace ys
                         ? e.obj()
                         : LuaValue::str(ev.heap().make_string(
                             ev.format_runtime_error(e))));
-                ValueVec h_results = ev.call_value(
-                    handler, {err_val}, 0);
-                ValueVec ret;
-                ret.push_back(LuaValue::boolean(false));
-                for (auto&& r : h_results) ret.push_back(std::move(r));
-                return ret;
+                Evaluator::RootGuard err_val_pin{ev, err_val};
+                auto make_err_err_ret = [&]() -> ValueVec {
+                    return {LuaValue::boolean(false),
+                            LuaValue::str(ev.heap().make_string("error in error handling"))};
+                };
+                if (e.err_err()) return make_err_err_ret();
+
+                struct HandlerScope {
+                    Evaluator& ev;
+                    explicit HandlerScope(Evaluator& x) noexcept
+                        : ev(x) { ++ev.error_handler_depth_ref(); }
+                    ~HandlerScope() { --ev.error_handler_depth_ref(); }
+                } hscope(ev);
+                try {
+                    ValueVec h_results = ev.call_value(
+                        handler, {err_val}, 0);
+                    ValueVec ret;
+                    ret.push_back(LuaValue::boolean(false));
+                    for (auto&& r : h_results) ret.push_back(std::move(r));
+                    return ret;
+                } catch (const LuaError& he) {
+                    if (he.err_err()) return make_err_err_ret();
+                    throw;
+                }
             }
         }
 
@@ -556,6 +773,7 @@ namespace ys
             if (opt == "isrunning")
                 return {LuaValue::boolean(h.gc_running())};
             if (opt == "collect") {
+                ev.trim_vm_roots_for_gc();
                 ev.gc_force();
                 return {LuaValue::integer(
                     static_cast<long long>(h.live_bytes() / 1024))};
@@ -563,6 +781,7 @@ namespace ys
             if (opt == "step") {
                 // arg is a data-size hint; ignored in stop-the-world (one full
                 // cycle per step). Returns true (boolean).
+                ev.trim_vm_roots_for_gc();
                 ev.gc_force();
                 return {LuaValue::boolean(true)};
             }
@@ -627,16 +846,31 @@ namespace ys
         }
 
         // load(chunk [, chunkname [, mode [, env]]])
-        // Compiles a Lua source string into a callable closure. Returns
-        // (closure) on success, (nil, errmsg) on parse error. `mode` accepts
-        // "t" (text only), "b" (binary — not supported), "bt" (both, default).
-        // `env` is the _ENV table for the loaded chunk (defaults to _G).
+        // Compiles a Lua source string (or reader function pieces) into a
+        // callable closure. Returns (closure) on success, (nil, errmsg) on
+        // compile error. `mode` accepts "t" (text), "b" (binary-only; binary
+        // chunks land in M5.5), "bt" (both, default). `env` binds _ENV.
         ValueVec b_load(Evaluator& ev, ValueVec args)
         {
             LuaValue chunk = args.size() >= 1 ? args[0] : LuaValue::nil();
             std::string source;
             if (chunk.is_str()) {
                 source = chunk.as_str()->data;
+            } else if (chunk.is_callable()) {
+                Evaluator::RootGuard reader_pin{ev, chunk};
+                for (int iter = 0; iter < 1000000; ++iter) {
+                    ValueVec piece = ev.call_value(chunk, {}, 0);
+                    if (piece.empty() || piece[0].is_nil()) break;
+                    if (!piece[0].is_str()) {
+                        return {LuaValue::nil(),
+                                LuaValue::str(ev.heap().make_string(
+                                    "reader function must return a string"))};
+                    }
+                    if (piece[0].as_str()->data.empty()) break; // empty piece = EOF
+                    source += piece[0].as_str()->data;
+                    if (source.size() > (512u * 1024u * 1024u))
+                        throw LuaError("chunk too big", 0);
+                }
             } else {
                 return {LuaValue::nil(),
                         LuaValue::str(ev.heap().make_string(
@@ -650,7 +884,7 @@ namespace ys
             if (mode.find('t') == std::string::npos) {
                 return {LuaValue::nil(),
                         LuaValue::str(ev.heap().make_string(
-                            "attempt to load a binary chunk (not available)"))};
+                            "attempt to load a text chunk"))};
             }
 
             // env: the _ENV for the loaded chunk. Default: _G.
@@ -662,6 +896,17 @@ namespace ys
             std::string name = (args.size() >= 2 && args[1].is_str())
                 ? args[1].as_str()->data
                 : (source.size() <= 40 ? source : source.substr(0, 40));
+
+            if (ev.exec_backend() == ExecBackend::Bytecode) {
+                std::optional<LuaValue> env_val = LuaValue::table(env_table);
+                if (args.size() >= 4 && !args[3].is_nil()) env_val = args[3];
+                std::string err;
+                Closure* clo = ev.try_compile_bytecode_closure(source, name, env_val, err);
+                if (!clo)
+                    return {LuaValue::nil(),
+                            LuaValue::str(ev.heap().make_string(std::move(err)))};
+                return {LuaValue::closure(clo)};
+            }
 
             ParseResult pr = compile_source(std::move(source), name);
             if (!pr) {
@@ -710,6 +955,20 @@ namespace ys
                                ": No such file or directory", 0);
             }
             std::string source{std::istreambuf_iterator<char>{is}, {}};
+
+            if (ev.exec_backend() == ExecBackend::Bytecode) {
+                std::string err;
+                Closure* clo = ev.try_compile_bytecode_closure(source, "@" + path,
+                                                              std::nullopt, err);
+                if (!clo) {
+                    LuaError le(err, 0);
+                    le.position(err);
+                    throw le;
+                }
+                LuaValue fv = LuaValue::closure(clo);
+                Evaluator::RootGuard pin(ev, fv);
+                return ev.call_value(fv, {}, 0);
+            }
 
             ParseResult pr = compile_source(std::move(source), path);
             if (!pr) {
@@ -768,6 +1027,17 @@ namespace ys
             add("load",      builtins::b_load);
             add("loadstring", builtins::b_load);   // alias
             add("dofile",    builtins::b_dofile);
+
+            for (const char* yn : {"pcall", "xpcall"}) {
+                auto it = m_G->hash.find(str_key(yn));
+                if (it != m_G->hash.end() && it->second.is_builtin())
+                    it->second.as_builtin()->yieldable = true;
+            }
+            for (const char* gs : {"pcall", "xpcall", "dofile"}) {
+                auto it = m_G->hash.find(str_key(gs));
+                if (it != m_G->hash.end() && it->second.is_builtin())
+                    it->second.as_builtin()->gc_safe = true;
+            }
         }
 
         std::shared_ptr<ChunkOwner>
@@ -803,6 +1073,13 @@ namespace ys
         {
             if (m_gc_depth > 0) return;            // suppress re-entry
             if (!m_heap.gc_running()) return;      // stopped (collectgarbage"stop")
+            if (m_depth > 0 || m_c_builtin_depth > 0) {
+                return; // nested/builtin C++ locals not rooted
+            }
+            if (m_heap.gc_stress()) {
+                if (m_heap.stress_tick()) gc_force();
+                return;
+            }
             // Only collect at the outermost (chunk-level) statement boundary.
             // Nested closure calls (m_depth > 0) may be running inside a C++
             // builtin (table.sort, string.gsub, pcall, ...) that holds LuaValues
@@ -818,36 +1095,34 @@ namespace ys
         {
             if (m_gc_depth > 0) return;            // suppress re-entry
             ++m_gc_depth;
+            // GC roots come ONLY from real execution state: globals, live
+            // threads (each Thread traces its own VM stack, frames, upvalues
+            // and resume/yield buffers), active lexical scopes, and self-owned
+            // C++ root slots. Debug-only FrameInfo records are deliberately NOT
+            // GC roots, so debug-frame bookkeeping bugs cannot cause UAF.
             m_heap.collect([this](Heap::MarkVisitor mv) {
                 mv(static_cast<GCObject*>(m_G));          // _G
                 if (m_main_thread) mv(static_cast<GCObject*>(m_main_thread));
                 if (m_running) mv(static_cast<GCObject*>(m_running));
                 if (m_string_mt) mv(static_cast<GCObject*>(m_string_mt));
-                for (Environment* e : m_env_stack)        // active scopes
-                    mv(static_cast<GCObject*>(e));
-                for (const LuaValue* v : m_tmp_roots) mv(*v);  // C++-pinned
-                for (const auto& fr : m_frames) mv(fr.func);   // debug frames
+                if (m_ipairs_iter) mv(static_cast<GCObject*>(m_ipairs_iter));
+                for (const auto& e : m_env_stack)         // active scopes
+                    mv(static_cast<GCObject*>(e.env));
+                for (const auto& s : m_root_slots)        // self-owned C++ pins
+                    if (s.used) mv(s.val);
                 if (m_hook.func.is_callable()) mv(m_hook.func); // active hook
             });
-            // Run finalizers (__gc) for objects resurrected by this collection.
-            // The Heap queued them with their __gc closure; we call each here,
-            // OUTSIDE the mark/sweep critical section. Each call may allocate
-            // (and thus may re-enter gc_step), but m_gc_depth suppresses that.
             auto finz = m_heap.take_finalizers();
             for (auto& [obj, mm] : finz) {
                 if (!mm.is_callable()) continue;
                 LuaValue self = LuaValue::from_gc(obj);
-                // Errors in __gc must not crash the collector: contain them so
-                // the next finalizer still runs. Reference Lua propagates the
-                // error, but containing it is safer for a tree-walker (the
-                // error would unwind through sweep, corrupting the Heap state).
                 try {
+                    YieldBlockScope yblock{*this};
                     RootGuard self_pin{*this, self};
                     RootGuard mm_pin{*this, mm};
                     (void)call_value(mm, {self}, 0);
                 }
                 catch (const LuaError&) {
-                    // Swallow: finalizer errors do not abort the collection.
                 }
             }
             --m_gc_depth;
@@ -881,6 +1156,10 @@ namespace ys
             ++m_hook_depth;
             m_hook_active = true;
             try {
+                // Yielding inside a hook callback would freeze m_hook_depth and
+                // m_hook_active on a suspended fiber and break hook suppression
+                // on the resumer; hooks must complete on their own stack.
+                YieldBlockScope hook_yblock{*this};
                 (void)call_value(m_hook.func, std::move(hargs), 0);
             }
             catch (...) {
@@ -895,11 +1174,29 @@ namespace ys
         // -------------------------------------------------------------------
         // <close> scope-exit finalization
         // -------------------------------------------------------------------
+        void Evaluator::call_close_handler(const LuaValue& mm, const LuaValue& v,
+                                           const LuaValue& err, std::size_t off)
+        {
+            YieldBlockScope yblock{*this};
+            RootGuard mm_pin{*this, mm};
+            RootGuard v_pin{*this, v};
+            RootGuard err_pin{*this, err};
+            (void)call_value(mm, {v, err}, off);
+        }
+
         void Evaluator::close_scope(Environment* env, std::size_t off)
         {
             if (env->close_vars.empty()) return;
             // Close in reverse declaration order (last-declared first), matching
-            // Lua 5.4 §3.3.7. A value that is nil or false is not closed.
+            // Lua 5.4 §3.3.7. A value that is nil or false is not closed. If one
+            // __close errors, keep closing the remaining slots and propagate the
+            // last error (Lua 5.4 close semantics).
+            bool failed = false;
+            std::string last_msg;
+            LuaValue last_obj = LuaValue::nil();
+            bool last_from_error = false;
+            std::string last_pos;
+            RootGuard last_obj_pin{*this, last_obj};
             for (auto it = env->close_vars.rbegin();
                  it != env->close_vars.rend(); ++it) {
                 const std::string& name = *it;
@@ -908,17 +1205,41 @@ namespace ys
                 const LuaValue& v = vit->second;
                 if (v.is_nil() || (v.is_bool() && !v.as_bool())) continue;
                 LuaValue mm = getmetamethod(v, "__close");
-                if (mm.is_nil()) {
-                    // Per Lua 5.4, a <close> value with no __close is an error
-                    // at close time (not at declaration).
-                    throw LuaError("attempt to close a " +
-                                   type_name_meta(v) +
-                                   " value (no __close metamethod)", off);
+                try {
+                    if (mm.is_nil()) {
+                        throw LuaError("attempt to close a " +
+                                       type_name_meta(v) +
+                                       " value (no __close metamethod)", off);
+                    }
+                    // Tree close passes (value); keep 1-arg tree contract for
+                    // normal exits unless an error object is being delivered.
+                    if (!failed)
+                        (void)call_value(mm, {v}, off);
+                    else
+                        (void)call_value(mm, {v, last_from_error || !last_obj.is_nil()
+                                                       ? last_obj : LuaValue::str(
+                                                            m_heap.make_string(last_msg))}, off);
+                } catch (LuaError& ce) {
+                    if (ce.err_err()) throw;
+                    failed = true;
+                    if (!ce.has_position() && !ce.from_error())
+                        ce.position(format_runtime_error(ce));
+                    last_msg = ce.has_position() ? ce.position() : ce.what();
+                    last_from_error = ce.from_error();
+                    last_pos = ce.has_position() ? ce.position() : std::string{};
+                    if (!ce.obj().is_nil() || ce.from_error())
+                        last_obj = ce.obj();
+                    else
+                        last_obj = LuaValue::str(m_heap.make_string(last_msg));
+                    last_obj_pin.set(last_obj);
                 }
-                // __close(value): single argument (the to-be-closed value).
-                RootGuard v_pin{*this, v};
-                RootGuard mm_pin{*this, mm};
-                (void)call_value(mm, {v}, off);
+            }
+            if (failed) {
+                LuaError err(last_msg, off);
+                err.obj(last_obj);
+                err.from_error(last_from_error);
+                if (!last_pos.empty()) err.position(last_pos);
+                throw err;
             }
         }
 
@@ -954,36 +1275,43 @@ namespace ys
                 }
                 labels.built = true;
             }
-            for (std::size_t i = 0; i < blk.stmts.size(); ++i) {
-                if (!blk.stmts[i]) continue;
-                // Statement boundary: a safe point to collect. Roots cover the
-                // active environment chain + globals, so every live local is
-                // reachable; no expression is half-evaluated here.
-                gc_step();
-                tick_count_hook();
-                // Set cur_off BEFORE eval_stat so the line hook fires pre-statement.
-                m_frames.back().cur_off = blk.stmts[i]->start();
-                if (m_hook.mask & HOOK_LINE) {
-                    int ln = static_cast<int>(offset_to_line(m_frames.back().cur_off));
-                    if (ln != m_hook.last_line) {
-                        m_hook.last_line = ln;
-                        fire_hook("line", ln);
+            try {
+                for (std::size_t i = 0; i < blk.stmts.size(); ++i) {
+                    if (!blk.stmts[i]) continue;
+                    // Statement boundary: a safe point to collect. Roots cover the
+                    // active environment chain + globals, so every live local is
+                    // reachable; no expression is half-evaluated here.
+                    gc_step();
+                    tick_count_hook();
+                    // Set cur_off BEFORE eval_stat so the line hook fires pre-statement.
+                    m_frames.back().cur_off = blk.stmts[i]->start();
+                    if (m_hook.mask & HOOK_LINE) {
+                        int ln = static_cast<int>(offset_to_line(m_frames.back().cur_off));
+                        if (ln != m_hook.last_line) {
+                            m_hook.last_line = ln;
+                            fire_hook("line", ln);
+                        }
                     }
-                }
-                Control c = eval_stat(*blk.stmts[i], env);
-                if (c.flow == Flow::Normal) continue;
-                if (c.flow == Flow::Goto) {
-                    auto it = labels.m.find(c.label);
-                    if (it != labels.m.end()) {
-                        i = it->second;        // land at the Label (a no-op);
-                        continue;              // ++i moves past it
+                    Control c = eval_stat(*blk.stmts[i], env);
+                    if (c.flow == Flow::Normal) continue;
+                    if (c.flow == Flow::Goto) {
+                        auto it = labels.m.find(c.label);
+                        if (it != labels.m.end()) {
+                            i = it->second;        // land at the Label (a no-op);
+                            continue;              // ++i moves past it
+                        }
+                        // Not in this block: the goto exits this scope — close.
                     }
-                    // Not in this block: the goto exits this scope — close.
+                    // Non-normal exit (Break/Return/unresolved-Goto): close any
+                    // <close> locals declared directly in this scope, then propagate.
+                    close_scope(env, c.off);
+                    return c;
                 }
-                // Non-normal exit (Break/Return/unresolved-Goto): close any
-                // <close> locals declared directly in this scope, then propagate.
-                close_scope(env, c.off);
-                return c;
+            } catch (const CoroutineCloseSignal&) {
+                // coroutine.close unwinds through normal Lua scopes and runs
+                // their <close> handlers before leaving the coroutine.
+                close_scope(env, 0);
+                throw;
             }
             // Normal end of block: close <close> locals in reverse order.
             close_scope(env, 0);
@@ -1032,7 +1360,8 @@ namespace ys
                             env->var_order.push_back(x.names[i].str());
                             // Record <const> attribute for later enforcement.
                             if (i < x.attribs.size() &&
-                                x.attribs[i] == Attrib::Const) {
+                                (x.attribs[i] == Attrib::Const ||
+                                 x.attribs[i] == Attrib::Close)) {
                                 env->consts.insert(x.names[i].str());
                             }
                             // Record <close> attribute for scope-exit finalization.
@@ -1063,11 +1392,9 @@ namespace ys
                                 ValueVec cargs = eval_explist(call.args, env);
                                 NameDesc nd = describe_prefix(*call.func, env);
                                 m_frames.back().suppress_return = true;
-                                const NameDesc* saved = m_call_nd;
-                                m_call_nd = &nd;
+                                NameDescScope nd_scope{*this, nd};
                                 c.vals = call_value(f, std::move(cargs),
                                                     v0.start(), /*tail=*/true);
-                                m_call_nd = saved;
                                 return c;
                             }
                             if (holds<MethodCall>(v0)) {
@@ -1265,12 +1592,27 @@ namespace ys
                             make_closure(&x.body, env, env->env_table, va));
                         materialize_upvalues(clo.as_closure());  // eager (§3.3.7)
                         // Base name.
+                        const std::string bkey{nm.fields[0].view()};
+                        NameDesc cur_nd;
+                        cur_nd.name = bkey;
+                        for (Environment* e = env; e; e = e->parent) {
+                            if (e->vars.count(bkey)) {
+                                cur_nd.kind = NameKind::Local;
+                                break;
+                            }
+                        }
+                        if (cur_nd.kind == NameKind::None) {
+                            cur_nd.kind = NameKind::Global;
+                        }
                         LuaValue base = lookup(env, nm.fields[0].view());
                         // Intermediate table fields.
                         const std::size_t walk_end = nm.method
                             ? nm.fields.size() : nm.fields.size() - 1;
                         for (std::size_t i = 1; i < walk_end; ++i) {
-                            base = index_get(base, nm.fields[i].view(), node.start());
+                            base = index_get(base, nm.fields[i].view(),
+                                             node.start(), cur_nd);
+                            cur_nd.kind = NameKind::Field;
+                            cur_nd.name = nm.fields[i].str();
                         }
                         if (nm.fields.size() == 1 && !nm.method) {
                             // function f() ... end  -> global/local f
@@ -1281,13 +1623,13 @@ namespace ys
                             // with the method's implicit self = parent.
                             index_set(base,
                                       LuaValue::str(m_heap.make_string(nm.method->str())),
-                                      clo, node.start());
+                                      clo, node.start(), cur_nd);
                         }
                         else {
                             // a.b = closure
                             index_set(base,
                                       LuaValue::str(m_heap.make_string(nm.fields.back().str())),
-                                      clo, node.start());
+                                      clo, node.start(), cur_nd);
                         }
                         return {};
                     }
@@ -1668,6 +2010,20 @@ namespace ys
             index_set(obj, key, std::move(v), off);
         }
 
+        LuaValue Evaluator::rt_index_get(const LuaValue& obj,
+                                         const LuaValue& key, std::size_t off,
+                                         const NameDesc& nd)
+        {
+            return index_get(obj, key, off, nd);
+        }
+
+        void Evaluator::rt_index_set(const LuaValue& obj, const LuaValue& key,
+                                     LuaValue v, std::size_t off,
+                                     const NameDesc& nd)
+        {
+            index_set(obj, key, std::move(v), off, nd);
+        }
+
         ValueVec Evaluator::eval_explist(const std::vector<Box>& exprs,
                                          Environment* env)
         {
@@ -1701,7 +2057,7 @@ namespace ys
                 const Index& idx = get<Index>(target);
                 LuaValue obj = eval_scalar(*idx.obj, env);
                 LuaValue key = eval_scalar(*idx.key, env);
-                index_set(obj, key, v, off);
+                index_set(obj, key, v, off, describe_prefix(*idx.obj, env));
                 return;
             }
             if (holds<Field>(target)) {
@@ -1710,7 +2066,7 @@ namespace ys
                 LuaValue obj = eval_scalar(*fld.obj, env);
                 index_set(obj,
                           LuaValue::str(m_heap.make_string(fld.name.str())),
-                          v, off);
+                          v, off, describe_prefix(*fld.obj, env));
                 return;
             }
             throw LuaError("attempt to assign to a non-variable", off);
@@ -1730,13 +2086,11 @@ namespace ys
         {
             // Named-tier form: set the active NameDesc so the
             // "attempt to call" throw site can name the variable. Scoped via
-            // save/restore so nested calls (e.g. __call metamethod dispatch)
-            // don't inherit the outer name.
-            const NameDesc* saved = m_call_nd;
-            m_call_nd = &nd;
-            ValueVec r = call_value(f, std::move(args), off, /*tail=*/false);
-            m_call_nd = saved;
-            return r;
+            // RAII so exceptions cannot leave m_call_nd dangling; nested calls
+            // inside the callee do not inherit the outer name (cleared in
+            // the 4-arg call_value below).
+            NameDescScope nd_scope{*this, nd};
+            return call_value(f, std::move(args), off, /*tail=*/false);
         }
 
         ValueVec Evaluator::call_value(const LuaValue& f, ValueVec args,
@@ -1750,28 +2104,62 @@ namespace ys
             // freed mid-call.
             RootGuard f_pin{*this, f};
             if (!f.is_callable()) {
-                // __call metamethod: Lua calls __call(f, ...) — the original
-                // (non-callable) value becomes the first argument.
-                LuaValue mm = getmetamethod(f, "__call");
-                if (!mm.is_callable()) {
-                    // Named-tier error: if a NameDesc is active,
-                    // produce "attempt to call global 'x' (a <type> value)"
-                    // instead of the degraded "attempt to call a <type> value".
-                    if (m_call_nd && m_call_nd->is_some())
-                        throw LuaError("attempt to call " +
-                                       index_err_msg(f, *m_call_nd), off);
-                    throw LuaError("attempt to call a " +
-                                   type_name_meta(f) + " value", off);
+                // __call chain: follow __call links iteratively (each link may
+                // itself be a table with __call, up to MAXTAGLOOP bound).
+                LuaValue cur = f;
+                RootGuard cur_pin{*this, cur};
+                ValueVec cur_args = std::move(args);
+                for (int hops = 0; hops < 200; ++hops) {
+                    LuaValue mm = getmetamethod(cur, "__call");
+                    RootGuard mm_pin{*this, mm};
+                    if (mm.is_nil()) {
+                        if (hops == 0 && m_call_nd && m_call_nd->is_some())
+                            throw LuaError("attempt to call " +
+                                           index_err_msg(cur, *m_call_nd), off);
+                        throw LuaError("attempt to call a " +
+                                       type_name_meta(cur) + " value", off);
+                    }
+                    cur_args.insert(cur_args.begin(), cur);
+                    if (mm.is_callable())
+                        return call_value(mm, std::move(cur_args), off, tail);
+                    cur = mm;
+                    cur_pin.set(cur);
                 }
-                args.insert(args.begin(), f);
-                return call_value(mm, std::move(args), off, tail);
+                throw LuaError("'__call' chain too long; possible loop", off);
             }
+            // Do not let an outer call-site NameDesc leak into nested calls
+            // made by the callee (e.g. builtins calling callbacks).
+            struct ActiveNdClear {
+                Evaluator& ev;
+                const NameDesc* prev;
+                explicit ActiveNdClear(Evaluator& e) noexcept : ev(e), prev(e.m_call_nd)
+                { e.m_call_nd = nullptr; }
+                ~ActiveNdClear() { ev.m_call_nd = prev; }
+            } active_nd_clear(*this);
             if (f.is_builtin()) {
+                Builtin* b = f.as_builtin();
                 fire_hook(tail ? "tail call" : "call");
-                Builtin* prev = m_current_builtin;
-                m_current_builtin = f.as_builtin();
-                ValueVec r = f.as_builtin()->fn(*this, std::move(args));
-                m_current_builtin = prev;
+                struct BuiltinScope {
+                    Evaluator& ev;
+                    Builtin* prev;
+                    bool block_yield;
+                    bool fn_gc_safe;
+                    explicit BuiltinScope(Evaluator& e, Builtin* fn) noexcept
+                        : ev(e), prev(e.m_current_builtin),
+                          block_yield(!fn->yieldable), fn_gc_safe(fn->gc_safe)
+                    {
+                        ev.m_current_builtin = fn;
+                        if (!fn_gc_safe) ++ev.m_c_builtin_depth;
+                        if (block_yield) ++ev.m_yield_block_depth;
+                    }
+                    ~BuiltinScope()
+                    {
+                        if (block_yield) --ev.m_yield_block_depth;
+                        if (!fn_gc_safe) --ev.m_c_builtin_depth;
+                        ev.m_current_builtin = prev;
+                    }
+                } bscope(*this, b);
+                ValueVec r = b->fn(*this, std::move(args));
                 // Tail calls to C functions still produce a return event (only
                 // the caller's return is suppressed; the C call's own return
                 // fires normally).
@@ -1783,9 +2171,15 @@ namespace ys
 
             // Closure call. Depth guard prevents C-stack overflow on runaway
             // recursion (keeps ASan from segfaulting).
+            CCallScope ccscope(*this);
             if (++m_depth > 200) {
                 --m_depth;
-                throw LuaError("stack overflow", off);
+                if (m_error_handler_depth > 0) {
+                    LuaError e("error in error handling", 0);
+                    e.err_err(true);
+                    throw e;
+                }
+                throw LuaError("C stack overflow", off);
             }
             Closure* clo = f.as_closure();
             const FuncBody& fb = *clo->body;
@@ -1832,21 +2226,22 @@ namespace ys
                 df.source_text = &m_source_text;
             }
             if (m_hook_active) df.namewhat = "hook";
+            df.owner_thread = m_running;
+            const std::uint64_t frame_info_id = alloc_frame_info_id();
+            df.info_id = frame_info_id;
             m_frames.push_back(std::move(df));
-            // Pops the frame (and the m_depth unit) even when the body, or a
-            // hook, throws.
-            FrameGuard frame_pop{*this, /*with_depth=*/true};
+            // Removes this exact frame (and the m_depth unit) even when the body,
+            // a nested coroutine switch, or a hook throws.
+            FrameGuard frame_pop{*this, /*with_depth=*/true, frame_info_id};
             // Fire the call hook (or "tail call"). This happens after the frame
             // is pushed so getinfo(2) inside the hook resolves to the callee.
             // Reset the per-line tracker so the first line fires a line hook.
-            m_hook.last_line = -1;
+            if (m_hook_depth == 0) m_hook.last_line = -1;
             fire_hook(tail ? "tail call" : "call");
             Control c = eval_block_pinned(get<Block>(*fb.body), frame);
-            // If the CALLER (not us) was a tail call, it set suppress_return on
-            // its own frame before invoking us — that's handled by the caller's
-            // call_value frame, not here. We always fire our own return event
-            // unless a tail-return into US marked THIS frame suppress_return.
-            bool suppress = m_frames.back().suppress_return;
+            bool suppress = false;
+            if (const FrameInfo* fpi = find_frame_info_id(frame_info_id))
+                suppress = fpi->suppress_return;
             frame_pop.pop();
             if (!suppress)
                 fire_hook("return");
@@ -1880,11 +2275,8 @@ namespace ys
             args.push_back(self);
             for (LuaValue& a : eval_explist(mc.args, env))
                 args.push_back(std::move(a));
-            const NameDesc* saved = m_call_nd;
-            m_call_nd = &nd;
-            ValueVec r = call_value(func, std::move(args), off, tail);
-            m_call_nd = saved;
-            return r;
+            NameDescScope nd_scope{*this, nd};
+            return call_value(func, std::move(args), off, tail);
         }
 
         // -------------------------------------------------------------------
@@ -1931,6 +2323,7 @@ namespace ys
 
         std::string Evaluator::format_runtime_error(const LuaError& e) const
         {
+            if (e.err_err()) return e.what();
             if (e.has_position()) return e.position();
             // error()-generated errors are already prefixed (b_error does it).
             if (e.from_error()) return e.what();

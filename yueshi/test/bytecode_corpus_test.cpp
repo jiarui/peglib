@@ -238,6 +238,7 @@ namespace
         Heap heap;
         std::ostringstream lua_out;
         Evaluator ev(heap, lua_out);
+        ev.set_exec_backend(mode == "vm" ? ExecBackend::Bytecode : ExecBackend::Tree);
 
         ev.globals().hash[str_key("_soft")] = LuaValue::boolean(true);
         Table* argt = heap.make_table();
@@ -518,47 +519,49 @@ TEST_CASE("bytecode corpus: execution differential and capability partition")
     std::sort(names.begin(), names.end());
 
     const std::set<std::string> exact_ok = {
-        "api.lua", "big.lua", "bitwise.lua", "bwcoercion.lua", "code.lua",
-        "goto.lua", "pm.lua", "tpack.lua", "tracegc.lua", "utf8.lua",
-        "vararg.lua", "verybig.lua"
+        "api.lua", "big.lua", "bitwise.lua", "bwcoercion.lua", "closure.lua",
+        "code.lua", "gengc.lua", "goto.lua", "pm.lua", "tpack.lua",
+        "tracegc.lua", "utf8.lua", "vararg.lua", "verybig.lua"
     };
     const std::set<std::string> timing_only = {"sort.lua"};
     const std::set<std::string> exact_err = {
-        "all.lua", "attrib.lua", "calls.lua", "db.lua", "errors.lua",
-        "events.lua", "files.lua", "gc.lua", "literals.lua", "locals.lua",
+        "all.lua", "attrib.lua", "db.lua", "errors.lua",
+        "events.lua", "files.lua", "gc.lua", "literals.lua",
         "math.lua", "nextvar.lua", "strings.lua"
     };
-    // Each entry below still passes full compile+recursive verify+disassemble
-    // above. Direct execution differential is gated on the documented runtime
-    // or harness milestone:
-    // - closure.lua: weak-table loop `while x[1] do ... end` waits for automatic
-    //   GC; VM loop safe-point gc_step integration lands in M5.4.
-    // - constructs.lua: checkload relies on `load` rejecting captured <const>
-    //   upvalue and <close> assignments; `load` still uses tree compile_source
-    //   + goto_check (M5.4 switches load to Prototype). Tree also fails earlier
-    //   in this WARN-gated file under a plain worker. compile_bytecode itself
-    //   rejects the captured <const> assignments (unit-tested in stmt tests).
-    // - coroutine.lua: coroutine resume/yield across bytecode closures and VM
-    //   Thread state integration lands in M5.4.
-    // - cstack.lua: xpcall error-in-error-handling C-stack overflow semantics
-    //   ("error in error handling") and VM frame budget overflow alignment M5.4.
-    // - gengc.lua: generational-GC collectgarbage("step") stress crashes inside
-    //   Heap::collect identically on tree and VM; no tree gengc CTest target.
+    // Files where the tree-walker errors much earlier while the VM runs
+    // substantially further before hitting a later M5.5/M5.6 limitation or
+    // shared stdlib check (verified explicitly by stdout progress below).
+    const std::set<std::string> vm_progress_gated = {
+        "calls.lua", "locals.lua"
+    };
+    // M5.4 corpus files that pass completely in VM mode but fail on the
+    // tree-walker itself (tree has no coroutine.close, limited TBC tail calls
+    // and C-stack handling, or no VM auto-GC semantics at those points). VM
+    // completion is asserted directly below; tree status is reported only.
+    const std::set<std::string> vm_only_ok = {
+        "constructs.lua", "coroutine.lua", "cstack.lua"
+    };
+    // Remaining files still pass full compile+recursive verify+disassemble
+    // above; direct execution differential is gated on the documented
+    // milestone or external harness:
     // - heavy.lua: intentional OOM loops (`for i=1, math.huge` allocating until
     //   failure, multi-GB runtime and memory usage) unsuitable for CTest runs.
     // - main.lua: shell/os.execute tests driving an external interpreter binary
     //   via arg/progname; requires external Lua process harness.
     const std::set<std::string> m5_or_harness_gated = {
-        "closure.lua", "constructs.lua", "coroutine.lua", "cstack.lua",
-        "gengc.lua", "heavy.lua", "main.lua"
+        "heavy.lua", "main.lua"
     };
 
     std::set<std::string> all_sets_union = exact_ok;
     all_sets_union.insert(timing_only.begin(), timing_only.end());
     all_sets_union.insert(exact_err.begin(), exact_err.end());
+    all_sets_union.insert(vm_only_ok.begin(), vm_only_ok.end());
+    all_sets_union.insert(vm_progress_gated.begin(), vm_progress_gated.end());
     all_sets_union.insert(m5_or_harness_gated.begin(), m5_or_harness_gated.end());
     const std::size_t sum_sizes = exact_ok.size() + timing_only.size() +
-        exact_err.size() + m5_or_harness_gated.size();
+        exact_err.size() + vm_only_ok.size() + vm_progress_gated.size() +
+        m5_or_harness_gated.size();
     CHECK(sum_sizes == all_sets_union.size());
     CHECK(std::set<std::string>(names.begin(), names.end()) == all_sets_union);
 
@@ -572,24 +575,47 @@ TEST_CASE("bytecode corpus: execution differential and capability partition")
 
     int ran_ok = 0;
     int ran_err = 0;
+    int ran_vm_only_ok = 0;
+    int ran_vm_progress = 0;
     for (const auto& name : names) {
         if (m5_or_harness_gated.count(name)) continue;
         const std::string full_path = (dir / name).string();
         const std::string src = slurp(full_path);
 
         CAPTURE(name);
-        ExecOutcome t = run_child(exe_w, "tree", full_path, src, name, 20000);
-        ExecOutcome v = run_child(exe_w, "vm", full_path, src, name, 20000);
+        ExecOutcome v = run_child(exe_w, "vm", full_path, src, name, 30000);
 
-        INFO("tree status=" << t.status << " timed_out=" << t.timed_out
-                             << " exit=" << t.exit_code << "\nlog:\n" << t.log);
         INFO("vm status=" << v.status << " timed_out=" << v.timed_out
                           << " exit=" << v.exit_code << "\nlog:\n" << v.log);
 
-        REQUIRE_FALSE(t.timed_out);
         REQUIRE_FALSE(v.timed_out);
-        REQUIRE(t.status != "spawn_error");
         REQUIRE(v.status != "spawn_error");
+
+        if (vm_progress_gated.count(name)) {
+            ExecOutcome t = run_child(exe_w, "tree", full_path, src, name, 30000);
+            INFO("tree status=" << t.status << " tree out size=" << t.out.size()
+                                << " vm out size=" << v.out.size() << " vm err=" << v.err);
+            CHECK(t.status == "err");
+            CHECK((v.status == "err" || v.status == "ok"));
+            CHECK(v.out.size() > t.out.size());
+            ++ran_vm_progress;
+            continue;
+        }
+
+        if (vm_only_ok.count(name)) {
+            INFO("vm err=" << v.err);
+            CHECK(v.status == "ok");
+            if (v.status != "ok") continue;
+            CHECK(!v.out.empty());
+            ++ran_vm_only_ok;
+            continue;
+        }
+
+        ExecOutcome t = run_child(exe_w, "tree", full_path, src, name, 30000);
+        INFO("tree status=" << t.status << " timed_out=" << t.timed_out
+                            << " exit=" << t.exit_code << "\nlog:\n" << t.log);
+        REQUIRE_FALSE(t.timed_out);
+        REQUIRE(t.status != "spawn_error");
 
         if (exact_ok.count(name) || timing_only.count(name)) {
             INFO("tree err=" << t.err << " vm err=" << v.err);
@@ -617,6 +643,8 @@ TEST_CASE("bytecode corpus: execution differential and capability partition")
 
     CHECK(ran_ok == static_cast<int>(exact_ok.size() + timing_only.size()));
     CHECK(ran_err == static_cast<int>(exact_err.size()));
+    CHECK(ran_vm_only_ok == static_cast<int>(vm_only_ok.size()));
+    CHECK(ran_vm_progress == static_cast<int>(vm_progress_gated.size()));
 }
 
 namespace

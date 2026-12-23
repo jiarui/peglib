@@ -137,9 +137,21 @@ namespace ys
         // -------------------------------------------------------------------
         static Closure* make_chunk_closure(Evaluator& ev,
                                             const std::string& source,
-                                            Table* env_table)
+                                            Table* env_table,
+                                            const std::string& chunk_name)
         {
-            ParseResult pr = compile_source(source);
+            if (ev.exec_backend() == ExecBackend::Bytecode) {
+                std::string err;
+                Closure* clo = ev.try_compile_bytecode_closure(
+                    source, chunk_name, LuaValue::table(env_table), err);
+                if (!clo) {
+                    LuaError le(err, 0);
+                    le.position(err);
+                    throw le;
+                }
+                return clo;
+            }
+            ParseResult pr = compile_source(source, chunk_name);
             if (!pr) {
                 std::string msg = pr.errors.empty() ? "syntax error"
                                                     : pr.errors[0];
@@ -148,7 +160,7 @@ namespace ys
             // Goto scope check.
             check_goto_scopes(*pr.ast, source);
             // Synthesize FuncBody from Chunk.
-            auto owner = ev.retain_chunk_ast(std::move(*pr.ast));
+            auto owner = ev.retain_chunk_ast(std::move(*pr.ast), chunk_name);
             return ev.heap().make_closure(owner->entry, nullptr, env_table,
                                           true, owner);
         }
@@ -208,8 +220,11 @@ namespace ys
             std::string source{std::istreambuf_iterator<char>{is}, {}};
 
             try {
-                Closure* clo = make_chunk_closure(ev, source, &ev.globals());
-                return {LuaValue::closure(clo),
+                Closure* clo = make_chunk_closure(ev, source, &ev.globals(),
+                                                  "@" + r.found);
+                LuaValue fv = LuaValue::closure(clo);
+                Evaluator::RootGuard pin(ev, fv);
+                return {fv,
                         LuaValue::str(ev.heap().make_string(r.found))};
             } catch (const LuaError& e) {
                 throw LuaError("error loading module '" + modname +

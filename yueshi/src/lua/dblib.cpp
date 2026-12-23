@@ -14,23 +14,55 @@ namespace ys
     {
         namespace dblib {
 
-        // Format a source name as short_src.
+        // Format a source name as short_src following reference luaO_chunkid
+        // (LUA_IDSIZE = 60, so at most 59 content bytes).
         static std::string short_src(std::string_view source)
         {
-            if (source.empty()) return "?";
-            return std::string{source};
+            constexpr std::size_t kMaxLen = 59;
+            if (source == "[C]") return "[C]";
+            if (source.empty()) return "[string \"\"]";
+            if (source[0] == '=') {
+                std::string_view body = source.substr(1);
+                if (body.size() > kMaxLen) body = body.substr(0, kMaxLen);
+                return std::string{body};
+            }
+            if (source[0] == '@') {
+                std::string_view body = source.substr(1);
+                if (body.size() <= kMaxLen) return std::string{body};
+                std::string out = "...";
+                out += body.substr(body.size() - (kMaxLen - 3));
+                return out;
+            }
+            std::size_t nl = source.find_first_of("\r\n");
+            std::string prefix{nl == std::string_view::npos
+                ? source : source.substr(0, nl)};
+            bool dots = (nl != std::string_view::npos);
+            const std::size_t max_plain = kMaxLen - 11;      // [string ""] wrapper
+            const std::size_t max_dots = kMaxLen - 14;       // plus "..."
+            if (!dots && prefix.size() > max_plain) {
+                prefix.resize(max_plain);
+                dots = true;
+            }
+            if (dots && prefix.size() > max_dots) prefix.resize(max_dots);
+            std::string out = "[string \"";
+            out += prefix;
+            if (dots) out += "...";
+            out += "\"]";
+            return out;
         }
 
         ValueVec b_getinfo(Evaluator& ev, ValueVec args)
         {
-            // Determine the target: either a level (number) or a function.
-            LuaValue target = args.empty() ? LuaValue::nil() : args[0];
-            // Default what: all fields EXCEPT activelines (the 'L' table).
-            // Matches reference Lua's debug.getinfo default.
-            std::string what = (args.size() >= 2 && args[1].is_str())
-                ? args[1].as_str()->data : std::string{"Sluntf"};
+            std::size_t ai = 0;
+            Thread* target_th = nullptr;
+            if (!args.empty() && args[0].is_thread()) {
+                target_th = args[0].as_thread();
+                ai = 1;
+            }
+            LuaValue target = ai < args.size() ? args[ai] : LuaValue::nil();
+            std::string what = (args.size() >= ai + 2 && args[ai + 1].is_str())
+                ? args[ai + 1].as_str()->data : std::string{"Sluntf"};
 
-            // Validate the `what` string.
             for (char c : what) {
                 if (c != 'S' && c != 'l' && c != 'u' && c != 'n' &&
                     c != 't' && c != 'L' && c != 'f' && c != 'r') {
@@ -39,42 +71,67 @@ namespace ys
             }
 
             Table* info = ev.heap().make_table();
-            auto set = [info, &ev](const char* key, LuaValue v) {
+            auto set = [info](const char* key, LuaValue v) {
                 LuaKey k = str_key(key);
                 info->hash[k] = std::move(v);
             };
 
             const Evaluator::FrameInfo* fp = nullptr;
             LuaValue funcval = LuaValue::nil();
+            bool level0_c = false;
+            const std::vector<Evaluator::FrameInfo>* frames_ptr = &ev.frames();
 
             if (target.is_int()) {
-                // Level: index into the frame stack. Level 1 = the caller of
-                // getinfo (the frame just below this C builtin).
                 long long level = target.as_int();
-                const auto& frames = ev.frames();
-                if (level < 0) {
-                    // Negative level is invalid for getinfo.
-                    return {LuaValue::nil()};
+                if (level < 0) return {LuaValue::nil()};
+                if (target_th && target_th != ev.m_running) {
+                    if (const auto* parked = ev.suspended_frames_for(target_th))
+                        frames_ptr = parked;
+                    else {
+                        static const std::vector<Evaluator::FrameInfo> empty_frames;
+                        frames_ptr = &empty_frames;
+                    }
+                    if (static_cast<std::size_t>(level) >= frames_ptr->size())
+                        return {LuaValue::nil()};
+                    fp = &(*frames_ptr)[frames_ptr->size() - 1 -
+                                        static_cast<std::size_t>(level)];
+                    funcval = fp->func;
+                } else {
+                    const auto& frames = ev.frames();
+                    if (level == 0) {
+                        level0_c = true;
+                        // Level 0 is debug.getinfo itself (a C function).
+                        LuaValue dbg = ev.globals().hash[str_key("debug")];
+                        if (dbg.is_table()) {
+                            auto it = dbg.as_table()->hash.find(str_key("getinfo"));
+                            if (it != dbg.as_table()->hash.end()) funcval = it->second;
+                        }
+                    } else {
+                        if (static_cast<std::size_t>(level) > frames.size())
+                            return {LuaValue::nil()};
+                        fp = &frames[frames.size() - static_cast<std::size_t>(level)];
+                        funcval = fp->func;
+                    }
                 }
-                // frames.back() is the Lua function that called debug.getinfo.
-                // Level 1 = that frame; level 2 = its caller; etc.
-                if (static_cast<std::size_t>(level) > frames.size())
-                    return {LuaValue::nil()};
-                fp = &frames[frames.size() - static_cast<std::size_t>(level)];
-                funcval = fp->func;
             }
             else if (target.is_callable()) {
-                // A function value: inspect it directly (no stack frame).
                 funcval = target;
             }
             else {
                 return {LuaValue::nil()};
             }
+            (void)level0_c;
 
-            // "what": main / Lua / C.
             std::string what_kind;
-            if (!funcval.is_nil()) {
-                what_kind = funcval.is_closure() ? "Lua" : "C";
+            if (fp) {
+                if (fp->is_c_frame) what_kind = "C";
+                else if (fp->proto) what_kind = fp->proto->line_defined == 0 ? "main" : "Lua";
+                else what_kind = funcval.is_closure() ? "Lua" : (funcval.is_nil() ? "main" : "C");
+            } else if (!funcval.is_nil()) {
+                if (funcval.is_closure() && funcval.as_closure()->proto)
+                    what_kind = funcval.as_closure()->proto->line_defined == 0 ? "main" : "Lua";
+                else
+                    what_kind = funcval.is_closure() ? "Lua" : "C";
             } else {
                 what_kind = "main";
             }
@@ -83,28 +140,30 @@ namespace ys
                 switch (c) {
                 case 'S': {
                     std::string src;
-                    if (fp) src = fp->source;
+                    if (fp) src = fp->is_c_frame ? "[C]" : fp->source;
                     else if (funcval.is_builtin()) src = "[C]";
+                    else if (funcval.is_closure() && funcval.as_closure()->proto &&
+                             funcval.as_closure()->proto->source)
+                        src = funcval.as_closure()->proto->source->data;
                     else src = "?";
                     set("source", LuaValue::str(ev.heap().make_string(src)));
                     set("short_src", LuaValue::str(
                         ev.heap().make_string(short_src(src))));
                     set("what", LuaValue::str(
                         ev.heap().make_string(what_kind)));
-                    set("linedefined", LuaValue::integer(
-                        funcval.is_closure() && !funcval.as_closure()->proto ? -1 : 0));
-                    set("lastlinedefined", LuaValue::integer(
-                        funcval.is_closure() && !funcval.as_closure()->proto ? -1 : 0));
+                    long long ld = 0, lld = 0;
+                    if (funcval.is_closure() && funcval.as_closure()->proto) {
+                        ld = static_cast<long long>(funcval.as_closure()->proto->line_defined);
+                        lld = static_cast<long long>(funcval.as_closure()->proto->last_line_defined);
+                    } else if (funcval.is_closure() || funcval.is_builtin()) {
+                        ld = -1; lld = -1;
+                    }
+                    set("linedefined", LuaValue::integer(ld));
+                    set("lastlinedefined", LuaValue::integer(lld));
                     break;
                 }
                 case 'l':
-                    // currentline: the line of the currently-executing
-                    // statement. The tree-walker updates cur_off per statement
-                    // and additionally per call expression (for sub-statement
-                    // granularity, so multi-line statements using \z report
-                    // the call site's line). For a function value (no frame),
-                    // -1.
-                    if (fp)
+                    if (fp && !fp->is_c_frame)
                         set("currentline", LuaValue::integer(fp->proto
                             ? static_cast<long long>(fp->cur_line)
                             : static_cast<long long>(ev.offset_to_line(fp->cur_off))));
@@ -129,9 +188,6 @@ namespace ys
                         set("nparams", LuaValue::integer(
                             static_cast<long long>(nparams)));
                         set("isvararg", LuaValue::boolean(isva));
-                        // nups: the free-variable count from analysis, +1 for
-                        // _ENV if the body references globals (Lua 5.4 always
-                        // makes _ENV the first upvalue of a Lua function).
                         const UpvalueInfo* ui = ev.upvalue_info(funcval.as_closure());
                         long long nups = ui ? static_cast<long long>(ui->names.size()) : 0;
                         if (!ui || ui->references_global) ++nups;
@@ -155,19 +211,25 @@ namespace ys
                     }
                     break;
                 case 't':
-                    // istailcall: true if this frame was entered via a
-                    // tail call (the caller's suppress_return flag was set).
-                    set("istailcall", LuaValue::boolean(fp && fp->suppress_return));
+                    set("istailcall", LuaValue::boolean(fp && !fp->is_c_frame && fp->suppress_return));
                     break;
                 case 'f':
                     set("func", funcval);
                     break;
                 case 'L': {
-                    // activelines: a table whose keys are the lines with code.
-                    // Report the current line only (full active-line
-                    // analysis needs walking the AST's line ranges).
+                    if (what_kind == "C") {
+                        set("activelines", LuaValue::nil());
+                        break;
+                    }
                     Table* al = ev.heap().make_table();
-                    if (fp) {
+                    const Prototype* bp = nullptr;
+                    if (fp && fp->proto) bp = fp->proto;
+                    else if (funcval.is_closure()) bp = funcval.as_closure()->proto;
+                    if (bp) {
+                        for (std::uint32_t ln : bp->lines) {
+                            if (ln > 0) al->hash[int_key(static_cast<long long>(ln))] = LuaValue::boolean(true);
+                        }
+                    } else if (fp && !fp->is_c_frame) {
                         long long cl = static_cast<long long>(
                             ev.offset_to_line(fp->cur_off));
                         if (cl > 0) {
@@ -179,8 +241,6 @@ namespace ys
                     break;
                 }
                 case 'r':
-                    // ftransfer/ntransfer (5.4 return-transfer info): not
-                    // modeled. Report defaults.
                     set("ftransfer", LuaValue::integer(0));
                     set("ntransfer", LuaValue::integer(0));
                     break;
@@ -197,11 +257,16 @@ namespace ys
         // ===================================================================
         ValueVec b_traceback(Evaluator& ev, ValueVec args)
         {
-            LuaValue msg = args.empty() ? LuaValue::nil() : args[0];
-            long long level = (args.size() >= 2 && args[1].is_int())
-                ? args[1].as_int() : 1;
+            std::size_t ai = 0;
+            Thread* target_th = nullptr;
+            if (!args.empty() && args[0].is_thread()) {
+                target_th = args[0].as_thread();
+                ai = 1;
+            }
+            LuaValue msg = ai < args.size() ? args[ai] : LuaValue::nil();
+            long long level = (args.size() >= ai + 2 && args[ai + 1].is_int())
+                ? args[ai + 1].as_int() : 1;
 
-            // Non-string message (e.g. a function or table): return unchanged.
             if (!msg.is_nil() && !msg.is_str()) return {msg};
 
             std::string out;
@@ -211,24 +276,35 @@ namespace ys
             }
             out += "stack traceback:\n";
 
-            const auto& frames = ev.frames();
-            // Skip `level` frames from the top (default 1 = skip the traceback
-            // caller's frame... actually level 1 = the frame that called
-            // traceback). Build from the top (most recent) down.
+            const std::vector<Evaluator::FrameInfo>* frames_ptr = &ev.frames();
+            bool parked_view = false;
+            if (target_th && target_th != ev.m_running) {
+                if (const auto* parked = ev.suspended_frames_for(target_th)) {
+                    frames_ptr = parked;
+                    parked_view = true;
+                } else {
+                    static const std::vector<Evaluator::FrameInfo> empty_frames;
+                    frames_ptr = &empty_frames;
+                    parked_view = true;
+                }
+            }
+            const auto& frames = *frames_ptr;
             for (std::size_t i = frames.size(); i-- > 0; ) {
-                // level semantics: the caller passes level to skip frames.
-                // For simplicity, show all frames; the level param mainly
-                // affects which frame is "first" in reference Lua.
                 const auto& fr = frames[i];
-                std::string src = fr.source.empty() ? "?" : fr.source;
-                long long line = static_cast<long long>(
-                    ev.offset_to_line(fr.cur_off));
+                std::string src = fr.is_c_frame ? "[C]" : (fr.source.empty() ? "?" : fr.source);
+                long long line = 0;
+                if (!fr.is_c_frame) {
+                    line = static_cast<long long>(fr.proto
+                        ? fr.cur_line : ev.offset_to_line(fr.cur_off));
+                }
                 out += "\t";
                 out += src;
                 out += ":";
                 out += std::to_string(line);
                 out += ": in ";
-                if (fr.namewhat == "main") out += "main chunk";
+                if (fr.is_c_frame) out += "function";
+                else if (fr.namewhat == "main" || (fr.proto && fr.proto->line_defined == 0))
+                    out += "main chunk";
                 else if (!fr.name.empty()) {
                     out += "function '";
                     out += fr.name;
@@ -237,6 +313,8 @@ namespace ys
                 else out += "?";
                 out += "\n";
             }
+            (void)level;
+            (void)parked_view;
             return {LuaValue::str(ev.heap().make_string(out))};
         }
 
@@ -296,22 +374,106 @@ namespace ys
         // debug.getlocal(func, index) — the local at `index` in a function's
         // prototype (params, by declaration order). Not a stack frame.
         // ===================================================================
+        static std::string local_debug_name(const Prototype* bp, std::uint32_t name_idx)
+        {
+            if (bp && name_idx != kNoDebugName && name_idx < bp->constants.size()) {
+                const LuaValue& cv = bp->constants[name_idx];
+                if (cv.is_str() && cv.as_str()) return cv.as_str()->data;
+            }
+            return "(hidden)";
+        }
+
+        // Resolve (local index, value slot) for a VM frame from LocalDebug
+        // intervals and VM stack/vararg storage. Returns a slot pointer valid
+        // until the next VM stack operation (caller reads/writes immediately).
+        static LuaValue* resolve_vm_local_slot(Evaluator& ev,
+                                               const Evaluator::FrameInfo& fr,
+                                               long long idx,
+                                               std::string& out_name)
+        {
+            Thread* th = fr.owner_thread ? fr.owner_thread : ev.m_main_thread;
+            if (!th || !th->vm) return nullptr;
+            VMState& vms = *th->vm;
+            VMFrame* vf = nullptr;
+            for (auto& f : vms.frames) {
+                if (f.id == fr.vm_frame_id) { vf = &f; break; }
+            }
+            if (!vf || !vf->proto) return nullptr;
+            Prototype* bp = vf->proto;
+
+            if (idx < 0) {
+                if (!bp->is_vararg) return nullptr;
+                const long long vi = -idx;
+                if (vi < 1 || vi > static_cast<long long>(vf->vararg_count))
+                    return nullptr;
+                const std::size_t pos = static_cast<std::size_t>(vf->vararg_base) +
+                                        static_cast<std::size_t>(vi - 1);
+                if (pos >= vms.vararg_pool.size()) return nullptr;
+                out_name = "(vararg)";
+                return &vms.vararg_pool[pos];
+            }
+            if (idx < 1) return nullptr;
+            const std::uint32_t pc = vf->pc;
+            long long n = 0;
+            for (const LocalDebug& ld : bp->locals) {
+                if (ld.reg >= bp->max_stack) continue;
+                if (!(ld.start_pc <= pc && pc < ld.end_pc)) continue;
+                ++n;
+                if (n == idx) {
+                    const std::size_t pos = static_cast<std::size_t>(vf->base) + ld.reg;
+                    if (pos >= vms.stack.size()) return nullptr;
+                    out_name = local_debug_name(bp, ld.name);
+                    return &vms.stack[pos];
+                }
+            }
+            return nullptr;
+        }
+
+        static const Evaluator::FrameInfo* select_level_frame(
+            Evaluator& ev, Thread* target_th, long long level, bool thread_given)
+        {
+            if (thread_given && target_th != ev.m_running) {
+                const auto* parked = ev.suspended_frames_for(target_th);
+                if (!parked || level < 0 ||
+                    static_cast<std::size_t>(level) >= parked->size())
+                    return nullptr;
+                return &(*parked)[parked->size() - 1 - static_cast<std::size_t>(level)];
+            }
+            const auto& frames = ev.frames();
+            if (level < 1 || static_cast<std::size_t>(level) > frames.size())
+                return nullptr;
+            return &frames[frames.size() - static_cast<std::size_t>(level)];
+        }
+
         ValueVec b_getlocal(Evaluator& ev, ValueVec args)
         {
-            if (args.size() < 2)
+            const bool thread_given = !args.empty() && args[0].is_thread();
+            const std::size_t ai = thread_given ? 1u : 0u;
+            Thread* target_th = thread_given ? args[0].as_thread() : nullptr;
+            if (args.size() < ai + 2)
                 throw LuaError("bad argument to 'getlocal'", 0);
-            // Two forms: (func, index) or (level, index).
-            if (args[0].is_callable()) {
-                // Function form: return the param names (locals at function
-                // entry are the params). Params only (runtime locals
-                // aren't visible from a function value).
+            if (ai == 0 && args[0].is_callable()) {
                 if (!args[0].is_closure())
-                    return {LuaValue::nil(), LuaValue::nil()};  // C function
-                if (!args[0].as_closure()->body)
-                    return {LuaValue::nil(), LuaValue::nil()};  // bytecode: M5.4 LocalDebug
-                const FuncBody& fb = *args[0].as_closure()->body;
+                    return {LuaValue::nil(), LuaValue::nil()};
+                Closure* clo = args[0].as_closure();
+                if (!args[1].is_int()) return {LuaValue::nil(), LuaValue::nil()};
                 long long idx = args[1].as_int();
                 if (idx < 1) return {LuaValue::nil(), LuaValue::nil()};
+                if (clo->proto) {
+                    Prototype* bp = clo->proto;
+                    long long n = 0;
+                    for (const LocalDebug& ld : bp->locals) {
+                        if (ld.reg >= bp->param_count) continue;
+                        ++n;
+                        if (n == idx)
+                            return {LuaValue::str(ev.heap().make_string(
+                                        local_debug_name(bp, ld.name))),
+                                    LuaValue::nil()};
+                    }
+                    return {LuaValue::nil(), LuaValue::nil()};
+                }
+                if (!clo->body) return {LuaValue::nil(), LuaValue::nil()};
+                const FuncBody& fb = *clo->body;
                 std::size_t n = 0;
                 for (const auto& p : fb.params) {
                     if (p.kind == Param::Kind::Name) {
@@ -322,18 +484,26 @@ namespace ys
                 }
                 return {LuaValue::nil(), LuaValue::nil()};
             }
-            // Level form.
-            long long level = args[0].as_int();
-            long long idx = args[1].as_int();
-            const auto& frames = ev.frames();
-            if (level < 1 || static_cast<std::size_t>(level) > frames.size())
+            if (!args[ai].is_int() || !args[ai + 1].is_int())
                 return {LuaValue::nil(), LuaValue::nil()};
-            const auto& fr = frames[frames.size() - static_cast<std::size_t>(level)];
+            long long level = args[ai].as_int();
+            long long idx = args[ai + 1].as_int();
+            const Evaluator::FrameInfo* frp = select_level_frame(
+                ev, target_th, level, thread_given);
+            if (!frp) return {LuaValue::nil(), LuaValue::nil()};
+            const auto& fr = *frp;
+
+            if (fr.proto) {
+                std::string name;
+                LuaValue* slot = resolve_vm_local_slot(ev, fr, idx, name);
+                if (!slot) return {LuaValue::nil()};
+                return {LuaValue::str(ev.heap().make_string(name)), *slot};
+            }
+
             if (!fr.env) return {LuaValue::nil(), LuaValue::nil()};
-            // Negative index: varargs.
             if (idx < 0) {
                 if (!fr.env->has_varargs) return {LuaValue::nil()};
-                long long vi = -idx;   // 1-based from the start of varargs
+                long long vi = -idx;
                 if (vi > static_cast<long long>(fr.env->varargs.size()))
                     return {LuaValue::nil()};
                 return {LuaValue::str(ev.heap().make_string("(vararg)")),
@@ -351,23 +521,32 @@ namespace ys
             return {LuaValue::str(ev.heap().make_string(name)), it->second};
         }
 
-        // ===================================================================
-        // debug.setlocal(level, index, value) — set the local at (level,
-        // index). Returns the name on success, nil if out of range.
-        // ===================================================================
         ValueVec b_setlocal(Evaluator& ev, ValueVec args)
         {
-            if (args.size() < 3)
+            const bool thread_given = !args.empty() && args[0].is_thread();
+            const std::size_t ai = thread_given ? 1u : 0u;
+            Thread* target_th = thread_given ? args[0].as_thread() : nullptr;
+            if (args.size() < ai + 3)
                 throw LuaError("bad argument to 'setlocal'", 0);
-            long long level = args[0].as_int();
-            long long idx = args[1].as_int();
-            LuaValue value = args[2];
-            const auto& frames = ev.frames();
-            if (level < 1 || static_cast<std::size_t>(level) > frames.size())
+            if (!args[ai].is_int() || !args[ai + 1].is_int())
                 return {LuaValue::nil()};
-            const auto& fr = frames[frames.size() - static_cast<std::size_t>(level)];
+            long long level = args[ai].as_int();
+            long long idx = args[ai + 1].as_int();
+            LuaValue value = args[ai + 2];
+            const Evaluator::FrameInfo* frp = select_level_frame(
+                ev, target_th, level, thread_given);
+            if (!frp) return {LuaValue::nil()};
+            const auto& fr = *frp;
+
+            if (fr.proto) {
+                std::string name;
+                LuaValue* slot = resolve_vm_local_slot(ev, fr, idx, name);
+                if (!slot) return {LuaValue::nil()};
+                *slot = value;
+                return {LuaValue::str(ev.heap().make_string(name))};
+            }
+
             if (!fr.env) return {LuaValue::nil()};
-            // Negative index: varargs.
             if (idx < 0) {
                 if (!fr.env->has_varargs) return {LuaValue::nil()};
                 long long vi = -idx;

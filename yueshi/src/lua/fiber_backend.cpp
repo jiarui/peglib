@@ -44,6 +44,7 @@ namespace ys
             {
                 auto* ctrl = static_cast<FiberControl*>(param);
                 Thread* th = ctrl->th;
+                th->fiber_key = GetCurrentFiber();
                 ctrl->entry(th);
                 fiber_backend::finish_to_resumer(*th);
             }
@@ -142,6 +143,19 @@ namespace ys
                 th.fiber_stack_size = 0;
                 th.resumer_ctx = nullptr;
                 th.fiber_started = false;
+                th.fiber_key = nullptr;
+            }
+
+            void* current_fiber_key() noexcept
+            {
+#if defined(_WIN32)
+                LPVOID h = current_fiber_handle();
+                return h ? static_cast<void*>(h) : static_cast<void*>(GetCurrentThread());
+#else
+                thread_local int main_key_token = 0;
+                if (t_starting) return static_cast<void*>(t_starting->fiber_ctx);
+                return static_cast<void*>(&main_key_token);
+#endif
             }
 
             bool switch_to(Thread& th) noexcept

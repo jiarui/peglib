@@ -1,6 +1,18 @@
 #include "lua/heap.h"
 
+#include <cstdio>
+#include <cstdlib>
 #include <vector>
+
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 
 #include "lua/ast.h"   // FuncBody (Closure references it by pointer)
 #include "lua/fiber_backend.h"
@@ -28,15 +40,46 @@ namespace ys
         // -------------------------------------------------------------------
         Heap::~Heap()
         {
+            m_gc_stress = false;
+            for (GCObject* q : m_quarantine) free_one(q);
+            m_quarantine.clear();
+            m_live_set.clear();
             GCObject* cur = m_head;
             while (cur) {
                 GCObject* nxt = cur->next;
+                if (cur->type == ObjType::Thread && m_thread_cleanup)
+                    m_thread_cleanup(m_thread_cleanup_ctx, static_cast<Thread*>(cur));
                 free_one(cur);
                 cur = nxt;
             }
             m_head = nullptr;
             m_count = 0;
             m_bytes = 0;
+        }
+
+        void Heap::set_quarantine(bool on) noexcept
+        {
+            if (on == m_quarantine_on) return;
+            if (!on) {
+                for (GCObject* q : m_quarantine) free_one(q);
+                m_quarantine.clear();
+                m_live_set.clear();
+            } else {
+                m_live_set.clear();
+                for (GCObject* o = m_head; o; o = o->next)
+                    m_live_set.insert(o);
+            }
+            m_quarantine_on = on;
+        }
+
+        bool Heap::owns_object(const GCObject* p) const noexcept
+        {
+            if (!p) return false;
+            if (m_quarantine_on)
+                return m_live_set.find(const_cast<GCObject*>(p)) != m_live_set.end();
+            for (GCObject* o = m_head; o; o = o->next)
+                if (o == p) return true;
+            return false;
         }
 
         // free_one is a non-template helper in the .cpp; it casts on `type` and
@@ -62,10 +105,12 @@ namespace ys
         {
             o->type   = type;
             o->marked = false;
+            o->quarantined = false;
             o->next   = m_head;
             m_head    = o;
             ++m_count;
             m_bytes += size_of(o);
+            if (m_quarantine_on) m_live_set.insert(o);
         }
 
         // Approximate the bytes occupied by a live object, by type. Used by
@@ -126,7 +171,7 @@ namespace ys
                 if (it != m_intern.end()) {
                     return it->second;   // canonical short string
                 }
-                // Allocate, then insert using the String's own data storage as
+                    // Allocate, then insert using the String's own data storage as
                 // the key (stable for the object's lifetime).
                 auto* o = new String(std::move(s));
                 link(o, ObjType::String);
@@ -178,8 +223,6 @@ namespace ys
         {
             auto* o = new Builtin(std::move(name), fn);
             link(o, ObjType::Builtin);
-            // Builtins are roots-ish; no auto-collect here (they are allocated
-            // once at State setup, outside any expression scope).
             return o;
         }
 
@@ -254,8 +297,119 @@ namespace ys
             for (GCObject* o = m_head; o; o = o->next) o->marked = false;
         }
 
+        namespace { thread_local GCObject* t_trace_parent = nullptr; }
+
         void Heap::push_mark(GCObject* o) noexcept
         {
+            if (m_quarantine_on && o) {
+                if (m_live_set.find(o) == m_live_set.end()) {
+                    // Never dereference o unless it is a known quarantined object.
+                    bool is_quarantined = false;
+                    for (GCObject* q : m_quarantine) {
+                        if (q == o) { is_quarantined = true; break; }
+                    }
+                    std::fprintf(stderr,
+                        "[GC-UAF] push_mark on %s object %p (not a live Heap object)\n",
+                        is_quarantined ? "QUARANTINED (reclaimed)" : "FOREIGN/dangling",
+                        static_cast<void*>(o));
+                    if (t_trace_parent && m_live_set.find(t_trace_parent) != m_live_set.end())
+                        std::fprintf(stderr, "  referenced from live parent=%p type=%d\n",
+                                     static_cast<void*>(t_trace_parent),
+                                     static_cast<int>(t_trace_parent->type));
+                    if (t_trace_parent && m_live_set.find(t_trace_parent) != m_live_set.end()) {
+                        if (t_trace_parent->type == ObjType::Table) {
+                            auto* t = static_cast<Table*>(t_trace_parent);
+                            std::fprintf(stderr, "  parent Table hash=%zu mt=%p\n",
+                                         t->hash.size(), static_cast<void*>(t->metatable));
+                            int shown = 0;
+                            for (const auto& kv : t->hash) {
+                                bool mk = (kv.first.k == LuaKey::K::Ptr && kv.first.ptr == o);
+                                bool mv_hit = (kv.second.as_gc() == o);
+                                if (mk || mv_hit)
+                                    std::fprintf(stderr, "  MATCH key_ptr=%d val=%d val_tag=%d\n",
+                                                 (int)mk, (int)mv_hit, (int)kv.second.tag);
+                            }
+                            if (t->metatable == reinterpret_cast<Table*>(o))
+                                std::fprintf(stderr, "  MATCH metatable\n");
+                            std::fprintf(stderr, "  parent str keys:");
+                            for (const auto& kv : t->hash) {
+                                if (kv.first.k == LuaKey::K::Str && shown++ < 20)
+                                    std::fprintf(stderr, " '%s'", kv.first.s.c_str());
+                            }
+                            std::fprintf(stderr, "\n");
+                        } else if (t_trace_parent->type == ObjType::Thread) {
+                            auto* th = static_cast<Thread*>(t_trace_parent);
+                            auto in_vec = [&](const char* nm, const ValueVec& vv) {
+                                for (std::size_t k = 0; k < vv.size(); ++k)
+                                    if (vv[k].as_gc() == o)
+                                        std::fprintf(stderr, "  Thread MATCH %s[%zu] tag=%d\n", nm, k, (int)vv[k].tag);
+                            };
+                            if (th->func.as_gc() == o) std::fprintf(stderr, "  Thread MATCH func\n");
+                            if (th->error_obj.as_gc() == o) std::fprintf(stderr, "  Thread MATCH error_obj\n");
+                            if (th->close_err_obj.as_gc() == o) std::fprintf(stderr, "  Thread MATCH close_err_obj\n");
+                            in_vec("resume_args", th->resume_args);
+                            in_vec("yield_args", th->yield_args);
+                            in_vec("return_vals", th->return_vals);
+                            if (th->vm) {
+                                std::fprintf(stderr, "  th->vm top=%zu stack.size=%zu frames=%zu status=%d\n",
+                                             th->vm->top, th->vm->stack.size(), th->vm->frames.size(),
+                                             (int)th->status);
+                                for (std::size_t k = 0; k < th->vm->stack.size(); ++k)
+                                    if (th->vm->stack[k].as_gc() == o)
+                                        std::fprintf(stderr, "  Thread MATCH vm.stack[%zu] (in_top=%d)\n",
+                                                     k, (int)(k < th->vm->top));
+                                for (std::size_t k = 0; k < th->vm->vararg_pool.size(); ++k)
+                                    if (th->vm->vararg_pool[k].as_gc() == o)
+                                        std::fprintf(stderr, "  Thread MATCH vararg_pool[%zu]\n", k);
+                            }
+                        }
+                        std::fprintf(stderr, "  quarantine_len=%zu live=%zu\n",
+                                     m_quarantine.size(), m_live_set.size());
+                    }
+                    if (is_quarantined) {
+                        std::fprintf(stderr, "  reclaimed object type=%d\n",
+                                     static_cast<int>(o->type));
+                        if (o->type == ObjType::Table) {
+                            auto* ot = static_cast<Table*>(o);
+                            std::fprintf(stderr, "  reclaimed Table hash_size=%zu mt=%p keys:",
+                                         ot->hash.size(), static_cast<void*>(ot->metatable));
+                            int os = 0;
+                            for (const auto& kv : ot->hash) {
+                                if (kv.first.k == LuaKey::K::Str && os++ < 15)
+                                    std::fprintf(stderr, " '%s'", kv.first.s.c_str());
+                                else if (kv.first.k == LuaKey::K::Int && os++ < 15)
+                                    std::fprintf(stderr, " [%lld]", kv.first.i);
+                            }
+                            std::fprintf(stderr, "\n");
+                        }
+                    }
+                    if (t_trace_parent && t_trace_parent->type == ObjType::Thread) {
+                        auto* th = static_cast<Thread*>(t_trace_parent);
+                        if (th->vm) {
+                            for (std::size_t k = 0; k < th->vm->frames.size(); ++k) {
+                                const auto& f = th->vm->frames[k];
+                                std::uint32_t last_ins = (f.pc > 0 && f.pc <= f.proto->code.size())
+                                    ? static_cast<std::uint32_t>(f.proto->code[f.pc - 1]) : 0;
+                                std::fprintf(stderr,
+                                    "  frame[%zu] base=%u func_slot=%u f.top=%u max_stack=%u pc=%u last_ins=%08x\n",
+                                    k, f.base, f.func_slot, f.top,
+                                    f.proto ? f.proto->max_stack : 0, f.pc, last_ins);
+                            }
+                        }
+                    }
+#if defined(_WIN32)
+                    std::fprintf(stderr, "BASE=%llu\n",
+                        (unsigned long long)reinterpret_cast<uintptr_t>(GetModuleHandleA(nullptr)));
+                    void* bt[32];
+                    USHORT n = CaptureStackBackTrace(0, 32, bt, nullptr);
+                    for (USHORT i = 0; i < n; ++i)
+                        std::fprintf(stderr, "  frame[%u]=%p\n",
+                                     static_cast<unsigned>(i), bt[i]);
+                    std::fflush(stderr);
+#endif
+                    std::abort();
+                }
+            }
             if (o && !o->marked) {
                 o->marked = true;
                 // A freshly-marked object is reachable again. If it was
@@ -273,7 +427,10 @@ namespace ys
             while (!m_worklist.empty()) {
                 GCObject* o = m_worklist.back();
                 m_worklist.pop_back();
+                GCObject* prev = t_trace_parent;
+                t_trace_parent = o;
                 trace(o, MarkVisitor{*this});
+                t_trace_parent = prev;
             }
         }
 
@@ -377,19 +534,36 @@ namespace ys
         // -------------------------------------------------------------------
         std::size_t Heap::sweep()
         {
+            // Release last cycle's quarantined objects now (their stack roots
+            // were already released on entry to quarantine; free_one on Thread
+            // also calls DeleteFiber via ~Thread).
+            if (!m_quarantine.empty()) {
+                for (GCObject* q : m_quarantine) free_one(q);
+                m_quarantine.clear();
+            }
             std::size_t swept = 0;
             GCObject** pp = &m_head;
             while (*pp) {
                 GCObject* cur = *pp;
                 if (!cur->marked) {
-                    // Prune intern entry before freeing (the key borrows data).
+                    // Prune intern entry before freeing/quarantining (the key
+                    // borrows data, which must stay valid for quarantine).
                     if (cur->type == ObjType::String)
                         prune_intern_entry(static_cast<String*>(cur));
-                    std::size_t sz = size_of(cur);   // before free invalidates it
-                    *pp = cur->next;     // unlink
-                    free_one(cur);
+                    if (cur->type == ObjType::Thread && m_thread_cleanup)
+                        m_thread_cleanup(m_thread_cleanup_ctx, static_cast<Thread*>(cur));
+                    std::size_t sz = size_of(cur);
+                    *pp = cur->next;     // unlink from live list
                     --m_count;
                     if (m_bytes > sz) m_bytes -= sz; else m_bytes = 0;
+                    if (m_quarantine_on) {
+                        m_live_set.erase(cur);
+                        cur->marked = false;
+                        cur->quarantined = true;
+                        m_quarantine.push_back(cur);
+                    } else {
+                        free_one(cur);
+                    }
                     ++swept;
                 } else {
                     cur->marked = false;  // reset for next cycle
@@ -486,7 +660,12 @@ namespace ys
             }
             case ObjType::Thread: {
                 auto* th = static_cast<Thread*>(o);
+                if (th->resumer_thread) emit(static_cast<GCObject*>(th->resumer_thread));
+                if (th->saved_exec.current_builtin)
+                    emit(static_cast<GCObject*>(th->saved_exec.current_builtin));
                 if (GCObject* c = th->func.as_gc()) emit(c);
+                if (GCObject* c = th->error_obj.as_gc()) emit(c);
+                if (GCObject* c = th->close_err_obj.as_gc()) emit(c);
                 for (const LuaValue& v : th->resume_args)
                     if (GCObject* c = v.as_gc()) emit(c);
                 for (const LuaValue& v : th->yield_args)

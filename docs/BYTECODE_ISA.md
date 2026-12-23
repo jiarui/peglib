@@ -34,7 +34,13 @@ isJ:   [           sJ (25 bits two's complement)              ][ op (7)     ]
 
 ## 2. 版本与容量上限
 
-- `kBytecodeFormatVersion = 1`（binary chunk 容器格式版本，M5.5 使用）。
+- `kBytecodeFormatVersion = 1`（binary chunk 容器格式版本，M5.5 使用）。M5.5 的 Prototype 二进制
+  序列化必须包含 `line_defined`/`last_line_defined` 与 `LocalDebug` 名称/区间（`string.dump` 与
+  `load` 回来的闭包同样支持 `debug.getinfo` 的 `linedefined`/`lastlinedefined`/`activelines`）。
+  另补充非 `LuaValue` GC 对象的跨分配根规则：裸 `Prototype*`/`Environment*`/`UpValCell*`（无法用
+  `LuaValue` 表示的 GC 对象）跨 `make_*` 分配存活在 C++ 局部变量中时，必须放在 VM 栈/环境链可达槽、
+  `Heap::RawPinGuard`（`pin_raw`/`unpin_raw`，`Heap::collect` 自动标记）或 `m_root_slots` 可达引用里；
+  `make_root_closure` 入口即以 `RawPinGuard` 钉住 `proto`、以 `RootGuard` 钉住 `env` 值。
 - `kBytecodeIsaVersion = 1`（指令集语义版本，与格式版本独立演进）。
 - 寄存器编号 `R(0)..R(254)`，即 `kMaxRegister = 254`；`max_stack` 是寄存器数量，`0..255`。
   注意 `try_encode_*` 只校验 8 位字段的线路容量（`0..255`）；寄存器语义上限 `0..254` 及
@@ -62,6 +68,8 @@ Prototype 是 Heap 管理的 GC 对象（`ObjType::Prototype`），字段如下�
 | `param_count` | `std::uint8_t` | 固定参数个数 |
 | `max_stack` | `std::uint8_t` | 该函数需要的最大寄存器数 |
 | `is_vararg` | `bool` | 是否接收 `...`（主 chunk 为 `true`） |
+| `line_defined` | `std::uint32_t` | `function` 起始行（1 起始）；主 chunk 为 `0` |
+| `last_line_defined` | `std::uint32_t` | `end` 所在行（1 起始）；主 chunk 为 `0` |
 
 `UpvalueDesc`：
 
@@ -82,7 +90,9 @@ Prototype 是 Heap 管理的 GC 对象（`ObjType::Prototype`），字段如下�
 的换算由 debug API 统一封装）。参数占据 `R(0)..R(param_count-1)`，其 LocalDebug 从函数入口开始。
 
 不可变性：`Prototype` 只在编译期由 `ProtoBuilder` 填充；发布给 `Closure` 后所有字段只读。
-编译期间 Heap 不自动 GC；编译产物返回后立即把 entry `Prototype*` 或闭包锚定到 VM 栈、`_G` 或
+编译期间 Heap 不自动 GC（由 `compile_bytecode(Heap&, ...)` 入口的 `Heap::GcSuppressGuard` 强制保证，
+禁止阈值 GC 也禁止 stress GC 打断 `ProtoBuilder`/`LoweringContext` 裸 `Prototype*` 树的自底向上组装）；
+编译产物返回后立即把 entry `Prototype*` 或闭包锚定到 VM 栈、`_G` 或
 `RootGuard`。`Prototype` 不引用 `AstDocument`/`ChunkOwner`：行号直接存数字，源名与名称/字符串
 常量都在 GC `String` 中，因此编译完成后 AST 和 `TokenStream` 可以立即释放。
 
@@ -392,7 +402,12 @@ after_loop_g:
 - `open_upvalues`：当前在该 `Thread` 栈上打开的 `UpValCell*`，按 `open_index` **严格降序**排列。
 - `vararg_pool`：`std::vector<LuaValue>`，所有活动帧的额外可变参数紧凑存储区，按帧压栈顺序
   LIFO 排列（嵌套调用追加在末尾，弹帧时 `resize(frame.vararg_base)`）。
-- `top`：全局栈高水位（`[0, top)` 是 `stack` 的 GC 根扫描区间）。
+- `top`：全局栈高水位（`[0, min(top, stack.size()))` 是 `stack` 的 GC 根扫描区间）。热路径
+  （`push_frame`/弹帧/结果写入）通过 `note_vm_top` 单调上调 `top` 保持 O(1)，它是所有活动帧
+  窗口与动态结果上界的安全超集；精确收缩 `top` 并重置 `top` 只在 C→VM `call_bytecode` 入口、
+  异常展开结束、激活正常结束、VM GC 安全点以及显式 `collectgarbage` 前的
+  `trim_vm_roots_for_gc()` 执行。被弹帧留下的死高槽在精确收缩前可能被扫描但不影响正确性，
+  在进入收集前会被清 `nil`（或在语句边界回边安全点按活跃 `LocalDebug` 区间提前清掉）。
 
 `VMFrame` 字段：`closure`（当前 `Closure*`）、`proto`（`closure->proto` 缓存）、`pc`（下一条
 待执行指令下标）、`base`（`R(0)` 的绝对栈下标，等于 `func_slot + 1`）、`func_slot`、
@@ -425,7 +440,9 @@ tail-call 标记等位掩码，`uint32_t`）。
 先 `stack.resize(needed_end)`（新槽位默认 `nil`），再写入并更新 `frame.top` 与 `VMState.top`；
 消费完动态区间后，下一条普通调用/语句边界把不再属于任何活动帧 `[base, base+max_stack)` 或
 `[vararg_base, vararg_base+vararg_count)` 或 `frame.top` 的尾部槽位置 `nil` 并收缩 `VMState.top`，
-防止陈旧对象延长 GC 生命周期。
+防止陈旧对象延长 GC 生命周期。M5.4 起精确收缩统一由上述安全点与 `recompute_vm_top` 调用点执行；
+热路径仅通过 `note_vm_top` 保证 `vm.top` 不小于所有活动帧窗口与最新动态结果末尾，同时保持
+`vm.stack.size() >= vm.top`。
 
 ### 6.3 UpValCell 双模式与 Thread 根
 
@@ -438,8 +455,8 @@ tail-call 标记等位掩码，`uint32_t`）。
 - 统一访问入口 `upvalue_get(UpValCell*)`、`upvalue_set(UpValCell*, LuaValue)`、
   `upvalue_close(UpValCell*)`（声明于 `lua/vm.h`）。M5.1 已将 `dblib` 的
   `upvalue_get`/`upvalue_set` 内部访问、`upvaluejoin` 源 cell 关闭和 bytecode upvalue 名称解析
-  切到统一入口；`debug.getlocal`/`setlocal` 的 `LocalDebug` 区间查找及完整 `getinfo`/`traceback`
-  适配在 M5.4 完成。
+  切到统一入口；M5.4 已完成 `debug.getlocal`/`setlocal` 的 `LocalDebug` 区间查找（含负下标 vararg、
+  参数、隐藏循环变量）及 `getinfo`/`traceback` 对 bytecode 帧与 `Prototype` 元数据的支持。
 - GC trace：VM open cell trace `open_thread`（`Thread`）；tree open cell trace `open_env`；
   closed cell（`open_thread == nullptr && open_env == nullptr`）trace `value`；`id_wrap` 始终
   trace。`open_upvalues` 列表里持有的也是这些 cell 指针，cell 自身 trace `open_thread` 形成
@@ -447,11 +464,99 @@ tail-call 标记等位掩码，`uint32_t`）。
   `Thread` 的 GC trace 除现有的 `func`/handoff/hook 外，若 `th->vm != nullptr` 还必须 trace
   `vm->stack[0, min(vm->top, vm->stack.size()))`、`vm->vararg_pool` 的全部元素、`vm->frames` 中
   每个 `closure`（`Prototype` 由 `Closure::proto` trace）和 `vm->open_upvalues` 中每个 cell。
-  Heap sweep 释放 `Thread` 前不访问其 VM 栈指针指向的外部对象。
-- 当前正在运行的 `Thread`（`ev.m_running`，若非空）与 `ev.m_main_thread` 都是 GC 根（树执行器的
-  `gc_force` roots 已包含二者），因此主线程 VM 栈即使嵌套在 tree/builtin 调用内也始终被 trace。
-  在 VM 内执行 `collectgarbage` 或触发 GC 前，必须把 `vm.top` 维护为不小于所有活动帧的
-  `max(base + max_stack, frame.top)`，并把临时 C++ 持有的 `LuaValue` 放入 `RootGuard`、栈槽或表中。
+- **自持根槽位池（M5.4 结构不变量）**：临时 C++ 根不再保存指向外部变量或 `ValueVec` 元素的裸指针。
+  `Evaluator::m_root_slots` 按值持有 `LuaValue`（带 `(gen, used, fiber)` 与空闲槽位 free-list），
+  `RootGuard` 只持有 `(slot, gen)` 句柄，析构按 `(slot, gen)` O(1) 释放（重复释放与过期句柄由代数
+  校验拒绝）。`VecRootGuard`（含 VM 的 `LocalVecPin` 别名）逐元素在槽位池建立自持快照，源
+  `ValueVec` 之后移动、扩容或 `std::move` 进 `call_value` 都不会使 pin 失效。被 pin 变量重新赋值
+  后必须调用 `RootGuard::set(new_value)` 同步槽位。
+- `RootGuard`/`VecRootGuard` 槽位和 `EnvGuard` 的 `EnvStackEntry` 都记录创建时的**物理 fiber 标识**
+  （`fiber_backend::current_fiber_key()`，Windows 为 `GetCurrentFiber()` 句柄，与逻辑 `m_running`
+  解耦）及唯一 ID（`EnvGuard` 用单调 `id`）。guard 析构只按自身句柄/唯一 ID 删除自己的条目，绝不
+  按栈地址、`Environment*` 值匹配或盲目 `pop_back()`，不假定跨协程 LIFO。
+- Heap sweep 隔离/释放 `Thread`（或 `~Heap` 销毁）前，先通过 `Heap::set_thread_cleanup` 注册的回调
+  调用 `Evaluator::release_thread_roots(th)`：按物理 `th->fiber_key` 释放其栈上 `m_root_slots` 槽位与
+  `m_env_stack` 条目，按 `owner_thread == th` 移除 `m_frames` 与 `m_suspended_frames[th]`。这样即使
+  挂起协程的 fiber 栈随后被 `~Thread`/`DeleteFiber` 不经析构直接释放，也不会留下任何失效根条目
+  （`gengc.lua`/`coroutine.lua` 崩溃的结构根因修复）。
+- `Thread` trace 还额外追踪 `resumer_thread`、`error_obj`、`close_err_obj`、`saved_exec.current_builtin`
+  与 `hook.func`。`resumer_thread` 在每次 `resume_into` 进入 fiber 前设为直接恢复者线程（主线程为 null），
+  离开 fiber 后清空：嵌套协程 A→B→C 运行期间 C 是 GC 根 `m_running`，沿 `resumer_thread` 链可保持
+  祖先线程 A/B 存活。已挂起（yield）且非活跃恢复链上的协程不反向引用 resumer，因此当 Lua 侧不再
+  可达时可以正常被 GC 回收。
+- 当前正在运行的 `Thread`（`ev.m_running`，若非空）与 `ev.m_main_thread` 都是 GC 根。`gc_force`
+  根集仅为：`_G`、`m_main_thread`、`m_running`、`m_string_mt`、`m_ipairs_iter`、`m_env_stack` 中的
+  `Environment*`、`m_root_slots` 中 `used` 槽位的 `val`、以及 `m_hook.func`。**`m_frames` 与
+  `m_suspended_frames` 只服务 `debug.*`，不作为 GC 根**：VM 帧闭包由 `th->vm->frames` 的 `closure`/`proto`
+  trace 保活，树帧闭包由 `call_value` 的 `f_pin`（根槽位池）和 `m_env_stack` 中的 `frame` 环境链保活。
+  `FrameInfo` 带全局唯一 `info_id`，清理统一按 `info_id`（或按 `owner_thread` 归属）进行，不使用盲
+  `pop_back()`/`resize(frame_stack_base)`。
+
+### 6.5 M5.4 VM 自动 GC、C 栈限制、`<close>` 与协程执行语义
+
+- 诊断模式（默认全关，不影响生产/性能路径）：
+  - `YUESHI_GC_QUARANTINE=1`：sweep 下来的对象不立即释放，先摘除 `m_head`/活对象集合、标记
+    `quarantined=true` 留入隔离区一轮后再真正释放；期间任何 GC mark/trace 只要碰到隔离对象或非活链表
+    外来指针（不先解引用外来指针，用 `m_live_set` 集合做成员判断），立即打印父对象/键槽位、回溯并 `abort`，
+    把 use-after-free 拦在第一现场而不是几百次操作之后。
+  - `YUESHI_GC_STRESS=N`（自动开启隔离区）：在**现有 GC 安全点**（VM 主循环指令边界 `while`/`for` 两处
+    原有 `vm_gc_due()` 检查点，以及 tree 最外层 `m_depth == 0 && m_c_builtin_depth == 0` 语句边界）每 N 次
+    安全点强制回收一次（N 默认 1）。严格复用正常 GC 的安全前置（`m_gc_depth == 0 && m_c_builtin_depth == 0 &&
+    m_hook_depth == 0`），不在 `Heap::make_*` 分配中途触发，因此不会误报依赖非 `gc_safe` 内建保护的 C++ 临时值；
+    也不会扫描编译期半组装 `Prototype` 图（`GcSuppressGuard` 保持 `m_gc_suppress > 0`）。非 `gc_safe` C 内建内部
+    表临时值仍受 `m_c_builtin_depth > 0` 保护契约保护；若内建临时值需跨 GC 安全点存活，仍须放 VM 栈或
+    `RootGuard` 槽位池。
+
+- VM 自动 GC 安全点位于主循环普通指令边界及外层 `while` 重入点，前置条件由 `vm_gc_due()` 给出：
+  `m_gc_depth == 0 && m_c_builtin_depth == 0 && m_hook_depth == 0 && m_heap.gc_running() &&
+  m_heap.should_collect()`。`m_c_builtin_depth` 只统计 `gc_safe == false` 的内建函数活动层数；
+  已审计并固定其 C++ 局部值的 `pcall`、`xpcall`、`dofile`、`coroutine.yield` 标记为 `gc_safe`。
+  该深度按协程随 `Thread::ExecContext::c_unsafe` 保存/恢复，因此 resumer 的内建层不会阻止被恢复
+  协程内的自动 GC。安全点执行非破坏性 GC：只做 `recompute_vm_top`（把 `vm.top` 收敛到所有活跃帧窗口与
+  `frame.top` 上界，并清掉所有帧窗口之外的旧栈槽）后调用 `gc_force()`。**绝不根据 `LocalDebug` 区间在
+  帧内清槽**——多指令表达式的临时值、参数/结果区以及 `start_pc` 之前的已计算初值都位于 `LocalDebug`
+  区间之外，`LocalDebug` 是调试元数据而非寄存器活跃性证明（曾因此误清活局部导致 `closure.lua` 局部变 nil）。
+- 显式 `collectgarbage("collect")`/`"step"` 先调用 `trim_vm_roots_for_gc()`：按内层 VM 帧挂起的
+  `CALL`/`TAILCALL` 参数末尾与该帧活跃 `LocalDebug` 寄存器上界及全部 open upvalue 槽上界计算 `bound`，
+  清掉 `[bound, old_top)`
+  死槽并令 `vm.top = bound`（寄存器分配栈纪律保证外层帧存活局部/临时值都在 `bound` 以下），再
+  `gc_force()`，使死作用域局部不会延长弱表值和 `__gc` 对象的生命。
+- C 栈溢出与错误处理：`m_depth`/`m_c_calls`（C++→VM 闭包激活边界 `CCallScope` 计数）按协程随
+  `ExecContext` 统一保存/恢复；
+  正常限制为 200（`C stack overflow`），VM 槽位/帧预算耗尽报 `stack overflow`（均包含子串
+  `stack overflow`）。`xpcall` 消息处理函数在 `m_error_handler_depth > 0` 下运行，C 调用余量上限
+  225；处理函数内部再发生栈溢出时抛出带 `err_err` 标记的 `LuaError("error in error handling")`，
+  内层 `pcall` 对 `err_err` 直接重抛不捕获，外层 `xpcall` 捕获后返回 `(false, "error in error
+  handling")`。普通 `xpcall` 处理函数错误仍按现有 yueshi 契约向外抛（与 tree 单测一致）。
+- `<close>` 与 `close_frame_range`：按绝对槽位从高到低交替关闭 open upvalue 和 TBC 槽（槽先移出
+  `tbc_slots` 再调用 `__close`，防重入重复关闭）。`__close` 收到 `(value, cur_err)`（正常路径
+  `cur_err = nil`，异常路径为当前错误对象）；某个 `__close` 抛错不会中止剩余 `<close>` 的关闭，
+  后续槽收到最新错误对象，全部关闭完后抛出最后一个错误对象。`close_frame_range` 通过
+  `Evaluator::call_close_handler` 禁止 `__close` 内 yield；错误展开 `unwind_activation` 在关闭每个
+  帧前先移除其 `FrameInfo` 并在 `m_frames` 顶部维持一个 `is_c_frame`（`name` 为当前保护边界名
+  `pcall`/`xpcall`）直到展开结束，因此 `__close` 内 `debug.getinfo(2)` 在错误路径看到 C 边界，
+  正常 `RETURN`/`CLOSE` 路径看到仍活跃的宿主 Lua 帧。编译期 `is_const` 与 tree `env->consts` 都把
+  `<close>` 视为只读；`<close>` 在作用域内时 `return f()` 不编译为 `TAILCALL` 而编译为普通
+  `CALL`+`RETURN`，使 `<close>` 在被调用者返回之后再关闭。泛型 `for` explist 调整为 4 个值，
+  第 4 个放 `A+3` 并发 `TBC`，随循环块退出或 `break` 的 `CLOSE` 统一关闭（nil/false 跳过）。
+- `TAILCALL` 先解析 `__call` 链到可调用目标（最多 200 跳，每跳前置当前值参数，只做原始查表不触发
+  GC）；目标为 bytecode 闭包时直接把目标和参数写入当前帧窗口并复用 `VMFrame`（更新
+  `closure`/`proto`/`vararg`/`FrameInfo` 并发 `"tail call"` hook），目标为内建或 tree 闭包时先
+  关闭当前帧 TBC/upvalue 再调用并以 `finish_top_frame` 交付。`call_value` 对非可调用值也以有界
+  循环（200 跳）跟随 `__call` 链，支持多层 `__call` 表链。
+- 协程：`m_frames` 中 `owner_thread == th` 的条目在 yield 时按序移入 `m_suspended_frames[th]`，
+  resume 前追加回 `m_frames`（保持原相对顺序）；`m_depth`、`yield_block`、`c_unsafe`、`c_calls`、
+  `error_handler_depth`、`hook_depth`、`hook_active`、`c_boundary_name`、`call_nd`、`current_builtin`
+  统一收进 `Thread::ExecContext`，由唯一的 `capture_exec`/`apply_exec`/`coroutine_save_exec` 一处
+  保存/恢复（`DepthSwap` 保存恢复者快照，`b_yield` 写回 `th->saved_exec`），`m_hook` 继续按 `Thread`
+  保存/恢复；`m_root_slots` 中的自持根值保留在池内继续钉住挂起协程 C++ 栈上的值。
+  `coroutine.yield` 检查 `yield_block_depth == 0`（非 yieldable 内建、`__close`、`__gc`
+  内禁止 yield，`isyieldable` 同步反映该深度）。协程死亡错误对象保存在 `th->error_obj`（GC trace），
+  `resume` 与 `wrap` 保持原始非字符串错误对象；`coroutine.close` 对挂起协程通过 `th->closing` 标志
+  在 `b_yield` 恢复点抛出非 `LuaError` 的 `CoroutineCloseSignal` 让 C++ RAII 自然展开（穿过 `pcall`/
+  `xpcall` 的 `LuaError` catch 而不触发错误处理函数），由 `unwind_activation` 关闭 TBC/upvalue 并把
+  close 错误记入 `th->close_err_*` 供 `b_close` 返回 `(false, err)`；死亡且未报告过的错误由
+  `error_has_pending` 保证第一次 `close` 返回该错误、后续 `close` 返回 `(true)`。
 
 ### 6.4 Closure 双后端
 

@@ -26,6 +26,23 @@ namespace ys
 
         ValueVec State::run_string(const std::string& source)
         {
+            if (m_eval.exec_backend() == ExecBackend::Bytecode) {
+                std::string name = source.size() <= 40
+                    ? source : source.substr(0, 40);
+                std::string err;
+                Closure* clo = m_eval.try_compile_bytecode_closure(
+                    source, name, std::nullopt, err);
+                if (!clo) {
+                    LuaError le(err, 0);
+                    le.position(err);
+                    throw le;
+                }
+                m_eval.set_debug_source(source, name);
+                LuaValue fv = LuaValue::closure(clo);
+                Evaluator::RootGuard pin(m_eval, fv);
+                return m_eval.call_value(fv, {}, 0);
+            }
+
             std::vector<std::string> errors;
             auto ast = parse_string(source, errors);
             if (!ast)
@@ -49,6 +66,26 @@ namespace ys
         bool State::run_file(const std::string& path)
         {
             std::string source = slurp(path);
+            if (m_eval.exec_backend() == ExecBackend::Bytecode) {
+                std::string err;
+                Closure* clo = m_eval.try_compile_bytecode_closure(
+                    source, "@" + path, std::nullopt, err);
+                if (!clo) {
+                    *m_out << err << "\n";
+                    return false;
+                }
+                m_eval.set_debug_source(source, "@" + path);
+                LuaValue fv = LuaValue::closure(clo);
+                Evaluator::RootGuard pin(m_eval, fv);
+                try {
+                    m_eval.call_value(fv, {}, 0);
+                    return true;
+                } catch (const LuaError& e) {
+                    *m_out << "lua: " << m_eval.format_runtime_error(e) << "\n";
+                    return false;
+                }
+            }
+
             std::vector<std::string> errors;
             auto ast = parse_string(source, errors);
 

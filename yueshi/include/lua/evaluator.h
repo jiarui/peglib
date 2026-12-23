@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "lua/ast.h"
+#include "lua/fiber_backend.h"
 #include "lua/free_vars.h"
 #include "lua/heap.h"
 #include "lua/value.h"
@@ -54,10 +55,16 @@ namespace ys
             bool has_position() const noexcept { return !m_position.empty(); }
             const std::string& position() const noexcept { return m_position; }
             void position(std::string p) { m_position = std::move(p); }
+            // LUA_ERRERR equivalent: unrecoverable error while handling a stack
+            // overflow inside an error handler. pcall must not convert it into
+            // a normal (false, err) result; it unwinds to the enclosing xpcall.
+            bool err_err() const noexcept { return m_err_err; }
+            void err_err(bool b) noexcept { m_err_err = b; }
         private:
             std::size_t m_off;
             LuaValue    m_obj{LuaValue::nil()};
             bool        m_from_error{false};
+            bool        m_err_err{false};
             std::string m_position;
         };
 
@@ -91,11 +98,193 @@ namespace ys
             std::unordered_map<const Block*, LabelCache> labels;
         };
 
+        // Execution backend selected per Evaluator (and per State). Default
+        // stays Tree until M5.6; Bytecode runs compile_bytecode Prototypes.
+        enum class ExecBackend : std::uint8_t { Tree, Bytecode };
+
+        // Non-LuaError signal thrown at the exact yield point of a suspended
+        // coroutine being closed via coroutine.close. Passes through pcall/xpcall
+        // (which only catch LuaError) so normal C++ RAII unwinds the coroutine's
+        // native fiber stack up to coroutine_fiber_main.
+        struct CoroutineCloseSignal {};
+
         class Evaluator {
         public:
+            struct NameDesc; // forward for runtime op overloads below
             // Borrows the Heap (allocations) and the output stream (for print).
             // The Heap must outlive the Evaluator.
             explicit Evaluator(Heap& heap, std::ostream& out);
+            ~Evaluator();
+            Evaluator(const Evaluator&) = delete;
+            Evaluator& operator=(const Evaluator&) = delete;
+
+            ExecBackend exec_backend() const noexcept { return m_exec_backend; }
+            void set_exec_backend(ExecBackend b) noexcept { m_exec_backend = b; }
+
+            // Compiles source with the bytecode compiler and wraps it in a root
+            // bytecode closure whose _ENV cell (upvalue 0) is bound to `env`
+            // (or globals when nullopt). Returns nullptr and fills error_out
+            // (newline-joined "chunk:line: msg" strings) on compile failure.
+            // Caller should anchor the returned Closure* in a LuaValue on a VM
+            // stack slot, table, or RootGuard before triggering GC.
+            Closure* try_compile_bytecode_closure(
+                const std::string& source, const std::string& chunkname,
+                std::optional<LuaValue> env, std::string& error_out);
+
+            // Release all C++ root bookkeeping owned by a coroutine thread
+            // before its native fiber stack is freed (sweep / Heap teardown).
+            // Only compares pointer values; never dereferences pointees.
+            void release_thread_roots(Thread* th) noexcept;
+
+            // Per-coroutine m_frames stack bookkeeping across native fiber
+            // switches: suspended threads' frames are parked in
+            // m_suspended_frames so m_frames.back() on the resumer is always
+            // the resumer's own frame (and vice versa on resume).
+            void coroutine_before_yield(Thread* th);
+            void coroutine_before_resume(Thread* th);
+            void coroutine_after_finish(Thread* th);
+
+            // Yield barrier for C++ scopes that cannot be suspended across
+            // (C builtins not marked yieldable, __close and __gc callbacks).
+            struct YieldBlockScope {
+                Evaluator& ev;
+                explicit YieldBlockScope(Evaluator& e) noexcept : ev(e) { ++ev.m_yield_block_depth; }
+                ~YieldBlockScope() { --ev.m_yield_block_depth; }
+                YieldBlockScope(const YieldBlockScope&) = delete;
+                YieldBlockScope& operator=(const YieldBlockScope&) = delete;
+            };
+            int yield_block_depth() const noexcept { return m_yield_block_depth; }
+            int& yield_block_ref() noexcept { return m_yield_block_depth; }
+
+            // Invoke a __close metamethod from C++ with a synthetic C frame on
+            // m_frames (so debug.getinfo(2) inside __close reports what="C"),
+            // yield blocking, and (value, err) arguments. Used by VM close and
+            // coroutine close paths.
+            void call_close_handler(const LuaValue& mm, const LuaValue& v,
+                                    const LuaValue& err, std::size_t off);
+
+            // Self-owned temporary GC root slots: each slot stores a LuaValue
+            // BY VALUE inside Evaluator (never a pointer to a C++ stack slot or
+            // vector element), so source vectors can move/reallocate/be moved
+            // from and guards can suspend across fibers without dangling.
+            struct RootSlot {
+                LuaValue val{LuaValue::nil()};
+                std::uint32_t gen{0};
+                void* fiber{nullptr}; // physical fiber of the owning guard
+                bool used{false};
+            };
+            std::pair<std::uint32_t, std::uint32_t> acquire_root(const LuaValue& v)
+            {
+                std::uint32_t idx = 0;
+                bool got = false;
+                while (!m_root_free.empty()) {
+                    idx = m_root_free.back();
+                    m_root_free.pop_back();
+                    if (idx < m_root_slots.size() && !m_root_slots[idx].used) {
+                        got = true;
+                        break;
+                    }
+                }
+                if (!got) {
+                    for (std::size_t i = 0; i < m_root_slots.size(); ++i) {
+                        if (!m_root_slots[i].used) {
+                            idx = static_cast<std::uint32_t>(i);
+                            got = true;
+                            break;
+                        }
+                    }
+                }
+                if (!got) {
+                    idx = static_cast<std::uint32_t>(m_root_slots.size());
+                    m_root_slots.push_back(RootSlot{});
+                }
+                RootSlot& s = m_root_slots[idx];
+                s.val = v;
+                s.used = true;
+                s.fiber = fiber_backend::current_fiber_key();
+                ++s.gen;
+                if (s.gen == 0) s.gen = 1;
+                return {idx, s.gen};
+            }
+            void release_root(std::uint32_t idx, std::uint32_t gen) noexcept
+            {
+                if (idx >= m_root_slots.size()) return;
+                RootSlot& s = m_root_slots[idx];
+                if (!s.used || s.gen != gen) return;
+                s.used = false;
+                s.val = LuaValue::nil();
+                s.fiber = nullptr;
+                try { m_root_free.push_back(idx); } catch (...) {}
+            }
+            void set_root(std::uint32_t idx, std::uint32_t gen,
+                          const LuaValue& v) noexcept
+            {
+                if (idx < m_root_slots.size() && m_root_slots[idx].used &&
+                    m_root_slots[idx].gen == gen)
+                    m_root_slots[idx].val = v;
+            }
+
+            struct VecRootGuard {
+                Evaluator& ev;
+                std::vector<std::pair<std::uint32_t, std::uint32_t>> slots;
+                explicit VecRootGuard(Evaluator& e, const ValueVec& v) : ev(e)
+                {
+                    slots.reserve(v.size());
+                    try {
+                        for (const LuaValue& item : v)
+                            slots.push_back(ev.acquire_root(item));
+                    } catch (...) {
+                        for (const auto& h : slots)
+                            ev.release_root(h.first, h.second);
+                        throw;
+                    }
+                }
+                ~VecRootGuard()
+                {
+                    for (const auto& h : slots)
+                        ev.release_root(h.first, h.second);
+                }
+                VecRootGuard(const VecRootGuard&) = delete;
+                VecRootGuard& operator=(const VecRootGuard&) = delete;
+            };
+
+            int& c_unsafe_depth_ref() noexcept { return m_c_builtin_depth; }
+
+            // Inline check used by the VM loop before calling its out-of-line
+            // collection safe point. m_c_builtin_depth counts active non-gc-safe
+            // C builtins on the current thread's call chain; all Lua values of
+            // active VM frames live in VM stack/vararg/upvalue slots and pinned
+            // roots when this is true.
+            bool vm_gc_due() const noexcept
+            {
+                return m_gc_depth == 0 && m_c_builtin_depth == 0 &&
+                       m_hook_depth == 0 &&
+                       m_heap.gc_running() && m_heap.should_collect();
+            }
+
+            // Saved-resume-chain counter (limits recursive coroutine.wrap/resume
+            // C-stack/fiber nesting so runaway recursion raises LuaError instead
+            // of exhausting process commit).
+            std::size_t& resume_depth_ref() noexcept { return m_resume_depth; }
+
+            // C-call depth guard (reference nCcalls on global_State, shared
+            // across coroutines). Normal C calls error at 200 ("C stack
+            // overflow"); while an xpcall error handler runs, the reserved
+            // margin up to 225 allows reporting the error, after which a
+            // LUA_ERRERR ("error in error handling") is thrown that bypasses
+            // inner pcall handlers up to the enclosing xpcall.
+            void enter_c_call();
+            struct CCallScope {
+                Evaluator& ev;
+                explicit CCallScope(Evaluator& e) : ev(e) { e.enter_c_call(); }
+                ~CCallScope() { --ev.m_c_calls; }
+                CCallScope(const CCallScope&) = delete;
+                CCallScope& operator=(const CCallScope&) = delete;
+            };
+            int& error_handler_depth_ref() noexcept { return m_error_handler_depth; }
+            int& c_calls_ref() noexcept { return m_c_calls; }
+            const char*& c_boundary_name_ref() noexcept { return m_c_boundary_name; }
+            [[noreturn]] void throw_vm_stack_overflow(std::size_t off);
 
             // Execute a chunk (the AST root). The main chunk is a vararg
             // function whose `...` is empty. Returns the chunk's
@@ -136,33 +325,64 @@ namespace ys
             // RAII guard that pins a LuaValue as a temporary GC root. Use when
             // C++ code holds a value (closure, table, ...) across an operation
             // that may allocate (and thus may trigger gc_step): without this,
-            // the value is invisible to the collector and may be freed. The
-            // referenced value must outlive the guard.
+            // the value is invisible to the collector and may be freed. Stores
+            // its own copy in a root slot and releases by (slot, generation),
+            // never by stack address. Call set() after reassigning a pinned
+            // variable so the slot tracks the new value.
             struct RootGuard {
                 Evaluator& ev;
-                const LuaValue& v;
-                explicit RootGuard(Evaluator& e, const LuaValue& val) noexcept
-                    : ev(e), v(val) { ev.m_tmp_roots.push_back(&v); }
-                // Removes its own entry, not the last one. Guards are not
-                // LIFO across coroutines: a coroutine that yields while holding
-                // guards freezes with its entries still listed, and the
-                // resuming thread's next ~RootGuard would then pop one of
-                // those and leave its own entry pointing at a dead stack slot,
-                // which the next collection reads (nextvar.lua:393-415).
-                ~RootGuard()
+                std::uint32_t slot{0};
+                std::uint32_t gen{0};
+                explicit RootGuard(Evaluator& e, const LuaValue& val) : ev(e)
                 {
-                    auto& roots = ev.m_tmp_roots;
-                    for (std::size_t i = roots.size(); i-- > 0;) {
-                        if (roots[i] == &v) {
-                            roots.erase(roots.begin() +
-                                        static_cast<std::ptrdiff_t>(i));
-                            break;
-                        }
-                    }
+                    auto h = ev.acquire_root(val);
+                    slot = h.first;
+                    gen = h.second;
                 }
+                void set(const LuaValue& v) noexcept { ev.set_root(slot, gen, v); }
+                ~RootGuard() { ev.release_root(slot, gen); }
                 RootGuard(const RootGuard&) = delete;
                 RootGuard& operator=(const RootGuard&) = delete;
             };
+
+            using ExecContext = Thread::ExecContext;
+            ExecContext capture_exec() const noexcept
+            {
+                ExecContext c;
+                c.depth = m_depth;
+                c.yield_block = m_yield_block_depth;
+                c.c_unsafe = m_c_builtin_depth;
+                c.c_calls = m_c_calls;
+                c.error_handler_depth = m_error_handler_depth;
+                c.hook_depth = m_hook_depth;
+                c.hook_active = m_hook_active;
+                c.c_boundary_name = m_c_boundary_name;
+                c.call_nd = m_call_nd;
+                c.current_builtin = m_current_builtin;
+                return c;
+            }
+            void apply_exec(const ExecContext& c) noexcept
+            {
+                m_depth = c.depth;
+                m_yield_block_depth = c.yield_block;
+                m_c_builtin_depth = c.c_unsafe;
+                m_c_calls = c.c_calls;
+                m_error_handler_depth = c.error_handler_depth;
+                m_hook_depth = c.hook_depth;
+                m_hook_active = c.hook_active;
+                m_c_boundary_name = c.c_boundary_name;
+                m_call_nd = static_cast<const NameDesc*>(c.call_nd);
+                m_current_builtin = c.current_builtin;
+            }
+            void coroutine_save_exec(Thread* th) noexcept
+            {
+                if (th) th->saved_exec = capture_exec();
+            }
+
+            struct FrameInfo;
+            std::uint64_t alloc_frame_info_id() noexcept;
+            void erase_frame_info_id(std::uint64_t iid) noexcept;
+            const FrameInfo* find_frame_info_id(std::uint64_t iid) const noexcept;
 
             // Drive a garbage collection now: enumerate roots (the active
             // environment chain + globals + the string metatable) and run the
@@ -174,8 +394,13 @@ namespace ys
             // Force a collection unconditionally (ignores the threshold and the
             // m_depth "outermost-chunk-only" guard). Used by collectgarbage().
             // Still safe because the root walker covers m_env_stack (all active
-            // frames) + m_tmp_roots (C++-held values like the pinned callee).
+            // scopes) + m_root_slots (self-owned C++-held pinned values).
             void gc_force();
+            // Before explicit collectgarbage() from VM, narrows each thread's
+            // traced VM stack window to live call arguments plus active local
+            // registers so dead scratch slots from earlier statements do not
+            // artificially keep weak/finalizable objects alive.
+            void trim_vm_roots_for_gc();
 
             // Metamethod-aware ordering: a < b (honors __lt). Public so
             // table.sort can use it for its default comparator.
@@ -191,6 +416,10 @@ namespace ys
                                   std::size_t off);
             void rt_index_set(const LuaValue& obj, const LuaValue& key,
                               LuaValue v, std::size_t off);
+            LuaValue rt_index_get(const LuaValue& obj, const LuaValue& key,
+                                  std::size_t off, const NameDesc& nd);
+            void rt_index_set(const LuaValue& obj, const LuaValue& key,
+                              LuaValue v, std::size_t off, const NameDesc& nd);
             std::string rt_type_name(const LuaValue& v) { return type_name_meta(v); }
             LuaValue rt_getmetamethod(const LuaValue& v, std::string_view name)
             { return getmetamethod(v, name); }
@@ -213,6 +442,7 @@ namespace ys
             // m_depth save/restore for coroutine swaps (public so corolib
             // can access it).
             std::size_t& depth_ref() noexcept { return m_depth; }
+        // Expose private m_depth reference to corolib swaps via public method.
             // The builtin currently being executed (nullptr for Lua closures).
             // Set by call_value before invoking a builtin, so the builtin can
             // discover its own identity (used by coroutine.wrap's resume fn).
@@ -240,6 +470,9 @@ namespace ys
                 Prototype*   proto{nullptr}; // non-null for VM bytecode frames
                 std::size_t  cur_line{0};    // VM current line (proto->lines)
                 std::uint64_t vm_frame_id{0}; // matches VMFrame::id for VM frames
+                std::uint64_t info_id{0};     // globally unique debug entry id
+                Thread*      owner_thread{nullptr}; // coroutine owning this frame
+                bool         is_c_frame{false}; // synthetic C boundary frame (e.g. __close)
             };
             // Set the current chunk's source text + name (for currentline and
             // source/short_src in debug.getinfo). Called by State before run()
@@ -251,6 +484,12 @@ namespace ys
             // (builtins don't push frames); level 1 from a debug builtin =
             // m_frames.back() (the Lua function that called it).
             const std::vector<FrameInfo>& frames() const noexcept { return m_frames; }
+            // Parked frames of a suspended coroutine (nullptr if none parked).
+            const std::vector<FrameInfo>* suspended_frames_for(const Thread* th) const noexcept
+            {
+                auto it = m_suspended_frames.find(const_cast<Thread*>(th));
+                return it == m_suspended_frames.end() ? nullptr : &it->second;
+            }
             // Convert a byte offset to a 1-based line number via the retained
             // source text. Returns 0 if no source text was set.
             std::size_t offset_to_line(std::size_t off) const noexcept;
@@ -330,6 +569,18 @@ namespace ys
             // Set by the NameDesc call_value overload before dispatching into
             // the 4-arg form, cleared on return. nullptr = degrade to type-only.
             const NameDesc* m_call_nd{nullptr};
+            // Exception-safe scope for m_call_nd: guarantees restoration even
+            // when call_value throws and is caught by an outer pcall (manual
+            // save/restore left m_call_nd dangling into an unwound stack frame).
+            struct NameDescScope {
+                Evaluator& ev;
+                const NameDesc* prev;
+                NameDescScope(Evaluator& e, const NameDesc& nd) noexcept
+                    : ev(e), prev(e.m_call_nd) { e.m_call_nd = &nd; }
+                ~NameDescScope() { ev.m_call_nd = prev; }
+                NameDescScope(const NameDescScope&) = delete;
+                NameDescScope& operator=(const NameDescScope&) = delete;
+            };
 
             // The metatable of a table/closure/userdata value, or nullptr.
             Table* metatable_of(const LuaValue& v) noexcept;
@@ -351,14 +602,18 @@ namespace ys
             // miss suspended caller frames: when f() calls g(), g's frame
             // parent is g's closure-capture env, NOT f's frame, so f's locals
             // would be invisible without the full stack.
-            std::vector<Environment*> m_env_stack;
-            // Temporary GC roots: values pinned by C++ code that holds them
-            // across allocations (e.g. a comparator closure held by table.sort,
-            // a handler held by xpcall, a replacement function held by gsub).
-            // These are invisible to the environment-chain root walk, so they
-            // must be explicitly registered via RootGuard (RAII). gc_step()
-            // walks this vector in addition to m_env_stack.
-            std::vector<const LuaValue*> m_tmp_roots;
+            struct EnvStackEntry {
+                Environment* env;
+                void* fiber{nullptr};      // physical fiber owning the EnvGuard
+                std::uint64_t id{0};       // unique guard id (never by pointer)
+            };
+            std::vector<EnvStackEntry> m_env_stack;
+            std::uint64_t m_next_env_guard_id{0};
+            // Self-owned temporary GC root pool (indexed slots with generation
+            // counters + free list). Never stores pointers to C++ locals.
+            std::vector<RootSlot> m_root_slots;
+            std::vector<std::uint32_t> m_root_free;
+            std::uint64_t m_next_info_id{0};
             // Re-entrancy guard: >0 means we're inside gc_step() (or running a
             // finalizer), so suppress further triggers.
             int            m_gc_depth{0};
@@ -369,6 +624,24 @@ namespace ys
             // builtin = the Lua function that called it. cur_off is updated as
             // eval_stat walks each statement, for currentline.
             std::vector<FrameInfo> m_frames;
+            // Frames belonging to suspended coroutines (keyed by Thread*).
+            // Traced in gc_force and pruned by release_thread_roots.
+            std::unordered_map<Thread*, std::vector<FrameInfo>> m_suspended_frames;
+            ExecBackend    m_exec_backend{ExecBackend::Tree};
+            int            m_yield_block_depth{0};
+            int            m_c_builtin_depth{0};
+            std::size_t    m_resume_depth{0};
+            int            m_c_calls{0};
+            int            m_error_handler_depth{0};
+            const char*    m_c_boundary_name{"pcall"};
+            void vm_gc_safe_point(Thread* th, VMState& vm, bool clear_dead_temps, bool force = false);
+            bool stress_gc_due() noexcept
+            {
+                if (m_gc_depth != 0 || m_c_builtin_depth != 0 || m_hook_depth != 0)
+                    return false;
+                return m_heap.stress_tick();
+            }
+            static void thread_cleanup_thunk(void* ctx, Thread* th) noexcept;
             // Default source name for the next main run. Each ChunkOwner keeps
             // its own name so closures from earlier runs retain their origin.
             std::string m_source{"?"};
@@ -501,32 +774,43 @@ namespace ys
             // suspension point.
             struct EnvGuard {
                 Evaluator& ev;
-                explicit EnvGuard(Evaluator& e, Environment* next) noexcept
-                    : ev(e) { ev.m_env_stack.push_back(next); }
-                ~EnvGuard() { ev.m_env_stack.pop_back(); }
+                std::uint64_t id{0};
+                explicit EnvGuard(Evaluator& e, Environment* next) : ev(e)
+                {
+                    const std::uint64_t my_id = ++ev.m_next_env_guard_id;
+                    ev.m_env_stack.push_back(EnvStackEntry{
+                        next, fiber_backend::current_fiber_key(), my_id});
+                    id = my_id;
+                }
+                ~EnvGuard()
+                {
+                    auto& st = ev.m_env_stack;
+                    for (std::size_t i = st.size(); i-- > 0;) {
+                        if (st[i].id == id) {
+                            st.erase(st.begin() + static_cast<std::ptrdiff_t>(i));
+                            break;
+                        }
+                    }
+                }
                 EnvGuard(const EnvGuard&) = delete;
                 EnvGuard& operator=(const EnvGuard&) = delete;
             };
 
             // RAII guard for a debug frame (and its m_depth unit when
-            // with_depth): pops it on every exit path. A LuaError escaping a
-            // closure body is caught further out (pcall), so a hand-written
-            // pop after eval_block never runs and the dead closure's frame
-            // stays on m_frames. lookup()/assign() resolve a name through the
-            // top frame's closure first, so an upvalue of the failed closure
-            // then shadows a same-named local of the caller, and m_depth
-            // creeps towards a spurious "stack overflow".
+            // with_depth): removes its own entry by unique info_id on every
+            // exit path (never a blind pop_back across coroutine switches).
             struct FrameGuard {
                 Evaluator& ev;
+                std::uint64_t info_id{0};
                 bool with_depth;
                 bool armed{true};
-                FrameGuard(Evaluator& e, bool depth) noexcept
-                    : ev(e), with_depth(depth) {}
+                FrameGuard(Evaluator& e, bool depth, std::uint64_t iid) noexcept
+                    : ev(e), info_id(iid), with_depth(depth) {}
                 void pop() noexcept
                 {
                     if (!armed) return;
                     armed = false;
-                    ev.m_frames.pop_back();
+                    ev.erase_frame_info_id(info_id);
                     if (with_depth) --ev.m_depth;
                 }
                 ~FrameGuard() { pop(); }

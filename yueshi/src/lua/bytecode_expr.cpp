@@ -388,7 +388,9 @@ namespace ys
                 lc.bind_function_params(ParamListSem{}, child.method_self);
             while (!child.blocks.empty()) lc.leave_block();
 
-            lc.cur_line = span ? lc.line_for_tok(span->start) : lc.cur_line;
+            lc.cur_line = (span && span->end > span->start)
+                ? lc.line_for_tok(span->end - 1)
+                : (span ? lc.line_for_tok(span->start) : lc.cur_line);
             lc.note_reg(0);
             const std::uint32_t epilogue_pc =
                 static_cast<std::uint32_t>(child.proto.code().size());
@@ -399,6 +401,11 @@ namespace ys
             for (LocalVar& lv : child.locals)
                 child.proto.locals()[lv.debug_index].end_pc = end_pc;
             child.locals.clear();
+            if (span && span->end > span->start) {
+                const std::uint32_t ld = lc.line_for_tok(span->start);
+                const std::uint32_t lld = lc.line_for_tok(span->end - 1);
+                child.proto.set_line_defined(ld, lld);
+            }
 
             const std::uint32_t ms = std::max(std::max(1u, child.proto.max_stack()),
                                               child.max_reg);

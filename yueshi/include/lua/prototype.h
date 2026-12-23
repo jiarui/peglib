@@ -31,6 +31,9 @@ namespace ys
             std::uint8_t param_count{0};
             std::uint8_t max_stack{0};
             bool is_vararg{false};
+            // 1-based source lines of `function` / `end` (0 for main chunk).
+            std::uint32_t line_defined{0};
+            std::uint32_t last_line_defined{0};
             Prototype() : GCObject{} {}
         };
 
@@ -39,6 +42,8 @@ namespace ys
             void set_source(std::string source_name);
             void set_param_count(std::uint32_t n);
             void set_vararg(bool v) noexcept { m_vararg = v; }
+            void set_line_defined(std::uint32_t ld, std::uint32_t lld) noexcept
+            { m_line_defined = ld; m_last_line_defined = lld; }
             void set_max_stack(std::uint32_t n);
             // Raise max_stack floor to cover register r (i.e. at least r + 1).
             void touch_register(std::uint32_t r);
@@ -114,6 +119,8 @@ namespace ys
             std::uint32_t m_param_count{0};
             std::uint32_t m_max_stack{0};
             bool m_vararg{false};
+            std::uint32_t m_line_defined{0};
+            std::uint32_t m_last_line_defined{0};
         };
 
         bool verify(const Prototype& proto, std::string& error);

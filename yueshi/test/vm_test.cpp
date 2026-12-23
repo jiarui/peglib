@@ -1225,7 +1225,8 @@ TEST_CASE("vm: TBC close order, idempotence, return fallback and error unwind")
         CHECK_FALSE(g_probe.closed_err_is_nil[0]); // error object passed, not nil
         CHECK(g_probe.closed_err_text[0].find("nil") != std::string::npos);
 
-        // Secondary error inside __close during unwind must NOT replace original.
+        // Secondary error inside __close during unwind replaces original
+        // (Lua 5.4 close semantics; matches tree close_scope last-error rule).
         reset_probe();
         g_probe.close_throws = true;
         bool caught2 = false;
@@ -1233,7 +1234,7 @@ TEST_CASE("vm: TBC close order, idempotence, return fallback and error unwind")
             (void)r.ev.call_value(fv, {LuaValue::table(t55)}, 0);
         } catch (const LuaError& e) {
             caught2 = true;
-            CHECK(std::string(e.what()).find("nil") != std::string::npos);
+            CHECK(std::string(e.what()).find("close handler exploded") != std::string::npos);
         }
         CHECK(caught2);
         CHECK(r.ev.m_main_thread->vm->frames.empty());

@@ -2973,13 +2973,14 @@ TEST_CASE("evaluator: load with custom env")
         "x = 7; return (load('return x'))()")) == 7);
 }
 
-TEST_CASE("evaluator: load binary mode rejection")
+TEST_CASE("evaluator: load text mode rejection in binary-only mode")
 {
     EvalRig g;
+    // Lua 5.4: mode "b" rejects a text source ("attempt to load a text chunk").
     auto r = g.run("local f, err = load('return 1', 'chunk', 'b'); "
                    "return f, tostring(err)");
     CHECK(r[0].is_nil());
-    CHECK(as_str(r[1]).find("binary") != std::string::npos);
+    CHECK(as_str(r[1]).find("text chunk") != std::string::npos);
 }
 
 TEST_CASE("evaluator: load with closures inside")

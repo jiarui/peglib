@@ -767,7 +767,7 @@ TEST_CASE("bytecode stmt: list assignment surplus evaluation and multret")
     compare_valid(R"(
         local log = {}
         local function side(n) log[#log + 1] = n; return function() return nil end end
-        for a in side(1), side(2), side(3), side(4), side(5) do break end
+        for a in side(1), side(2), side(3), nil, side(4), side(5) do break end
         return table.concat(log, ",")
     )");
 
@@ -1325,7 +1325,7 @@ TEST_CASE("bytecode stmt: nested const upvalue rejection and pin GC regression")
     }
 
     // Exercises CALL/TAILCALL/TFORCALL builtin and iterator paths that move
-    // argument vectors into call_value. m_tmp_roots must not retain dangling
+    // argument vectors into call_value. Root slots must not retain dangling
     // element pointers across subsequent collectgarbage("collect") calls.
     compare_valid(R"(
         local function it(s, c)

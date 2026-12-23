@@ -27,6 +27,12 @@ namespace ys
             // a fiber currently running on its own stack.
             void destroy(Thread& th) noexcept;
 
+            // Opaque identity of the physical native stack executing right now
+            // (Win32 fiber handle, or a per-stack token on POSIX). Never null.
+            // Used so C++ RAII root entries record their real stack, independent
+            // of the logical coroutine pointer.
+            void* current_fiber_key() noexcept;
+
             // Resumer side: switches into th; returns when th yields or exits.
             // Returns false only if the native switch itself failed.
             bool switch_to(Thread& th) noexcept;

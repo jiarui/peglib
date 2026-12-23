@@ -161,6 +161,7 @@ namespace ys
             std::string_view pat;
             std::vector<Capture> caps;
             int cap_level{0};  // total captures (open + closed)
+            int mdepth{0};     // recursive match depth guard
 
             void push_cap(std::size_t s, std::size_t len)
             {
@@ -272,6 +273,14 @@ namespace ys
         static std::optional<std::size_t> match_rec(MatchState& ms,
             std::size_t s, std::size_t p)
         {
+            struct DepthGuard {
+                int& d;
+                explicit DepthGuard(int& x) : d(x) { ++d; }
+                ~DepthGuard() { --d; }
+            } dg(ms.mdepth);
+            if (ms.mdepth > 200)
+                throw PatternError("pattern too complex");
+
             std::string_view pat = ms.pat;
 
             // End of pattern -> success

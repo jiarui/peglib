@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <iterator>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 
@@ -63,6 +64,150 @@ namespace ys
                 vm.top = new_top;
             }
 
+            void note_vm_top(VMState& vm, std::size_t end_idx)
+            {
+                if (end_idx > vm.top) {
+                    vm.top = end_idx;
+                    if (vm.stack.size() < vm.top) vm.stack.resize(vm.top, LuaValue::nil());
+                }
+            }
+
+            std::string const_str_at(const Prototype* p, std::uint32_t idx)
+            {
+                if (!p || idx >= p->constants.size()) return {};
+                const LuaValue& v = p->constants[idx];
+                return (v.is_str() && v.as_str()) ? v.as_str()->data : std::string{};
+            }
+
+            std::string upvalue_debug_name(const Prototype* p, std::uint32_t idx)
+            {
+                if (!p || idx >= p->upvalues.size()) return {};
+                return const_str_at(p, p->upvalues[idx].name);
+            }
+
+            const char* namewhat_for_kind(Evaluator::NameKind k) noexcept
+            {
+                switch (k) {
+                case Evaluator::NameKind::Global:  return "global";
+                case Evaluator::NameKind::Local:   return "local";
+                case Evaluator::NameKind::Upvalue: return "upvalue";
+                case Evaluator::NameKind::Field:   return "field";
+                case Evaluator::NameKind::Method:  return "method";
+                default: return "";
+                }
+            }
+
+            Evaluator::NameDesc vm_name_desc_for_reg(const Prototype* p,
+                                                     std::uint32_t pc,
+                                                     std::uint32_t target_reg,
+                                                     int depth = 0)
+            {
+                Evaluator::NameDesc nd;
+                if (!p || target_reg >= p->max_stack || depth > 16) return nd;
+                for (const LocalDebug& ld : p->locals) {
+                    if (ld.reg == target_reg && ld.start_pc <= pc && pc < ld.end_pc) {
+                        std::string nm = const_str_at(p, ld.name);
+                        if (!nm.empty()) {
+                            nd.kind = Evaluator::NameKind::Local;
+                            nd.name = std::move(nm);
+                            return nd;
+                        }
+                    }
+                }
+                const std::uint32_t lo = pc > 96 ? pc - 96 : 0;
+                for (std::uint32_t i = pc; i-- > lo;) {
+                    const Instruction ins = p->code[i];
+                    const auto op = to_opcode(get_op(ins));
+                    if (op == OpCode::JMP || op == OpCode::TAILCALL ||
+                        op == OpCode::RETURN || op == OpCode::FORPREP ||
+                        op == OpCode::FORLOOP || op == OpCode::TFORLOOP)
+                        break;
+                    const std::uint32_t a = get_a(ins);
+                    const std::uint32_t b = get_b(ins);
+                    const std::uint32_t c = get_c(ins);
+                    const bool k = get_k(ins);
+                    switch (op) {
+                    case OpCode::MOVE:
+                        if (a == target_reg)
+                            return vm_name_desc_for_reg(p, i, b, depth + 1);
+                        break;
+                    case OpCode::LOADNIL:
+                        if (target_reg >= a && target_reg <= a + b) return nd;
+                        break;
+                    case OpCode::LOADK: case OpCode::LOADKX: case OpCode::LOADBOOL:
+                    case OpCode::NEWTABLE: case OpCode::CLOSURE: case OpCode::VARARG:
+                    case OpCode::ADDI: case OpCode::UNM: case OpCode::BNOT:
+                    case OpCode::NOT: case OpCode::LEN: case OpCode::CONCAT:
+                    case OpCode::CALL:
+                        if (a == target_reg) return nd;
+                        break;
+                    case OpCode::GETUPVAL:
+                        if (a == target_reg) {
+                            nd.kind = Evaluator::NameKind::Upvalue;
+                            nd.name = upvalue_debug_name(p, b);
+                            if (nd.name.empty()) nd.kind = Evaluator::NameKind::None;
+                        }
+                        return nd;
+                    case OpCode::GETTABUP:
+                        if (a == target_reg) {
+                            if (!k) return nd;
+                            std::string key = const_str_at(p, c);
+                            if (key.empty()) return nd;
+                            const std::string uvname = upvalue_debug_name(p, b);
+                            nd.kind = uvname == "_ENV"
+                                ? Evaluator::NameKind::Global
+                                : Evaluator::NameKind::Field;
+                            nd.name = std::move(key);
+                        }
+                        return nd;
+                    case OpCode::GETTABLE:
+                        if (a == target_reg) {
+                            if (!k) return nd;
+                            std::string key = const_str_at(p, c);
+                            if (key.empty()) return nd;
+                            nd.kind = Evaluator::NameKind::Field;
+                            nd.name = std::move(key);
+                        }
+                        return nd;
+                    case OpCode::GETFIELD:
+                        if (a == target_reg) {
+                            std::string key = const_str_at(p, c);
+                            if (key.empty()) return nd;
+                            nd.kind = Evaluator::NameKind::Field;
+                            nd.name = std::move(key);
+                        }
+                        return nd;
+                    case OpCode::GETI:
+                        if (a == target_reg) return nd;
+                        break;
+                    case OpCode::SELF:
+                        if (a == target_reg) {
+                            if (!k) return nd;
+                            std::string key = const_str_at(p, c);
+                            if (key.empty()) return nd;
+                            nd.kind = Evaluator::NameKind::Method;
+                            nd.name = std::move(key);
+                            return nd;
+                        }
+                        if (a + 1 == target_reg) return nd;
+                        break;
+                    default:
+                        if (op >= OpCode::ADD && op <= OpCode::SHR && a == target_reg)
+                            return nd;
+                        break;
+                    }
+                }
+                return nd;
+            }
+
+            struct CallNdScope {
+                Evaluator& ev;
+                const Evaluator::NameDesc* prev;
+                CallNdScope(Evaluator& e, const Evaluator::NameDesc& nd) noexcept
+                    : ev(e), prev(e.m_call_nd) { e.m_call_nd = &nd; }
+                ~CallNdScope() { ev.m_call_nd = prev; }
+            };
+
             void compact_thread_open_cells(Thread* th, VMState& vm)
             {
                 std::size_t w = 0;
@@ -81,13 +226,26 @@ namespace ys
             // re-close them). Stack values are left intact so return registers
             // computed before RETURN stay valid; frame/window teardown handles
             // stale-slot clearing. Must be called on the top VM frame.
+            // Errors thrown by a __close are accumulated: remaining slots keep
+            // closing (receiving the latest error object as their 2nd argument)
+            // and the final error is thrown once all slots are closed.
             void close_frame_range(Evaluator& ev, Thread* th, VMState& vm,
                                    std::uint32_t fi, std::uint32_t min_reg,
                                    const LuaValue* err_obj, std::size_t off)
             {
                 if (fi >= vm.frames.size()) return;
+                LuaValue cur_err = err_obj ? *err_obj : LuaValue::nil();
+                LuaValue last_obj = LuaValue::nil();
+                Evaluator::RootGuard cur_err_pin(ev, cur_err);
+                Evaluator::RootGuard last_obj_pin(ev, last_obj);
+                bool close_failed = false;
+                std::string last_msg;
+                std::string last_pos;
+                bool last_from_error = false;
+
                 for (;;) {
                     compact_thread_open_cells(th, vm);
+                    if (fi >= vm.frames.size()) break;
                     const std::uint32_t base = vm.frames[fi].base;
                     const std::uint64_t abs_min64 =
                         static_cast<std::uint64_t>(base) + min_reg;
@@ -139,15 +297,44 @@ namespace ys
                     LuaValue v = vm.stack[static_cast<std::size_t>(base) + best_tbc];
                     if (v.is_nil() || (v.is_bool() && !v.as_bool())) continue;
                     LuaValue mm = ev.rt_getmetamethod(v, "__close");
-                    if (mm.is_nil()) {
-                        throw LuaError("attempt to close a " + ev.rt_type_name(v) +
-                                       " value (no __close metamethod)", off);
-                    }
+                    Evaluator::RootGuard v_pin(ev, v);
                     Evaluator::RootGuard mm_pin(ev, mm);
-                    LuaValue err_arg = err_obj ? *err_obj : LuaValue::nil();
-                    Evaluator::RootGuard err_pin(ev, err_arg);
-                    (void)ev.call_value(mm, ValueVec{v, err_arg}, off);
+                    try {
+                        if (mm.is_nil()) {
+                            throw LuaError("attempt to close a " + ev.rt_type_name(v) +
+                                           " value (no __close metamethod)", off);
+                        }
+                        ev.call_close_handler(mm, v, cur_err, off);
+                    } catch (const LuaError& ce) {
+                        if (ce.err_err()) throw;
+                        close_failed = true;
+                        std::string full = (ce.has_position())
+                            ? ce.position()
+                            : (ce.from_error() ? std::string(ce.what())
+                                               : ev.format_runtime_error(ce));
+                        last_msg = full;
+                        last_pos = ce.has_position() ? ce.position() : full;
+                        last_from_error = ce.from_error();
+                        if (!ce.obj().is_nil() || ce.from_error()) {
+                            last_obj = ce.obj();
+                            cur_err = ce.obj();
+                        } else {
+                            LuaValue s = LuaValue::str(ev.heap().make_string(full));
+                            last_obj = s;
+                            cur_err = s;
+                        }
+                        last_obj_pin.set(last_obj);
+                        cur_err_pin.set(cur_err);
+                    }
                     recompute_vm_top(vm);
+                }
+
+                if (close_failed) {
+                    LuaError e(last_msg, off);
+                    e.obj(last_obj);
+                    e.from_error(last_from_error);
+                    if (!last_pos.empty()) e.position(last_pos);
+                    throw e;
                 }
             }
 
@@ -268,6 +455,12 @@ namespace ys
         Closure* make_root_closure(Evaluator& ev, Prototype* proto,
                                    std::optional<LuaValue> env)
         {
+            // Pin bare Prototype* (not representable as LuaValue) before the
+            // very first allocation; once c is linked and pinned, trace(c)
+            // keeps proto alive for the rest of this scope.
+            Heap::RawPinGuard proto_pin(ev.heap(), static_cast<GCObject*>(proto));
+            LuaValue env_val = env ? *env : LuaValue::table(&ev.globals());
+            Evaluator::RootGuard env_val_pin(ev, env_val);
             Closure* c = ev.heap().make_bytecode_closure(proto);
             LuaValue anchor = LuaValue::closure(c);
             Evaluator::RootGuard anchor_pin(ev, anchor);
@@ -276,7 +469,7 @@ namespace ys
             for (std::size_t i = 0; i < n; ++i) {
                 UpValCell* uv = ev.heap().make_upval();
                 if (i == 0)
-                    uv->value = env ? *env : LuaValue::table(&ev.globals());
+                    uv->value = env_val;
                 else
                     uv->value = LuaValue::nil();
                 c->upvalues.push_back(uv);
@@ -301,34 +494,11 @@ namespace ys
                 DepthScope& operator=(const DepthScope&) = delete;
             };
 
-            if (m_depth >= 200) throw LuaError("stack overflow", off);
+            CCallScope cscope(*this);
+            if (m_depth >= 200) throw_vm_stack_overflow(off);
             DepthScope depth_scope(m_depth);
 
-            struct LocalVecPin {
-                Evaluator& ev;
-                std::vector<const LuaValue*> pinned;
-                LocalVecPin(Evaluator& e, const ValueVec& v) : ev(e)
-                {
-                    pinned.reserve(v.size());
-                    for (const LuaValue& item : v) {
-                        pinned.push_back(&item);
-                        ev.m_tmp_roots.push_back(&item);
-                    }
-                }
-                ~LocalVecPin()
-                {
-                    auto& roots = ev.m_tmp_roots;
-                    for (const LuaValue* ptr : pinned) {
-                        for (std::size_t i = roots.size(); i-- > 0;) {
-                            if (roots[i] == ptr) {
-                                roots.erase(roots.begin() +
-                                            static_cast<std::ptrdiff_t>(i));
-                                break;
-                            }
-                        }
-                    }
-                }
-            };
+            using LocalVecPin = VecRootGuard;
 
             recompute_vm_top(vm);
             const std::size_t entry_frames = vm.frames.size();
@@ -338,7 +508,7 @@ namespace ys
 
             auto erase_frame_info = [&](std::uint64_t fid) {
                 for (auto it = m_frames.rbegin(); it != m_frames.rend(); ++it) {
-                    if (it->vm_frame_id == fid) {
+                    if (it->vm_frame_id == fid && it->owner_thread == m_running) {
                         m_frames.erase(std::next(it).base());
                         return;
                     }
@@ -347,43 +517,77 @@ namespace ys
 
             auto find_frame_info = [&](std::uint64_t fid) -> FrameInfo* {
                 for (auto it = m_frames.rbegin(); it != m_frames.rend(); ++it) {
-                    if (it->vm_frame_id == fid) return &*it;
+                    if (it->vm_frame_id == fid && it->owner_thread == m_running) return &*it;
                 }
                 return nullptr;
             };
 
             // Unwind helper used on exceptions leaving this VM activation.
-            // Never throws: secondary errors during cleanup are contained so
-            // the original exception propagates unchanged. Only frames pushed
-            // by this activation and cells at >= activation_stack_floor (above
-            // every outer frame's window) are touched.
-            auto unwind_activation = [&](const LuaValue* err_obj) noexcept {
+            // Never throws: cleanup failures are contained. close_err (when
+            // non-null) receives the last error thrown by a __close so an
+            // error-in-unwind replaces the original Lua error (Lua 5.4). While
+            // closing a coroutine, close errors are also recorded on th for
+            // coroutine.close to return.
+            auto unwind_activation = [&](const LuaValue* err_obj,
+                                         std::optional<LuaError>* close_err) noexcept {
                 try {
+                    const std::uint64_t ucp_iid = alloc_frame_info_id();
+                    {
+                        FrameInfo cf{};
+                        cf.info_id = ucp_iid;
+                        cf.is_c_frame = true;
+                        cf.func = LuaValue::nil();
+                        cf.source = "=[C]";
+                        cf.name = m_c_boundary_name ? m_c_boundary_name : "";
+                        cf.owner_thread = m_running;
+                        m_frames.push_back(std::move(cf));
+                    }
+                    struct UnwindCFramePop {
+                        Evaluator& ev;
+                        std::uint64_t iid;
+                        ~UnwindCFramePop() { ev.erase_frame_info_id(iid); }
+                    } ucp{*this, ucp_iid};
+                    LuaValue cur_err = err_obj ? *err_obj : LuaValue::nil();
+                    Evaluator::RootGuard cur_err_pin(*this, cur_err);
                     while (vm.frames.size() > entry_frames) {
                         const std::size_t fi = vm.frames.size() - 1;
                         const std::uint64_t fid = vm.frames[fi].id;
                         const std::uint32_t fbase = vm.frames[fi].base;
                         const std::uint32_t vbase = vm.frames[fi].vararg_base;
-                        // Retry after a throwing __close so every remaining TBC
-                        // slot still gets closed once (slots are removed before
-                        // calling __close, so each failure shrinks the list).
-                        for (;;) {
-                            const std::size_t before_tbc =
-                                vm.frames[vm.frames.size() - 1].tbc_slots.size();
-                            try {
-                                close_frame_range(*this, th, vm,
-                                                  static_cast<std::uint32_t>(
-                                                      vm.frames.size() - 1),
-                                                  0, err_obj, off);
-                                break;
-                            } catch (...) {
-                                if (vm.frames.empty() ||
-                                    vm.frames[vm.frames.size() - 1].tbc_slots.size() >= before_tbc)
-                                    break;
+                        erase_frame_info(fid);
+                        try {
+                            close_frame_range(*this, th, vm,
+                                              static_cast<std::uint32_t>(fi),
+                                              0, &cur_err, off);
+                        } catch (const LuaError& ce) {
+                            std::string full = ce.has_position() ? ce.position()
+                                : (ce.from_error() ? std::string(ce.what())
+                                                   : format_runtime_error(ce));
+                            if (!ce.obj().is_nil() || ce.from_error())
+                                cur_err = ce.obj();
+                            else
+                                cur_err = LuaValue::str(m_heap.make_string(full));
+                            cur_err_pin.set(cur_err);
+                            if (th->closing) {
+                                th->close_has_err = true;
+                                th->close_err_from_error = ce.from_error();
+                                th->close_err_pos = full;
+                                th->close_err_obj = cur_err;
                             }
+                            if (close_err) {
+                                try {
+                                    LuaError copy(full, off);
+                                    copy.obj(ce.obj());
+                                    copy.from_error(ce.from_error());
+                                    copy.err_err(ce.err_err());
+                                    copy.position(full);
+                                    *close_err = std::move(copy);
+                                } catch (...) {
+                                }
+                            }
+                        } catch (...) {
                         }
                         close_vm_upvalues(th, fbase);
-                        erase_frame_info(fid);
                         if (vbase <= vm.vararg_pool.size())
                             vm.vararg_pool.resize(vbase);
                         else
@@ -404,7 +608,8 @@ namespace ys
             auto push_frame = [&](Closure* clo, std::uint32_t func_slot,
                                   std::uint32_t nargs, std::uint32_t return_base,
                                   std::uint32_t expected, std::uint32_t call_site_pc,
-                                  std::uint32_t flags) {
+                                  std::uint32_t flags,
+                                  const Evaluator::NameDesc* call_nd = nullptr) {
                 Prototype* p = clo->proto;
                 const std::uint32_t fbase = func_slot + 1;
                 const std::size_t span_regs = std::max<std::size_t>(
@@ -412,7 +617,7 @@ namespace ys
                 const std::size_t window_end = static_cast<std::size_t>(fbase) +
                                                span_regs;
                 if (window_end > kMaxVMStackSlots || vm.frames.size() >= kMaxVMFrames)
-                    throw LuaError("stack overflow", off);
+                    throw_vm_stack_overflow(off);
                 ensure_stack(vm, window_end);
 
                 const std::uint32_t vararg_base =
@@ -460,11 +665,22 @@ namespace ys
                 df.source = p->source ? p->source->data : m_source;
                 df.source_text = nullptr;
                 if (m_hook_active) df.namewhat = "hook";
+                if (p->line_defined == 0 && (flags & kVMFrameEntry) != 0) {
+                    df.namewhat = "main";
+                    df.name.clear();
+                }
+                if ((flags & kVMFrameTailCall) != 0) df.suppress_return = true;
+                if (call_nd && call_nd->is_some()) {
+                    df.name = call_nd->name;
+                    df.namewhat = namewhat_for_kind(call_nd->kind);
+                }
                 df.vm_frame_id = fid;
+                df.info_id = alloc_frame_info_id();
+                df.owner_thread = m_running;
                 m_frames.push_back(std::move(df));
 
-                recompute_vm_top(vm);
-                m_hook.last_line = -1;
+                note_vm_top(vm, window_end);
+                if (m_hook_depth == 0) m_hook.last_line = -1;
                 fire_hook((flags & kVMFrameTailCall) ? "tail call" : "call");
             };
 
@@ -486,7 +702,6 @@ namespace ys
                 if (vbase <= vm.vararg_pool.size()) vm.vararg_pool.resize(vbase);
                 else vm.vararg_pool.clear();
                 vm.frames.pop_back();
-                recompute_vm_top(vm);
 
                 if (is_entry) {
                     LocalVecPin pin(*this, vals);
@@ -512,7 +727,7 @@ namespace ys
                     }
                     vm.frames.back().top = cb + cms;
                 }
-                recompute_vm_top(vm);
+                note_vm_top(vm, static_cast<std::size_t>(vm.frames.back().top));
                 if (fire_ret_hook) fire_hook("return");
                 return false;
             };
@@ -538,14 +753,14 @@ namespace ys
                     }
                     vm.frames[fi].top = fb + ms;
                 }
-                recompute_vm_top(vm);
+                note_vm_top(vm, static_cast<std::size_t>(vm.frames[fi].top));
             };
 
             // Entry frame stack placement: above all active frames' windows.
             if (vm.top > kMaxVMStackSlots || args.size() > kMaxVMStackSlots ||
                 static_cast<std::size_t>(activation_stack_floor) + 1 + args.size() >
                     kMaxVMStackSlots)
-                throw LuaError("stack overflow", off);
+                throw_vm_stack_overflow(off);
             const std::uint32_t entry_func_slot = activation_stack_floor;
             ensure_stack(vm, static_cast<std::size_t>(entry_func_slot) + 1 + args.size());
             vm.stack[entry_func_slot] = f;
@@ -559,6 +774,8 @@ namespace ys
                            kVMFrameEntry | (tail ? kVMFrameTailCall : 0u));
 
                 while (vm.frames.size() > entry_frames) {
+                    const bool sg_entry = stress_gc_due();
+                    if (vm_gc_due() || sg_entry) vm_gc_safe_point(th, vm, false, sg_entry);
                     const std::size_t fi = vm.frames.size() - 1;
                     std::uint32_t pc = vm.frames[fi].pc;
                     Prototype* const proto = vm.frames[fi].proto;
@@ -572,11 +789,9 @@ namespace ys
                             throw LuaError("instruction fetch out of range", off);
                         vm.frames[fi].pc = pc;
                         const std::uint32_t cur_ln = line_at(proto, pc);
-                        if (cur_ln != synced_line) {
-                            synced_line = cur_ln;
-                            if (FrameInfo* dfi = find_frame_info(fid))
-                                dfi->cur_line = cur_ln;
-                        }
+                        synced_line = cur_ln;
+                        if (FrameInfo* dfi = find_frame_info(fid))
+                            dfi->cur_line = cur_ln;
 
                         const Instruction ins = proto->code[pc];
                         const std::uint32_t raw_op = get_op(ins);
@@ -591,6 +806,7 @@ namespace ys
                         std::uint32_t following_pc = next_pc;
                         bool break_outer = false;
                         bool return_from_call = false;
+                        bool back_edge = false;
 
                         auto reg = [&](std::uint32_t r) -> LuaValue& {
                             return vm.stack[static_cast<std::size_t>(base) + r];
@@ -626,7 +842,7 @@ namespace ys
                                 }
                             }
                             vm.frames[fi].top = static_cast<std::uint32_t>(dst_abs + count);
-                            recompute_vm_top(vm);
+                            note_vm_top(vm, vm.frames[fi].top);
                             break;
                         }
                         case OpCode::LOADK:
@@ -673,15 +889,18 @@ namespace ys
                         case OpCode::GETTABLE: {
                             LuaValue obj = reg(b);
                             LuaValue key = k ? kconst(c) : reg(c);
-                            reg(a) = rt_index_get(obj, key, off);
+                            const Evaluator::NameDesc nd = vm_name_desc_for_reg(proto, pc, b);
+                            reg(a) = rt_index_get(obj, key, off, nd);
                             break;
                         }
                         case OpCode::GETI:
-                            reg(a) = rt_index_get(reg(b), LuaValue::integer(c), off);
+                            reg(a) = rt_index_get(reg(b), LuaValue::integer(c), off,
+                                                  vm_name_desc_for_reg(proto, pc, b));
                             break;
                         case OpCode::GETFIELD: {
                             const LuaValue key = kconst(c);
-                            reg(a) = rt_index_get(reg(b), key, off);
+                            reg(a) = rt_index_get(reg(b), key, off,
+                                                  vm_name_desc_for_reg(proto, pc, b));
                             break;
                         }
                         case OpCode::SETTABUP: {
@@ -696,20 +915,23 @@ namespace ys
                             LuaValue tab = reg(a);
                             LuaValue key = reg(b);
                             LuaValue val = k ? kconst(c) : reg(c);
-                            rt_index_set(tab, key, std::move(val), off);
+                            rt_index_set(tab, key, std::move(val), off,
+                                         vm_name_desc_for_reg(proto, pc, a));
                             break;
                         }
                         case OpCode::SETI: {
                             LuaValue tab = reg(a);
                             LuaValue val = k ? kconst(c) : reg(c);
-                            rt_index_set(tab, LuaValue::integer(b), std::move(val), off);
+                            rt_index_set(tab, LuaValue::integer(b), std::move(val), off,
+                                         vm_name_desc_for_reg(proto, pc, a));
                             break;
                         }
                         case OpCode::SETFIELD: {
                             LuaValue tab = reg(a);
                             LuaValue key = kconst(b);
                             LuaValue val = k ? kconst(c) : reg(c);
-                            rt_index_set(tab, key, std::move(val), off);
+                            rt_index_set(tab, key, std::move(val), off,
+                                         vm_name_desc_for_reg(proto, pc, a));
                             break;
                         }
                         case OpCode::NEWTABLE: {
@@ -765,7 +987,7 @@ namespace ys
                             }
                             if (b == 0) {
                                 vm.frames[fi].top = base + proto->max_stack;
-                                recompute_vm_top(vm);
+                                note_vm_top(vm, vm.frames[fi].top);
                             }
                             following_pc = next_after;
                             break;
@@ -774,7 +996,8 @@ namespace ys
                             const LuaValue obj = reg(b);
                             reg(a + 1) = obj;
                             LuaValue key = k ? kconst(c) : reg(c);
-                            reg(a) = rt_index_get(obj, key, off);
+                            reg(a) = rt_index_get(obj, key, off,
+                                                  vm_name_desc_for_reg(proto, pc, b));
                             break;
                         }
                         case OpCode::CALL: {
@@ -788,12 +1011,14 @@ namespace ys
                                 ? static_cast<std::uint32_t>(nargs64) : 0;
                             ensure_stack(vm, static_cast<std::size_t>(func_slot) + 1 + nargs);
                             vm.frames[fi].pc = next_pc;
-                            recompute_vm_top(vm);
+                            note_vm_top(vm, static_cast<std::size_t>(func_slot) + 1 + nargs);
+                            note_vm_top(vm, static_cast<std::size_t>(base) + proto->max_stack);
 
                             const LuaValue callee = vm.stack[func_slot];
+                            const Evaluator::NameDesc nd = vm_name_desc_for_reg(proto, pc, a);
                             if (callee.is_closure() && callee.as_closure()->proto) {
                                 push_frame(callee.as_closure(), func_slot, nargs,
-                                           func_slot, c, pc, 0);
+                                           func_slot, c, pc, 0, &nd);
                                 break_outer = true;
                             } else {
                                 ValueVec bargs;
@@ -801,6 +1026,7 @@ namespace ys
                                 for (std::uint32_t i = 0; i < nargs; ++i)
                                     bargs.push_back(vm.stack[static_cast<std::size_t>(func_slot) + 1 + i]);
                                 LocalVecPin bargs_pin(*this, bargs);
+                                CallNdScope nd_scope(*this, nd);
                                 ValueVec res = call_value(callee, std::move(bargs), off, false);
                                 LocalVecPin res_pin(*this, res);
                                 write_results_in_frame(fi, a, c, res);
@@ -819,10 +1045,37 @@ namespace ys
                                 ? static_cast<std::uint32_t>(nargs64) : 0;
                             ensure_stack(vm, static_cast<std::size_t>(func_slot) + 1 + nargs);
                             vm.frames[fi].pc = next_pc;
-                            recompute_vm_top(vm);
+                            note_vm_top(vm, static_cast<std::size_t>(func_slot) + 1 + nargs);
+                            note_vm_top(vm, static_cast<std::size_t>(base) + proto->max_stack);
 
-                            LuaValue callee_copy = vm.stack[func_slot];
-                            Evaluator::RootGuard callee_pin(*this, callee_copy);
+                            LuaValue target = vm.stack[func_slot];
+                            Evaluator::RootGuard target_pin(*this, target);
+                            ValueVec bargs;
+                            bargs.reserve(nargs + 4);
+                            for (std::uint32_t i = 0; i < nargs; ++i)
+                                bargs.push_back(vm.stack[static_cast<std::size_t>(func_slot) + 1 + i]);
+
+                            // Resolve __call chain to a callable target before
+                            // deciding frame reuse (Lua tail calls through
+                            // __call tables reuse the frame just like direct
+                            // Lua tail calls). Only raw table lookups happen
+                            // in this loop, so no GC can run before bargs pin.
+                            for (int hops = 0; !target.is_callable() && hops < 200; ++hops) {
+                                LuaValue mm = rt_getmetamethod(target, "__call");
+                                if (mm.is_nil()) break;
+                                bargs.insert(bargs.begin(), target);
+                                target = mm;
+                            }
+                            if (!target.is_callable()) {
+                                const Evaluator::NameDesc nd0 = vm_name_desc_for_reg(proto, pc, a);
+                                if (nd0.is_some())
+                                    throw LuaError("attempt to call " +
+                                                   index_err_msg(target, nd0), off);
+                                throw LuaError("attempt to call a " +
+                                               rt_type_name(target) + " value", off);
+                            }
+                            LocalVecPin bargs_pin(*this, bargs);
+                            const Evaluator::NameDesc nd = vm_name_desc_for_reg(proto, pc, a);
 
                             // Close current frame's TBC and open upvalues before
                             // reusing its frame and stack region.
@@ -830,42 +1083,42 @@ namespace ys
                                               0, nullptr, off);
                             close_vm_upvalues(th, base);
 
-                            if (callee_copy.is_closure() && callee_copy.as_closure()->proto) {
-                                Closure* new_clo = callee_copy.as_closure();
+                            if (target.is_closure() && target.as_closure()->proto) {
+                                Closure* new_clo = target.as_closure();
                                 Prototype* np = new_clo->proto;
                                 const std::uint32_t dst_func = vm.frames[fi].func_slot;
                                 const std::uint32_t dst_base = vm.frames[fi].base;
                                 const std::uint32_t old_max = vm.frames[fi].proto->max_stack;
-                                const std::size_t move_end = static_cast<std::size_t>(func_slot) + 1 + nargs;
-                                if (vm.stack.size() < move_end)
-                                    ensure_stack(vm, move_end);
-                                // Left shift: dst_func < func_slot always, so forward
-                                // copy never clobbers an unread source slot.
-                                for (std::size_t i = 0; i <= nargs; ++i)
-                                    vm.stack[static_cast<std::size_t>(dst_func) + i] =
-                                        vm.stack[static_cast<std::size_t>(func_slot) + i];
+                                const std::size_t bcount = bargs.size();
+
+                                const std::size_t span_regs = std::max<std::size_t>(
+                                    {np->max_stack, bcount, old_max});
+                                if (static_cast<std::size_t>(dst_base) + span_regs > kMaxVMStackSlots)
+                                    throw_vm_stack_overflow(off);
+                                ensure_stack(vm, static_cast<std::size_t>(dst_base) + span_regs);
+
+                                vm.stack[static_cast<std::size_t>(dst_func)] = target;
+                                for (std::size_t i = 0; i < bcount; ++i)
+                                    vm.stack[static_cast<std::size_t>(dst_base) + i] = bargs[i];
 
                                 const std::uint32_t old_vararg_base = vm.frames[fi].vararg_base;
                                 if (old_vararg_base <= vm.vararg_pool.size())
                                     vm.vararg_pool.resize(old_vararg_base);
+                                else
+                                    vm.vararg_pool.clear();
 
                                 const std::uint32_t new_vararg_base =
                                     static_cast<std::uint32_t>(vm.vararg_pool.size());
                                 std::uint32_t new_vararg_count = 0;
-                                if (np->is_vararg && nargs > np->param_count) {
-                                    const std::uint32_t extra = nargs - np->param_count;
-                                    for (std::uint32_t kk = 0; kk < extra; ++kk)
-                                        vm.vararg_pool.push_back(
-                                            vm.stack[static_cast<std::size_t>(dst_base) + np->param_count + kk]);
-                                    new_vararg_count = extra;
+                                if (np->is_vararg && bcount > np->param_count) {
+                                    const std::size_t extra = bcount - np->param_count;
+                                    for (std::size_t kk = 0; kk < extra; ++kk)
+                                        vm.vararg_pool.push_back(bargs[np->param_count + kk]);
+                                    new_vararg_count = static_cast<std::uint32_t>(extra);
                                 }
 
-                                const std::size_t span_regs = std::max<std::size_t>(
-                                    {np->max_stack, nargs, old_max});
-                                if (static_cast<std::size_t>(dst_base) + span_regs > kMaxVMStackSlots)
-                                    throw LuaError("stack overflow", off);
-                                ensure_stack(vm, static_cast<std::size_t>(dst_base) + span_regs);
-                                const std::uint32_t fixed = std::min<std::uint32_t>(nargs, np->param_count);
+                                const std::uint32_t fixed = static_cast<std::uint32_t>(
+                                    std::min<std::size_t>(bcount, np->param_count));
                                 for (std::uint32_t i = fixed; i < span_regs; ++i)
                                     vm.stack[static_cast<std::size_t>(dst_base) + i] = LuaValue::nil();
 
@@ -879,21 +1132,24 @@ namespace ys
                                 vm.frames[fi].frame_flags |= kVMFrameTailCall;
 
                                 if (FrameInfo* dfi = find_frame_info(fid)) {
-                                    dfi->func = callee_copy;
+                                    dfi->func = target;
                                     dfi->proto = np;
                                     dfi->source = np->source ? np->source->data : m_source;
                                     dfi->cur_line = line_at(np, 0);
+                                    dfi->suppress_return = true;
+                                    dfi->namewhat = np->line_defined == 0 ? "main" : dfi->namewhat;
+                                    if (nd.is_some()) {
+                                        dfi->name = nd.name;
+                                        dfi->namewhat = namewhat_for_kind(nd.kind);
+                                    }
                                 }
-                                recompute_vm_top(vm);
-                                m_hook.last_line = -1;
+                                note_vm_top(vm, static_cast<std::size_t>(vm.frames[fi].top));
+                                if (m_hook_depth == 0) m_hook.last_line = -1;
                                 fire_hook("tail call");
                             } else {
-                                ValueVec bargs;
-                                bargs.reserve(nargs);
-                                for (std::uint32_t i = 0; i < nargs; ++i)
-                                    bargs.push_back(vm.stack[static_cast<std::size_t>(func_slot) + 1 + i]);
-                                LocalVecPin bargs_pin(*this, bargs);
-                                ValueVec res = call_value(callee_copy, std::move(bargs), off, true);
+                                CallNdScope nd_scope(*this, nd);
+                                ValueVec res = call_value(target, bargs, off, true);
+                                LocalVecPin res_pin(*this, res);
                                 return_from_call = finish_top_frame(res, false);
                             }
                             break_outer = true;
@@ -949,12 +1205,12 @@ namespace ys
                                 }
                                 vm.frames[fi].top = base + a + vcount;
                             }
-                            recompute_vm_top(vm);
+                            note_vm_top(vm, vm.frames[fi].top);
                             break;
                         }
                         case OpCode::SETTOP:
                             vm.frames[fi].top = base + get_bx(ins);
-                            recompute_vm_top(vm);
+                            note_vm_top(vm, vm.frames[fi].top);
                             break;
                         case OpCode::CLOSURE: {
                             const std::uint32_t bx = get_bx(ins);
@@ -979,7 +1235,7 @@ namespace ys
                         case OpCode::CLOSE:
                             close_frame_range(*this, th, vm, static_cast<std::uint32_t>(fi),
                                               a, nullptr, off);
-                            recompute_vm_top(vm);
+                            note_vm_top(vm, static_cast<std::size_t>(base) + proto->max_stack);
                             break;
                         case OpCode::TBC: {
                             auto& slots = vm.frames[fi].tbc_slots;
@@ -996,7 +1252,10 @@ namespace ys
                             if (!target)
                                 throw LuaError("jump target out of range", off);
                             following_pc = *target;
-                            if (sj < 0) tick_count_hook();
+                            if (sj < 0) {
+                                tick_count_hook();
+                                back_edge = true;
+                            }
                             break;
                         }
                         case OpCode::TEST:
@@ -1148,11 +1407,13 @@ namespace ys
                                 if (!target) throw LuaError("FORLOOP target out of range", off);
                                 following_pc = *target;
                                 tick_count_hook();
+                                back_edge = true;
                             }
                             break;
                         }
                         case OpCode::TFORCALL: {
                             LuaValue iter = reg(a);
+                            Evaluator::RootGuard iter_pin(*this, iter);
                             ValueVec args2{reg(a + 1), reg(a + 2)};
                             LocalVecPin args_pin(*this, args2);
                             ValueVec res = call_value(iter, std::move(args2), off, false);
@@ -1160,7 +1421,7 @@ namespace ys
                             ensure_stack(vm, static_cast<std::size_t>(base) + a + 4 + c);
                             for (std::uint32_t i = 0; i < c; ++i)
                                 reg(a + 4 + i) = i < res.size() ? res[i] : LuaValue::nil();
-                            recompute_vm_top(vm);
+                            note_vm_top(vm, static_cast<std::size_t>(base) + a + 4 + c);
                             break;
                         }
                         case OpCode::TFORLOOP: {
@@ -1170,6 +1431,7 @@ namespace ys
                                 if (!target) throw LuaError("TFORLOOP target out of range", off);
                                 following_pc = *target;
                                 tick_count_hook();
+                                back_edge = true;
                             }
                             break;
                         }
@@ -1208,6 +1470,10 @@ namespace ys
                                 fire_hook("line", ln);
                             }
                         }
+                        // Automatic GC safe point at instruction boundaries:
+                        // non-destructive mark-sweep after normalizing vm.top.
+                        const bool sg_instr = stress_gc_due();
+                        if (vm_gc_due() || sg_instr) vm_gc_safe_point(th, vm, back_edge, sg_instr);
                     }
                 }
 
@@ -1216,16 +1482,81 @@ namespace ys
             } catch (LuaError& le) {
                 if (!le.has_position() && !le.from_error())
                     le.position(format_runtime_error(le));
-                LuaValue err_obj = !le.obj().is_nil()
+                LuaValue err_obj = (!le.obj().is_nil() || le.from_error())
                     ? le.obj()
                     : LuaValue::str(m_heap.make_string(format_runtime_error(le)));
                 Evaluator::RootGuard err_pin(*this, err_obj);
-                unwind_activation(&err_obj);
+                std::optional<LuaError> close_err;
+                unwind_activation(&err_obj, &close_err);
+                if (close_err) throw std::move(*close_err);
                 throw;
             } catch (...) {
-                unwind_activation(nullptr);
+                unwind_activation(nullptr, nullptr);
                 throw;
             }
+        }
+
+        void Evaluator::trim_vm_roots_for_gc()
+        {
+            Thread* threads[2] = { m_main_thread, m_running };
+            for (Thread* th : threads) {
+                if (!th || !th->vm || th->vm->frames.empty()) continue;
+                VMState& vm = *th->vm;
+                std::size_t bound = vm.top;
+                const VMFrame& f = vm.frames.back();
+                if (!f.proto) continue;
+                if (f.pc >= 1 && f.pc <= f.proto->code.size()) {
+                    const Instruction ins = f.proto->code[f.pc - 1];
+                    const auto op = to_opcode(get_op(ins));
+                    if (op == OpCode::CALL || op == OpCode::TAILCALL) {
+                        const std::uint32_t a = get_a(ins);
+                        const std::uint32_t b = get_b(ins);
+                        std::size_t nargs = 0;
+                        const std::size_t fslot = static_cast<std::size_t>(f.base) + a;
+                        if (b != 0) {
+                            nargs = b - 1;
+                        } else {
+                            const std::size_t ftop = f.top;
+                            nargs = ftop > fslot + 1 ? ftop - fslot - 1 : 0;
+                        }
+                        const std::size_t call_end = fslot + 1 + nargs;
+                        if (call_end < bound) bound = call_end;
+                    }
+                }
+                const std::uint32_t pc = f.pc < f.proto->code.size()
+                    ? f.pc : (f.proto->code.empty() ? 0 : f.proto->code.size() - 1);
+                for (const LocalDebug& ld : f.proto->locals) {
+                    if (ld.reg < f.proto->max_stack &&
+                        ld.start_pc <= pc && pc < ld.end_pc) {
+                        const std::size_t lend = static_cast<std::size_t>(f.base) + ld.reg + 1;
+                        if (lend > bound) bound = lend;
+                    }
+                }
+                for (UpValCell* uv : vm.open_upvalues) {
+                    if (uv && uv->open_thread == th) {
+                        const std::size_t uend = static_cast<std::size_t>(uv->open_index) + 1;
+                        if (uend > bound) bound = uend;
+                    }
+                }
+                const std::size_t lim = std::min(vm.top, vm.stack.size());
+                for (std::size_t i = bound; i < lim; ++i)
+                    vm.stack[i] = LuaValue::nil();
+                vm.top = bound;
+                if (vm.stack.size() < vm.top)
+                    vm.stack.resize(vm.top, LuaValue::nil());
+            }
+        }
+
+        void Evaluator::vm_gc_safe_point(Thread* /*th*/, VMState& vm,
+                                         bool /*clear_dead_temps*/, bool force)
+        {
+            if (!force && !vm_gc_due()) return;
+            // Non-destructive between-instruction GC: never clear VM registers
+            // using LocalDebug intervals (expression temporaries, arguments and
+            // pre-start_pc values live in registers above/outside LocalDebug
+            // slots). Only normalize vm.top to active frame windows and run GC.
+            recompute_vm_top(vm);
+            gc_force();
         }
 
     } // namespace lua

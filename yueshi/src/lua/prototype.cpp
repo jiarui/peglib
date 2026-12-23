@@ -481,6 +481,8 @@ namespace ys
             p->param_count = static_cast<std::uint8_t>(m_param_count);
             p->max_stack = static_cast<std::uint8_t>(m_max_stack);
             p->is_vararg = m_vararg;
+            p->line_defined = m_line_defined;
+            p->last_line_defined = m_last_line_defined;
 
             m_code.clear();
             m_lines.clear();
@@ -489,6 +491,8 @@ namespace ys
             m_upvalues.clear();
             m_locals.clear();
             m_has_line = false;
+            m_line_defined = 0;
+            m_last_line_defined = 0;
             return p;
         }
 

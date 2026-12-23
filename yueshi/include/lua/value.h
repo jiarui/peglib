@@ -44,6 +44,7 @@ namespace ys
             // finalization: a finalized object that is still unreachable on
             // the NEXT collection is swept without another __gc call.
             bool      finalized{false};
+            bool      quarantined{false}; // set when parked in Heap quarantine
         };
 
         // Forward: LuaValue holds pointers to these; they are defined below,
@@ -262,6 +263,15 @@ namespace ys
             // it, and a collection while the coroutine is suspended would
             // free the thread and its stack under the wrap function.
             std::vector<LuaValue> refs;
+            // True for C builtins that are transparent to coroutine.yield
+            // across their nested Lua calls (coroutine.yield itself, pcall,
+            // xpcall). Default false blocks yield inside callbacks driven by
+            // C++ iterators/sorts (matching reference C-call boundaries).
+            bool yieldable{false};
+            // True for C builtins audited to keep their C++-local LuaValues
+            // GC-rooted across nested Lua calls (pins their ValueVec args),
+            // so VM automatic GC safe points may run inside them.
+            bool gc_safe{false};
             Builtin(std::string n, BuiltinFn f) : GCObject{}, name(std::move(n)), fn(f) {}
         };
 
@@ -325,9 +335,44 @@ namespace ys
             ValueVec      return_vals;     // the body's final return values
             std::string   error_msg;       // if the body errored
             bool          errored{false};
-            // Per-thread depth (saved/restored on swap, since m_depth is a
-            // single Evaluator member that would otherwise be clobbered).
-            std::size_t   saved_depth{0};
+            // Error object from the death error (preserves non-string error()
+            // values for resume and the first coroutine.close afterwards).
+            LuaValue      error_obj{LuaValue::nil()};
+            bool          error_from_error{false};
+            bool          error_has_pending{false};
+            // Active resume-chain parent while this thread is running nested
+            // inside another coroutine (traced by GC so suspended ancestors on
+            // the resume chain are never collected mid-chain).
+            Thread*       resumer_thread{nullptr};
+            // Base index in Evaluator::m_frames of this thread's frames for
+            // the current resume segment; per-thread C-yield-block depth.
+            std::size_t   frame_stack_base{0};
+            // Per-thread execution scalar/pointer state (saved on yield and
+            // restored on resume as one struct, never as parallel hand lists).
+            struct ExecContext {
+                std::size_t depth{0};
+                int         yield_block{0};
+                int         c_unsafe{0};
+                int         c_calls{0};
+                int         error_handler_depth{0};
+                int         hook_depth{0};
+                bool        hook_active{false};
+                const char* c_boundary_name{"pcall"};
+                const void* call_nd{nullptr};
+                Builtin*    current_builtin{nullptr};
+            };
+            ExecContext   saved_exec;
+            // Cooperative coroutine.close state (set before switching into a
+            // suspended coroutine so its yield point unwinds via C++ RAII).
+            bool          closing{false};
+            bool          close_has_err{false};
+            LuaValue      close_err_obj{LuaValue::nil()};
+            std::string   close_err_msg;
+            bool          close_err_from_error{false};
+            std::string   close_err_pos;
+            // Physical native fiber/stack identity for this thread (set on
+            // first switch for coroutines, at construction for main thread).
+            void*         fiber_key{nullptr};
             // Per-thread debug hook. On resume the Evaluator loads this
             // into m_hook; on yield it writes m_hook back. Independent of the
             // main thread's hook (db.lua asserts gethook() on main returns nil

@@ -23,6 +23,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 #include "lua/value.h"   // GCObject, object types, LuaValue, LuaKey
@@ -31,6 +32,8 @@ namespace ys
 {
     namespace lua
     {
+        class Evaluator;
+
         class Heap {
         public:
             Heap() = default;
@@ -141,6 +144,7 @@ namespace ys
                 // a worklist. (A simple explicit stack avoids C recursion on
                 // deep object graphs.)
                 reset_marks();
+                for (const auto& e : m_raw_roots) push_mark(e.obj);
                 roots(MarkVisitor{*this});
                 drain_worklist();
                 // Phase 1b — finalizer scan: find unmarked objects whose
@@ -171,7 +175,96 @@ namespace ys
             std::vector<FinalizerEntry> take_finalizers()
             { return std::move(m_finz); }
 
+            // Optional pre-sweep hook run for each Thread right before its
+            // native fiber stack and memory are freed. The runtime registers a
+            // plain function pointer (no link dependency from heap.cpp to
+            // evaluator.cpp); cleared by ~Evaluator() which always runs before
+            // ~Heap() because Heap must be constructed first.
+            using ThreadCleanupFn = void (*)(void*, Thread*) noexcept;
+            void set_thread_cleanup(void* ctx, ThreadCleanupFn fn) noexcept
+            { m_thread_cleanup_ctx = ctx; m_thread_cleanup = fn; }
+
+            // --- Diagnostics: quarantine and stress GC (off by default) ---
+            // Quarantine: swept objects stay allocated (marked quarantined) for
+            // one extra collection instead of being freed immediately, and
+            // push_mark aborts with a backtrace on first use-after-free or
+            // foreign root pointer. Also tracks live GC pointers in m_live_set
+            // so bad root pointers are never dereferenced by the checker.
+            bool quarantine_enabled() const noexcept { return m_quarantine_on; }
+            void set_quarantine(bool on) noexcept;
+            // Stress GC: Evaluator safe points (VM instruction boundaries and
+            // outermost tree statement boundaries, with gc_safe/m_gc_depth/
+            // m_hook_depth preconditions satisfied) poll stress_tick() and
+            // force a collection once every `interval` safe points. Never
+            // fires mid-allocation or mid-non-gc-safe-builtin.
+            bool gc_stress() const noexcept { return m_gc_stress; }
+            void set_gc_stress(bool on) noexcept { m_gc_stress = on; m_stress_counter = 0; }
+            void set_stress_interval(std::size_t n) noexcept
+            { m_stress_interval = n ? n : 1; m_stress_counter = 0; }
+            bool stress_tick() noexcept
+            {
+                if (!m_gc_stress) return false;
+                if (++m_stress_counter < m_stress_interval) return false;
+                m_stress_counter = 0;
+                return true;
+            }
+            // Pointer-value membership check (never dereferences p).
+            bool owns_object(const GCObject* p) const noexcept;
+
+            // Compile-time GC suppression: Prototype/ProtoBuilder build trees
+            // of raw Prototype* pointers that are only linked bottom-up at the
+            // end. Compilers must hold GcSuppressGuard for the build window so
+            // neither threshold collection nor stress GC collects half-built
+            // prototypes/strings mid-fold (documented "no GC during compile").
+            bool gc_suppressed() const noexcept { return m_gc_suppress > 0; }
+            void suppress_gc() noexcept { ++m_gc_suppress; }
+            void unsuppress_gc() noexcept { if (m_gc_suppress > 0) --m_gc_suppress; }
+            struct GcSuppressGuard {
+                Heap& h;
+                explicit GcSuppressGuard(Heap& heap) noexcept : h(heap) { h.suppress_gc(); }
+                ~GcSuppressGuard() { h.unsuppress_gc(); }
+                GcSuppressGuard(const GcSuppressGuard&) = delete;
+                GcSuppressGuard& operator=(const GcSuppressGuard&) = delete;
+            };
+
+            // Raw GCObject* pins for non-LuaValue GC objects (Prototype,
+            // Environment, UpValCell) held in C++ locals across allocations.
+            // Marked unconditionally by Heap::collect alongside caller roots.
+            std::uint64_t pin_raw(GCObject* o)
+            {
+                const std::uint64_t id = ++m_next_raw_id;
+                m_raw_roots.push_back(RawRootEntry{o, id});
+                return id;
+            }
+            void unpin_raw(std::uint64_t id) noexcept
+            {
+                for (auto it = m_raw_roots.begin(); it != m_raw_roots.end(); ++it) {
+                    if (it->id == id) { m_raw_roots.erase(it); return; }
+                }
+            }
+            struct RawPinGuard {
+                Heap& h;
+                std::uint64_t id{0};
+                RawPinGuard(Heap& heap, GCObject* o) : h(heap), id(h.pin_raw(o)) {}
+                ~RawPinGuard() { h.unpin_raw(id); }
+                RawPinGuard(const RawPinGuard&) = delete;
+                RawPinGuard& operator=(const RawPinGuard&) = delete;
+            };
+
         private:
+            void* m_thread_cleanup_ctx{nullptr};
+            ThreadCleanupFn m_thread_cleanup{nullptr};
+            bool m_quarantine_on{false};
+            bool m_gc_stress{false};
+            bool m_stress_in_progress{false};
+            std::size_t m_stress_interval{1};
+            std::size_t m_stress_counter{0};
+            std::vector<GCObject*> m_quarantine;
+            std::unordered_set<GCObject*> m_live_set;
+            int m_gc_suppress{0};
+            struct RawRootEntry { GCObject* obj; std::uint64_t id; };
+            std::vector<RawRootEntry> m_raw_roots;
+            std::uint64_t m_next_raw_id{0};
             // Marking machinery.
 
             GCObject*   m_head{nullptr};   // intrusive list of ALL live objects

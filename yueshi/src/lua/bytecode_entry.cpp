@@ -38,6 +38,10 @@ namespace ys
                                               std::string chunkname, bool capture)
         {
             (void)capture;
+            // Lowering builds Prototype*/String* graphs in raw builder structs
+            // (linked bottom-up only at the end). Keep the documented
+            // no-GC-during-compile contract even under YUESHI_GC_STRESS.
+            Heap::GcSuppressGuard gc_suppress(heap);
             BytecodeCompileResult result;
             bool lex_failed = false;
             std::vector<std::string> lex_errors;

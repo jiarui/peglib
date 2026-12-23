@@ -39,6 +39,14 @@ namespace ys
 
             // The owned heap + evaluator.
             Heap& heap() noexcept { return m_heap; }
+            Evaluator& evaluator() noexcept { return m_eval; }
+
+            // Select Tree (default) or Bytecode backend for run_string/run_file
+            // and load/dofile/require inside this State's Evaluator.
+            void set_exec_backend(ExecBackend b) noexcept
+            { m_eval.set_exec_backend(b); }
+            ExecBackend exec_backend() const noexcept
+            { return m_eval.exec_backend(); }
 
         private:
             Heap m_heap;

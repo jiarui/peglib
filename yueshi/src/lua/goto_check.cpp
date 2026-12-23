@@ -203,7 +203,8 @@ namespace ys
                         for (std::size_t i = 0; i < x.names.size(); ++i) {
                             cs.local_names.push_back(x.names[i].str());
                             bool is_const = (i < x.attribs.size() &&
-                                             x.attribs[i] == Attrib::Const);
+                                             (x.attribs[i] == Attrib::Const ||
+                                              x.attribs[i] == Attrib::Close));
                             cs.const_flags.push_back(is_const);
                             cs.nactvar++;
                         }

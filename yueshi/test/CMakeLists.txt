@@ -229,3 +229,7 @@ yueshi_eval_test(yueshi_lua_bytecode_stmt_test bytecode_stmt_test.cpp WITHOUT_ST
 yueshi_eval_test(yueshi_lua_bytecode_corpus_test bytecode_corpus_test.cpp WITHOUT_STATE
     CORPUS_DIR "${PROJECT_SOURCE_DIR}/test/corpus/lua-5.4.8-tests"
     TIMEOUT 180)
+# M5.4 production runtime integration, GC/coroutine/debug tests and VM corpus gates.
+yueshi_eval_test(yueshi_lua_bytecode_runtime_test bytecode_runtime_test.cpp
+    CORPUS_DIR "${PROJECT_SOURCE_DIR}/test/corpus"
+    TIMEOUT 120)
