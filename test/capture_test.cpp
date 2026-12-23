@@ -1042,6 +1042,15 @@ struct PEG_GRAMMAR(CaptureMoves, MoveNode)
         }
         return {total, std::make_unique<MoveNode>(std::move(first))};
     };
+    RULE(direct) { return number >> +(ch(',') >> number); };
+    ACT(direct) = [](auto&, peg::Span, std::vector<MoveNode> values) -> MoveNode {
+        REQUIRE(values.capacity() == values.size());
+        int total = 0;
+        for (const auto& item : values) {
+            total += item.value;
+        }
+        return {total, std::make_unique<MoveNode>(std::move(values.front()))};
+    };
     PEG_START(root);
 };
 
@@ -1061,6 +1070,279 @@ TEST_CASE("capture: move-only values compose through the fold")
     CHECK(actual->value == 6);
     CHECK(actual->child->value == expected->child->value);
     CHECK(actual->child->value == 1);
+}
+
+template<class Diag>
+void check_direct_move_list()
+{
+    const std::string input{"1,2,3"};
+    peg::Context<char, void, Diag> ordinary{input};
+    peg::Context<char, void, Diag> capture{input};
+    auto expected = CaptureMoves::parse_ast(CaptureMoves::direct, ordinary);
+    auto actual = CaptureMoves::parse_ast_capture(CaptureMoves::direct, capture);
+    REQUIRE(expected.has_value());
+    REQUIRE(actual.has_value());
+    CHECK(actual->value == 6);
+    CHECK(expected->value == actual->value);
+    REQUIRE(actual->child != nullptr);
+    CHECK(actual->child->value == 1);
+    CHECK(ordinary.mark() == input.size());
+    CHECK(capture.mark() == ordinary.mark());
+}
+
+TEST_CASE("capture: a direct separated-list action composes move-only values")
+{
+    check_direct_move_list<peg::diag_full>();
+    check_direct_move_list<peg::diag_single>();
+    check_direct_move_list<peg::diag_none>();
+}
+
+struct ContinuationState
+{
+    std::string trace;
+    int alive = 0;
+    int created = 0;
+    int destroyed = 0;
+    int moves = 0;
+    bool throw_second = false;
+    bool throw_third = false;
+    bool throw_parent = false;
+};
+
+struct ContinuationValue
+{
+    ContinuationState* state = nullptr;
+    int id = 0;
+    bool moved = false;
+
+    ContinuationValue() = default;
+    ContinuationValue(ContinuationState* s, int value) : state{s}, id{value}
+    {
+        ++state->alive;
+        ++state->created;
+    }
+    ContinuationValue(ContinuationValue&& other) noexcept : state{other.state}, id{other.id}
+    {
+        other.moved = true;
+        if (state) {
+            ++state->moves;
+            ++state->alive;
+            ++state->created;
+        }
+    }
+    ContinuationValue(const ContinuationValue&) = delete;
+    ContinuationValue& operator=(const ContinuationValue&) = delete;
+    ContinuationValue& operator=(ContinuationValue&&) = delete;
+    ~ContinuationValue()
+    {
+        if (state) {
+            --state->alive;
+            ++state->destroyed;
+        }
+    }
+};
+
+struct PEG_GRAMMAR(ContinuationProbe, int)
+{
+    RULE(first, ContinuationValue) { return tok('a'); };
+    ACT(first) = [](auto& c, peg::Span, char) -> ContinuationValue {
+        c.user().trace += "fold1;";
+        return ContinuationValue{&c.user(), 1};
+    };
+    RULE(second, ContinuationValue) { return tok('b'); };
+    ACT(second) = [](auto& c, peg::Span, char) -> ContinuationValue {
+        c.user().trace += "fold2;";
+        CHECK(c.user().alive >= 1);
+        if (c.user().throw_second) {
+            throw std::runtime_error{"second"};
+        }
+        return ContinuationValue{&c.user(), 2};
+    };
+    RULE(third, ContinuationValue) { return tok('c'); };
+    ACT(third) = [](auto& c, peg::Span, char) -> ContinuationValue {
+        c.user().trace += "fold3;";
+        CHECK(c.user().alive >= 2);
+        if (c.user().throw_third) {
+            throw std::runtime_error{"third"};
+        }
+        return ContinuationValue{&c.user(), 3};
+    };
+    RULE(root) { return first >> second >> third; };
+    ACT(root) = [](auto& c, peg::Span, ContinuationValue a, ContinuationValue b,
+                   ContinuationValue d) -> int {
+        CHECK_FALSE(a.moved);
+        CHECK_FALSE(b.moved);
+        CHECK_FALSE(d.moved);
+        CHECK(c.user().alive >= 3);
+        c.user().trace += "act;";
+        if (c.user().throw_parent) {
+            throw std::runtime_error{"parent"};
+        }
+        return a.id * 100 + b.id * 10 + d.id;
+    };
+    RULE(always_throw) { return first >> second; };
+    ACT(always_throw) = [](auto&, peg::Span, ContinuationValue, ContinuationValue) -> int {
+        throw std::runtime_error{"always"};
+    };
+    RULE(direct_list) { return first >> *(ch(',') >> first); };
+    ACT(direct_list) = [](auto& c, peg::Span, std::vector<ContinuationValue> values) -> int {
+        CHECK(values.capacity() == values.size());
+        CHECK(c.user().alive >= static_cast<int>(values.size()));
+        c.user().trace += "direct;";
+        if (c.user().throw_parent) {
+            throw std::runtime_error{"direct parent"};
+        }
+        return static_cast<int>(values.size());
+    };
+    PEG_START(root);
+};
+
+template<class Diag>
+void check_continuation_success()
+{
+    peg::Context<char, ContinuationState, Diag> ordinary{"abc", ContinuationState{}};
+    peg::Context<char, ContinuationState, Diag> captured{"abc", ContinuationState{}};
+    auto tree = ContinuationProbe::parse_ast(ordinary);
+    auto events = ContinuationProbe::parse_ast_capture(captured);
+    REQUIRE(tree.has_value());
+    REQUIRE(events.has_value());
+    CHECK(*tree == 123);
+    CHECK(*events == 123);
+    CHECK(captured.mark() == ordinary.mark());
+    CHECK(captured.user().moves == 3);
+    for (auto* ctx : {&ordinary, &captured}) {
+        CHECK(ctx->user().trace.find("fold1") < ctx->user().trace.find("fold2"));
+        CHECK(ctx->user().trace.find("fold2") < ctx->user().trace.find("fold3"));
+        CHECK(ctx->user().trace.find("fold3") < ctx->user().trace.find("act"));
+        CHECK(ctx->user().trace.find("act") != std::string::npos);
+        CHECK(ctx->user().alive == 0);
+        CHECK(ctx->user().created == ctx->user().destroyed);
+    }
+}
+
+TEST_CASE("capture: continuation sequence preserves value and lifetime order")
+{
+    check_continuation_success<peg::diag_full>();
+    check_continuation_success<peg::diag_single>();
+    check_continuation_success<peg::diag_none>();
+}
+
+template<class Diag>
+void check_continuation_exceptions()
+{
+    for (int failing_part = 2; failing_part <= 4; ++failing_part) {
+        peg::Context<char, ContinuationState, Diag> ctx{"abc", ContinuationState{}};
+        ctx.user().throw_second = failing_part == 2;
+        ctx.user().throw_third = failing_part == 3;
+        ctx.user().throw_parent = failing_part == 4;
+        CHECK_THROWS_AS(static_cast<void>(ContinuationProbe::parse_ast_capture(ctx)),
+                        const std::runtime_error&);
+        CHECK(ctx.user().alive == 0);
+        CHECK(ctx.user().created == ctx.user().destroyed);
+        CHECK(ctx.user().trace.find("fold2") != std::string::npos);
+        CHECK((ctx.user().trace.find("fold3") != std::string::npos) == (failing_part != 2));
+        CHECK((ctx.user().trace.find("act") != std::string::npos) == (failing_part == 4));
+
+        ctx.user().throw_second = false;
+        ctx.user().throw_third = false;
+        ctx.user().throw_parent = false;
+        ctx.reset(0);
+        const auto result = ContinuationProbe::parse_ast_capture(ctx);
+        REQUIRE(result.has_value());
+        CHECK(*result == 123);
+        CHECK(ctx.user().alive == 0);
+        CHECK(ctx.user().created == ctx.user().destroyed);
+    }
+}
+
+TEST_CASE("capture: continuation sequence exceptions release all folded values")
+{
+    check_continuation_exceptions<peg::diag_full>();
+    check_continuation_exceptions<peg::diag_single>();
+    check_continuation_exceptions<peg::diag_none>();
+
+    peg::Context<char, ContinuationState> ctx{"abc", ContinuationState{}};
+    CHECK_THROWS_AS(static_cast<void>(ContinuationProbe::parse_ast_capture(
+                        ContinuationProbe::always_throw, ctx)),
+                    const std::runtime_error&);
+}
+
+template<class Diag>
+void check_direct_list_lifetimes()
+{
+    peg::Context<char, ContinuationState, Diag> ordinary{"a,a,a", ContinuationState{}};
+    peg::Context<char, ContinuationState, Diag> captured{"a,a,a", ContinuationState{}};
+    const auto tree = ContinuationProbe::parse_ast(ContinuationProbe::direct_list, ordinary);
+    const auto events = ContinuationProbe::parse_ast_capture(ContinuationProbe::direct_list, captured);
+    REQUIRE(tree.has_value());
+    REQUIRE(events.has_value());
+    CHECK(*tree == 3);
+    CHECK(*events == 3);
+    for (auto* ctx : {&ordinary, &captured}) {
+        CHECK(ctx->user().trace.find("fold1") < ctx->user().trace.find("direct"));
+        CHECK(ctx->user().trace.find("direct") != std::string::npos);
+        CHECK(ctx->user().moves == 3);
+        CHECK(ctx->user().alive == 0);
+        CHECK(ctx->user().created == ctx->user().destroyed);
+    }
+
+    peg::Context<char, ContinuationState, Diag> throwing{"a,a,a", ContinuationState{}};
+    throwing.user().throw_parent = true;
+    CHECK_THROWS_AS(static_cast<void>(ContinuationProbe::parse_ast_capture(
+                        ContinuationProbe::direct_list, throwing)),
+                    const std::runtime_error&);
+    CHECK(throwing.user().alive == 0);
+    CHECK(throwing.user().created == throwing.user().destroyed);
+
+    throwing.user().throw_parent = false;
+    throwing.reset(0);
+    const auto result = ContinuationProbe::parse_ast_capture(ContinuationProbe::direct_list,
+                                                              throwing);
+    REQUIRE(result.has_value());
+    CHECK(*result == 3);
+    CHECK(throwing.user().alive == 0);
+    CHECK(throwing.user().created == throwing.user().destroyed);
+}
+
+TEST_CASE("capture: direct separated-list fold preserves post-order and exception lifetimes")
+{
+    check_direct_list_lifetimes<peg::diag_full>();
+    check_direct_list_lifetimes<peg::diag_single>();
+    check_direct_list_lifetimes<peg::diag_none>();
+}
+
+struct PEG_GRAMMAR(ContinuationListProbe, int)
+{
+    RULE(item, int) { return tok(digit); };
+    ACT(item) = [](auto&, peg::Span, char value) -> int { return value - '0'; };
+    RULE(root) { return item >> *(ch(',') >> item); };
+    ACT(root) = [](auto& c, peg::Span, int first, std::vector<int> rest) -> int {
+        c.user().trace = std::to_string(first) + ":";
+        for (int value : rest) {
+            c.user().trace += std::to_string(value);
+        }
+        return first * 100 + rest.at(0) * 10 + rest.at(1);
+    };
+    PEG_START(root);
+};
+
+TEST_CASE("capture: continuation separated list keeps first and reserved rest")
+{
+    peg::Context<char, ContinuationState, peg::diag_full> full{"1,2,3", ContinuationState{}};
+    peg::Context<char, ContinuationState, peg::diag_single> single{"1,2,3", ContinuationState{}};
+    peg::Context<char, ContinuationState, peg::diag_none> none{"1,2,3", ContinuationState{}};
+    const auto a = ContinuationListProbe::parse_ast_capture(full);
+    const auto b = ContinuationListProbe::parse_ast_capture(single);
+    const auto c = ContinuationListProbe::parse_ast_capture(none);
+    REQUIRE(a.has_value());
+    REQUIRE(b.has_value());
+    REQUIRE(c.has_value());
+    CHECK(*a == 123);
+    CHECK(*b == 123);
+    CHECK(*c == 123);
+    CHECK(full.user().trace == "1:23");
+    CHECK(single.user().trace == "1:23");
+    CHECK(none.user().trace == "1:23");
 }
 
 struct Events

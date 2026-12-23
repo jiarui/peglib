@@ -885,7 +885,11 @@ struct OwnershipUsage
     std::size_t token_bytes{0};
     std::size_t synthetic_bytes{0};
     std::size_t payload_bytes{0};
-    std::size_t list_bytes{0};
+    std::size_t list_size_bytes{0};
+    std::size_t list_capacity_bytes{0};
+    std::size_t list_waste_bytes{0};
+    std::size_t list_count{0};
+    std::size_t list_blocks{0};
     std::size_t overhead_bytes{0};
     std::size_t nodes{0};
 
@@ -896,7 +900,11 @@ struct OwnershipUsage
         token_bytes += other.token_bytes;
         synthetic_bytes += other.synthetic_bytes;
         payload_bytes += other.payload_bytes;
-        list_bytes += other.list_bytes;
+        list_size_bytes += other.list_size_bytes;
+        list_capacity_bytes += other.list_capacity_bytes;
+        list_waste_bytes += other.list_waste_bytes;
+        list_count += other.list_count;
+        list_blocks += other.list_blocks;
         overhead_bytes += other.overhead_bytes;
         nodes += other.nodes;
     }
@@ -923,7 +931,11 @@ OwnershipUsage document_ownership(const AstDocument& document, bool include_shar
             0,
             usage.synthetic_bytes,
             usage.payload_bytes,
-            usage.list_bytes,
+            usage.list_size_bytes,
+            usage.list_capacity_bytes,
+            usage.list_waste_bytes,
+            usage.list_count,
+            usage.list_blocks,
             usage.overhead_bytes,
             usage.nodes};
 }
@@ -1116,13 +1128,15 @@ void print_ownership(const MemoryRow& row)
     const auto& o = row.ownership;
     std::cout << "suite\tstage\tworkload\tfiles\tbytes\tsource_capacity_bytes"
                  "\tdecoded_capacity_bytes\ttoken_capacity_bytes\tsynthetic_capacity_bytes"
-                 "\tast_payload_capacity_bytes\tast_list_capacity_bytes"
+                 "\tast_payload_capacity_bytes\tast_list_size_bytes\tast_list_capacity_bytes"
+                 "\tast_list_waste_bytes\tast_list_count\tast_list_blocks"
                  "\tast_overhead_bytes\tast_nodes\tretained_bytes\tok\n"
               << row.suite << '\t' << row.stage << '\t' << row.workload << '\t'
               << row.files << '\t' << row.bytes << '\t' << o.source_bytes << '\t'
               << o.decoded_bytes << '\t' << o.token_bytes << '\t' << o.synthetic_bytes << '\t'
-              << o.payload_bytes << '\t' << o.list_bytes << '\t' << o.overhead_bytes << '\t'
-              << o.nodes << '\t' << row.retained << "\t1\n";
+              << o.payload_bytes << '\t' << o.list_size_bytes << '\t' << o.list_capacity_bytes
+              << '\t' << o.list_waste_bytes << '\t' << o.list_count << '\t' << o.list_blocks
+              << '\t' << o.overhead_bytes << '\t' << o.nodes << '\t' << row.retained << "\t1\n";
 }
 
 std::vector<Workload> memory_workloads(const std::string& suite)

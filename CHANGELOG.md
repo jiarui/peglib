@@ -6,6 +6,25 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added — direct separated-list actions and AST list accounting
+
+- A rule whose body is `x >> *(separator >> x)` or `x >> +(separator >> x)`, with a void separator,
+  can now accept one `std::vector` of all `x` values instead of `(first, rest)`. Tree and capture fold
+  reserve the final element count once and append directly, eliminating the tail container and head
+  insertion. Existing first/rest actions keep their previous behavior, including when an overloaded or
+  generic action could accept either form. Move-only values, action order, exceptions and all diagnostic
+  policies are covered in both executors.
+- `AstDocument::memory_usage()` now reports list element size, capacity, unused capacity, list count and
+  non-empty allocation-block count in addition to the existing aggregate capacity and arena overhead.
+  The frontend ownership report exposes the same fields.
+
+Against the preceding continuation working tree, eight pinned AB/BA rounds reduced single-policy corpus
+`full` from 28.166 to 27.555 ms (-2.2%, with a +0.7% same-binary control). Seven paired phase runs reduced
+AST event fold by 12.28%. Corpus allocation calls fell by 6,690 and retained bytes by 20,235; `list-dense`
+now has zero unused list capacity. Yueshi also reuses the block statement vector and reserves known AST list
+sizes, and operator-chain fold invokes ACT without a temporary tuple. The complete measurements are in
+`test/perf/FRONTEND_BASELINE.md`.
+
 ### Added — static rule initialization, lightweight capture frames and `diag_none`
 
 - **Constant rule bodies and ordinary entities no longer pay an initialization guard on every evaluation.**

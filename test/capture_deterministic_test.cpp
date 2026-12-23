@@ -306,9 +306,9 @@ struct PEG_GRAMMAR(CaptureStaticLoops, std::vector<int>)
         return value;
     };
     RULE(list) { return number >> *(ch(',') >> number); };
-    ACT(list) = [](int first, std::vector<int> rest) -> std::vector<int> {
-        rest.insert(rest.begin(), first);
-        return rest;
+    ACT(list) = [](std::vector<int> values) -> std::vector<int> {
+        REQUIRE(values.capacity() == values.size());
+        return values;
     };
     RULE(required) { return number >> +(ch(',') >> number); };
     ACT(required) = [](int first, std::vector<int> rest) -> std::vector<int> {
@@ -330,6 +330,10 @@ static_assert(peg::detail::SeparatedListPlan<CaptureRequiredList, peg::Context<c
                                              peg::detail::CaptureCutFree>::value);
 static_assert(peg::detail::SeparatedListFold<CaptureSeparatedList, peg::Context<char>>::value);
 static_assert(peg::detail::SeparatedListFold<CaptureRequiredList, peg::Context<char>>::value);
+static_assert(peg::detail::direct_separated_list_action<
+              CaptureStaticLoops, CaptureStaticLoops::list_tag, peg::Context<char>>());
+static_assert(!peg::detail::direct_separated_list_action<
+              CaptureStaticLoops, CaptureStaticLoops::required_tag, peg::Context<char>>());
 
 struct PEG_GRAMMAR(CaptureRegularNumeral, std::string)
 {

@@ -325,7 +325,12 @@ namespace ys
             std::size_t decoded_bytes{0};
             std::size_t synthetic_bytes{0};
             std::size_t payload_bytes{0};
-            std::size_t list_bytes{0};
+            std::size_t list_bytes{0}; // retained capacity, kept for the existing report
+            std::size_t list_size_bytes{0};
+            std::size_t list_capacity_bytes{0};
+            std::size_t list_waste_bytes{0};
+            std::size_t list_count{0};
+            std::size_t list_blocks{0};
             std::size_t overhead_bytes{0};
             std::size_t nodes{0};
         };
@@ -420,75 +425,94 @@ namespace ys
                 }
             };
 
-            template<class T>
-            std::size_t vector_bytes(const std::vector<T>& values) noexcept
+            struct AstListUsage {
+                std::size_t size{0};
+                std::size_t capacity{0};
+                std::size_t count{0};
+                std::size_t blocks{0};
+            };
+
+            inline AstListUsage operator+(AstListUsage a, const AstListUsage& b) noexcept
             {
-                return values.capacity() * sizeof(T);
+                a.size += b.size;
+                a.capacity += b.capacity;
+                a.count += b.count;
+                a.blocks += b.blocks;
+                return a;
             }
 
             template<class T>
-            std::size_t ast_list_bytes(const T&) noexcept { return 0; }
-            inline std::size_t ast_list_bytes(const Call& x) noexcept
+            AstListUsage vector_usage(const std::vector<T>& values) noexcept
             {
-                return vector_bytes(x.args);
+                return {values.size() * sizeof(T),
+                        values.capacity() * sizeof(T),
+                        1,
+                        values.capacity() != 0 ? std::size_t{1} : std::size_t{0}};
             }
-            inline std::size_t ast_list_bytes(const MethodCall& x) noexcept
+
+            template<class T>
+            AstListUsage ast_list_bytes(const T&) noexcept { return {}; }
+            inline AstListUsage ast_list_bytes(const Call& x) noexcept
             {
-                return vector_bytes(x.args);
+                return vector_usage(x.args);
             }
-            inline std::size_t ast_list_bytes(const TableCtor& x) noexcept
+            inline AstListUsage ast_list_bytes(const MethodCall& x) noexcept
             {
-                return vector_bytes(x.fields);
+                return vector_usage(x.args);
             }
-            inline std::size_t ast_list_bytes(const FuncBody& x) noexcept
+            inline AstListUsage ast_list_bytes(const TableCtor& x) noexcept
             {
-                return vector_bytes(x.params);
+                return vector_usage(x.fields);
             }
-            inline std::size_t ast_list_bytes(const FuncDef& x) noexcept
+            inline AstListUsage ast_list_bytes(const FuncBody& x) noexcept
+            {
+                return vector_usage(x.params);
+            }
+            inline AstListUsage ast_list_bytes(const FuncDef& x) noexcept
             {
                 return ast_list_bytes(x.body);
             }
-            inline std::size_t ast_list_bytes(const Block& x) noexcept
+            inline AstListUsage ast_list_bytes(const Block& x) noexcept
             {
-                return vector_bytes(x.stmts);
+                return vector_usage(x.stmts);
             }
-            inline std::size_t ast_list_bytes(const Chunk& x) noexcept
+            inline AstListUsage ast_list_bytes(const Chunk& x) noexcept
             {
-                return vector_bytes(x.body.stmts);
+                return vector_usage(x.body.stmts);
             }
-            inline std::size_t ast_list_bytes(const Assign& x) noexcept
+            inline AstListUsage ast_list_bytes(const Assign& x) noexcept
             {
-                return vector_bytes(x.targets) + vector_bytes(x.values);
+                return vector_usage(x.targets) + vector_usage(x.values);
             }
-            inline std::size_t ast_list_bytes(const If& x) noexcept
+            inline AstListUsage ast_list_bytes(const If& x) noexcept
             {
-                return vector_bytes(x.branches);
+                return vector_usage(x.branches);
             }
-            inline std::size_t ast_list_bytes(const GenericFor& x) noexcept
+            inline AstListUsage ast_list_bytes(const GenericFor& x) noexcept
             {
-                return vector_bytes(x.names) + vector_bytes(x.exprs);
+                return vector_usage(x.names) + vector_usage(x.exprs);
             }
-            inline std::size_t ast_list_bytes(const LocalDecl& x) noexcept
+            inline AstListUsage ast_list_bytes(const LocalDecl& x) noexcept
             {
-                return vector_bytes(x.names) + vector_bytes(x.attribs) +
-                       (x.values ? vector_bytes(*x.values) : 0) +
-                       vector_bytes(x.invalid_attr_names);
+                return vector_usage(x.names) + vector_usage(x.attribs) +
+                       (x.values ? vector_usage(*x.values) : AstListUsage{}) +
+                       vector_usage(x.invalid_attr_names);
             }
-            inline std::size_t ast_list_bytes(const LocalFunction& x) noexcept
+            inline AstListUsage ast_list_bytes(const LocalFunction& x) noexcept
             {
                 return ast_list_bytes(x.body);
             }
-            inline std::size_t ast_list_bytes(const FuncStat& x) noexcept
+            inline AstListUsage ast_list_bytes(const FuncStat& x) noexcept
             {
-                return vector_bytes(x.name.fields) + ast_list_bytes(x.body);
+                return vector_usage(x.name.fields) + ast_list_bytes(x.body);
             }
-            inline std::size_t ast_list_bytes(const FuncName& x) noexcept
+            inline AstListUsage ast_list_bytes(const FuncName& x) noexcept
             {
-                return vector_bytes(x.fields);
+                return vector_usage(x.fields);
             }
-            inline std::size_t ast_list_bytes(const Return& x) noexcept
+            inline AstListUsage ast_list_bytes(const Return& x) noexcept
             {
-                return x.values ? vector_bytes(*x.values) : 0;
+                return x.values ? vector_usage(*x.values) : AstListUsage{};
             }
 
             template<class T>
@@ -497,7 +521,13 @@ namespace ys
                 usage.payload_bytes += store.payload_bytes();
                 usage.overhead_bytes += store.overhead_bytes();
                 store.for_each([&](const T& value) {
-                    usage.list_bytes += ast_list_bytes(value);
+                    const auto lists = ast_list_bytes(value);
+                    usage.list_bytes += lists.capacity;
+                    usage.list_size_bytes += lists.size;
+                    usage.list_capacity_bytes += lists.capacity;
+                    usage.list_waste_bytes += lists.capacity - lists.size;
+                    usage.list_count += lists.count;
+                    usage.list_blocks += lists.blocks;
                 });
             }
         } // namespace detail

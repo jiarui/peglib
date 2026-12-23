@@ -216,13 +216,13 @@ namespace ys
             // become fields of their final consumer without an AST carrier node.
             // =================================================================
             RULE(explist, std::vector<AstNode>) { return exp >> *(tok_char(',') >> exp); };
-            ACT(explist) = [](auto&, peg::Span, AstNode first, std::vector<AstNode> rest) -> std::vector<AstNode> {
-                return list_of(first, std::move(rest));
+            ACT(explist) = [](auto&, peg::Span, std::vector<AstNode> values) -> std::vector<AstNode> {
+                return values;
             };
 
             RULE(namelist, std::vector<AstNode>) { return name_token >> *(tok_char(',') >> name_token); };
-            ACT(namelist) = [](auto&, peg::Span, AstNode first, std::vector<AstNode> rest) -> std::vector<AstNode> {
-                return list_of(first, std::move(rest));
+            ACT(namelist) = [](auto&, peg::Span, std::vector<AstNode> names) -> std::vector<AstNode> {
+                return names;
             };
 
             RULE(parlist_names, std::vector<AstNode>) { return namelist >> -(tok_char(',') >> dots); };
@@ -434,6 +434,7 @@ namespace ys
                                AstNode bodynode) -> FuncBody {
                 FuncBody fb;
                 if (parlist) {
+                    fb.params.reserve(parlist->size());
                     for (auto& box : *parlist) {
                         Param p;
                         if (holds<Name>(box)) {
@@ -568,12 +569,17 @@ namespace ys
             RULE(block) { return *stat >> -retstat; };
             ACT(block) = [](auto& c, peg::Span sp, std::vector<AstNode> stats, std::optional<AstNode> ret) -> AstNode {
                 Block b;
-                for (auto& s : stats) {
-                    if (holds<Skip>(s) || holds<Nil>(s)) continue;
-                    b.stmts.emplace_back(s);
+                b.stmts = std::move(stats);
+                const bool append_ret = ret && !holds<Skip>(*ret) && !holds<Nil>(*ret);
+                if (append_ret) b.stmts.reserve(b.stmts.size() + 1);
+                auto out = b.stmts.begin();
+                for (auto in = b.stmts.begin(); in != b.stmts.end(); ++in) {
+                    if (holds<Skip>(*in) || holds<Nil>(*in)) continue;
+                    if (out != in) *out = std::move(*in);
+                    ++out;
                 }
-                if (ret && !holds<Skip>(*ret) && !holds<Nil>(*ret))
-                    b.stmts.emplace_back(*ret);
+                b.stmts.erase(out, b.stmts.end());
+                if (append_ret) b.stmts.emplace_back(std::move(*ret));
                 b.start = bstart(c, sp);
                 b.end = bend(c, sp);
                 return make_ast(c, std::move(b));
@@ -647,6 +653,7 @@ namespace ys
                               std::vector<std::tuple<AstNode, AstNode>> elseifs,
                               std::optional<AstNode> else_block) -> AstNode {
                 If node;
+                node.branches.reserve(elseifs.size() + 1);
                 node.branches.emplace_back(cond0, body0);
                 for (auto& [cond, body] : elseifs)
                     node.branches.emplace_back(cond, body);
@@ -685,6 +692,7 @@ namespace ys
             ACT(stat_genfor) = [](auto& c, peg::Span sp, std::vector<AstNode> names,
                                   std::vector<AstNode> exprs, AstNode body) -> AstNode {
                 GenericFor node;
+                node.names.reserve(names.size());
                 for (auto& name : names) node.names.push_back(take_name(name));
                 node.exprs = std::move(exprs);
                 node.body = body;
@@ -711,6 +719,8 @@ namespace ys
                                   std::optional<AstText> first_attr,
                                   std::vector<std::tuple<AstNode, std::optional<AstText>>> rest) -> LocalDecl {
                 LocalDecl carrier;
+                carrier.names.reserve(rest.size() + 1);
+                carrier.attribs.reserve(rest.size() + 1);
                 carrier.names.push_back(take_name(first_nm));
                 if (first_attr) {
                     Attrib a = attrib_of(first_attr->view());
@@ -769,6 +779,7 @@ namespace ys
             ACT(funcname) = [](auto&, peg::Span, AstNode base, std::vector<AstNode> dotted,
                                std::optional<AstNode> method) -> FuncName {
                 FuncName fn;
+                fn.fields.reserve(dotted.size() + 1);
                 fn.fields.push_back(take_name(base));
                 for (auto& nm : dotted) fn.fields.push_back(take_name(nm));
                 if (method) fn.method = take_name(*method);
@@ -803,6 +814,7 @@ namespace ys
             ACT(stat_assign) = [](auto& c, peg::Span sp, AstNode first, std::vector<AstNode> more,
                                   std::vector<AstNode> values) -> AstNode {
                 Assign a;
+                a.targets.reserve(more.size() + 1);
                 a.targets.emplace_back(first);
                 for (auto& v : more) a.targets.emplace_back(v);
                 a.values = std::move(values);

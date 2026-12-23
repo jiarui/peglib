@@ -188,6 +188,12 @@ TEST_CASE("AST text fields are source slices or decoded-arena TextRefs")
     CHECK(usage.source_bytes >= source.size());
     CHECK(usage.payload_bytes > 0);
     CHECK(usage.list_bytes > 0);
+    CHECK(usage.list_bytes == usage.list_capacity_bytes);
+    CHECK(usage.list_size_bytes > 0);
+    CHECK(usage.list_size_bytes <= usage.list_capacity_bytes);
+    CHECK(usage.list_waste_bytes == usage.list_capacity_bytes - usage.list_size_bytes);
+    CHECK(usage.list_count >= usage.list_blocks);
+    CHECK(usage.list_blocks > 0);
     CHECK(doc.node_count() > 0);
 
     const AstNode root = doc.root();

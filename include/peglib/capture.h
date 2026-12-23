@@ -5370,7 +5370,6 @@ fold_chain_level(Ctx& ctx, auto& cursor, std::size_t start, std::uint32_t end, s
     using Level = capture_chain_level<G, LevelTag, true>;
     using Body = bind_t<G, decltype(LevelTag::template body<G>()), true>;
     using BodyResult = expr_result_t<Ctx, Body>;
-    using First = std::tuple_element_t<0, BodyResult>;
     using Rest = std::tuple_element_t<1, BodyResult>;
     using Branch = typename capture_chain_branch<typename Level::Ops>::type;
     auto first = fold_chain_operand<G, Tag, I + 1, Ctx>(ctx, cursor, start, end, stop);
@@ -5393,13 +5392,8 @@ fold_chain_level(Ctx& ctx, auto& cursor, std::size_t start, std::uint32_t end, s
         return action_mismatch<Result>();
     } else {
         constexpr auto act = LevelTag::template action<G>();
-        auto value = std::tuple<First, Rest>{std::move(first), std::move(rest)};
-        return std::apply(
-            [&](auto&&... v) {
-                return invoke_action<Result>(act, ctx, Span{start, finish},
-                                             std::forward<decltype(v)>(v)...);
-            },
-            std::move(value));
+        return invoke_action<Result>(act, ctx, Span{start, finish},
+                                     std::move(first), std::move(rest));
     }
 }
 

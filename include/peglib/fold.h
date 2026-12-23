@@ -46,6 +46,9 @@ auto fold_rule(Ctx& ctx, const auto& node);
 template<class E, class Ctx>
 expr_result_t<Ctx, E> fold_expr(Ctx& ctx, const auto& node);
 
+template<class E, class Ctx>
+auto fold_separated_list(Ctx& ctx, const auto& node);
+
 // Calls the action in the first of its three forms that fits (the forms are
 // listed at action_matches, in expr.h).
 template<class R, class Act, class Ctx, class... A>
@@ -106,6 +109,16 @@ auto fold_rule(Ctx& ctx, const auto& node)
             // The entity instantiated just above has reported the mismatch;
             // the action is left uncalled rather than called wrongly too.
             return action_mismatch<Result>();
+        } else if constexpr (direct_separated_list_action<G, Tag, Ctx>()) {
+            constexpr auto act = Tag::template action<G>();
+            auto values = [&] {
+                if (own_node) {
+                    return fold_separated_list<Body>(ctx, node_deref(node.children[0]));
+                }
+                return fold_separated_list<Body>(ctx, node);
+            }();
+            return invoke_action<Result>(act, ctx, Span{node.start, node.end},
+                                         std::move(values));
         } else if constexpr (std::is_void_v<BodyResult>) {
             constexpr auto act = Tag::template action<G>();
             return invoke_action<Result>(act, ctx, Span{node.start, node.end});
@@ -176,6 +189,30 @@ inline void finish_value_nodes(auto& current, const auto& end)
         ++current;
     }
     assert(current == end && "parse and fold disagree on the node count");
+}
+
+// A direct separated-list action receives the final container. Fold the
+// first element before reading the repetition node, then allocate once for
+// the complete list and append each suffix in place.
+template<class E, class Ctx>
+auto fold_separated_list(Ctx& ctx, const auto& node)
+{
+    using Shape = SeparatedListShape<E>;
+    using Item = typename Shape::ItemType;
+    using Suffix = typename Shape::Suffix;
+    using R = expr_result_t<Ctx, Item>;
+    auto current = node.children.begin();
+    const auto end = node.children.end();
+    auto first = fold_expr<Item>(ctx, next_value_node(current, end));
+    decltype(auto) tail = next_value_node(current, end);
+    finish_value_nodes(current, end);
+    std::vector<R> out;
+    out.reserve(tail.children.size() + 1);
+    out.push_back(std::move(first));
+    for (const auto& child : tail.children) {
+        out.push_back(fold_expr<Suffix>(ctx, node_deref(child)));
+    }
+    return out;
 }
 
 template<class Ctx, class E>

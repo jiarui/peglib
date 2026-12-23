@@ -236,14 +236,17 @@ struct PEG_GRAMMAR(Name, NodeType)   // 展开成 Name : ::peg::grammar<Name, No
 - `ACT(name) = lambda;` 给规则挂动作，写在 `RULE` 的下一行。lambda 无捕获——类作用域的
   lambda 没有可捕获的外层函数，写了捕获编译器直接拒绝。参数按规则体的结果类型位置展开：
   `[](auto& ctx, peg::Span, /* 规则体的结果... */) -> 结果类型`。第一个参数写 `auto&`
-  （推导为 Context 类型），它和 `peg::Span` 两个参数都可以省略。
+  （推导为 Context 类型），它和 `peg::Span` 两个参数都可以省略。对于
+  `x >> *(sep >> x)` 或 `x >> +(sep >> x)`（sep 无值），也可以只接收一个
+  `std::vector<x的结果>`，此时 fold 直接按完整列表构造，不再传入 first/rest。
 - 没有动作的规则是透明的：规则体结果与规则结果类型相同则透传；规则体为 void 则返回默认
   构造的值（要求结果类型可默认构造）；其余情况是编译错误。词法器靠的是规则体为 void 的那一条：
   `NodeType = Token` 时，空白和注释规则不需要动作（3.8）。
 - 动作签名的检查在使用处进行，查的是**可调用性**：动作要能以
   `结果类型(Context&, Span, 规则体的结果...)` 调用，并返回可转换到结果类型的东西；
   `Context&` 和 `Span` 两个参数可以省略，三种形式按这个顺序试。参数可以按值，也可以是
-  `const T&`。（原型的检查是函数指针转换，会拒掉 `const T&`；v1 接受的写法都保留。）
+  `const T&`。分隔列表的单 vector 形式同样支持这三种省略形式；若一个泛型或重载动作同时能
+  接收 first/rest 和单 vector，优先沿用 first/rest。（原型的检查是函数指针转换，会拒掉 `const T&`；v1 接受的写法都保留。）
 - 动作只为最终树里的匹配运行：被回溯的匹配不运行动作。
 - `parse_ast_consuming` / `parse_ast_capture_consuming` 是显式的消费式 fold 入口。识别和普通入口相同，
   成功后才在最终树/capture 上 fold；`tok(...)` 与动作里的 `ctx.fold_at(i)` 此时从可变的连续输入移动值，
@@ -412,7 +415,10 @@ auto tokens = Lex::parse_ast(ctx);          // std::optional<std::vector<Token>>
   `Parser::parse()` 返回拥有型 `AstDocument`，文档共享 TokenStream 的 `TextStore`，并持有按类型
   分块的稳定 payload。`AstNode` 是 16 字节 pointer variant，保留逻辑 alternative 顺序和索引；
   不再有逐子节点 Box 分配或独立 AstSlot。列表和函数辅助对象作为普通 fold 值移动，只有最终
-  AST 节点进入 arena。`holds<T>` / `get<T>` / `visit_ast` 的逻辑类型不变。
+  AST 节点进入 arena。`explist` / `namelist` 使用单 vector ACT，fold 直接形成最终列表；
+  `block` 移入 stats 的缓冲区并原地过滤空语句，不再为 stmts 另建临时 vector。
+  `memory_usage()` 分别报告列表元素、容量、未使用容量、列表/存储块数量和 arena 开销。
+  `holds<T>` / `get<T>` / `visit_ast` 的逻辑类型不变。
 - AST 文本字段是 `AstText`，直接引用源码或解码 arena；文档移动后仍有效。closure 与活动 frame
   共享包含文档、upvalue 分析、label cache 和源码名的 `ChunkOwner`，最后的 closure 被 GC 后
   释放整个 chunk；主 chunk 与 load/dofile/package 都遵守这一生命周期。
@@ -647,6 +653,17 @@ alternation 读 winner，只实例化对应的分支；repetition 读计数；`-
 `EventLeaf{start, end}` 复用叶子的 `fold`。每个带主体的事件 fold 之后断言游标停在该事件的
 `subtree_end`（Debug 断言）：识别计划与 fold 计划不一致时，这是第一道信号。
 
+带 ACT 的 capture rule 若 body 是 sequence 且结果为多个值，普通路径不先物化整个参数 tuple：类型递归
+依次 fold 一个产生值子项，把它保存在当前栈帧的局部量中，再处理后续子项；全部完成后移动各参数并直接
+调用 ACT。下游 continuation 只引用前面已经构造的局部量，不随递归重复移动它们，因此 move-only 值也只在
+最终调用时移动。`SeparatedListFold` 的旧签名路径直接传递 first/rest，并为 rest 保留
+`count + 1` 的容量；若 ACT 只接收一个 vector，tree 与 capture 都先 fold 首元素到局部量，再按
+`count + 1` 一次分配最终 vector、移动首元素并逐项追加，省去 rest 容器和头部插入。其他 tuple
+来源仍使用原 fold 加 `std::apply`。operator chain 的 `rule_event_plan`、单值/void body 和 tree
+的普通 sequence 不受这个选择影响；chain 自身则直接用已有的 first/rest 局部量调用 ACT，不再构造
+一个仅供 `std::apply` 展开的二元 tuple。所有 ACT 仍在游标到达 rule `subtree_end` 后调用；后续 fold
+抛异常时不会执行 ACT，已构造值随当前调用栈析构。
+
 Release 构建里 `fold_events` 以对规则 fold 的调用作为函数的最后一条语句。MSVC 在 `/O2` 下把只
 throw 的动作内联之后，会把其后任何语句报成 C4702（`/WX` 下是错误），`fold_rule` 的调用点因此一直
 是这种尾部形态。
@@ -713,8 +730,9 @@ tree/capture 入口在 `parser_{tree,capture}_{full,single}.cpp` 分四种组合
   排除不可能的分隔符；通过预检后仍由原分隔符表达式精确消费。后缀元素失败时，该轮连同分隔符一起
   回滚，但诊断保留。规则、元素和 repetition count 事件与通用路径完全相同，减少的是每层 suffix
   sequence 的调度。带其他尾项的序列不在首版形状内。`SeparatedListFold` 与识别共用
-  `SeparatedListShape`，为 rest 多预留一个元素；yueshi 的 `list_of` 复用这块缓冲区插入 first，
-  ACT 参数和列表值不变。
+  `SeparatedListShape`。旧 ACT 签名接收 first/rest，rest 多预留一个元素，动作的 `list_of`
+  可以复用这块缓冲区；单 vector ACT 签名则让 tree/capture fold 直接构造最终列表，容量恰好是
+  元素数，不再执行头部插入。
 - **规则循环。** `RuleLoopPlan` 用于 `*` / `+` 一个产生值、无 recovery、非 LR 的绑定规则，
   要求接缝模式一致、规则体是可建 `ChoicePlan` 的常量 alternation。`capture_rule_plan()` 在循环外
   取得同一份计划，每轮通过共享的 `capture_cut_free_rule_body()` 执行；普通规则也使用这两个辅助

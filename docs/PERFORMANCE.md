@@ -657,6 +657,45 @@ FRONTEND_BENCH_ARGS="--capture --diag-single --full-only --suite corpus --iterat
   不变，说明正规扫描是时间优化。进程峰值只作独立样本，不把波动归因于这些计划。
 - 后续按上述成本分解评估 AST fold/AstList、24 字节事件及 LR 图的局部 sparse 适配，不沿用旧探针的
   9% 上限。
+- 静态 ACT continuation 的 capture-only 实验已验证并保留。普通 sequence（含 `SeparatedListFold`）的
+  多值 ACT 改为逐项 fold、值留在当前栈帧、最终直接调用 ACT，不再先物化参数 tuple；其他 tuple、chain、
+  tree fold 和全部容器/AST 类型不变。相对独立构建的 `18984d4`，固定核 8 轮 AB/BA、20 次迭代中，
+  single corpus full 30.637 → 30.627 ms（0.0%，对照 +0.7%），full 策略 28.811 → 28.631 ms（-0.6%，
+  对照 -1.6%）。补充的 7 轮配对 phases 中，AST event fold 11.701 → 11.409 ms（-2.50%），同二进制对照
+  为 11.412 → 11.488 ms（+0.67%）；`parse_events` 的变化分别为 +0.70% 与 +0.60%。累计分配、分配调用、
+  实时高水位、retained 和列表容量均不变。该收益通过本阶段保留门槛，但不外推为端到端提速；tuple 物化只占
+  fold 的小部分，后续 fold 优化应转向实际容器/值构造与 ACT 工作。369 行指纹一致，CTest 34/34、核心
+  297 个测试及 107,488 条断言通过。详细口径见前端 baseline；原始结果在
+  `build-perf-msvc/fold-continuation-pinned`、`fold-continuation-extra` 和 `fold-continuation-control`。
+- 直接列表 fold 与语义容器复用已完成。`x >> *(sep >> x)` / `x >> +(sep >> x)` 的 ACT 现在可以
+  接收单个 `std::vector<T>`；旧 first/rest 签名优先保留，tree/capture 都支持两种形式。直接路径先把
+  首元素留在局部量，读到 repetition count 后一次 `reserve(count + 1)`，移动首元素并逐项追加，不再
+  构造 rest vector 或做头部插入。yueshi 的 `explist` / `namelist` 使用新签名；`fieldlist` 因存在
+  额外尾项仍走旧路径。FuncBody、if、for、局部声明、函数名和赋值动作按已知数量 reserve；`block`
+  直接移入 stats 并原地过滤，operator chain 直接以已有 first/rest 局部量调用 ACT，删除临时二元 tuple。
+  没有引入 `peg::List`、builder、事件预扫描或识别期 ACT。
+- 本轮基线是上一节 continuation 工作区，二进制保存在 `build-perf-msvc/list-fold-base-bin`；8 轮
+  AB/BA、20 次迭代结果：single corpus parse 28.382 → 27.027 ms（-4.8%，对照 +0.8%），full
+  28.166 → 27.555 ms（-2.2%，对照 +0.7%）；micro parse/full 分别 -3.9%/-1.7%，对照
+  +1.0%/+0.9%。full 策略 corpus parse -1.9%（对照 +0.8%），full -1.3%（对照 -1.0%），所以
+  full 策略总时间改善不单独宣称。补充 16 轮、100 次迭代的定向复测中，`stat-dispatch` +2.18%
+  而同二进制对照 -4.50%，不能归为稳定回退；`list-dense` -0.94%（对照 +1.01%）。
+- 7 轮配对 phases（corpus 5 次迭代）显示 AST event fold 11.522 → 10.107 ms（-12.28%，对照
+  -0.53%），parse_events +0.67%（对照 +3.02%）。收益来自 fold 和语义构造，事件数量与识别计划不变。
+- 内存收益在 single 和 full 策略中逐项相同：corpus full 累计分配减少 576,285 字节（single
+  37,172,692 → 36,596,407，-1.6%），分配调用减少 6,690（68,479 → 61,789，-9.8%），实时高水位
+  减少 18,927 字节，retained 减少 20,235 字节。`list-dense` 累计分配 4,593,452 → 4,307,308
+  （-6.2%）、调用 1,657 → 1,293（-22.0%）、retained 661,686 → 622,806（-5.9%）。
+- 新增的列表所有权计数给出 corpus：元素 754,743 字节、容量 766,567、浪费 11,824、26,337 个列表、
+  22,866 个非空存储块；原容量为 786,724。`list-dense` 的元素和容量均为 265,248，浪费为 0，
+  共 290 个列表和 257 个非空块。可见精确预留已经消除了目标负载的容量浪费，corpus 剩余浪费只有
+  容量的约 1.5%，不支持全面 AstList/arena 列表迁移。分配器块元数据仍由独立分配插桩观察，vector
+  内嵌头没有重复计为列表块开销。原始结果在 `build-perf-msvc/list-fold-pinned`、`list-fold-extra`
+  和 `list-fold-ownership`。核心 299 个测试、107,645 条断言，前端 10 个测试、173 条断言，
+  兼容/corpus 81 个测试、1,884 条断言，ALL_BUILD、CTest 34/34 和 369 行指纹全部通过。
+- fold 的下一阶段不再扩张 tuple 模板。剩余的识别与语义融合需要显式 pure-action 能力，才能保持
+  回溯分支不执行 ACT、post-order 和异常语义；当前直接生成限于已经确定的最终事件与容器。操作符链
+  Rest 若需精确预留，应先证明其成本超过新增计数或预扫描，不借用本轮列表结果外推。
 
 每次交付先通过 `ALL_BUILD`、完整 CTest，以及 tree、capture、capture+diag-single 的 corpus/micro/error/
 recovery 语义和各自诊断指纹。正确性包括消费位置、full/single 期望、动作最终路径执行和预期失败，而不只

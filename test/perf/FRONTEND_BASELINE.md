@@ -2722,3 +2722,232 @@ events is not justified by this run. The none-only regular scanner and the rule
 loop are the lexer-side changes; this combined comparison does not isolate their
 individual time contributions. Parser execution and AST fold remain the larger
 corpus costs.
+
+
+## Capture-only static ACT continuation
+
+Baseline source is `18984d4`, archived independently under
+`build-perf-msvc/fold-continuation-base-src` and built in
+`build-perf-msvc/fold-continuation-base-build`. The new build is
+`build-perf-msvc` using MSVC Release and the Visual Studio 18 2026 generator.
+
+Only capture event fold changes. A rule with an ACT whose body is a sequence
+and has a tuple result now folds values one at a time into stack locals and
+invokes ACT directly. Earlier values are referenced by downstream lambdas until
+the call, so move-only values are moved only at that call. `SeparatedListFold`
+directly produces first/rest and still reserves `count + 1` tail elements. Other
+tuple sources, operator `rule_event_plan`, chain/LR paths and tree fold retain
+their previous implementation. Repetition result types remain `std::vector`,
+and no RULE/ACT signature, AST layout or event count changes.
+
+### Correctness
+
+`ALL_BUILD` and `yueshi_frontend_memory` completed in MSVC Release. CTest passed
+34/34. The core suite has 297 cases and 107,488 assertions, the frontend suite
+10 cases and 167 assertions, and the compatibility/corpus suite 81 cases and
+1,884 assertions. All 369 semantic and diagnostic fingerprint rows match
+between tree, capture and capture + single.
+
+The new tests cover three producing values with move-only results, exact values
+and argument order, three moves into the direct capture ACT, full/single/none
+policies, tree parity, retained values during later folds, all objects destroyed
+after success and exceptions, Context reuse after second/third child exceptions
+and parent-ACT exceptions, and an ACT that only throws (MSVC C4702 under `/WX`).
+Separated-list first/rest and results are checked in all three policies.
+
+### End-to-end time
+
+Eight fixed-core AB/BA rounds of 20 iterations on logical processor 0. The
+controls compare the new binary with itself. Absolute medians are in
+`build-perf-msvc/fold-continuation-pinned/summary.md`.
+
+| workload | full policy: base -> new ms | change | control | single policy: base -> new ms | change | control |
+|---|---:|---:|---:|---:|---:|---:|
+| lex/corpus | 8.066 -> 8.026 | -0.5% | -1.4% | 8.561 -> 8.502 | -0.7% | +0.5% |
+| parse/corpus | 43.386 -> 43.385 | 0.0% | -0.8% | 30.591 -> 30.872 | +0.9% | +1.2% |
+| full/corpus | 28.811 -> 28.631 | -0.6% | -1.6% | 30.637 -> 30.627 | 0.0% | +0.7% |
+| lex/micro | 2.782 -> 2.833 | +1.8% | -1.6% | 3.037 -> 2.988 | -1.6% | -1.4% |
+| parse/micro | 12.677 -> 12.926 | +2.0% | +0.1% | 8.968 -> 8.909 | -0.7% | -2.1% |
+| full/micro | 8.648 -> 8.740 | +1.1% | -2.4% | 9.304 -> 9.190 | -1.2% | -0.9% |
+
+The directed single-policy results are mixed and do not independently support
+an end-to-end speedup:
+
+| workload | base -> new ms | change | control |
+|---|---:|---:|---:|
+| lex-scan | 0.743 -> 0.745 | +0.3% | -1.3% |
+| expr-dense | 2.273 -> 2.203 | -3.1% | +4.9% |
+| stat-dispatch | 3.465 -> 3.402 | -1.8% | +2.7% |
+| list-dense | 3.251 -> 3.206 | -1.4% | 0.0% |
+| numeral-dense | 1.030 -> 1.050 | +1.9% | +0.3% |
+
+### Fold phases
+
+Because the standard pinned script runs phases only for the new binary, a
+separate script paired baseline and new `yueshi_frontend_phases` runs in AB/BA
+order. It used seven runs and five corpus iterations, pinned to processor 0.
+The control then ran the new binary against itself with the same protocol.
+
+| series / phase | baseline median ms | new median ms | change |
+|---|---:|---:|---:|
+| A/B, `ast_event_fold` | 11.701 | 11.409 | -2.50% |
+| control, `ast_event_fold` | 11.412 | 11.488 | +0.67% |
+| A/B, `parse_events` | 31.812 | 32.036 | +0.70% |
+| control, `parse_events` | 32.057 | 32.250 | +0.60% |
+
+The fold reduction exceeds its same-binary control, while parser recognition
+moves with its control. This meets the plan's retention gate even though
+end-to-end corpus medians are unchanged within noise. It removes about 0.292 ms
+from this fold phase; the change is not described as a corpus full speedup.
+
+### Memory
+
+Allocation and retained values are measured in independent processes. None of
+these metrics changes:
+
+- single corpus full: 37,172,692 allocated bytes, 68,479 calls,
+  2,038,877 live-peak bytes and 5,246,033 retained bytes on both sides.
+- full-policy corpus full: 37,173,748 allocated bytes, 68,545 calls,
+  2,038,893 live-peak bytes and 5,246,033 retained bytes on both sides.
+- `list-dense` full: 4,593,452 allocated bytes, 1,657 calls,
+  2,873,225 live-peak bytes and 661,686 retained bytes on both sides.
+- corpus `ast_list_capacity_bytes` remains 786,724, `ast_payload_capacity_bytes`
+  3,749,240, AST nodes 85,753; `list-dense` list capacity remains 304,128 and
+  payload capacity 246,688. Process working-set/private samples vary and are not
+  attributed to this change.
+
+Raw results are under `build-perf-msvc/fold-continuation-pinned`,
+`build-perf-msvc/fold-continuation-extra` and
+`build-perf-msvc/fold-continuation-control`.
+
+The result supports keeping the narrow continuation change, but does not justify
+extending it mechanically to tree fold, operator chains or all carriers. Tuple
+materialization is only a small share of fold cost; later work should target list
+and value construction or semantic work done by ACT itself.
+
+
+## Direct separated-list fold and semantic container reuse
+
+The baseline is the preceding capture-only continuation working tree. Its
+executables were saved in `build-perf-msvc/list-fold-base-bin` before this
+experiment. The new executables are in `build-perf-msvc/test/Release`.
+
+A rule body of the form `x >> *(separator >> x)` or
+`x >> +(separator >> x)`, with a void separator, now has two valid ACT forms:
+the existing `(first, rest)` arguments or one `std::vector<T>` containing all
+elements. The legacy form wins when both are callable. Tree and capture fold
+implement both forms. The direct form folds the first value into a local,
+reads the repetition count, reserves `count + 1` once, moves the first value,
+and appends the remaining values. It creates neither a separate rest vector
+nor a head insertion. No event, recognition plan or grammar change is needed.
+
+Yueshi uses the direct form for `explist` and `namelist`; `fieldlist` retains
+the old form because its body has an additional trailing separator. Actions
+for function parameters, if branches, generic-for names, local declarations,
+function names and assignment targets reserve their known final counts. The
+block action moves its input `stats` buffer into the final AST and compacts it
+in place. Operator-chain fold invokes ACT directly with its existing first
+and rest locals instead of constructing a two-element tuple for `std::apply`.
+There is no new list type, builder, event pre-scan or recognition-time ACT.
+
+### Correctness
+
+MSVC Release `ALL_BUILD` and CTest 34/34 passed. The core suite has 299 cases
+and 107,645 assertions, the frontend suite 10 cases and 173 assertions, and
+the compatibility/corpus suite 81 cases and 1,884 assertions. All 369 semantic
+and diagnostic fingerprint rows agree across tree, capture and capture plus
+single. Tests cover direct-list exact capacity, move-only values, post-order,
+all three diagnostic policies, parent-action exceptions, destruction and
+Context reuse. Existing first/rest cases remain as regression coverage.
+
+### End-to-end time
+
+Eight fixed-core AB/BA rounds of 20 iterations on logical processor 0. The
+controls compare the new binary with itself. Raw samples and the complete
+report are in `build-perf-msvc/list-fold-pinned`.
+
+| workload | full policy: base -> new ms | change | control | single policy: base -> new ms | change | control |
+|---|---:|---:|---:|---:|---:|---:|
+| lex/corpus | 7.859 -> 8.130 | +3.5% | -0.2% | 7.995 -> 7.937 | -0.7% | -0.5% |
+| parse/corpus | 42.754 -> 41.930 | -1.9% | +0.8% | 28.382 -> 27.027 | -4.8% | +0.8% |
+| full/corpus | 28.071 -> 27.702 | -1.3% | -1.0% | 28.166 -> 27.555 | -2.2% | +0.7% |
+| lex/micro | 2.763 -> 2.780 | +0.6% | +0.4% | 2.762 -> 2.773 | +0.4% | -0.1% |
+| parse/micro | 12.831 -> 12.308 | -4.1% | -0.4% | 8.189 -> 7.873 | -3.9% | +1.0% |
+| full/micro | 8.592 -> 8.396 | -2.3% | -1.8% | 8.433 -> 8.291 | -1.7% | +0.9% |
+
+The single-policy corpus and micro improvements exceed their controls. The
+full-policy corpus `full` change is close to its control and is not claimed as
+an independently established improvement. Lexer time is unchanged by the
+implementation; its movement is not attributed to this work.
+
+A supplemental directed run used 16 AB/BA rounds of 100 iterations, with a
+new-binary control. It gave `stat-dispatch` 2.978 -> 3.043 ms (+2.18%) with a
+-4.50% control, so the smaller first-run regression is not stable evidence of
+a slowdown. `list-dense` was 3.126 -> 3.097 ms (-0.94%) with a +1.01%
+control. These directed results are under `build-perf-msvc/list-fold-extra`.
+
+### Fold phases
+
+Seven paired phase runs, five corpus iterations each, pinned to processor 0:
+
+| series / phase | baseline median ms | new median ms | change |
+|---|---:|---:|---:|
+| A/B, `ast_event_fold` | 11.522 | 10.107 | -12.28% |
+| control, `ast_event_fold` | 10.151 | 10.097 | -0.53% |
+| A/B, `parse_events` | 32.101 | 32.317 | +0.67% |
+| control, `parse_events` | 32.299 | 33.274 | +3.02% |
+
+The fold improvement is the source of the measured gain. Recognition events
+and their counts are unchanged, and parser recognition does not regress
+relative to its control.
+
+### Allocation and retained memory
+
+The independent allocation measurements show the same deltas for the single
+and full diagnostic strategies:
+
+| measurement | single baseline -> new | full baseline -> new |
+|---|---:|---:|
+| corpus allocated bytes | 37,172,692 -> 36,596,407 | 37,173,748 -> 36,597,463 |
+| corpus allocation calls | 68,479 -> 61,789 | 68,545 -> 61,855 |
+| corpus live-peak bytes | 2,038,877 -> 2,019,950 | 2,038,893 -> 2,019,966 |
+| corpus retained bytes | 5,246,033 -> 5,225,798 | 5,246,033 -> 5,225,798 |
+
+This is a reduction of 576,285 allocated bytes (-1.6%), 6,690 allocation
+calls (-9.8% in the single-policy row), 18,927 live-peak bytes and 20,235
+retained bytes. Process working-set and private-commit samples vary and are
+not attributed to the change.
+
+For `list-dense`, allocated bytes fell 4,593,452 -> 4,307,308 (-6.2%),
+allocation calls 1,657 -> 1,293 (-22.0%), live peak 2,873,225 -> 2,834,825
+and retained bytes 661,686 -> 622,806 (-5.9%).
+
+### List ownership accounting
+
+`AstDocument::memory_usage()` and the frontend ownership report now expose
+list element size, capacity, unused capacity, list count and non-empty block
+count. The previous `list_bytes` aggregate capacity remains available. Vector
+headers embedded in AST payloads are not counted again as allocator block
+overhead; allocator metadata remains a concern of the independent allocation
+instrumentation.
+
+Corpus ownership now reports:
+
+- list element size: 754,743 bytes;
+- list capacity: 766,567 bytes, down from 786,724;
+- unused capacity: 11,824 bytes, about 1.5% of capacity;
+- 26,337 lists and 22,866 non-empty list storage blocks;
+- 85,753 AST nodes and 5,225,798 retained bytes.
+
+`list-dense` reports element size and capacity both equal to 265,248 bytes,
+zero unused capacity, 290 lists and 257 non-empty blocks. Its previous list
+capacity was 304,128 bytes. Raw ownership and full-policy allocation rows are
+in `build-perf-msvc/list-fold-ownership`.
+
+The measured waste does not justify a general AstList or arena-list
+migration. Direct construction and reuse have removed the target temporary
+allocations and the directed workload's excess capacity. Further recognition
+and semantic-construction fusion requires an explicit pure-action contract
+to preserve backtracking, post-order and exception behavior. Operator-chain
+rest reservation needs its own cost evidence before adding a count or a
+pre-scan; it does not follow from the separated-list result.

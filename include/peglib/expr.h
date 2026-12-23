@@ -208,6 +208,59 @@ struct action_matches<F, Ctx, R, typelist<A...>>
 template<class F, class Ctx, class R, class Args>
 inline constexpr bool action_matches_v = action_matches<F, Ctx, R, Args>::value;
 
+// The common shape of x >> *(sep >> x) and x >> +(sep >> x). Recognition
+// and both fold implementations use this same shape. Its ordinary result is
+// (first, rest); a rule action can instead accept one vector of all elements.
+template<class E>
+struct SeparatedListShape
+{
+    static constexpr bool value = false;
+};
+
+template<bool Skip, class Item, bool TailSkip, class Tail>
+struct SeparatedListTailShape
+{
+    static constexpr bool value = false;
+};
+
+template<bool Skip, class Item, bool TailSkip, class Sep, class TailItem>
+struct SeparatedListTailShape<Skip, Item, TailSkip, star<TailSkip, seq<Skip, Sep, TailItem>>>
+{
+    static constexpr bool value = TailSkip == Skip && std::is_same_v<Item, TailItem>;
+    static constexpr bool skip = Skip;
+    using ItemType = Item;
+    using Separator = Sep;
+    using Suffix = seq<Skip, Sep, TailItem>;
+    static constexpr std::size_t minimum = 0;
+};
+
+template<bool Skip, class Item, bool TailSkip, class Sep, class TailItem>
+struct SeparatedListTailShape<Skip, Item, TailSkip, plus<TailSkip, seq<Skip, Sep, TailItem>>>
+{
+    static constexpr bool value = TailSkip == Skip && std::is_same_v<Item, TailItem>;
+    static constexpr bool skip = Skip;
+    using ItemType = Item;
+    using Separator = Sep;
+    using Suffix = seq<Skip, Sep, TailItem>;
+    static constexpr std::size_t minimum = 1;
+};
+
+template<bool Skip, class Item, class Tail>
+struct SeparatedListShape<seq<Skip, Item, Tail>>
+    : SeparatedListTailShape<Skip, Item, Skip, Tail>
+{};
+
+template<class E, class Ctx, bool Shape = SeparatedListShape<E>::value>
+struct SeparatedListFold : std::false_type
+{};
+
+template<class E, class Ctx>
+struct SeparatedListFold<E, Ctx, true>
+    : std::bool_constant<
+          std::is_void_v<expr_result_t<Ctx, typename SeparatedListShape<E>::Separator>> &&
+          !std::is_void_v<expr_result_t<Ctx, typename SeparatedListShape<E>::ItemType>>>
+{};
+
 // Repetition of T: std::vector<T> for * + and n*, std::optional<T> for ?; a
 // void child leaves the whole result void (vector<void> is ill-formed).
 template<class T>
@@ -1496,6 +1549,33 @@ template<class G, class Tag>
     }
 }
 
+// A separated-list action may replace (first, rest) with one vector. The
+// legacy signature wins if both forms are callable, preserving generic and
+// overloaded actions written for the ordinary body result.
+template<class G, class Tag, class Ctx>
+constexpr bool direct_separated_list_action()
+{
+    if constexpr (!Tag::template has_action<G>()) {
+        return false;
+    } else {
+        using Body = bind_t<G, decltype(Tag::template body<G>())>;
+        if constexpr (!SeparatedListFold<Body, Ctx>::value) {
+            return false;
+        } else {
+            using Action = std::remove_cv_t<decltype(Tag::template action<G>())>;
+            using Result = rule_result<typename G::node_type, Tag>;
+            using BodyResult = expr_result_t<Ctx, Body>;
+            if constexpr (action_matches_v<Action, Ctx, Result, flat_args_t<BodyResult>>) {
+                return false;
+            } else {
+                using Item = typename SeparatedListShape<Body>::ItemType;
+                using List = std::vector<expr_result_t<Ctx, Item>>;
+                return action_matches_v<Action, Ctx, Result, typelist<List>>;
+            }
+        }
+    }
+}
+
 // Does the rule's ACT accept the body's results, and return the rule's
 // result type? (action_matches lists the forms.) rule_entity asserts it; the
 // fold asks the same question, so a mismatch is reported exactly once.
@@ -1503,6 +1583,8 @@ template<class G, class Tag, class Ctx>
 constexpr bool action_fits()
 {
     if constexpr (!Tag::template has_action<G>()) {
+        return true;
+    } else if constexpr (direct_separated_list_action<G, Tag, Ctx>()) {
         return true;
     } else {
         using Body = bind_t<G, decltype(Tag::template body<G>())>;
@@ -1603,7 +1685,8 @@ const RuleEntity<Ctx>& rule_entity()
     // too, so a grammar is checked the same way whichever entry is used.
     static_assert(action_fits<G, Tag, Ctx>(),
                   "peglib: ACT(name): the action must be callable as Result(Context&, Span, "
-                  "<the rule body's results>...) and return the rule's result type; the "
+                  "<the rule body's results>...) and return the rule's result type; a "
+                  "separated list may instead take one vector of all its elements; the "
                   "Context and Span parameters may be omitted");
     if constexpr (constexpr_rule_body_v<G, Tag, Skip> && !Tag::template has_recover<G>()) {
         return rule_entity_storage<G, Tag, Ctx, Skip>;

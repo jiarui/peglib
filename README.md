@@ -159,7 +159,10 @@ a chain of two such calls fails to compile (see [portability notes](#portability
 
 `ACT(name) = lambda;` gives a rule its value. The lambda receives a
 `Context&`, the rule's `peg::Span` and the body's results, positionally, in
-the order of the table above; the first two parameters may be dropped.
+the order of the table above; the first two parameters may be dropped. For
+`x >> *(separator >> x)` or `x >> +(separator >> x)` with a void separator,
+the action can instead receive one `std::vector` containing all the `x`
+values. Both tree and capture fold construct this final vector directly.
 
 ```cpp
 struct PEG_GRAMMAR(KeyValues, std::map<std::string, std::string>)
