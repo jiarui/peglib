@@ -1,6 +1,7 @@
 #include "lua/oslib.h"
 
 #include <cerrno>
+#include <cctype>
 #include <chrono>
 #include <cstdlib>
 #include <cstdio>
@@ -8,12 +9,12 @@
 #include <ctime>
 #include <iostream>
 #include <string>
-#include <sys/wait.h>   // WEXITSTATUS / WIFSIGNALED
-#include <unistd.h>
+#include <utility>
 
 #include "lua/argcheck.h"
 #include "lua/evaluator.h"
 #include "lua/numops.h"
+#include "lua/platform.h"
 #include "lua/value.h"
 
 namespace ys
@@ -160,7 +161,11 @@ namespace ys
             }
             bool utc = !fmt.empty() && fmt[0] == '!';
             if (utc) fmt.erase(0, 1);
-            std::tm tm = utc ? *std::gmtime(&t) : *std::localtime(&t);
+            std::tm tm{};
+            const bool converted = utc ? platform::gmtime_utc(t, tm)
+                                       : platform::local_time(t, tm);
+            if (!converted)
+                throw LuaError("cannot convert time in os.date", 0);
 
             // *t format: return a table.
             if (!fmt.empty() && fmt[0] == '*') {
@@ -209,9 +214,10 @@ namespace ys
         ValueVec b_getenv(Evaluator& ev, ValueVec args)
         {
             if (args.empty() || !args[0].is_str()) return {LuaValue::nil()};
-            const char* v = std::getenv(args[0].as_str()->data.c_str());
-            if (!v) return {LuaValue::nil()};
-            return {LuaValue::str(ev.heap().make_string(v))};
+            std::string value;
+            if (!platform::get_env(args[0].as_str()->data.c_str(), value))
+                return {LuaValue::nil()};
+            return {LuaValue::str(ev.heap().make_string(std::move(value)))};
         }
 
         // os.exit([code [, close]]): close arg ignored (no to-be-closed state).
@@ -243,17 +249,17 @@ namespace ys
                         LuaValue::str(ev.heap().make_string("system failed")),
                         LuaValue::integer(-1)};
             }
-            if (WIFEXITED(status)) {
-                int code = WEXITSTATUS(status);
-                if (code == 0) return {LuaValue::boolean(true)};
+            const auto ps = platform::decode_process_status(status);
+            if (ps.exited) {
+                if (ps.code == 0) return {LuaValue::boolean(true)};
                 return {LuaValue::nil(),
                         LuaValue::str(ev.heap().make_string("exit")),
-                        LuaValue::integer(code)};
+                        LuaValue::integer(ps.code)};
             }
-            if (WIFSIGNALED(status)) {
+            if (ps.signaled) {
                 return {LuaValue::nil(),
                         LuaValue::str(ev.heap().make_string("signal")),
-                        LuaValue::integer(WTERMSIG(status))};
+                        LuaValue::integer(ps.term_signal)};
             }
             return {LuaValue::nil(),
                     LuaValue::str(ev.heap().make_string("exit")),
@@ -266,7 +272,7 @@ namespace ys
             if (args.empty() || !args[0].is_str())
                 bad_arg("remove", 0, "string",
                         args.empty() ? LuaValue::nil() : args[0]);
-            if (::unlink(args[0].as_str()->data.c_str()) == -1) {
+            if (platform::file_remove(args[0].as_str()->data) == -1) {
                 return {LuaValue::nil(),
                         LuaValue::str(ev.heap().make_string(
                             std::string(args[0].as_str()->data) + ": " +
@@ -313,19 +319,14 @@ namespace ys
             return {LuaValue::str(ev.heap().make_string(r))};
         }
 
-        // os.tmpname(): unique temporary filename (NOT opened). Use mkstemp +
-        // immediate close + unlink so we get a unique name without the security
-        // risk of tmpnam (glibc loudly warns about tmpnam; mkstemp is clean).
+        // os.tmpname(): unique temporary filename (NOT left open on disk).
         ValueVec b_tmpname(Evaluator& ev, ValueVec)
         {
-            char tmpl[] = "/tmp/yueshi_XXXXXX";
-            int fd = ::mkstemp(tmpl);
-            if (fd == -1) {
-                throw LuaError("cannot generate temporary name", 0);
-            }
-            ::close(fd);
-            ::unlink(tmpl);   // tmpname returns a NAME, not an open file
-            return {LuaValue::str(ev.heap().make_string(tmpl))};
+            std::string path, err;
+            if (!platform::create_temp_path(path, err))
+                throw LuaError("cannot generate temporary name: " + err, 0);
+            platform::file_remove(path);
+            return {LuaValue::str(ev.heap().make_string(std::move(path)))};
         }
 
         } // namespace oslib

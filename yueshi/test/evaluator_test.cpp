@@ -10,6 +10,7 @@
 
 #include <cmath>
 #include <cstdio>
+#include <filesystem>
 #include <fstream>
 #include <limits>
 #include <memory>
@@ -20,6 +21,7 @@
 #include "lua/evaluator.h"
 #include "lua/lex.h"
 #include "lua/parser.h"
+#include "lua/platform.h"
 #include "lua/value.h"
 
 using namespace ys::lua;
@@ -64,6 +66,14 @@ struct EvalRig {
         return v.empty() ? LuaValue::nil() : v.front();
     }
 };
+
+std::string temp_test_path(const std::string& name)
+{
+    std::error_code ec;
+    auto dir = std::filesystem::temp_directory_path(ec);
+    if (ec || dir.empty()) dir = std::filesystem::current_path();
+    return (dir / name).generic_string();
+}
 
 // Scalars of each tag, for terse assertions.
 long long  as_int(const LuaValue& v)    { REQUIRE(v.is_int()); return v.as_int(); }
@@ -2421,7 +2431,8 @@ TEST_CASE("evaluator: string.packsize basics")
     CHECK(as_int(g.run_scalar("return string.packsize('i4')")) == 4);
     CHECK(as_int(g.run_scalar("return string.packsize('j')")) == 8);
     CHECK(as_int(g.run_scalar("return string.packsize('bBhHiIjJlL')")) ==
-        1+1+2+2+4+4+8+8+8+8);
+        1+1+2+2+4+4+8+8+static_cast<long long>(sizeof(long))+
+            static_cast<long long>(sizeof(long)));
     CHECK(as_int(g.run_scalar("return string.packsize('f')")) == 4);
     CHECK(as_int(g.run_scalar("return string.packsize('d')")) == 8);
     CHECK(as_int(g.run_scalar("return string.packsize('c10')")) == 10);
@@ -2883,7 +2894,7 @@ TEST_CASE("evaluator: runtime error position prefix (M4.9 P5b)")
     REQUIRE(r[0].is_str());
     std::string msg = r[0].as_str()->data;
     // Must contain a line number in the :N: format.
-    CHECK(msg.find(":") != std::string::npos);
+    CHECK_MESSAGE(msg.find(":") != std::string::npos, "msg=[" << msg << "]");
     CHECK(msg.find("arithmetic") != std::string::npos);
     // Extract the line number — must be present (non-zero).
     bool has_line = false;
@@ -2983,20 +2994,22 @@ TEST_CASE("evaluator: load with closures inside")
 TEST_CASE("evaluator: dofile")
 {
     EvalRig g;
+    const std::string path = temp_test_path("yueshi_dofile_test.lua");
+    const std::string missing = temp_test_path("yueshi_nonexistent.lua");
     // Write a temp file and dofile it.
     {
-        std::ofstream os("/tmp/yueshi_dofile_test.lua");
+        std::ofstream os(path);
         os << "return 42\n";
     }
     CHECK(as_int(g.run_scalar(
-        "return dofile('/tmp/yueshi_dofile_test.lua')")) == 42);
+        "return dofile('" + path + "')")) == 42);
 
     // dofile with nonexistent file errors.
-    auto r = g.run("local ok, err = pcall(dofile, '/tmp/yueshi_nonexistent.lua'); "
+    auto r = g.run("local ok, err = pcall(dofile, '" + missing + "'); "
                    "return ok, tostring(err)");
     CHECK(as_bool(r[0]) == false);
 
-    std::remove("/tmp/yueshi_dofile_test.lua");
+    std::remove(path.c_str());
 }
 
 // =====================================================================
@@ -3267,9 +3280,9 @@ TEST_CASE("evaluator: io.stdin/stdout/stderr are userdata")
 TEST_CASE("evaluator: io.write to a file and read back")
 {
     EvalRig g;
-    // Use /tmp for the round-trip; we control the filename.
-    std::string path = "/tmp/yueshi_test_io_roundtrip.lua";
-    ::unlink(path.c_str());
+    // Use the platform temp directory for the round-trip.
+    std::string path = temp_test_path("yueshi_test_io_roundtrip.lua");
+    std::remove(path.c_str());
 
     // Write
     g.run("local f = assert(io.open('" + path + "', 'w')); "
@@ -3283,14 +3296,14 @@ TEST_CASE("evaluator: io.write to a file and read back")
     REQUIRE(r.size() >= 1);
     CHECK(r[0].is_str());
     CHECK(as_str(r[0]) == "hello 42 3.14");
-    ::unlink(path.c_str());
+    std::remove(path.c_str());
 }
 
 TEST_CASE("evaluator: io.read by line")
 {
     EvalRig g;
-    std::string path = "/tmp/yueshi_test_io_readline.lua";
-    ::unlink(path.c_str());
+    std::string path = temp_test_path("yueshi_test_io_readline.lua");
+    std::remove(path.c_str());
     g.run("local f = io.open('" + path + "', 'w'); "
           "f:write('line1\\nline2\\nline3'); "
           "f:close()");
@@ -3306,14 +3319,14 @@ TEST_CASE("evaluator: io.read by line")
     CHECK(as_str(r[1]) == "line2");
     CHECK(as_str(r[2]) == "line3");
     CHECK(r[3].is_nil());   // EOF -> nil
-    ::unlink(path.c_str());
+    std::remove(path.c_str());
 }
 
 TEST_CASE("evaluator: io.read '*L' keeps newline")
 {
     EvalRig g;
-    std::string path = "/tmp/yueshi_test_io_readline_keep.lua";
-    ::unlink(path.c_str());
+    std::string path = temp_test_path("yueshi_test_io_readline_keep.lua");
+    std::remove(path.c_str());
     g.run("local f = io.open('" + path + "', 'w'); "
           "f:write('abc\\ndef'); "
           "f:close()");
@@ -3323,14 +3336,14 @@ TEST_CASE("evaluator: io.read '*L' keeps newline")
                    "return s");
     REQUIRE(r.size() >= 1);
     CHECK(as_str(r[0]) == "abc\n");
-    ::unlink(path.c_str());
+    std::remove(path.c_str());
 }
 
 TEST_CASE("evaluator: io.read integer N")
 {
     EvalRig g;
-    std::string path = "/tmp/yueshi_test_io_readn.lua";
-    ::unlink(path.c_str());
+    std::string path = temp_test_path("yueshi_test_io_readn.lua");
+    std::remove(path.c_str());
     g.run("local f = io.open('" + path + "', 'w'); "
           "f:write('hello world'); "
           "f:close()");
@@ -3340,14 +3353,14 @@ TEST_CASE("evaluator: io.read integer N")
                    "return s");
     REQUIRE(r.size() >= 1);
     CHECK(as_str(r[0]) == "hello");
-    ::unlink(path.c_str());
+    std::remove(path.c_str());
 }
 
 TEST_CASE("evaluator: io.read '*n'")
 {
     EvalRig g;
-    std::string path = "/tmp/yueshi_test_io_readnum.lua";
-    ::unlink(path.c_str());
+    std::string path = temp_test_path("yueshi_test_io_readnum.lua");
+    std::remove(path.c_str());
     g.run("local f = io.open('" + path + "', 'w'); "
           "f:write('3.14 abc'); "
           "f:close()");
@@ -3360,14 +3373,14 @@ TEST_CASE("evaluator: io.read '*n'")
     CHECK(r[0].is_flt());
     CHECK(as_flt(r[0]) == 3.14);
     CHECK(as_str(r[1]) == " abc");
-    ::unlink(path.c_str());
+    std::remove(path.c_str());
 }
 
 TEST_CASE("evaluator: io.type on closed file")
 {
     EvalRig g;
-    std::string path = "/tmp/yueshi_test_io_type.lua";
-    ::unlink(path.c_str());
+    std::string path = temp_test_path("yueshi_test_io_type.lua");
+    std::remove(path.c_str());
     g.run("local f = io.open('" + path + "', 'w'); f:close()");
     auto r = g.run("local f = io.open('" + path + "', 'r'); "
                    "f:close(); "
@@ -3375,7 +3388,7 @@ TEST_CASE("evaluator: io.type on closed file")
     REQUIRE(r.size() >= 1);
     CHECK(r[0].is_str());
     CHECK(as_str(r[0]) == "closed file");
-    ::unlink(path.c_str());
+    std::remove(path.c_str());
 }
 
 TEST_CASE("evaluator: io file handles get closed by __gc (M4.7a)")
@@ -3386,8 +3399,8 @@ TEST_CASE("evaluator: io file handles get closed by __gc (M4.7a)")
     // so we can observe the close, then confirm io.type reports "closed file"
     // after GC.
     EvalRig g;
-    std::string path = "/tmp/yueshi_test_io_gc.lua";
-    ::unlink(path.c_str());
+    std::string path = temp_test_path("yueshi_test_io_gc.lua");
+    std::remove(path.c_str());
     g.run("local f = io.open('" + path + "', 'w'); f:write('hi'); f:close()");
 
     // Open a handle, stash it in a global, then drop the global and collect.
@@ -3410,7 +3423,7 @@ TEST_CASE("evaluator: io file handles get closed by __gc (M4.7a)")
                    "return n");
     REQUIRE(r.size() >= 1);
     CHECK(r[0].as_int() == 50);
-    ::unlink(path.c_str());
+    std::remove(path.c_str());
 }
 
 TEST_CASE("evaluator: io file metatable has __gc entry (M4.7a)")
@@ -3434,7 +3447,7 @@ TEST_CASE("evaluator: io.type on non-file is nil")
 TEST_CASE("evaluator: io.open failure returns nil+err")
 {
     EvalRig g;
-    auto r = g.run("local f, err = io.open('/tmp/yueshi_nonexistent_file_xyz.lua', 'r'); "
+    auto r = g.run("local f, err = io.open('" + temp_test_path("yueshi_nonexistent_file_xyz.lua") + "', 'r'); "
                    "return f, err");
     REQUIRE(r.size() >= 2);
     CHECK(r[0].is_nil());
@@ -3444,8 +3457,8 @@ TEST_CASE("evaluator: io.open failure returns nil+err")
 TEST_CASE("evaluator: file:seek roundtrip")
 {
     EvalRig g;
-    std::string path = "/tmp/yueshi_test_io_seek.lua";
-    ::unlink(path.c_str());
+    std::string path = temp_test_path("yueshi_test_io_seek.lua");
+    std::remove(path.c_str());
     g.run("local f = io.open('" + path + "', 'w'); "
           "f:write('0123456789'); "
           "f:close()");
@@ -3458,14 +3471,14 @@ TEST_CASE("evaluator: file:seek roundtrip")
     REQUIRE(r.size() >= 2);
     CHECK(as_str(r[0]) == "34");
     CHECK(as_int(r[1]) == 5);
-    ::unlink(path.c_str());
+    std::remove(path.c_str());
 }
 
 TEST_CASE("evaluator: io.lines iterates a file")
 {
     EvalRig g;
-    std::string path = "/tmp/yueshi_test_io_lines.lua";
-    ::unlink(path.c_str());
+    std::string path = temp_test_path("yueshi_test_io_lines.lua");
+    std::remove(path.c_str());
     g.run("local f = io.open('" + path + "', 'w'); "
           "f:write('a\\nb\\nc\\n'); "
           "f:close()");
@@ -3480,7 +3493,7 @@ TEST_CASE("evaluator: io.lines iterates a file")
     CHECK(as_str(r[0]) == "a");
     CHECK(as_str(r[1]) == "b");
     CHECK(as_str(r[2]) == "c");
-    ::unlink(path.c_str());
+    std::remove(path.c_str());
 }
 
 TEST_CASE("evaluator: io.input/output default handle")
@@ -3583,16 +3596,16 @@ TEST_CASE("evaluator: os.tmpname returns a unique string")
     CHECK(v.is_str());
     CHECK(as_str(v).size() > 5);
     // Clean up the name (no file was created by tmpname).
-    ::unlink(as_str(v).c_str());
+    std::remove(as_str(v).c_str());
 }
 
 TEST_CASE("evaluator: os.remove + os.rename roundtrip")
 {
     EvalRig g;
-    std::string pathA = "/tmp/yueshi_test_os_a.lua";
-    std::string pathB = "/tmp/yueshi_test_os_b.lua";
-    ::unlink(pathA.c_str());
-    ::unlink(pathB.c_str());
+    std::string pathA = temp_test_path("yueshi_test_os_a.lua");
+    std::string pathB = temp_test_path("yueshi_test_os_b.lua");
+    std::remove(pathA.c_str());
+    std::remove(pathB.c_str());
     // Create a file via Lua, then rename, then remove.
     g.run("local f = io.open('" + pathA + "', 'w'); f:write('hi'); f:close()");
     auto r1 = g.run("return os.rename('" + pathA + "', '" + pathB + "')");
@@ -3661,7 +3674,7 @@ TEST_CASE("evaluator: os.execute runs true command")
 {
     EvalRig g;
     // `true` is universally available on linux; exits with 0.
-    auto v = g.run_scalar("return os.execute('true')");
+    auto v = g.run_scalar(std::string("return os.execute('") + (platform::kIsWindows ? "exit 0" : "true") + "')");
     CHECK(v.is_bool());
     CHECK(v.as_bool());
 }
@@ -3669,7 +3682,7 @@ TEST_CASE("evaluator: os.execute runs true command")
 TEST_CASE("evaluator: os.execute false returns nil + exit + code")
 {
     EvalRig g;
-    auto r = g.run("return os.execute('false')");
+    auto r = g.run(std::string("return os.execute('") + (platform::kIsWindows ? "exit 1" : "false") + "')");
     REQUIRE(r.size() >= 3);
     CHECK(r[0].is_nil());
     CHECK(as_str(r[1]) == "exit");
@@ -3691,9 +3704,12 @@ TEST_CASE("evaluator: io.popen reads subprocess output")
 TEST_CASE("evaluator: io.popen writes to subprocess")
 {
     EvalRig g;
-    std::string path = "/tmp/yueshi_test_popen_w.lua";
-    ::unlink(path.c_str());
-    auto r = g.run("local f = assert(io.popen('cat > " + path + "', 'w')); "
+    std::string path = temp_test_path("yueshi_test_popen_w.lua");
+    std::remove(path.c_str());
+    const std::string cmd = platform::kIsWindows
+        ? "powershell -NoProfile -Command \"[Console]::Out.Write([Console]::In.ReadToEnd())\""
+        : "cat";
+    auto r = g.run("local f = assert(io.popen('" + cmd + " > \"" + path + "\"', 'w')); "
                    "f:write('written via popen'); "
                    "f:close(); "
                    "local r = io.open('" + path + "', 'r'); "
@@ -3702,7 +3718,7 @@ TEST_CASE("evaluator: io.popen writes to subprocess")
                    "return s");
     REQUIRE(!r.empty());
     CHECK(as_str(r[0]) == "written via popen");
-    ::unlink(path.c_str());
+    std::remove(path.c_str());
 }
 
 TEST_CASE("evaluator: io.popen invalid mode errors")
@@ -3764,8 +3780,8 @@ TEST_CASE("evaluator: io.write rejects non-string/non-number")
 TEST_CASE("evaluator: io.lines no-arg iterates default input")
 {
     EvalRig g;
-    std::string path = "/tmp/yueshi_test_io_lines_def.lua";
-    ::unlink(path.c_str());
+    std::string path = temp_test_path("yueshi_test_io_lines_def.lua");
+    std::remove(path.c_str());
     g.run("local f = io.open('" + path + "', 'w'); "
           "f:write('one\\ntwo\\n'); "
           "f:close()");
@@ -3779,7 +3795,7 @@ TEST_CASE("evaluator: io.lines no-arg iterates default input")
     REQUIRE(r.size() >= 2);
     CHECK(as_str(r[0]) == "one");
     CHECK(as_str(r[1]) == "two");
-    ::unlink(path.c_str());
+    std::remove(path.c_str());
 }
 
 TEST_CASE("evaluator: os.clock is monotonic-ish across calls")
@@ -5274,7 +5290,7 @@ TEST_CASE("evaluator: main and loaded chunk closures retain their AST owners")
     CHECK(as_int(g.run_scalar(
         "local f = load('return function(x) return function(y) return x + y end end')(); "
         "_G.loaded = f(40); return 0")) == 0);
-    CHECK(as_int(g.run_scalar("return loaded(21)")) == 42);
+    CHECK(as_int(g.run_scalar("return loaded(21)")) == 61);
 }
 
 TEST_CASE("evaluator: chunk owner is released with an unreachable closure")

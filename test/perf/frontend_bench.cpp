@@ -548,6 +548,13 @@ void print(const Result& result)
               << "\t1\n";
 }
 
+std::string canonical_stage(std::string_view stage)
+{
+    if (stage == "parse") return "parse-ast";
+    if (stage == "full") return "frontend-ast";
+    return std::string{stage};
+}
+
 std::vector<Result> run_valid(const Workload& workload,
                               std::string suite,
                               int iterations,
@@ -577,7 +584,7 @@ std::vector<Result> run_valid(const Workload& workload,
             [&] { return lex_once(workload, false, capture, diag_single).observation; },
             valid_lex);
         const double parse = measure(
-            workload.name + "/parse",
+            workload.name + "/parse-ast",
             iterations,
             [&] { return parse_once(reference.prepared, false, capture, diag_single).observation; },
             valid_parse);
@@ -596,7 +603,7 @@ std::vector<Result> run_valid(const Workload& workload,
                            reference.diagnostic,
                            mode});
         results.push_back({suite,
-                           "parse",
+                           "parse-ast",
                            workload.name,
                            1,
                            workload.source.size(),
@@ -610,12 +617,12 @@ std::vector<Result> run_valid(const Workload& workload,
                            mode});
     }
     const double full = measure(
-        workload.name + "/full",
+        workload.name + "/frontend-ast",
         iterations,
         [&] { return full_once(workload, false, capture, diag_single).observation; },
         valid_full);
     results.push_back({suite,
-                       "full",
+                       "frontend-ast",
                        workload.name,
                        1,
                        workload.source.size(),
@@ -638,12 +645,12 @@ Result run_error(const Workload& workload,
 {
     const auto reference = prepare(workload, capture, diag_single);
     const double seconds = measure(
-        workload.name + "/full",
+        workload.name + "/frontend-ast",
         iterations,
         [&] { return full_once(workload, false, capture, diag_single).observation; },
         [&](const Observation& observed) { return observed.auxiliary == reference.auxiliary; });
     return {std::move(suite),
-            "full",
+            "frontend-ast",
             workload.name,
             1,
             workload.source.size(),
@@ -716,7 +723,7 @@ void run_suite(const std::vector<Workload>& workloads,
     }
     const auto semantic_suite = semantic.str();
     const auto diagnostic_suite = diagnostic.str();
-    for (const std::string_view stage : {"lex", "parse", "full"}) {
+    for (const std::string_view stage : {"lex", "parse-ast", "frontend-ast"}) {
         if (auto it = totals.find(std::string{stage}); it != totals.end()) {
             it->second.fingerprint = semantic_suite;
             it->second.diagnostic = any_diagnostic ? diagnostic_suite : "-";
@@ -1045,7 +1052,8 @@ MemoryRow run_memory(const std::string& suite,
                      bool diag_single)
 {
     require(suite == "corpus" || suite == "micro" || suite == "all", "unknown --suite: " + suite);
-    require(stage == "lex" || stage == "parse" || stage == "full" || stage == "recover",
+    require(stage == "lex" || stage == "parse-ast" || stage == "frontend-ast" ||
+                stage == "recover",
             "unknown --stage: " + stage);
     MemoryRow row{suite, stage, selected.empty() ? suite : selected, 0, 0, 0, 0, 0, 0, {}};
     if (stage == "recover") {
@@ -1068,7 +1076,7 @@ MemoryRow run_memory(const std::string& suite,
         }
         for (const auto& workload : workloads) {
             if ((!selected.empty() && workload.name != selected) ||
-                (stage != "full" && !workload.succeeds)) {
+                (stage != "frontend-ast" && !workload.succeeds)) {
                 continue;
             }
             if (stage == "lex") {
@@ -1079,7 +1087,7 @@ MemoryRow run_memory(const std::string& suite,
                     [capture, diag_single](const Workload& item) {
                         return memory_lex(item, capture, diag_single);
                     });
-            } else if (stage == "parse") {
+            } else if (stage == "parse-ast") {
                 accumulate_memory(
                     row,
                     workload,
@@ -1156,11 +1164,11 @@ void list_memory(const std::string& suite)
 {
     const auto workloads = memory_workloads(suite);
     std::cout << "suite\tstage\tworkload\tfiles\tbytes\n";
-    for (const std::string_view stage : {"lex", "parse", "full"}) {
+    for (const std::string_view stage : {"lex", "parse-ast", "frontend-ast"}) {
         std::size_t files = 0;
         std::size_t bytes = 0;
         for (const auto& workload : workloads) {
-            if (stage != "full" && !workload.succeeds) {
+            if (stage != "frontend-ast" && !workload.succeeds) {
                 continue;
             }
             ++files;
@@ -1180,7 +1188,7 @@ void list_memory(const std::string& suite)
 void memory_usage()
 {
     std::cout << "usage: yueshi_frontend_memory --list [all|corpus|micro]\n"
-                 "       yueshi_frontend_memory --stage lex|parse|full|recover\n"
+                 "       yueshi_frontend_memory --stage lex|parse-ast|frontend-ast|recover\n"
                  "                                [--suite all|corpus|micro] [--workload NAME]\n"
                  "                                [--capture] [--diag-single] [--ownership]\n";
 }
@@ -1214,7 +1222,7 @@ int memory_main(int argc, char** argv)
         } else if (arg == "--suite" && i + 1 < argc) {
             suite = argv[++i];
         } else if (arg == "--stage" && i + 1 < argc) {
-            stage = argv[++i];
+            stage = canonical_stage(argv[++i]);
         } else if (arg == "--workload" && i + 1 < argc) {
             workload = argv[++i];
         } else if (arg == "--help") {
@@ -1263,7 +1271,7 @@ void usage()
     std::cout
         << "usage: yueshi_frontend_bench [--quick] [--iterations N] [--suite all|corpus|micro]\n"
            "                            [--capture] [--diag-single] [--full-only] [--per-file]\n"
-           "                            [--workload NAME] [file.lua ...]\n";
+           "                            [--frontend-ast-only] [--workload NAME] [file.lua ...]\n";
 }
 
 } // namespace
@@ -1292,7 +1300,7 @@ try {
             capture = true;
         } else if (arg == "--diag-single") {
             diag_single = true;
-        } else if (arg == "--full-only") {
+        } else if (arg == "--full-only" || arg == "--frontend-ast-only") {
             full_only = true;
         } else if (arg == "--quick") {
             iterations = 1;

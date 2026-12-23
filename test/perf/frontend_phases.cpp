@@ -640,7 +640,7 @@ try {
             std::cout << "suite\tstage\trule\tevaluations\tfailures\tchoice_direct"
                          "\tchoice_groups\tchoice_no_match\tchoice_generic\tchoice_skipped\tok\n";
             print_rule_stats(suite, "lex", lex_total.capture);
-            print_rule_stats(suite, "parse", parse_total.capture);
+            print_rule_stats(suite, "parse-ast", parse_total.capture);
         } else {
             std::cout << "suite\tstage\tfiles\ttokens\tast_nodes\trule_evaluations"
                          "\tactive_rule_visits"
@@ -659,7 +659,7 @@ try {
                          "\tevents_storage_allocations\tevents_storage_allocated_bytes"
                          "\tevents_storage_peak_bytes\tok\n";
             print_stats(suite, "lex", workloads.size(), lex_total);
-            print_stats(suite, "parse", workloads.size(), parse_total);
+            print_stats(suite, "parse-ast", workloads.size(), parse_total);
         }
         return 0;
 #else

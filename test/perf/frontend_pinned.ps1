@@ -156,6 +156,14 @@ function Format-Ms([double]$value) {
     return $value.ToString("F3", $inv)
 }
 
+# Canonical benchmark stages: legacy "parse"/"full" rows from older baseline
+# binaries map onto "parse-ast"/"frontend-ast" so cross-commit A/B keys match.
+function ConvertTo-CanonicalStage([string]$stage) {
+    if ($stage -eq "parse") { return "parse-ast" }
+    if ($stage -eq "full") { return "frontend-ast" }
+    return $stage
+}
+
 # One process, pinned; its tab-separated rows.
 function Invoke-Pinned([string]$exe, [string[]]$benchArguments, [string]$file) {
     if (Test-Path $file) { Remove-Item $file }
@@ -216,10 +224,10 @@ $processorName = (Get-CimInstance Win32_Processor | Select-Object -First 1).Name
 function Invoke-Calibration([string]$label) {
     $rows = Invoke-Pinned $calibrateBench @("--capture", "--diag-single", "--iterations", "$Iterations", "--suite", "corpus") (Join-Path $Out "calibration.tsv")
     $times = @{}
-    foreach ($row in $rows) { $times[$row.stage] = [double]$row.ms }
+    foreach ($row in $rows) { $times[(ConvertTo-CanonicalStage $row.stage)] = [double]$row.ms }
     $when = Get-Date -Format HH:mm:ss
-    Note ("calibration, {0}: lex {1}  parse {2}  full {3} ms" -f $label, (Format-Ms $times["lex"]), (Format-Ms $times["parse"]), (Format-Ms $times["full"]))
-    $script:calibrations += [pscustomobject]@{ when = $when; label = $label; lex = $times["lex"]; parse = $times["parse"]; full = $times["full"] }
+    Note ("calibration, {0}: lex {1}  parse-ast {2}  frontend-ast {3} ms" -f $label, (Format-Ms $times["lex"]), (Format-Ms $times["parse-ast"]), (Format-Ms $times["frontend-ast"]))
+    $script:calibrations += [pscustomobject]@{ when = $when; label = $label; lex = $times["lex"]; parse = $times["parse-ast"]; full = $times["frontend-ast"] }
     return $times
 }
 
@@ -231,9 +239,9 @@ function Wait-Settled([string]$label) {
     $first = Invoke-Calibration "before $label, first look"
     for ($check = 1; $check -le $SettleChecks; $check++) {
         $second = Invoke-Calibration "before $label, check $check"
-        $spread = [math]::Abs($second["full"] - $first["full"])
-        if ($spread -le $Settle * [math]::Max($second["full"], $first["full"])) { return }
-        Note ("not settled (full {0} and {1} ms): waiting 30 s" -f (Format-Ms $first["full"]), (Format-Ms $second["full"]))
+        $spread = [math]::Abs($second["frontend-ast"] - $first["frontend-ast"])
+        if ($spread -le $Settle * [math]::Max($second["frontend-ast"], $first["frontend-ast"])) { return }
+        Note ("not settled (frontend-ast {0} and {1} ms): waiting 30 s" -f (Format-Ms $first["frontend-ast"]), (Format-Ms $second["frontend-ast"]))
         $first = $second
         Start-Sleep -Seconds 30
     }
@@ -251,11 +259,11 @@ function Test-Fingerprints {
     foreach ($mode in $modes) {
         $reference = @{}
         foreach ($row in (Invoke-Pinned $baseBench (@("--per-file") + $mode.arguments) (Join-Path $Out "fingerprint-base.tsv"))) {
-            $reference["{0}/{1}/{2}" -f $row.stage, $row.workload, $row.mode] = $row
+            $reference["{0}/{1}/{2}" -f (ConvertTo-CanonicalStage $row.stage), $row.workload, $row.mode] = $row
         }
         $seen = 0
         foreach ($row in (Invoke-Pinned $newBench (@("--per-file") + $mode.arguments) (Join-Path $Out "fingerprint-new.tsv"))) {
-            $key = "{0}/{1}/{2}" -f $row.stage, $row.workload, $row.mode
+            $key = "{0}/{1}/{2}" -f (ConvertTo-CanonicalStage $row.stage), $row.workload, $row.mode
             if (-not $reference.ContainsKey($key)) { throw "a row only the new bench has: $key" }
             $other = $reference[$key]
             if ($other.semantic_digest -ne $row.semantic_digest) { throw "the semantic fingerprint differs: $key" }
@@ -289,7 +297,7 @@ function Invoke-Paired([string]$a, [string]$b, [string]$tag, [string[]]$benchArg
             if ($side -eq "B") { $exe = $b }
             $rows = Invoke-Pinned $exe $benchArguments (Join-Path $dir ("{0}-{1}.tsv" -f $side, $round))
             foreach ($row in $rows) {
-                $key = "{0}/{1}" -f $row.stage, $row.workload
+                $key = "{0}/{1}" -f (ConvertTo-CanonicalStage $row.stage), $row.workload
                 if (-not $samples.Contains($key)) {
                     $samples[$key] = @{ A = @(); B = @(); semantic = $null; diagnostic = $null }
                 }
@@ -481,8 +489,8 @@ function Add-StatsTable {
     $rows = @{}
     foreach ($suite in @("corpus", "micro")) {
         $table = @(Import-Csv (Join-Path $Out "stats-$suite.tsv") -Delimiter "`t")
-        foreach ($stage in @("lex", "parse")) {
-            $match = @($table | Where-Object { $_.stage -eq $stage })
+        foreach ($stage in @("lex", "parse-ast")) {
+            $match = @($table | Where-Object { (ConvertTo-CanonicalStage $_.stage) -eq $stage })
             if ($match.Count -ne 1) { throw "no $stage row in stats-$suite.tsv" }
             $rows["$suite $stage"] = $match[0]
         }
@@ -541,7 +549,7 @@ function Add-MemoryTable {
     [void]$body.AppendLine("")
     [void]$body.AppendLine("Corpus, ``--capture --diag-single``, through ``frontend_memory.ps1``: baseline -> new.")
     [void]$body.AppendLine("")
-    [void]$body.AppendLine("| measurement | lex | parse | full |")
+    [void]$body.AppendLine("| measurement | lex | parse-ast | frontend-ast |")
     [void]$body.AppendLine("|---|---:|---:|---:|")
     $baseRows = @(Import-Csv (Join-Path $Out "memory-base.tsv") -Delimiter "`t")
     $newRows = @(Import-Csv (Join-Path $Out "memory-new.tsv") -Delimiter "`t")
@@ -554,9 +562,9 @@ function Add-MemoryTable {
         @{ name = "peak private bytes"; field = "peak_private_bytes" })
     foreach ($line in $fields) {
         $cells = @($line.name)
-        foreach ($stage in @("lex", "parse", "full")) {
-            $a = @($baseRows | Where-Object { $_.stage -eq $stage -and $_.workload -eq "corpus" })
-            $b = @($newRows | Where-Object { $_.stage -eq $stage -and $_.workload -eq "corpus" })
+        foreach ($stage in @("lex", "parse-ast", "frontend-ast")) {
+            $a = @($baseRows | Where-Object { (ConvertTo-CanonicalStage $_.stage) -eq $stage -and $_.workload -eq "corpus" })
+            $b = @($newRows | Where-Object { (ConvertTo-CanonicalStage $_.stage) -eq $stage -and $_.workload -eq "corpus" })
             if ($a.Count -ne 1 -or $b.Count -ne 1) { throw "no $stage corpus row in the memory tables" }
             $x = [double]$a[0].($line.field)
             $y = [double]$b[0].($line.field)
@@ -642,7 +650,7 @@ if ($Calibrate -ne "") {
 [void]$summary.AppendLine(("only when two of these agree to within {0:P0}, and each is followed by one more. Read the" -f $Settle))
 [void]$summary.AppendLine("tables with them: when they move, the machine was not idle.")
 [void]$summary.AppendLine("")
-[void]$summary.AppendLine("| when | before / after | lex | parse | full |")
+[void]$summary.AppendLine("| when | before / after | lex | parse-ast | frontend-ast |")
 [void]$summary.AppendLine("|---|---|---:|---:|---:|")
 foreach ($item in $script:calibrations) {
     [void]$summary.AppendLine(("| {0} | {1} | {2} | {3} | {4} |" -f $item.when, $item.label,

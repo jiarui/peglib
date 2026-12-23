@@ -9,6 +9,7 @@
 #include "lua/ast.h"
 #include "lua/compile.h"
 #include "lua/goto_check.h"
+#include "lua/platform.h"
 
 namespace ys
 {
@@ -350,15 +351,15 @@ namespace ys
             Heap& h = ev.heap();
             Table* pkg = h.make_table();
 
-            // config: "/\n;\n?\n!\n-\n"
-            packagelib::set_str(pkg, "config", "/\n;\n?\n!\n-\n", h);
+            // config: dirsep on first line ("/" on POSIX, "\\" on Windows).
+            packagelib::set_str(pkg, "config", platform::package_config(), h);
 
             // path: from env or default.
             {
-                const char* p = std::getenv("LUA_PATH_5_4");
-                if (!p) p = std::getenv("LUA_PATH");
-                std::string path = p ? p :
-                    "./?.lua;./?/init.lua";
+                std::string env;
+                std::string path = platform::get_env("LUA_PATH_5_4", env) ||
+                                  platform::get_env("LUA_PATH", env)
+                    ? env : "./?.lua;./?/init.lua";
                 // Replace ";;" with default.
                 if (path.find(";;") != std::string::npos) {
                     std::string def =
@@ -378,9 +379,11 @@ namespace ys
 
             // cpath: from env or default.
             {
-                const char* p = std::getenv("LUA_CPATH_5_4");
-                if (!p) p = std::getenv("LUA_CPATH");
-                packagelib::set_str(pkg, "cpath", p ? p : "./?.so", h);
+                std::string env;
+                std::string cpath = platform::get_env("LUA_CPATH_5_4", env) ||
+                                   platform::get_env("LUA_CPATH", env)
+                    ? env : platform::default_cpath();
+                packagelib::set_str(pkg, "cpath", cpath, h);
             }
 
             // loaded: pre-seed with stdlib tables.

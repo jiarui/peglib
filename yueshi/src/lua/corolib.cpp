@@ -1,47 +1,73 @@
 #include "lua/corolib.h"
 
 #include <cstddef>
-#include <cstdlib>
-#include <cstring>
 #include <string>
-#include <ucontext.h>
+#include <utility>
 
 #include "lua/evaluator.h"
+#include "lua/fiber_backend.h"
 #include "lua/value.h"
 
 namespace ys
 {
     namespace lua
     {
-        // ucontext-based coroutine fibers. Statics are safe: yueshi is
-        // single-threaded and only one coroutine runs at a time.
-        static constexpr std::size_t kFiberStackSize = 256 * 1024;
+        // Cooperative coroutines on native fibers (ucontext on POSIX, Win32
+        // fibers on Windows). All per-resume state lives on the resumer's own
+        // stack and on Thread, so nested resumes (A resumes B) unwind to the
+        // right native stack.
 
-        static Evaluator* g_fiber_ev = nullptr;
-        static Thread*    g_fiber_th = nullptr;
-
-        // Allocated on the resumer's stack; fiber_entry + b_yield swap back.
-        static ucontext_t* g_resumer_ctx = nullptr;
-
-        static void fiber_entry() noexcept
+        namespace
         {
-            Evaluator* ev = g_fiber_ev;
-            Thread* th = g_fiber_th;
-            try {
-                ValueVec results = ev->call_value(
-                    th->func, std::move(th->resume_args), 0);
-                th->return_vals = std::move(results);
+            void coroutine_fiber_main(Thread* th) noexcept
+            {
+                Evaluator* ev = th->owner_ev;
+                try {
+                    ValueVec results = ev->call_value(
+                        th->func, std::move(th->resume_args), 0);
+                    th->return_vals = std::move(results);
+                }
+                catch (const LuaError& e) {
+                    th->error_msg = e.what();
+                    th->errored = true;
+                }
+                catch (...) {
+                    th->error_msg = "unknown error in coroutine";
+                    th->errored = true;
+                }
+                th->saved_depth = ev->depth_ref();
+                th->hook = ev->m_hook;
+                th->status = ThreadStatus::Dead;
+                fiber_backend::finish_to_resumer(*th);
             }
-            catch (const LuaError& e) {
-                th->error_msg = e.what();
-                th->errored = true;
+
+            // Switches into a validated Suspended/Dead-checked coroutine and
+            // restores resumer-side evaluator state before returning.
+            bool resume_into(Evaluator& ev, Thread* th)
+            {
+                const bool first_resume = !th->fiber_ctx;
+                if (first_resume) {
+                    std::string err;
+                    if (!fiber_backend::create(*th, coroutine_fiber_main, err))
+                        throw LuaError(std::move(err), 0);
+                }
+
+                const std::size_t saved_depth = ev.depth_ref();
+                Thread* prev_running = ev.m_running;
+                HookState saved_hook = ev.m_hook;
+
+                th->status = ThreadStatus::Running;
+                ev.m_running = th;
+                ev.m_hook = th->hook;
+                ev.depth_ref() = first_resume ? 0 : th->saved_depth;
+
+                const bool ok = fiber_backend::switch_to(*th);
+
+                ev.depth_ref() = saved_depth;
+                ev.m_running = prev_running;
+                ev.m_hook = saved_hook;
+                return ok;
             }
-            catch (...) {
-                th->error_msg = "unknown error in coroutine";
-                th->errored = true;
-            }
-            th->status = ThreadStatus::Dead;
-            setcontext(g_resumer_ctx);  // swap back to resumer; unreachable
         }
 
         namespace corolib {
@@ -51,6 +77,7 @@ namespace ys
             if (args.empty() || !args[0].is_callable())
                 throw LuaError("bad argument #1 to 'create' (function expected)", 0);
             Thread* th = ev.heap().make_thread();
+            th->owner_ev = &ev;
             th->func = args[0];
             return {LuaValue::thread(th)};
         }
@@ -69,7 +96,7 @@ namespace ys
                         LuaValue::str(ev.heap().make_string(
                             "cannot resume non-suspended coroutine"))};
             // Status errors return {false, msg} — they must NOT throw, since a
-            // throw propagates through fiber_entry's catch and kills the thread.
+            // throw propagates through coroutine_fiber_main's catch and kills the thread.
             if (th->status == ThreadStatus::Running || th->status == ThreadStatus::Normal)
                 return {LuaValue::boolean(false),
                         LuaValue::str(ev.heap().make_string(
@@ -80,40 +107,8 @@ namespace ys
                             "cannot resume dead coroutine"))};
 
             th->resume_args.assign(args.begin() + 1, args.end());
-            std::size_t saved_depth = ev.depth_ref();
-            Thread* prev_running = ev.m_running;
-            HookState saved_hook = ev.m_hook;
-            bool first_resume = !th->fiber_ctx;
-
-            th->status = ThreadStatus::Running;
-            ev.m_running = th;
-            ev.m_hook = th->hook;
-
-            ucontext_t resumer_ctx;
-            g_resumer_ctx = &resumer_ctx;
-
-            if (first_resume) {
-                th->fiber_ctx = std::calloc(1, sizeof(ucontext_t));
-                th->fiber_stack = std::malloc(kFiberStackSize);
-                th->fiber_stack_size = kFiberStackSize;
-                ucontext_t* fiber = static_cast<ucontext_t*>(th->fiber_ctx);
-                getcontext(fiber);
-                fiber->uc_stack.ss_sp = th->fiber_stack;
-                fiber->uc_stack.ss_size = kFiberStackSize;
-                fiber->uc_link = &resumer_ctx;   // return to resumer on exit
-                makecontext(fiber, fiber_entry, 0);
-                g_fiber_ev = &ev;
-                g_fiber_th = th;
-                swapcontext(&resumer_ctx, fiber);
-            } else {
-                g_fiber_ev = &ev;
-                g_fiber_th = th;
-                swapcontext(&resumer_ctx, static_cast<ucontext_t*>(th->fiber_ctx));
-            }
-            // --- control returns here when the coroutine yields or finishes ---
-            ev.depth_ref() = saved_depth;
-            ev.m_running = prev_running;
-            ev.m_hook = saved_hook;
+            if (!resume_into(ev, th))
+                throw LuaError("coroutine resume failed", 0);
 
             if (th->errored) {
                 th->errored = false;
@@ -137,7 +132,9 @@ namespace ys
             th->yield_args = std::move(args);
             th->status = ThreadStatus::Suspended;
             th->hook = ev.m_hook;
-            swapcontext(static_cast<ucontext_t*>(th->fiber_ctx), g_resumer_ctx);
+            th->saved_depth = ev.depth_ref();
+            if (!fiber_backend::yield_to_resumer(*th))
+                throw LuaError("coroutine yield failed", 0);
             // Control returns here when resumed; th->resume_args was filled by
             // the resuming b_resume call.
             ValueVec r;
@@ -192,36 +189,8 @@ namespace ys
             if (th->status == ThreadStatus::Dead)
                 throw LuaError("cannot resume dead coroutine", 0);
             th->resume_args = std::move(args);
-            std::size_t saved_depth = ev.depth_ref();
-            Thread* prev_running = ev.m_running;
-            HookState saved_hook = ev.m_hook;
-            bool first_resume = !th->fiber_ctx;
-            th->status = ThreadStatus::Running;
-            ev.m_running = th;
-            ev.m_hook = th->hook;
-            ucontext_t resumer_ctx;
-            g_resumer_ctx = &resumer_ctx;
-            if (first_resume) {
-                th->fiber_ctx = std::calloc(1, sizeof(ucontext_t));
-                th->fiber_stack = std::malloc(kFiberStackSize);
-                th->fiber_stack_size = kFiberStackSize;
-                ucontext_t* fiber = static_cast<ucontext_t*>(th->fiber_ctx);
-                getcontext(fiber);
-                fiber->uc_stack.ss_sp = th->fiber_stack;
-                fiber->uc_stack.ss_size = kFiberStackSize;
-                fiber->uc_link = &resumer_ctx;
-                makecontext(fiber, fiber_entry, 0);
-                g_fiber_ev = &ev;
-                g_fiber_th = th;
-                swapcontext(&resumer_ctx, fiber);
-            } else {
-                g_fiber_ev = &ev;
-                g_fiber_th = th;
-                swapcontext(&resumer_ctx, static_cast<ucontext_t*>(th->fiber_ctx));
-            }
-            ev.depth_ref() = saved_depth;
-            ev.m_running = prev_running;
-            ev.m_hook = saved_hook;
+            if (!resume_into(ev, th))
+                throw LuaError("coroutine resume failed", 0);
             if (th->errored) {
                 th->errored = false;
                 throw LuaError(th->error_msg, 0);
@@ -236,6 +205,7 @@ namespace ys
             if (args.empty() || !args[0].is_callable())
                 throw LuaError("bad argument #1 to 'wrap' (function expected)", 0);
             Thread* th = ev.heap().make_thread();
+            th->owner_ev = &ev;
             th->func = args[0];
             Builtin* fn = ev.heap().make_builtin("coroutine.wrap", b_wrap_call);
             fn->refs.push_back(LuaValue::thread(th));

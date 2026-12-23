@@ -1,20 +1,22 @@
 #include "lua/iolib.h"
 
+#include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <memory>
 #include <sstream>
 #include <string>
-#include <unistd.h>
 #include <utility>
 #include <vector>
 
 #include "lua/argcheck.h"
 #include "lua/evaluator.h"
 #include "lua/numops.h"
+#include "lua/platform.h"
 #include "lua/value.h"
 
 namespace ys
@@ -38,8 +40,13 @@ namespace ys
             bool   closed = false;
             bool   is_popen = false; // opened via io.popen (use pclose)
             bool   close_on_eof = false;  // set by io.lines(name)
+            bool   delete_on_close = false; // io.tmpfile: remove path on close
+            std::string path;             // filesystem path when known
             // popen FILE* kept separately because fstream doesn't manage it.
             std::shared_ptr<std::FILE> pfile;
+
+            FileHandle() = default;
+            ~FileHandle();
 
             bool readable() const noexcept { return !closed; }
         };
@@ -114,13 +121,22 @@ namespace ys
         // Close (idempotent). For std streams: no-op.
         static void close_file(FileHandle* fh)
         {
-            if (fh->closed || fh->is_std) return;
+            if (!fh || fh->closed || fh->is_std) return;
             if (fh->pfile) {
-                // shared_ptr custom deleter already pclose()s on last ref.
+                // shared_ptr custom deleter closes the pipe on last ref.
                 fh->pfile.reset();
             }
             if (fh->stream) fh->stream->close();
             fh->closed = true;
+            if (fh->delete_on_close) {
+                if (!fh->path.empty()) platform::file_remove(fh->path);
+                fh->delete_on_close = false;
+            }
+        }
+
+        FileHandle::~FileHandle()
+        {
+            close_file(this);
         }
 
         // -------------------------------------------------------------------
@@ -518,25 +534,22 @@ namespace ys
         // io.type is installed inline in install_io_lib (needs ev for the
         // String result).
 
-        // io.tmpfile(): returns a new temp file handle.
+        // io.tmpfile(): returns a new temp file handle, deleted on close/GC.
         ValueVec b_io_tmpfile(Evaluator& ev, ValueVec)
         {
-            // Use tmpfile() to get an auto-deleted FILE*, wrap in fstream via
-            // fdopen—actually simpler: open a unique name, immediately unlink.
-            char tmpl[] = "/tmp/yueshi_tmpXXXXXX";
-            int fd = ::mkstemp(tmpl);
-            if (fd == -1)
-                throw LuaError("cannot create temporary file", 0);
-            ::unlink(tmpl);  // auto-delete on close
-            auto fs = std::make_shared<std::fstream>();
-            // Associate the fstream with the fd via __gnu_cxx / std::fstream
-            // isn't portable; instead use fdopen + FILE* + shared_ptr.
-            std::FILE* fp = ::fdopen(fd, "w+");
-            if (!fp) { ::close(fd); throw LuaError("cannot open temp", 0); }
+            std::string path, err;
+            if (!platform::create_temp_path(path, err))
+                throw LuaError("cannot create temporary file: " + err, 0);
             auto fh = std::make_shared<FileHandle>();
-            fh->pfile = std::shared_ptr<std::FILE>(fp, [](std::FILE* p){
-                if (p) std::fclose(p);
-            });
+            fh->stream = std::make_shared<std::fstream>(
+                std::filesystem::path(path),
+                std::ios::in | std::ios::out | std::ios::trunc | std::ios::binary);
+            if (!*fh->stream) {
+                platform::file_remove(path);
+                throw LuaError("cannot open temporary file", 0);
+            }
+            fh->path = std::move(path);
+            fh->delete_on_close = true;
             Table* io_tab = get_io_tab(ev);
             LuaKey mtk = str_key("__file_mt");
             Table* file_mt = io_tab ? io_tab->hash[mtk].as_table() : nullptr;
@@ -553,7 +566,7 @@ namespace ys
             if (mode != "r" && mode != "w")
                 throw LuaError(std::string("invalid mode '") + mode +
                                "'", 0);
-            std::FILE* fp = ::popen(args[0].as_str()->data.c_str(), mode.c_str());
+            std::FILE* fp = platform::popen_pipe(args[0].as_str()->data, mode);
             if (!fp)
                 throw LuaError(args[0].as_str()->data +
                                ": cannot popen", 0);
@@ -561,7 +574,7 @@ namespace ys
             fh->is_popen = true;
             // popen mode "r" → readable; "w" → writable.
             fh->pfile = std::shared_ptr<std::FILE>(fp, [](std::FILE* p){
-                if (p) ::pclose(p);
+                if (p) platform::pclose_pipe(p);
             });
             // Mark std streams if needed (no — popen files are not std).
             Table* io_tab = get_io_tab(ev);

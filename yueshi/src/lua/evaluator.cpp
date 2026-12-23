@@ -28,6 +28,8 @@ namespace ys
 {
     namespace lua
     {
+        static std::size_t line_of(std::size_t off, const std::string* src);
+
         Evaluator::Evaluator(Heap& heap, std::ostream& out)
             : m_heap(heap), m_out(&out)
         {
@@ -47,6 +49,7 @@ namespace ys
             // install_builtins so it's available during lib setup if needed.
             m_main_thread = m_heap.make_thread();
             m_main_thread->status = ThreadStatus::Running;
+            m_main_thread->owner_ev = this;
             install_builtins();
         }
 
@@ -75,7 +78,7 @@ namespace ys
             frame.source_text = &owner->document.text_store().source;
             m_frames.push_back(std::move(frame));
             FrameGuard frame_pop{*this, /*with_depth=*/false};
-            Control c = eval_block(chunk.body, chunk_env);
+            Control c = eval_block_pinned(chunk.body, chunk_env);
             frame_pop.pop();
             if (c.flow == Flow::Return)
                 return std::move(c.vals);
@@ -223,7 +226,10 @@ namespace ys
                     else
                         idx = 0;   // clamp to root chunk
                     const auto& fr = frames[idx];
-                    std::size_t line = ev.offset_to_line(fr.cur_off);
+                    std::size_t line = (fr.source_text && !fr.source_text->empty())
+                        ? line_of(fr.cur_off, fr.source_text)
+                        : ev.offset_to_line(fr.cur_off);
+                    if (line == 0) line = 1;
                     std::string src = fr.source.empty() ? "?" : fr.source;
                     msg = src + ":" + std::to_string(line) + ": " + msg;
                     prepended = true;
@@ -814,6 +820,7 @@ namespace ys
             m_heap.collect([this](Heap::MarkVisitor mv) {
                 mv(static_cast<GCObject*>(m_G));          // _G
                 if (m_main_thread) mv(static_cast<GCObject*>(m_main_thread));
+                if (m_running) mv(static_cast<GCObject*>(m_running));
                 if (m_string_mt) mv(static_cast<GCObject*>(m_string_mt));
                 for (Environment* e : m_env_stack)        // active scopes
                     mv(static_cast<GCObject*>(e));
@@ -980,6 +987,16 @@ namespace ys
             // Normal end of block: close <close> locals in reverse order.
             close_scope(env, 0);
             return {};
+        }
+
+        Control Evaluator::eval_block_pinned(const Block& blk, Environment* env)
+        {
+            try {
+                return eval_block(blk, env);
+            } catch (LuaError& e) {
+                if (!e.has_position()) e.position(format_runtime_error(e));
+                throw;
+            }
         }
 
         Control Evaluator::eval_stat(const AstNode& node, Environment* env)
@@ -1824,7 +1841,7 @@ namespace ys
             // Reset the per-line tracker so the first line fires a line hook.
             m_hook.last_line = -1;
             fire_hook(tail ? "tail call" : "call");
-            Control c = eval_block(get<Block>(*fb.body), frame);
+            Control c = eval_block_pinned(get<Block>(*fb.body), frame);
             // If the CALLER (not us) was a tail call, it set suppress_return on
             // its own frame before invoking us — that's handled by the caller's
             // call_value frame, not here. We always fire our own return event
@@ -1914,12 +1931,15 @@ namespace ys
 
         std::string Evaluator::format_runtime_error(const LuaError& e) const
         {
+            if (e.has_position()) return e.position();
             // error()-generated errors are already prefixed (b_error does it).
             if (e.from_error()) return e.what();
             // No frames → can't resolve source. Return bare message.
             if (m_frames.empty()) return e.what();
             const auto& fr = m_frames.back();
-            const std::string* src = fr.source_text ? fr.source_text : &m_source_text;
+            const std::string* src =
+                (fr.source_text && !fr.source_text->empty())
+                    ? fr.source_text : &m_source_text;
             std::size_t line = line_of(e.offset(), src);
             if (line == 0) return e.what();
             std::string srcname = fr.source.empty() ? "?" : fr.source;

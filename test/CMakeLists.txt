@@ -115,8 +115,8 @@ target_link_libraries(peglib_yueshi_frontend_test PRIVATE peglib_yueshi_frontend
 target_include_directories(peglib_yueshi_frontend_test PRIVATE
     ${PROJECT_SOURCE_DIR}/yueshi/include)
 
-# Existing yueshi lexer/parser unit tests (the subset that needs no POSIX
-# evaluator) also build on Windows, exercising the legacy tokenize()/Parser
+# Existing yueshi lexer/parser unit tests also build as peglib tests,
+# exercising the legacy tokenize()/Parser
 # compatibility adapters over the new TokenStream implementation.
 peglib_add_test(peglib_yueshi_compat_test
     ../yueshi/test/test.cpp
@@ -286,9 +286,8 @@ if(PEGLIB_BUILD_BENCHMARKS)
     target_compile_definitions(peglib_bench_single PRIVATE PEGLIB_BENCH_DIAG_SINGLE)
     target_compile_definitions(peglib_capture_stats PRIVATE PEGLIB_CAPTURE_STATS)
 
-    # The real Lua frontend is independent of yueshi's POSIX-only evaluator.
-    # Keep it here, outside add_subdirectory(yueshi), so this target also builds
-    # on Windows and when PEGLIB_BUILD_YUESHI is OFF.
+    # Frontend benchmarks need no runtime evaluator. Keep them here, outside
+    # add_subdirectory(yueshi), so they also build when PEGLIB_BUILD_YUESHI is OFF.
     add_executable(yueshi_frontend_bench
         perf/frontend_bench.cpp
         ${peglib_yueshi_frontend_sources})

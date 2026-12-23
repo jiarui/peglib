@@ -1,6 +1,6 @@
 #pragma once
 
-// yueshi coroutine library: cooperative coroutines via POSIX ucontext fibers.
+// yueshi coroutine library: cooperative coroutines via native fibers (ucontext on POSIX, Win32 fibers on Windows).
 
 namespace ys
 {

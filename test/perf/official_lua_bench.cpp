@@ -210,7 +210,7 @@ void print(const Result& result)
 {
     const double mib =
         static_cast<double>(result.bytes) / (1024.0 * 1024.0 * result.milliseconds / 1000.0);
-    std::cout << result.suite << "\tfull\t" << result.workload << '\t' << result.files << '\t'
+    std::cout << result.suite << "\tofficial-full\t" << result.workload << '\t' << result.files << '\t'
               << result.bytes << '\t' << result.iterations << '\t' << std::fixed
               << std::setprecision(3) << result.milliseconds << '\t' << mib
               << "\t-\t-\t-\t" << result.fingerprint << '\t' << result.diagnostic
@@ -366,7 +366,7 @@ void print(const MemoryRow& row)
     const auto count = [](const std::optional<std::size_t>& value) {
         return value ? std::to_string(*value) : "-";
     };
-    std::cout << row.suite << "\tfull\t" << row.workload << '\t' << row.files << '\t' << row.bytes
+    std::cout << row.suite << "\tofficial-full\t" << row.workload << '\t' << row.files << '\t' << row.bytes
               << '\t' << count(allocated) << '\t' << count(allocations) << '\t' << count(live_peak)
               << '\t' << count(retained) << '\t' << row.process.peak_working_set << '\t'
               << row.process.peak_private << "\t1\n";
@@ -379,10 +379,10 @@ void list_memory(const std::string& suite)
     std::size_t bytes = 0;
     for (const auto& workload : items) {
         bytes += workload.source.size();
-        std::cout << suite << "\tfull\t" << workload.name << "\t1\t" << workload.source.size()
+        std::cout << suite << "\tofficial-full\t" << workload.name << "\t1\t" << workload.source.size()
                   << '\n';
     }
-    std::cout << suite << "\tfull\t" << suite << '\t' << items.size() << '\t' << bytes << '\n';
+    std::cout << suite << "\tofficial-full\t" << suite << '\t' << items.size() << '\t' << bytes << '\n';
 }
 
 int memory_main(int argc, char** argv)
@@ -410,7 +410,8 @@ int memory_main(int argc, char** argv)
         require(stage.empty() && workload.empty(), "--list cannot be combined with a measurement");
         list_memory(suite);
     } else {
-        require(stage == "full", "official Lua memory measurement requires --stage full");
+        require(stage == "full" || stage == "official-full",
+                "official Lua memory measurement requires --stage official-full");
         std::cout << "suite\tstage\tworkload\tfiles\tbytes\tallocated_bytes\tallocations"
                      "\tlive_peak_bytes\tretained_bytes\tpeak_working_set_bytes"
                      "\tpeak_private_bytes\tok\n";

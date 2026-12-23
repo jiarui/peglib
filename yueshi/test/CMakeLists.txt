@@ -7,44 +7,25 @@ set(doctest_include_dir ${peglib_SOURCE_DIR}/third_party)
 add_library(yueshi_test_main OBJECT doctest_main.cpp)
 target_include_directories(yueshi_test_main PRIVATE ${doctest_include_dir})
 
-# The standard library + runtime TUs shared by every evaluator-driving test
-# target. Kept in one place so adding a new lib (utf8, debug, ...) doesn't
-# require touching every target definition.
-set(yueshi_eval_tus
-    ../src/lua/state.cpp
-    ../src/lua/evaluator.cpp
-    ../src/lua/goto_check.cpp
-    ../src/lua/strlib.cpp
-    ../src/lua/tablib.cpp
-    ../src/lua/mathlib.cpp
-    ../src/lua/iolib.cpp
-    ../src/lua/oslib.cpp
-    ../src/lua/utf8lib.cpp
-    ../src/lua/packagelib.cpp
-    ../src/lua/dblib.cpp
-    ../src/lua/corolib.cpp
-    ../src/lua/free_vars.cpp
-    ../src/lua/pattern.cpp
-    ../src/lua/numops.cpp
-    ../src/lua/heap.cpp)
-
-# Helper: declare a test target that compiles `main_src` + the shared
-# evaluator TUs, links peglib + doctest, optionally defines YUESHI_CORPUS_DIR,
-# registers with ctest.
+# Helper: declare a test target that compiles `main_src` against the shared
+# runtime OBJECT libraries, links peglib + doctest, optionally defines
+# YUESHI_CORPUS_DIR, and registers with ctest.
 function(yueshi_eval_test name main_src)
     cmake_parse_arguments(ARG
         "WITHOUT_STATE"          # one-value options
         "CORPUS_DIR;TIMEOUT"     # single-value
         ""                       # multi-value
         ${ARGN})
-    if(ARG_WITHOUT_STATE)
-        set(tus ${yueshi_eval_tus})
-        list(REMOVE_ITEM tus ../src/lua/state.cpp)
-    else()
-        set(tus ${yueshi_eval_tus})
+    add_executable(${name} ${main_src})
+    target_link_libraries(${name} PRIVATE
+        peglib peglib_yueshi_frontend yueshi_runtime_base yueshi_test_main)
+    if(NOT ARG_WITHOUT_STATE)
+        target_link_libraries(${name} PRIVATE yueshi_state)
     endif()
-    add_executable(${name} ${main_src} ${tus})
-    target_link_libraries(${name} PRIVATE peglib peglib_yueshi_frontend yueshi_test_main)
+    target_compile_options(${name} PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/utf-8 /bigobj>)
+    if(MSVC)
+        target_link_options(${name} PRIVATE /STACK:8388608)
+    endif()
     target_include_directories(${name} PRIVATE
         ${doctest_include_dir}
         ${PROJECT_SOURCE_DIR}/include)
@@ -66,6 +47,7 @@ target_link_libraries(yueshi_lua_lex_test PRIVATE peglib peglib_yueshi_frontend 
 target_include_directories(yueshi_lua_lex_test PRIVATE
     ${doctest_include_dir}
     ${PROJECT_SOURCE_DIR}/include)
+target_compile_options(yueshi_lua_lex_test PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/utf-8 /bigobj>)
 add_test(NAME yueshi_lua_lex_test COMMAND yueshi_lua_lex_test)
 
 # Parser unit tests: lex → Parser::parse → ASTPrinter assertions on precedence,
@@ -78,6 +60,7 @@ target_link_libraries(yueshi_lua_parser_test PRIVATE peglib peglib_yueshi_fronte
 target_include_directories(yueshi_lua_parser_test PRIVATE
     ${doctest_include_dir}
     ${PROJECT_SOURCE_DIR}/include)
+target_compile_options(yueshi_lua_parser_test PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/utf-8 /bigobj>)
 add_test(NAME yueshi_lua_parser_test COMMAND yueshi_lua_parser_test)
 
 # Parser corpus acceptance: run the parser over the official Lua 5.4.8 test
@@ -92,6 +75,7 @@ target_include_directories(yueshi_lua_parser_corpus PRIVATE
     ${PROJECT_SOURCE_DIR}/include)
 target_compile_definitions(yueshi_lua_parser_corpus PRIVATE
     YUESHI_CORPUS_DIR="${PROJECT_SOURCE_DIR}/test/corpus/lua-5.4.8-tests")
+target_compile_options(yueshi_lua_parser_corpus PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/utf-8 /bigobj>)
 add_test(NAME yueshi_lua_parser_corpus COMMAND yueshi_lua_parser_corpus)
 
 # Heap/GC unit tests: verify the runtime memory layer (value.h + heap.cpp) in
@@ -99,8 +83,10 @@ add_test(NAME yueshi_lua_parser_corpus COMMAND yueshi_lua_parser_corpus)
 # under test (the object types are header-only).
 add_executable(yueshi_lua_gc_test
     gc_test.cpp
-    ../src/lua/heap.cpp)
+    ../src/lua/heap.cpp
+    ../src/lua/fiber_backend.cpp)
 target_link_libraries(yueshi_lua_gc_test PRIVATE peglib yueshi_test_main)
+target_compile_options(yueshi_lua_gc_test PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/utf-8 /bigobj>)
 target_include_directories(yueshi_lua_gc_test PRIVATE
     ${doctest_include_dir}
     ${PROJECT_SOURCE_DIR}/include)
@@ -215,7 +201,20 @@ add_executable(yueshi_lua_pattern_test
     pattern_test.cpp
     ../src/lua/pattern.cpp)
 target_link_libraries(yueshi_lua_pattern_test PRIVATE peglib yueshi_test_main)
+target_compile_options(yueshi_lua_pattern_test PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/utf-8 /bigobj>)
 target_include_directories(yueshi_lua_pattern_test PRIVATE
     ${doctest_include_dir}
     ${PROJECT_SOURCE_DIR}/include)
 add_test(NAME yueshi_lua_pattern_test COMMAND yueshi_lua_pattern_test)
+
+# Pure bytecode encoding tests (bytecode.h has no runtime/Heap dependency).
+add_executable(yueshi_lua_bytecode_test bytecode_test.cpp)
+target_link_libraries(yueshi_lua_bytecode_test PRIVATE peglib yueshi_test_main)
+target_include_directories(yueshi_lua_bytecode_test PRIVATE
+    ${doctest_include_dir}
+    ${PROJECT_SOURCE_DIR}/include)
+target_compile_options(yueshi_lua_bytecode_test PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/utf-8 /bigobj>)
+add_test(NAME yueshi_lua_bytecode_test COMMAND yueshi_lua_bytecode_test)
+
+# Cross-platform fiber, io and os tests.
+yueshi_eval_test(yueshi_lua_platform_test platform_test.cpp)

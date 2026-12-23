@@ -49,10 +49,16 @@ namespace ys
             // distinguishes "error(nil)" from "runtime type error".
             bool from_error() const noexcept { return m_from_error; }
             void from_error(bool b) noexcept { m_from_error = b; }
+            // Position prefix pinned while the throwing frame is still on
+            // m_frames (before unwinding pops it and pcall catches).
+            bool has_position() const noexcept { return !m_position.empty(); }
+            const std::string& position() const noexcept { return m_position; }
+            void position(std::string p) { m_position = std::move(p); }
         private:
             std::size_t m_off;
             LuaValue    m_obj{LuaValue::nil()};
             bool        m_from_error{false};
+            std::string m_position;
         };
 
         // Non-local control flow carried out of statement evaluation. Normal
@@ -356,6 +362,10 @@ namespace ys
             std::string m_source_text;
             // Statement/expression evaluation (defined in evaluator.cpp).
             Control  eval_block(const Block&, Environment*);
+            // Wraps eval_block so a LuaError carries its position prefix from
+            // the throwing frame before that frame's guard pops it, without
+            // adding a try/catch scope to call_value's hot recursive frame.
+            Control  eval_block_pinned(const Block&, Environment*);
             // Evaluate a Box that holds a Block (the common body-shape: the
             // parser wraps statement blocks in an AstNode variant).
             Control  eval_block_box(const Box& body, Environment* env)

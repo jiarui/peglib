@@ -3,11 +3,7 @@
 #include <vector>
 
 #include "lua/ast.h"   // FuncBody (Closure references it by pointer)
-
-// Thread uses ucontext_t for its fiber context. We allocate/free it in
-// heap.cpp so ucontext.h stays out of the public headers.
-#include <ucontext.h>
-#include <cstdlib>
+#include "lua/fiber_backend.h"
 
 namespace ys
 {
@@ -15,10 +11,7 @@ namespace ys
     {
         Thread::~Thread()
         {
-            // ucontext_t has a non-trivial destructor on some platforms; free
-            // via the C allocator we used in makecontext setup (corolib.cpp).
-            std::free(fiber_ctx);
-            std::free(fiber_stack);
+            fiber_backend::destroy(*this);
         }
 
         // -------------------------------------------------------------------

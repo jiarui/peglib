@@ -1,6 +1,6 @@
 #pragma once
 
-// yueshi os library: thin wrappers over POSIX/CRT.
+// yueshi os library: thin wrappers over CRT and lua/platform.h primitives.
 // time/clock/difftime/date/getenv/exit/execute/remove/rename/setlocale/tmpname.
 
 namespace ys

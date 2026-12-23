@@ -305,7 +305,7 @@ namespace ys
         inline constexpr int HOOK_LINE   = 4;  // 'l' — line execution
         inline constexpr int HOOK_COUNT  = 8;  // count — every N instructions
 
-        // A coroutine thread: a separate native stack (via ucontext)
+        // A coroutine thread: a separate native stack (ucontext or Win32 fiber)
         // running the evaluator. status: suspended/running/normal/dead.
         // resume_args/yield_args are the value handoff slots between resume
         // and yield. The GC traces the func + entry env + handoff values.
@@ -328,11 +328,19 @@ namespace ys
             // main thread's hook (db.lua asserts gethook() on main returns nil
             // while gethook(co) returns the coroutine's hook).
             HookState     hook;
-            // The fiber context + stack (allocated lazily on first resume).
-            // Stored as opaque buffers to keep value.h free of ucontext.h.
-            void*         fiber_ctx{nullptr};   // ucontext_t*
-            void*         fiber_stack{nullptr}; // stack buffer
-            std::size_t   fiber_stack_size{0};
+            // Native fiber context + stack (allocated lazily on first resume).
+            // Managed only through fiber_backend; opaque here so value.h stays
+            // free of platform headers.
+            void*         fiber_ctx{nullptr};   // fiber_backend control block
+            void*         fiber_stack{nullptr}; // POSIX stack buffer (null on Windows)
+            std::size_t   fiber_stack_size{0};  // allocated POSIX stack bytes (0 on Windows)
+            // Context of the currently active resume call. Set by
+            // fiber_backend::switch_to before entering this fiber and cleared
+            // when switch_to returns on the resumer side. Per-thread so nested
+            // coroutine resumes never clobber each other's resumer.
+            void*         resumer_ctx{nullptr};
+            bool          fiber_started{false};
+            Evaluator*    owner_ev{nullptr};
             Thread() : GCObject{} {}
             ~Thread();
         };

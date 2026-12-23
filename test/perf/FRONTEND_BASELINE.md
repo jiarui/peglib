@@ -84,9 +84,21 @@ Options:
   `compile_source<peg::diag_single>`, the same code as the default classes with
   that `Context`. It composes with `--capture`. The recovery workload keeps the
   tree executor and the full policy.
-- `--full-only` emits only `full` rows and suppresses the separate recovery
-  workload. `--workload NAME` selects one file from `--suite corpus` or
-  `--suite micro`. These options support the official Lua reference below.
+- `--full-only` (or its explicit alias `--frontend-ast-only`) emits only
+  `frontend-ast` rows and suppresses the separate recovery workload.
+  `--workload NAME` selects one file from `--suite corpus` or `--suite micro`.
+  These options support the official Lua reference below.
+
+Canonical `stage` names since M5.0: `lex`, `parse-ast` (formerly `parse`, pre-lexed
+Tokens → AST), `frontend-ast` (formerly `full`, `compile_source`: source → AST)
+and `official-full` (official `luaL_loadbuffer` source → Proto/bytecode, formerly
+`full` in `yueshi_official_bench`). Future bytecode stages are named
+`compile-bytecode`, `execute-bytecode` and `load-and-run` (see
+`docs/BYTECODE_ISA.md` section 8). CLI compatibility flags `--full-only` and
+`--stage full`/`--stage parse` remain accepted, and `frontend_paired.sh` plus
+`frontend_pinned.ps1` canonicalize old stage names when comparing against older
+baseline binaries. Historical tables below keep the labels they were recorded
+with.
 - `yueshi_official_bench` accepts the same workload, iteration and per-file
   selection for `corpus` or `micro`, but measures only official Lua's complete
   frontend. It defaults to corpus; micro requires a workload because the
@@ -155,8 +167,9 @@ compiler options are separate baselines.
 | stage | work included | source bytes used for throughput |
 |---|---|---|
 | `lex` | actual `Tokenizer`: source copy, first-line `#` handling, char PEG, actions, complete Token vector and EOS | source size |
-| `parse` | a fresh `Context<Token>` over an already prepared Token vector, `LuaParser::parse_ast` or `parse_ast_capture`, AST destruction | source size, for comparison with lex/full |
-| `full` | actual `compile_source`, including lexing, parsing, diagnostics and destruction | source size |
+| `parse-ast` (was `parse`) | a fresh `Context<Token>` over an already prepared Token vector, `LuaParser::parse_ast` or `parse_ast_capture`, AST destruction | source size, for comparison with lex/frontend-ast |
+| `frontend-ast` (was `full`) | actual `compile_source`, including lexing, parsing, diagnostics and destruction | source size |
+| `official-full` (was `full` in official bench) | fresh `lua_State` + `luaL_loadbuffer` (source → Proto/bytecode + scope/codegen) + `lua_close`, never executed | source size |
 | `recover` | a separate small `PEG_RECOVER` char grammar, including its tree and recovery diagnostics | generated input size |
 
 `parse` deliberately excludes source/token copying and lexing. It isolates the

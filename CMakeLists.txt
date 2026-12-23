@@ -49,7 +49,7 @@ option(PEGLIB_BUILD_BENCHMARKS "Build the performance harnesses (not tests; OFF 
 option(PEGLIB_COVERAGE "Enable coverage instrumentation (GCC/Clang)" OFF)
 option(PEGLIB_ENABLE_CLANG_TIDY "Run clang-tidy during build" OFF)
 option(PEGLIB_ENABLE_SANITIZERS "Enable ASan/UBSan (GCC/Clang)" OFF)
-option(PEGLIB_BUILD_YUESHI "Build yueshi, the Lua 5.4 frontend living in this repository (needs POSIX)" ${peglib_own_default})
+option(PEGLIB_BUILD_YUESHI "Build yueshi, the Lua 5.4 frontend and runtime living in this repository" ${peglib_own_default})
 
 if(PEGLIB_ENABLE_SANITIZERS)
     if(NOT CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
@@ -113,7 +113,7 @@ endif()
 
 # Compile the ordinary Lua frontend once for every consumer. Benchmark targets
 # keep their own objects because their optimization and instrumentation differ.
-if(PEGLIB_BUILD_TESTS OR (PEGLIB_BUILD_YUESHI AND UNIX))
+if(PEGLIB_BUILD_TESTS OR PEGLIB_BUILD_YUESHI)
     set(peglib_yueshi_frontend_sources
         "${PROJECT_SOURCE_DIR}/yueshi/src/lua/compile.cpp"
         "${PROJECT_SOURCE_DIR}/yueshi/src/lua/compile_single.cpp"
