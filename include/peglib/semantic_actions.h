@@ -34,7 +34,12 @@ public:
     ActionContext() noexcept = default;
 
     template<class Ctx>
-        requires(!std::is_const_v<Ctx> && !std::is_same_v<std::remove_cvref_t<Ctx>, ActionContext>)
+        requires(!std::is_const_v<Ctx> &&
+                 !std::is_same_v<std::remove_cvref_t<Ctx>, ActionContext> &&
+                 requires(const Ctx& c) {
+                     c.mark();
+                     c.input_size();
+                 })
     explicit ActionContext(Ctx& input) noexcept
         : m_input{std::addressof(input)}, m_type_tag{&action_input_type_tag<std::remove_cv_t<Ctx>>},
           m_position{[](const void* p) noexcept -> std::size_t {
@@ -44,14 +49,12 @@ public:
               return static_cast<const Ctx*>(p)->input_size();
           }}
     {
-        if constexpr (requires(const Ctx& c, Span s) { c.slice(s); }) {
-            if constexpr (std::convertible_to<decltype(std::declval<const Ctx&>().slice(
-                                                  std::declval<Span>())),
-                                              std::string>) {
-                m_slice = [](const void* p, Span s) -> std::string {
-                    return static_cast<const Ctx*>(p)->slice(s);
-                };
-            }
+        if constexpr (requires(const Ctx& c, Span s) {
+                          { c.slice(s) } -> std::convertible_to<std::string>;
+                      }) {
+            m_slice = [](const void* p, Span s) -> std::string {
+                return static_cast<const Ctx*>(p)->slice(s);
+            };
         }
     }
 
@@ -125,57 +128,68 @@ private:
     std::span<V> m_span{};
 };
 
+namespace detail
+{
+
 template<class Actions>
-concept FixedValueActions =
-    requires { typename Actions::value_type; } && !std::is_void_v<typename Actions::value_type>;
+using fixed_value_type_t = typename std::remove_cvref_t<Actions>::value_type;
+
+} // namespace detail
+
+template<class Actions>
+concept FixedValueActions = requires { typename detail::fixed_value_type_t<Actions>; } &&
+                            !std::is_void_v<detail::fixed_value_type_t<Actions>>;
 
 namespace detail
 {
 
-template<class T>
-concept HasTypeMember = requires { typename T::type; };
-
 template<class Actions, class Tag>
-concept ValueEnterHook =
-    FixedValueActions<Actions> && requires(Actions& a, ActionContext& c, EntryView v) {
-        { a.template enter<Tag>(c, v) } -> std::same_as<void>;
-    };
+concept ValueEnterHook = FixedValueActions<Actions> &&
+                         requires(std::remove_cvref_t<Actions>& a, ActionContext& c, EntryView v) {
+                             { a.template enter<Tag>(c, v) } -> std::same_as<void>;
+                         };
 
 template<class Actions, class Tag>
 concept ValueReduceHook =
-    FixedValueActions<Actions> && requires(Actions& a, ActionContext& c, EntryView v) {
+    FixedValueActions<Actions> &&
+    requires(std::remove_cvref_t<Actions>& a, ActionContext& c, EntryView v) {
         {
-            a.template reduce<Tag>(c, v, ArgRange<typename Actions::value_type>{})
-        } -> std::convertible_to<typename Actions::value_type>;
+            a.template reduce<Tag>(c, v, ArgRange<fixed_value_type_t<Actions>>{})
+        } -> std::convertible_to<fixed_value_type_t<Actions>>;
     };
 
 template<class Actions, class Tag>
-concept ValueCustomHook = FixedValueActions<Actions> &&
-                          requires(Actions& a, ActionContext& c, EntryCursor& cursor, EntryView v) {
-                              {
-                                  a.template reduce_custom<Tag>(c, cursor, v)
-                              } -> std::convertible_to<typename Actions::value_type>;
-                          };
+concept ValueCustomHook =
+    FixedValueActions<Actions> &&
+    requires(std::remove_cvref_t<Actions>& a, ActionContext& c, EntryCursor& cursor, EntryView v) {
+        {
+            a.template reduce_custom<Tag>(c, cursor, v)
+        } -> std::convertible_to<fixed_value_type_t<Actions>>;
+    };
 
 template<class Actions, class E>
-concept ValueLeafHook =
-    FixedValueActions<Actions> && requires(Actions& a, ActionContext& c, Span s) {
-        { a.template leaf<E>(c, s) } -> std::convertible_to<typename Actions::value_type>;
+concept ValueLeafHook = FixedValueActions<Actions> &&
+                        requires(std::remove_cvref_t<Actions>& a, ActionContext& c, Span s) {
+                            {
+                                a.template leaf<E>(c, s)
+                            } -> std::convertible_to<fixed_value_type_t<Actions>>;
+                        };
+
+template<class Actions>
+concept ValueListHook =
+    FixedValueActions<Actions> && requires(std::remove_cvref_t<Actions>& a, ActionContext& c) {
+        {
+            a.make_list(c, ArgRange<fixed_value_type_t<Actions>>{})
+        } -> std::convertible_to<fixed_value_type_t<Actions>>;
     };
 
 template<class Actions>
-concept ValueListHook = FixedValueActions<Actions> && requires(Actions& a, ActionContext& c) {
-    {
-        a.make_list(c, ArgRange<typename Actions::value_type>{})
-    } -> std::convertible_to<typename Actions::value_type>;
-};
-
-template<class Actions>
-concept ValueOptionalHook = FixedValueActions<Actions> && requires(Actions& a, ActionContext& c) {
-    {
-        a.make_optional(c, std::declval<typename Actions::value_type>(), bool{})
-    } -> std::convertible_to<typename Actions::value_type>;
-};
+concept ValueOptionalHook =
+    FixedValueActions<Actions> && requires(std::remove_cvref_t<Actions>& a, ActionContext& c) {
+        {
+            a.make_optional(c, std::declval<fixed_value_type_t<Actions>>(), bool{})
+        } -> std::convertible_to<fixed_value_type_t<Actions>>;
+    };
 
 template<class Tag, class = void>
 struct TagDeclared
@@ -191,26 +205,28 @@ struct TagDeclared<Tag, void>
 };
 
 template<class Actions, class LevelTag>
-concept ValueChainBeginHook = FixedValueActions<Actions> && requires(Actions& a, ActionContext& c) {
-    { a.template chain_begin<LevelTag>(c) } -> std::same_as<void>;
-};
+concept ValueChainBeginHook =
+    FixedValueActions<Actions> && requires(std::remove_cvref_t<Actions>& a, ActionContext& c) {
+        { a.template chain_begin<LevelTag>(c) } -> std::same_as<void>;
+    };
 
 template<class Actions, class LevelTag>
-concept ValueChainStepHook = FixedValueActions<Actions> && requires(Actions& a, ActionContext& c) {
-    {
-        a.template chain_step<LevelTag>(c,
-                                        std::declval<typename Actions::value_type>(),
-                                        std::declval<typename Actions::value_type>(),
-                                        std::declval<typename Actions::value_type>())
-    } -> std::convertible_to<typename Actions::value_type>;
-};
+concept ValueChainStepHook =
+    FixedValueActions<Actions> && requires(std::remove_cvref_t<Actions>& a, ActionContext& c) {
+        {
+            a.template chain_step<LevelTag>(c,
+                                            std::declval<fixed_value_type_t<Actions>>(),
+                                            std::declval<fixed_value_type_t<Actions>>(),
+                                            std::declval<fixed_value_type_t<Actions>>())
+        } -> std::convertible_to<fixed_value_type_t<Actions>>;
+    };
 
 template<class Actions, class LevelTag>
 concept ValueChainFinishHook =
-    FixedValueActions<Actions> && requires(Actions& a, ActionContext& c) {
+    FixedValueActions<Actions> && requires(std::remove_cvref_t<Actions>& a, ActionContext& c) {
         {
-            a.template chain_finish<LevelTag>(c, std::declval<typename Actions::value_type>())
-        } -> std::convertible_to<typename Actions::value_type>;
+            a.template chain_finish<LevelTag>(c, std::declval<fixed_value_type_t<Actions>>())
+        } -> std::convertible_to<fixed_value_type_t<Actions>>;
     };
 
 template<class Tag>

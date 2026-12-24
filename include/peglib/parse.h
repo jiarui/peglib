@@ -29,13 +29,16 @@ struct recognition_grammar;
 // ParseResult transfers the backing arrays, so EntryRef values stay valid and
 // EntryView objects obtained before the move still address live entries as long
 // as the moved-from result is not destroyed. The input Context referenced by
-// the stored ActionContext must outlive reduce() calls.
-template<class G, class Tag>
+// the stored ActionContext must outlive reduce() calls. Ctx records the input
+// Context type so reduce() deduces leaf types from the real input (tok yields
+// Ctx::value_type) without requiring G::element_type.
+template<class G, class Tag, class Ctx = detail::default_rule_context_t<G>>
 class ParseResult
 {
 public:
     using grammar_type = G;
     using tag_type = Tag;
+    using input_context_type = Ctx;
 
     // A default-constructed result represents recognition failure.
     ParseResult() = default;
@@ -58,10 +61,8 @@ public:
     // Defined in R2: returns this Actions backend's result for Tag on the final
     // accepted path. Two different Actions types may return different types.
     template<class Actions>
-        requires(FixedValueActions<std::remove_cvref_t<Actions>> ||
-                 TypedRuleFor<G, Tag, std::remove_cvref_t<Actions>>)
-    auto reduce(Actions& actions) -> typename detail::
-        rule_value<G, Tag, std::remove_cvref_t<Actions>, detail::empty_rule_state>::type;
+        requires(FixedValueActions<Actions> || TypedRuleFor<G, Tag, Actions, Ctx>)
+    auto reduce(Actions& actions) -> rule_semantic_value_t<G, Tag, Actions, Ctx>;
 
 private:
     friend struct recognition_grammar<G>;
@@ -84,6 +85,8 @@ struct ShortcutResult
     using type = std::optional<std::remove_cvref_t<R>>;
 };
 
+// Keep the void specialization: std::conditional_t would still instantiate
+// std::optional<void> and fail its static_assert.
 template<>
 struct ShortcutResult<void>
 {
@@ -93,19 +96,12 @@ struct ShortcutResult<void>
 template<class G, class Tag>
 concept GrammarRuleTag = requires { Tag::template body<G>(); };
 
-template<class G, class Tag, class Actions>
-concept ShortcutActionsFor =
-    FixedValueActions<Actions> || TypedRuleFor<G, Tag, std::remove_cvref_t<Actions>>;
+template<class G, class Tag, class Actions, class Ctx>
+concept ShortcutActionsFor = FixedValueActions<Actions> || TypedRuleFor<G, Tag, Actions, Ctx>;
 
-// Ctx is a member-function template parameter, so instantiation is deferred to
-// parse() substitution, when the CRTP Derived class is complete and has _peg_start.
-template<class G, class Ctx>
-struct StartTagOf
-{
-    using type = typename decltype(G::_peg_start)::tag;
-};
-template<class G, class Ctx>
-using start_tag_t = typename StartTagOf<G, Ctx>::type;
+template<class G, class Tag, class Actions, class Ctx>
+using shortcut_result_t =
+    typename ShortcutResult<rule_semantic_value_t<G, Tag, Actions, Ctx>>::type;
 
 } // namespace detail
 
@@ -206,31 +202,28 @@ struct recognition_grammar : recognition_leaves
     using grammar_type = Derived;
 
 public:
-    template<class Ctx>
-        requires(requires { Derived::_peg_start; })
-    static ParseResult<Derived, detail::start_tag_t<Derived, Ctx>> parse(Ctx& ctx);
+    // G is a member-function template default parameter so G::_peg_start in the
+    // return type and constraints is only substituted at parse() instantiation,
+    // when the CRTP Derived class is complete and has _peg_start.
+    template<class Ctx, class G = Derived>
+        requires(requires { G::_peg_start; })
+    static ParseResult<G, typename decltype(G::_peg_start)::tag, Ctx> parse(Ctx& ctx);
 
     template<class Tag, class Ctx>
         requires detail::GrammarRuleTag<Derived, Tag>
-    static ParseResult<Derived, Tag> parse(rule_ref<Tag>, Ctx& ctx);
+    static ParseResult<Derived, Tag, Ctx> parse(rule_ref<Tag>, Ctx& ctx);
 
-    template<class Ctx, class Actions>
-        requires(requires { Derived::_peg_start; }) &&
-                detail::ShortcutActionsFor<Derived, detail::start_tag_t<Derived, Ctx>, Actions>
-    static auto parse(Ctx& ctx, Actions& actions) -> typename detail::ShortcutResult<
-        typename detail::rule_value<Derived,
-                                    detail::start_tag_t<Derived, Ctx>,
-                                    std::remove_cvref_t<Actions>,
-                                    detail::empty_rule_state>::type>::type;
+    template<class Ctx, class Actions, class G = Derived>
+        requires(requires { G::_peg_start; }) &&
+                detail::ShortcutActionsFor<G, typename decltype(G::_peg_start)::tag, Actions, Ctx>
+    static auto parse(Ctx& ctx, Actions& actions)
+        -> detail::shortcut_result_t<G, typename decltype(G::_peg_start)::tag, Actions, Ctx>;
 
     template<class Tag, class Ctx, class Actions>
         requires detail::GrammarRuleTag<Derived, Tag> &&
-                 detail::ShortcutActionsFor<Derived, Tag, Actions>
-    static auto parse(rule_ref<Tag>, Ctx& ctx, Actions& actions) -> typename detail::ShortcutResult<
-        typename detail::rule_value<Derived,
-                                    Tag,
-                                    std::remove_cvref_t<Actions>,
-                                    detail::empty_rule_state>::type>::type;
+                 detail::ShortcutActionsFor<Derived, Tag, Actions, Ctx>
+    static auto parse(rule_ref<Tag>, Ctx& ctx, Actions& actions)
+        -> detail::shortcut_result_t<Derived, Tag, Actions, Ctx>;
 
     template<class Ctx>
         requires(requires { Derived::_peg_start; })

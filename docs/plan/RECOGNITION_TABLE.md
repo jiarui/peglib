@@ -62,7 +62,7 @@ auto value_at_rule = G::parse(G::rule, ctx, actions);
 bool ok = G::recognize(ctx);
 ```
 
-`ParseResult<G, Tag>` 拥有 seal 后的 RecognitionTable 与根 EntryRef，并提供：
+`ParseResult<G, Tag, Ctx>` 拥有 seal 后的 RecognitionTable 与根 EntryRef，并记录输入 Context 类型 `Ctx`（第三模板参数有默认值供手写类型时省略；由 `G::parse` 返回时总是携带真实 `Ctx`），并提供：
 
 ```cpp
 explicit operator bool() const noexcept;
@@ -177,6 +177,8 @@ public:
     Mark mark() const noexcept;
     void rewind(Mark);
     void cut();
+    bool cut_active() const noexcept;
+    bool cut_here() const noexcept;
     void iteration_matched(std::size_t end);
     RecognitionTable seal(EntryRef root) &&;
 
@@ -438,12 +440,12 @@ R0 已按第 10 节第 1 项完成：无 `ACT` 的 typed Actions、固定 `value
 
 严格遵守“只验接口与编译规模”的阶段边界：
 
-- `RecognitionTable::lookup_or_open`、`succeed`、`fail`、`push_body`/`push_child`/`push_leaf`、`Mark`/`rewind`、`open_scope`/`close_scope`、scope 态 `cut()`/`iteration_matched()`、视图与 `invariants_hold()` 已实现并可直接运行。
+- `RecognitionTable::lookup_or_open`、`succeed`、`fail`、`push_body`/`push_child`/`push_leaf`、`Mark`/`rewind`、`open_scope`/`close_scope`、scope 态 `cut()`/`cut_active()`/`cut_here()`/`iteration_matched()`、视图与 `invariants_hold()` 已实现并可直接运行。
 - 下列目标入口**只有声明、没有函数体**（采用仓库既有的“声明后后续阶段定义”模式，与 `fold.h` 的 `action_mismatch` 同理），因此**故意不链接成可执行文件**，只用编译期类型检查与 OBJECT 探针验证：
   - `G::parse` 全部四个重载、`G::recognize` 两个重载（在 `peg::recognition_grammar` 上）；
-  - `ParseResult<G, Tag>::reduce`；
+  - `ParseResult<G, Tag, Ctx>::reduce`；
   - `RecognitionTable::seal(EntryRef) &&`。
-- `ParseResult` 的存储、move-only、空状态（默认构造即识别失败结果）、`explicit operator bool()`、`root()`、`view()` 已实现。R2 定义 `seal` 后，`ParseResult` 持有 seal 后的表、显式保存的 `root_`（下标稳定，不假设根一定是 0）以及绑定输入 `Context` 的非 owning `ActionContext`。
+- `ParseResult` 的存储、move-only、空状态（默认构造即识别失败结果）、`explicit operator bool()`、`root()`、`view()` 已实现。第三模板参数 `Ctx`（默认 `detail::default_rule_context_t<G>`，`parse` 返回时填实际输入 `Ctx`）让 `reduce` 按真实输入元素类型推导叶子值类型，同时不改变默认构造空状态与只持有非 owning `ActionContext` 的结构。R2 定义 `seal` 后，`ParseResult` 持有 seal 后的表、显式保存的 `root_`（下标稳定，不假设根一定是 0）以及绑定输入 `Context` 的非 owning `ActionContext`。
 
 ### 12.2 文件与头文件规模
 
@@ -451,15 +453,15 @@ R0 已按第 10 节第 1 项完成：无 `ACT` 的 typed Actions、固定 `value
 
 | 文件 | 行数（clang-format 22.1.3 后） | R0 内容 | 后续阶段补充 |
 |---|---:|---|---|
-| `recognition_entry.h` | 641 | `RuleId`/`EntryRef`/`Offset`/`ItemIndex`、`MatchStatus`/`SkipMode`/`EntryFlags`、`RecognitionEntry`、`BodyItem`、`EntryRange`/`EntryView`/`RecognitionView`/`EntryCursor`、`grammar_rule_id` | 诊断辅助索引视图按需补充 |
+| `recognition_entry.h` | 631 | `RuleId`/`EntryRef`/`Offset`/`ItemIndex`、统一 `checked_u32` 范围检查、`MatchStatus`/`SkipMode`/`EntryFlags`、`RecognitionEntry`、`BodyItem`、`EntryRange`/`EntryView`/`RecognitionView`/`EntryCursor`、`grammar_rule_id` | 诊断辅助索引视图按需补充 |
 | `recognition_memo.h` | 283 | 非模板 `MemoBuckets`：`EntryRef` 桶头 + `memo_next` 链、查找/链接/解链/rehash/clear/不变量检查 | R1 cut 触发不可达链接清除 |
-| `recognition_scope.h` | 183 | 非模板 `ScopeStack`、`ScopeKind`/`ScopeRecord`、reach/floor/cut/iteration、按 `Mark.scope_depth` 回溯 | R1 接入 memo 驱逐验证 |
-| `recognition_table.h` | 473 | `ScratchStack`（LIFO frame 元数据）、`RuleLookup`、`RecognitionTable`、`RecognizerContext` | R1 cut 驱逐；R2 `seal` 定义 |
-| `semantic_actions.h` | 241 | `ActionContext`、`ArgRange<V>`、`FixedValueActions`、固定 V 各 hook（enter/reduce/custom/leaf/list/optional/chain begin-step-finish）的 concept 与变量模板检测 | 与 R2 归约分派共用 |
-| `semantic_reduce_typed.h` | 663 | typed 规则的静态参数与返回类型推导（类型映射不动点 + 全分支验证）；不实例化旧 `result_type` | R2 typed 递归归约与参数检查 |
-| `parse.h` | 244 | `ParseResult<G, Tag>`、独立 `recognition_leaves`、CRTP `recognition_grammar<Derived>` 的 `parse`/`recognize` 声明 | R2 `parse`/`reduce` 定义（`recognize` 可于 R1 先定义） |
+| `recognition_scope.h` | 188 | 非模板 `ScopeStack`、`ScopeKind`/`ScopeRecord`、reach/floor/cut/iteration（cut 相关接口 `boundary` 显式必传）、按 `Mark.scope_depth` 回溯 | R1 接入 memo 驱逐验证 |
+| `recognition_table.h` | 490 | `ScratchStack`（LIFO frame 元数据）、`RuleLookup`、`RecognitionTable`（含按规则边界封装的 `cut`/`cut_active`/`cut_here`）、`RecognizerContext` | R1 cut 驱逐；R2 `seal` 定义 |
+| `semantic_actions.h` | 257 | `ActionContext`（带 `mark`/`input_size`/复合 `slice` 约束）、`ArgRange<V>`、统一 `remove_cvref_t` 的 `FixedValueActions`、固定 V 各 hook（enter/reduce/custom/leaf/list/optional/chain begin-step-finish）的 concept 与变量模板检测 | 与 R2 归约分派共用 |
+| `semantic_reduce_typed.h` | 723 | typed 规则的静态参数与返回类型推导（`node_value<E>` 模式偏特化 + `box<T>`/`no_value` + `consteval` 提前收敛不动点 + 全分支验证；叶子按真实 `Ctx` 查 `expr_result`；不实例化绑定 `bound_rule`/`seq` 类体） | R2 typed 递归归约与参数检查 |
+| `parse.h` | 237 | `ParseResult<G, Tag, Ctx>`、独立 `recognition_leaves`、CRTP `recognition_grammar<Derived>` 的 `parse`/`recognize` 声明 | R2 `parse`/`reduce` 定义（`recognize` 可于 R1 先定义） |
 
-所有已创建的 R0 新头文件均低于约 800 行的拆分硬上限，并使用 C++20 concepts、`requires` 表达式、`std::type_identity`、约束偏特化和 `consteval`；推导代码中**没有 `enable_if` 或 `void_t`**。所有新头文件都单独做了 MSVC `/W4 /WX` 编译测试。`recognition_entry.h` 因同时按第 9 节目标放五个非 owning view 类型为 641 行，略高于 300–600 目标带但仍明显低于 800 行；若后续视图接口继续增长，优先把 `EntryCursor`/多入口 view 拆出而非膨胀本文件。
+所有已创建的 R0 新头文件均低于约 800 行的拆分硬上限（当前最高的 `semantic_reduce_typed.h` 为 723 行），并使用 C++20 concepts、`requires` 表达式、`std::type_identity`（`box<T>` 别名）、类模板偏特化模式分派 + 成员模板 `static consteval run()` 和零值参 `consteval` 函数模板；推导代码中**没有 `enable_if` 或 `void_t`**。所有新头文件都单独做了 MSVC `/W4 /WX`（不带 `/bigobj`）编译测试。`recognition_entry.h` 因同时按第 9 节目标放五个非 owning view 类型为 631 行，略高于 300–600 目标带但仍明显低于 800 行；若后续视图接口继续增长，优先把 `EntryCursor`/多入口 view 拆出而非膨胀本文件。
 
 R1 共享静态计划抽离目标（`static_info.h`、`choice_plan.h`、`rule_plan.h`）和各 `recognizer_*.h`、R2 的 `semantic_reduce_value.h` 尚未创建，按计划留到对应阶段，避免本轮出现无内容的空壳头文件。
 
@@ -483,8 +485,8 @@ R0 固定的返回类型约定（R2 实现按此兑现）：
 
 | 入口 | 返回类型 | 说明 |
 |---|---|---|
-| `G::parse(ctx)` | `ParseResult<G, StartTag>` | 识别失败为空结果，`explicit operator bool()` 为 false，Actions 不执行；成功持有 seal 表 |
-| `G::parse(G::rule, ctx)` | `ParseResult<G, Tag>` | 指定规则入口，显式根 entry 始终保留 |
+| `G::parse(ctx)` | `ParseResult<G, StartTag, Ctx>` | 识别失败为空结果，`explicit operator bool()` 为 false，Actions 不执行；成功持有 seal 表；`Ctx` 为实际输入 Context 类型 |
+| `G::parse(G::rule, ctx)` | `ParseResult<G, Tag, Ctx>` | 指定规则入口，显式根 entry 始终保留；`Ctx` 同上供 `reduce` 推导叶子类型 |
 | `G::parse(ctx, actions)` | 非 void `R` 时 `std::optional<R>`；`R = void` 时 `bool` | 识别 + 直接归约的捷径，不发布长期表，不复制表 |
 | `G::parse(G::rule, ctx, actions)` | 同上，按 `Tag` 计算 `R` | 指定规则的捷径 |
 | `parsed.reduce(actions)` | `R`（直接是 Actions 归约结果，非 optional） | 契约要求只在 `if (parsed)` 后调用；不同 Actions 的 `R` 可完全不同 |
@@ -493,7 +495,7 @@ R0 固定的返回类型约定（R2 实现按此兑现）：
 ### 12.4 表、memo、scratch 与 Mark/rewind 的实现细则
 
 1. **checked 32 位与布局选择**
-   - `RuleId` 和 `EntryRef` 是 4 字节强类型包装。公开构造检查 `< UINT32_MAX`（`max_recognition_offset` 为不含上界的 `4294967295`），`UINT32_MAX` 专作 `nil`；超限抛 `std::length_error`，绝不截断。
+   - `RuleId` 和 `EntryRef` 是 4 字节强类型包装。公开构造检查 `< UINT32_MAX`（`max_recognition_offset` 为不含上界的 `4294967295`），`UINT32_MAX` 专作 `nil`；超限抛 `std::length_error`，绝不截断。内部位置、计数和索引统一走同一个 `detail::checked_u32(value, what)`（原先逐字重复的 `checked_u32_index` 已合并，错误文案仍由调用方传入的 `what` 区分）。
    - `grammar_rule_id<G, Tag>()` 为每个 `G` 提供独立计数器（每个 `Tag` 首次请求时在互斥锁内取号并缓存到函数局部 `static const`），从 0 起递增，**不调用 `detail::rule_number()`，也不受其它文法或全局名称注册顺序影响**。同一 `Tag` 重复查询同号；不同 `Tag` 在同一 `G` 内唯一。表只在一个 `G` 内解释 RuleId。
    - `RecognitionEntry` 采用 **28 B** 而非“可选 24 B”：六个 4 字节成员（`source_begin`、`source_end`、`body_begin`、`body_count`、`memo_next`、`rule`）加一个 1 字节 `EntryFlags`（含低 2 位状态 `MatchStatus` 和 `skip`/`memo_linked`/`memo_pinned`/`lr_seed` 预留位），按 4 字节对齐自然为 28 B，`trivially_copyable`。首版优先字段直白、无位域共享，不用指针或引用跨 vector 扩容持有元素。
    - `BodyItem` 为 **16 B**（三个 32 位字段 + `BodyItemKind`），承载 child `EntryRef`、叶 `Span`、choice winner 与 branch end、repetition/optional 的 count 与区间。内部区间（含 choice 的 `branch_end`）一律相对**所属规则 entry 自身 body** 的 BodyItem 下标，因此 R2 `seal` 把 body 重定位到新 `BodyStorage` 时无需改写 BodyItem 内部区间。
@@ -505,7 +507,7 @@ R0 固定的返回类型约定（R2 实现按此兑现）：
    - `ScratchStack` 是全局一个 `vector<BodyItem>`，外加 O(开放规则深度) 的 `Frame{entry, scratch_begin, scope_depth}` 栈；没有逐规则 vector。`lookup_or_open` miss 先追加 `evaluating` entry，再压 scratch frame，再链接 memo；若中间分配抛异常会逆序回滚刚压的 frame/entry，保持强异常保证。
    - `succeed(ref, end)` 只接受**最内层开放且仍为 `evaluating`** 的 entry，要求 `end >= source_begin` 且位置/区间不溢出；把当前帧 `[scratch_begin, scratch.size())` 一次性复制到 `BodyStorage`，原地发布 `match`，把 scratch 收回到 `scratch_begin` 并弹出帧。外层最内层帧（根调用）完成时更新 `root_`。
    - 返回 `ref` 后，**由调用方决定是否/如何记入父 frame**：子规则成功时调用 `push_child(ref)`（要求子 entry 状态为 `match`）。`lookup_or_open` 命中（done hit 或 evaluating 重入）不会自动压入父 scratch，也不会开新 frame，避免重入或调用方误推重复项。
-   - memo 命中的标准识别侧顺序（R1 `recognizer_rule.h` 遵循）：`status == match` 时把 `input` 位置恢复到 `entry.source_end`，再 `push_child(lookup.entry)`；失败命中只恢复相应状态/诊断摘要不推 child body。因为 EntryRef 相同且 `body` 不动，成功命中不会复制 body。
+   - memo 命中的标准识别侧顺序（R1 `recognizer_rule.h` 遵循）：`status == match` 时把 `input` 位置恢复到 `entry.source_end`，再 `push_child(lookup.entry)`；失败命中只恢复相应状态/诊断摘要不推 child body。因为 EntryRef 相同且 `body` 不动，成功命中不会复制 body。表侧同步约定：`lookup_or_open` 命中时不开帧，但会把 `m_position` 更新为 `entry.source_end`（`match` 命中，与上述恢复输入终点后调 `table.mark()` 一致）或保持为 `position`（失败/`evaluating` 重入命中）；当调用时没有开放规则帧（最外层规则查询），`match` 命中把 `m_root` 设为该命中 entry、非 `match` 命中把 `m_root` 清为 `nil`（与最外层 miss 后 `succeed`/`fail` 的 `m_root` 结果一致），有外层开放帧时不动 `m_root`（留给外层 `succeed` 发布）。
    - `fail(ref, status)` 只接受 `fail`/`abort`，原地发布状态，`body_count = 0`、`body_begin = 0`、`source_end = source_begin`，收回当前 scratch 帧；失败 entry 仍保留在 memo 中供命中，终态不可被普通 `succeed`/`fail` 覆盖。外层根失败不会留下部分发布的 `root_`（内层已成功 entry 仍独立有效）。
 4. **Mark 与 rewind 精确契约**
    - `Mark` 只有文档规定的三字段（`size_t input_position + uint32_t scratch_size + uint32_t scope_depth`，64 位平台 16 B）。无参 `table.mark()` 取表内最近记录的 `m_position`；有真实输入时推荐 `RecognizerContext::mark()`，它直接读 `input->mark()`。
@@ -514,7 +516,7 @@ R0 固定的返回类型约定（R2 实现按此兑现）：
    - **结构性前提**（R1 识别器天然满足，也写入实现注释）：调用 `rewind` 时，凡是在该 mark 之后才打开的嵌套规则都已经通过 `succeed`/`fail` 关闭。顺序组合/分支/循环表达式在规则内部建立 mark，子规则边界在返回调用方前已自行发布终态并弹帧，因此该前提成立。rewind 保留外层已打开帧的 scratch 内容和已提交的 scope cut 决策。
 5. **Scope/cut 的 R0/R1 边界**
    - `ScopeStack` 移植现有 `Context` 已验证的 `Scope` 语义（`alt`/`rep`/`bounded`/`pred`/`attempt`/`commit`，`reach()`、`armed_at_entry`、attempt/pred 隔离、`iteration_matched` 推进 rep start 与前缀 floor、`apply_cut` 标记内部 alt/rep 并更新 floor），改为 checked 32 位偏移，存储为 12 B `ScopeRecord`。
-   - 表内 `cut()` 以**最内层开放规则打开时的 `scope_depth`** 为边界（无开放规则时为 0），因此子规则的 cut 不会越过规则边界误武装调用方的 commit。`rewind_to` 只弹掉 mark 之后新开的 scope 记录；在 mark 之前就打开的 commit 记录上发生的 cut 决策按 PEG 提交语义保留，且前缀 floor 不依赖被删除的内层记录，自洽不变。
+   - 表内 `cut()`、`cut_active()`、`cut_here()` 以**最内层开放规则打开时的 `scope_depth`** 为边界（无开放规则时为 0），因此子规则的 cut 不会越过规则边界误武装调用方的 commit，`cut_active()`/`cut_here()` 也不会跨规则边界读到外层 commit。`ScopeStack` 自身的 `push`/`cut_active`/`cut_here`/`apply_cut` 的 `boundary` 参数已去掉 `= 0` 默认值、强制显式传参，防止 R1 绕过表直接调 `m_scopes.cut_here()` 时默认按全栈 `0` 越界读取；`RecognizerContext` 同样提供 `cut()`/`cut_active()`/`cut_here()` 转发到表。`rewind_to` 只弹掉 mark 之后新开的 scope 记录；在 mark 之前就打开的 commit 记录上发生的 cut 决策按 PEG 提交语义保留，且前缀 floor 不依赖被删除的内层记录，自洽不变。
    - **R0 `cut()` 尚未执行 memo 桶链接清除**：所有 miss 链接保持 `memo_linked | memo_pinned`，`recognition_table.h` 的 `cut()` 注释明确标注。R1 实现并验收 floor 以下的不可达 memo 链接清除（以及保护 evaluating、活动 scratch 可达项、LR seed 预留位与已接受根），不能把 R0 的 scope-only `cut()` 当成完整 cut GC。
 6. **视图与生命周期**
    - `EntryRange` 是单个 entry 的 BodyItem 只读区间；`EntryView` 提供 `ref()`、`rule()`、`status()`、`span()`、`skipped()`、`body()`、`child_at()` 等；`RecognitionView` 按 `EntryRef`/下标只读解析 entry。空视图方法安全返回空值或 0，`operator bool` 显式判断有效性。
@@ -528,17 +530,20 @@ R0 固定的返回类型约定（R2 实现按此兑现）：
 - typed Actions 采用 `actions.reduce(Tag{}, peg::Span, body args...)`。成员函数 `reduce` 是跨 tag 的普通重载集（也可以写模板重载），不用宏，不用 virtual。
 - 固定 `value_type` Actions 采用 `enter<Tag>(ActionContext&, EntryView)`、`reduce<Tag>(ActionContext&, EntryView, ArgRange<V>)`、可选 `reduce_custom<Tag>(ActionContext&, EntryCursor&, EntryView)`。可选 `leaf<E>(ActionContext&, Span)`、`make_list(ActionContext&, ArgRange<V>)`、`make_optional(ActionContext&, V, bool)` 与 chain 三个 hook 都有独立 concept，静态探测能力、热路径无 virtual。
 - chain 的 R0 能力概念写为 `chain_begin<LevelTag>(ActionContext&)`、`chain_step<LevelTag>(ActionContext&, V acc, V op, V rhs) -> V`、`chain_finish<LevelTag>(ActionContext&, V acc) -> V`。对照现有 `BytecodeBackend` 与 `SemanticBackendBase` 后确认 R2 有两项明确适配工作：现有后端还有 `chain_pre_rhs(in, acc, op)` 与 `chain_step(in, rhs_tok, acc, op, rhs)` 的 `rhs_tok` 位置参数，R2 必须通过 BodyItem 的 operator/操作数区间与可选 pre_rhs hook 保留这些行为，不能简单丢掉 `chain_pre_rhs`。
-- `ActionContext` 不绑定 RTTI，也不做规则热路径虚调用：保存输入 `Context*`（以 `const void*` 形式）、编译期类型标签地址和三个无捕获函数指针（读 `mark()`、`input_size()`、`slice(Span)`）。固定 V hook 通过 `input<具体 Ctx 类型>()` 无 RTTI 取回真实 `Context` 再读 `at()`/`current()` 等；`slice()` 对非字符串切片的 token 输入明确抛 `logic_error`。
+- `ActionContext` 不绑定 RTTI，也不做规则热路径虚调用：保存输入 `Context*`（以 `const void*` 形式）、编译期类型标签地址和三个无捕获函数指针（读 `mark()`、`input_size()`、`slice(Span)`）。固定 V hook 通过 `input<具体 Ctx 类型>()` 无 RTTI 取回真实 `Context` 再读 `at()`/`current()` 等；`slice()` 对非字符串切片的 token 输入明确抛 `logic_error`。构造函数 `requires` 显式要求 `Ctx` 非 const、提供 `mark()` 与 `input_size()`，`slice` 用复合要求 `{ c.slice(s) } -> std::convertible_to<std::string>` 一次判定（`std::constructible_from<ActionContext, T>` 对外部类型干净返回 false，不会进 lambda 体报深层模板错误）。
+- typed `reduce(Tag{}, peg::Span, Args...)` 的参数静态探测统一用 `std::declval<Args>()`（xvalue/右值；`Span` 同样以右值探测）。右值探测是支持 move-only 按值参数（如 `AstNode lhs`）的必要条件——若改为 `declval<Args&>()` 左值探测，重载决议会尝试拷贝构造而直接漏掉 move-only 参数。值类别后果：`T&&` 与 `const T&` 重载同时存在时选中 `T&&`；只有非 const 左值引用参数（如 `vector<char>&`）的重载不被匹配（单参数分支回退透明、多参数分支推导失败）。**R2 归约调用必须按相同值类别转发参数**（例如对局部归约结果值 `std::move` 或以右值临时对象传给 `reduce`），保证运行时选中的重载与静态推导一致。
+- typed `reduce` 的结果类型取返回值的 `std::remove_cvref_t`：即使 `reduce` 声明返回 `T&` 或 `const T&`，推导出的规则类型仍是按值 `T`（`parse` 捷径非 void 包成 `std::optional<T>`，void 为 `bool`；`parsed.reduce` 直接返回 `R`）。`FixedValueActions` 内部统一经 `remove_cvref_t` 取 `value_type` 并排除 `void`，`TypedRuleFor`、`ShortcutActionsFor`、`G::parse`/`ParseResult::reduce` 的 `requires` 以及所有 `has_value_*_v`/`value_*_fits_v` hook 检测都对 `Actions` 做同样的 cvref 归一，因此 `Actions`、`Actions&`、`const Actions&` 结果一致（固定 V Actions 始终 `FixedValueActions == true`、`TypedRuleFor == false`）。
 
 #### 12.5.2 参数与透明规则的类型规则
 
-1. 子规则引用在父规则 body 里贡献的语义值是**该子规则 Actions 的返回类型 `R_child`**，不是子规则体参数的拼合。
-2. 叶子值类型用仅含 `value_type` 的静态上下文查询现有 `expr_result`：`tok(...)` 得到输入元素类型（文法可声明 `using element_type = Token;`，默认 `char`；只影响类型推导，不进 memo key），`tok_lit`/`matcher` 为 `Span`，void 叶（`ch`、谓词等）不产生参数。sequence 的非 void 子值按 0 -> `void`、1 -> `T`、多值 -> `tuple` 归并，进入规则 `reduce` 前经 `flat_args` 展开顶层 tuple 为位置参数包；`*`/`+`/`n*` 为 `vector<T>`、`-` 为 `optional<T>`（子值为 void 时整个为 void），谓词/cut 为 void，`commit`/`attempt` 透明转发值类型。
-3. 对一个分支的参数列表 `Args` 计算该规则分支的产出类型：
+1. 子规则引用在父规则 body 里贡献的语义值是**该子规则 Actions 的结果类型 `R_child`**（`declared` 锚点类型、固定 `Actions::value_type` 或不动点推导出的 `R`），不是子规则体参数的拼合。松弛期的纯查表 `lookup_rule<Tag, Actions, Map>` 按固定 `value_type` -> `declared` 锚点 -> `Map` 顺序解析，**绝不展开其它规则的 `body()`**。
+2. 叶子值类型用**真实输入 `Ctx`** 查 `expr_result_t<Ctx, E>`（仅对叶子查 `result_type`，不碰组合子的旧 `result_type`）：`G::parse(ctx, ...)` 把 `ctx` 的模板类型 `Ctx` 传进推导，`ParseResult<G, Tag, Ctx>` 也把 `Ctx` 存在模板参数里供 `reduce` 使用，所以 `tok(...)` 总是得到真实的 `Ctx::value_type`，即使文法没声明 `element_type` 也不会把 token 错猜成 `char`；`tok_lit`/`matcher` 为 `Span`，void 叶（`ch`、谓词等）不产生参数。`using element_type = Token` 只用于**不显式给 `Ctx` 的无上下文查询回退默认值**：即 3 参数 `rule_semantic_value_t<G, Tag, Actions>`、`TypedRuleFor<G, Tag, Actions>` 或手写 `ParseResult<G, Tag>` 时的默认 `Ctx = SemanticInputContext<G::element_type>`（无 `element_type` 时为 `char`）。谓词 `not_`/`and_` 与 `cut` 值为 `void`（不实例化被包裹子表达式的值类型），`*`/`+`/`n*` 为 `vector<T>`、`-` 为 `optional<T>`（子值为 void 时整个为 void），`commit`/`attempt` 透明转发子值。`node_value` 在 `bind_t` 绑定后的 AST 上求值，`lexeme(e)` 已被 `bind_t` 展开为 `Skip=false` 的 `e`，因此推导里无需也不再有 `lexeme` 分支。
+3. 分支传给 `reduce` 的**位置参数列表 `Args...`** 直接从各子节点的值盒子（`box<V>`/`no_value`）构造：分支为 `seq`（或 `commit`/`attempt` 包裹的 `seq`——二者对参数列表透明转发子节点）时，每个非 void 子值各贡献**一个**位置参数，经 `ConcatLists` 拼接 `conditional_t<is_void_v<V>, typelist<>, typelist<V>>` 滤掉 void（避免旧 `filter_void` 逐元素 `append_t` 重建的 O(k²) 链）；非 `seq` 分支的单个非 void 值贡献一个参数、`void` 值贡献零个参数。这里**不再先 `collapse_t` 折成 tuple 再 `flat_args_t` 拆回**：`collapse_t` 只留给 `seq` 嵌套在 `star`/`opt`/`alt` 等需要单个值的位置时折叠用（0 -> `void`、1 -> `T`、多值 -> `tuple`），因此子规则若返回 `std::tuple<...>`，在父分支里作为**一个** tuple 参数传给 `reduce`，不会被误拆成多个位置参数。
+4. 对分支的位置参数包 `Args...` 计算该规则分支的产出类型（`outcome_from_branch_args` 返回 `box<R>` 或 `no_value`）：
    - 若 `actions.reduce(Tag{}, Span, Args...)` 可调用，则取该重载返回值的 `remove_cvref_t`；
-   - 否则若 `Args` 恰有一个元素，该分支按**透明单参数分支**返回该参数类型本身；
+   - 否则若 `Args` 恰有一个元素，该分支按**透明单参数分支**返回该参数类型本身（同样取 `remove_cvref_t`）；
    - 否则若 `Args` 为空，透明产 `void`；
-   - 多参数且无匹配 `reduce` 的分支不可推导——不能把多个子值静默当成合法结果（例如 `term = factor >> *('*' >> factor)` 有两个非 void 子值，必须写 `term` 的 `reduce`）。
+   - 多参数且无匹配 `reduce` 的分支不可推导（返回 `no_value`）——不能把多个子值静默当成合法结果（例如 `term = factor >> *('*' >> factor)` 有两个非 void 子值，必须写 `term` 的 `reduce`）。
 
 **透明粒度说明（留 R2 复审确认）**：R0 采用“按分支”透明回退，因此一个定义了二元归约的递归规则可以省略基例一元 `reduce`，由基例分支透明透传 `long long`；代价是用户漏写某个单参数分支专属重载时会退化成恒等透传。若 R2 接 yueshi 时发现这容易掩盖拼写错误，可在静态归约计划里加“规则已定义同名 tag 重载集合则要求所有分支显式命中”的检查选项，不影响识别表结构。
 
@@ -547,8 +552,8 @@ R0 固定的返回类型约定（R2 实现按此兑现）：
 **实现方法演进（重要）**：最初写成“每求一个子规则的最终值就立即对它的所有分支做验证”，在链式互递归 `expr -> term -> factor -> expr` 上会卡死：为了算 `expr` 的种子分支 `term`，必须完整验证 `factor`，而 `factor` 的另一分支又需要尚未定型的 `expr` 参数类型，导致 `factor` 验证提前失败、`term` 种子拿不到。R0 最终采用两阶段**类型映射不动点**（`semantic_reduce_typed.h`）：
 
 1. 纯类型遍历表达式 AST 收集从查询 Tag 出发的所有可达规则 Tag（遇到 `rule_ref` 即记录并停止，不展开 `body()`，因此递归规则在 AST 类型遍历里天然终止），去重得到有限集合 `U`，大小 `N = |U|`。
-2. 做至多 `N` 轮单调松弛 `Known`（只放推导出的绑定，不改写已有绑定）：对尚未绑定的规则，只用**当前 `Known` + 局部 `declared` 锚点 + 固定 `value_type`**（`lookup_only = true`，未知子规则直接查表失败、绝不递归展开对方 `body()`）求第一个可计算的分支产出作为候选 `R` 加入 `Known`。因为每轮若有变化至少新增一个 `U` 中元素且永不删除，最多 `N` 轮必达不动点，且跨越了“求值顺序在 `Tags` 列表里逆拓扑排列”的最坏链长。
-3. 收敛后在完整 `Known` 映射环境下统一验证：`U` 中每个无 `declared` 锚点的规则都必须已绑定到 `R`，并且它**所有分支**的参数列表在该环境下可计算、分支产出类型严格等于 `R`（不玩跨分支隐式转换漂移）。`declared` 锚点规则本身类型已知（其 `reduce` 签名由 R2 实例化归约调用时精确检查），其父分支参数检查负责验证父规则能否消费这个锚点类型。任何一步不满足都干净地没有 `rule_value::type`，公开概念 `TypedRuleFor<G, Tag, Actions>` 为 false。
+2. 做至多 `N` 轮单调松弛 `Known`（代码中的 `Map`，类型为 `typelist<RuleBinding<Tag, R>...>`，只新增绑定、不改写已有绑定）：`relax_tag` 只处理**尚未在 `Map` 中绑定、且没有非 void `declared` 锚点**的规则（有锚点的规则根本不进入 `Map`，固定 `value_type` 也由查表直接短路）。求候选时只用**当前 `Map` + 局部 `declared` 锚点 + 固定 `value_type`** 的纯查表 `lookup_rule`（未知子规则查表得到 `no_value`、绝不递归展开对方 `body()`），取第一个可计算分支产出作为候选 `R` 加入 `Map`。由于锚点从不入表且 `lookup_rule` 先查 `declared` 再查 `Map`，**往 `Map` 添加任何绑定都不会改变已有锚点或已绑定规则的查询结果**——每个 Tag 的查询结果严格单调地从“未绑定”变为唯一绑定后保持不变（真正的格上单调，而非仅映射集合不减；早期版本允许锚点入 `Map` 且先查 `Map` 后查 `declared`，曾导致透明候选 `long long` 遮蔽 `std::string` 锚点并破坏单调性，已修复并有顺序无关回归测试）。`fixed_point_map` 是零值参 `consteval` 函数模板，用 `if constexpr (std::is_same_v<NextMap, Map>)` 在本轮 `Map` 未变化时立即提前退出（不用 `std::conditional_t` 包递归，因为 `conditional_t` 不做惰性实例化），递归外壳深度是实际收敛轮数 `d` 而非固定 `N`。因为每轮若有变化至少新增一个 `U` 中元素且永不删除，最多 `N` 轮必达不动点，且跨越了“求值顺序在 `Tags` 列表里逆拓扑排列”的最坏链长。
+3. 收敛后在完整 `Map` 环境下统一验证（`AllRulesVerified`/`AllBranchesMatch`）：`U` 中每个无 `declared` 锚点的规则（非固定 V）都必须已绑定到 `R`，并且它**所有分支**的参数列表在该环境下可计算、分支产出与绑定 `R` 严格同类型（`box<R>` 匹配，不玩跨分支隐式转换漂移）。`declared` 锚点规则本身类型已知（其 `reduce` 签名由 R2 实例化归约调用时精确检查），其父分支参数检查负责验证父规则能否消费这个锚点类型。任何一步不满足都干净地得到 `no_value`（公开别名 `rule_semantic_value_t` 无 `::type`，公开概念 `TypedRuleFor<G, Tag, Actions, Ctx>` 为 false）。顶层 `rule_box`（固定 V -> `declared` -> 不动点推导）与松弛期 `lookup_rule`（固定 V -> `declared` -> `Map`）拆成两个零值参 `consteval` 函数，函数体内用顺序 `if constexpr` 表达优先级，原先 4 条 `rule_value` 偏特化的手工否定阶梯、`TypeState`/`lookup_only` 状态位（旧代码所有非空 `Map` 恰好都是 `lookup_only=true`，布尔位完全冗余）、`FirstCandidate`/`RelaxBoxResult`/`BranchOutcome`/`BranchCandidate`/`EmptyBox` 多次打包拆包与 `inferred_rule` 未使用的 `State` 参数均已删除；`find_binding` 也改为对 `RuleBinding` 列表线性递归的 `consteval` 函数（不再用逐层继承链）。
 
 **实验结论**：
 
@@ -562,12 +567,15 @@ R0 固定的返回类型约定（R2 实现按此兑现）：
   2. **分支返回类型不一致**不会被隐式强转掩盖：测试中 `expr` 基例 seed 为 `long long` 而二元重载返回 `int` 时，`TypedRuleFor` 为 false；多分支确实需要统一返回类型。
   3. **不能沿用旧 `expr_result_t` / `bound_rule::result_type` 给新识别做约束**：旧 `alt_result` 用 `all_same_v` 强制要求两个分支的**识别体表达式结果类型**相同（例如左递归分支 seq 为 `tuple<...>`、基例分支为 `T` 时直接 static_assert），但新语义里这两支只需要各自的位置参数包分别命中返回同一 `R` 的 `reduce` 重载，不必让识别 AST 的 `result_type` 相等。因此新推导完全绕过旧 `E::result_type`/`produces_node` 对组合子的计算（仅对最终非组合子叶子查叶 `result_type`），使 `RULE(expr) { return (expr >> '+' >> term) | term; }` 这种剥离 `ACT` 的表达式类型本身可以存在。R1 识别器也绝不能为了节点/body 控制项去实例化旧 `produces_node`/`result_type`。
 
+**C++20 模板实现结构与 MSVC 实例化边界**：节点值推导用 `node_value<E>` 类偏特化只做 AST 形状模式分派、成员函数模板 `template<class G, class Ctx, class Actions, class Map> static consteval auto run()` 内写普通 `if constexpr` 控制流并返回 `box<T>`（`std::type_identity<T>`）或 `no_value`，公共基类（`VoidNodeValue`/`RepValueOf`/`OptValueOf`）复用重复形状逻辑，`commit`/`attempt` 一行转发。`node_value<E>` 只依赖 `E`（不随 `Map` 变化重复实例化外壳类），`Map`/`Ctx` 等变化环境放在 `run()` 模板参数上。主模板 `run()` 只对真正的叶子实例化，因此不需要旧 `IsSemanticCombinator`、`HasSemanticValue`、`Enable = void` 占位，也不需要把 4 个分支 14 个 `requires` 特化手工取反。
+这里有一条实测确认的 **MSVC 19.51 硬约束**（已写入 `semantic_reduce_typed.h` 顶部注释，后续维护不得违反）：`G` 继承 `recognition_grammar<G>`（无 `G::node_type`）时，`bound_rule<G, Tag, Skip>` 类体一旦被完整实例化就报错——MSVC 会提前检查成员别名模板 `result_type` 里的 `G::node_type`。触发源包括：`seq`/`alt` 类体实例化（`slot<T, I>` 按值持有 `T` 从而连带实例化 `bound_rule`）、对绑定 AST 调 `is_container_v`/`map_children`/`expr_result`，以及**把含 `bound_rule` 的 `typelist` 或 `type_identity<bound_rule>` 作为函数实参按值传入**。安全的做法（当前实现严格遵守）是：类模板偏特化匹配（`node_value<seq<...>>`、`AllBranchesMatch<..., typelist<B...>, ...>`）与零值参 `consteval` 函数/静态 `run()`（AST 类型只放模板实参，按值函数实参只传 `box<V>`/`no_value` 或仅含 `RuleBinding`/规则 Tag 的 `typelist`）。`ExprRefs` 仍只在未绑定 AST（子节点是 `rule_ref` 而非 `bound_rule`，无 `result_type`）上用 `is_container_v` 收集引用，保持安全分工；`ListSize`/`list_size_v` 已删（直接用 `typelist::size`）。
+
 #### 12.5.4 R2 编译规模注意点
 
-R0 的 `InferenceData<G, RootTag, Actions>` 是按**单次顶层查询根**的可达规则集计算映射，证明了语义可行；R2 正式接入 typed 归约时必须做两件事控制大文法（如 yueshi 上百条规则）的实例化量：
+R0 的 `InferenceData<G, RootTag, Ctx, Actions>` 是按**单次顶层查询根和输入 `Ctx`** 的可达规则集计算映射，证明了语义可行。编译器按模板特化参数缓存实例化：同一 TU 内对同一 `(G, RootTag, Ctx, Actions)` 的 `parse(ctx, a)` 与 `parsed.reduce(a)` 重复查询共享同一份 `InferenceData` 实例，不会每次从头重算；真正的重复计算来自**不同查询根 Tag 各自对重叠可达集各跑一遍不动点**（以及松弛中间不同 `Map` 产生的 `relax_pass`/`relax_tag` 函数特化）。R2 正式接入 typed 归约时必须做两件事控制大文法（如 yueshi 上百条规则）的实例化量：
 
-- **按 `(G, Actions)`（或静态规则计划实例）缓存共享的类型映射**，不要在每个子规则的归约函数模板里各自从头求一次可达集合不动点。否则 `k` 个子规则各自重算最坏接近 `O(k · N²)` 次候选特化。可以在 `rule_plan.h` 为每个计划保存一次 `InferenceData` 类型，所有子规则只从这张映射表取 `R_child`。
-- **控制嵌套模板深度与分轮工作**：当前 `FixedPointMap`/`RelaxPass` 结构体链的嵌套深度约为 `N`（规则数），单轮内只对未绑定规则做候选计算；对 `N` 接近上千的超大规则集仍有接近 MSVC 默认模板深度（1024）的风险。必要时按强连通分量（SCC）做凝聚图拓扑归并：只对每个循环 SCC 做不动点，SCC 之间是 DAG 无环传播，可显著缩短递归链并缩小单点不动点规模。R2 接入 yueshi AST/bytecode 文法时应把“同一 `(G, Actions)` 实例化一次类型映射”和编译耗时列入验收。
+- **按 `(G, Ctx, Actions)`（或静态规则计划实例）共享一张覆盖所需规则的类型映射**，不要在每个子规则的归约函数模板里各自以不同根从头求一次可达集合不动点。否则 `k` 个不同根查询各自重算重叠可达集，最坏接近 `O(k · N²)` 次候选计算。可以在 `rule_plan.h` 为每个计划保存一次共享映射类型，所有子规则只从这张映射表取 `R_child`（子规则内部查表走纯查表 `lookup_rule`，不展开其它规则 `body()`）。
+- **控制嵌套模板深度与分轮工作**：`fixed_point_map` 已改为 `if constexpr (std::is_same_v<NextMap, Map>)` 提前收敛退出的 `consteval` 函数模板，不动点外层递归深度是实际收敛轮数 `d`（通常远小于 `N`，因为 `ReachableTags` 把 `Seen` 前插使 `tags` 大致依赖在前，非循环 DAG 常 1～2 轮收敛），最坏循环图至多 `N` 轮；`relax_pass` 单轮按 `Tags` 逐个串联（深度 `O(|U|)`）；`ReachableTags` 的 `next_frontier` 未预去重，重复 Tag 在后续轮弹出跳过，其链深上界是**累计入队的规则引用次数**（扇入密集的大图会大于 `N`）。对 `N` 接近上千且引用密集的超大规则集仍有接近 MSVC 默认模板深度（1024）的风险。必要时按强连通分量（SCC）做凝聚图拓扑归并对入队去重：只对每个循环 SCC 做不动点，SCC 之间是 DAG 无环传播，可同时缩短 `ReachableTags` 与不动点链并缩小单点规模。R2 接入 yueshi AST/bytecode 文法时应把“同一 `(G, Ctx, Actions)` 共享一次类型映射”和编译耗时列入验收。
 
 ### 12.6 验证记录
 
@@ -578,8 +586,9 @@ R0 的 `InferenceData<G, RootTag, Actions>` 是按**单次顶层查询根**的�
     ctest --test-dir build-r0-msvc -C Release -R '^peglib_recognition_table_test$' --output-on-failure
     ```
   - 定向构建 `peglib_recognition_table_test`（链接仓库 `/W4 /WX /utf-8 /bigobj` 严格测试选项）与 `peglib_recognition_r0_probe_1`、`_2`、`_3`（三个 OBJECT 目标均在默认 `ALL` 集合中，跨编译器持续校验 API 示例）通过。
-  - `peglib_recognition_table_test` 独立可执行测试 **11 个 test case 全通过**（246 个断言），覆盖：checked 类型溢出与 28/16/12 B 布局、`grammar_rule_id` 与全局注册隔离、memo 冲突三元链/中头尾 unlink/去重/强异常 rehash 篡改检测、`SkipMode` 键区分、`evaluating` 重入与 LIFO 检查、终态不可覆盖、fail/abort 轻量缓存、跨 64 次扩容 `EntryRef` 与 body 稳定、`Mark` 回溯后 memo/body 保留与命中不复制 body、非法 rewind 验证前不改状态、子规则失败根无部分根、Scope cut/reach/pred/attempt 隔离与规则 cut 边界、视图与游标栈操作及异常、`ParseResult` move-only/默认失败状态、typed 推导各正负案例、固定 V 与 move-only hooks 检测、`ActionContext`/`ArgRange` 行为及所有公开 `parse`/`reduce`/`recognize` 精确 `decltype` 与负向 concept。
+  - `peglib_recognition_table_test` 独立可执行测试 **16 个 test case 全通过**（279 个断言），覆盖：checked 类型溢出与 28/16/12 B 布局、`grammar_rule_id` 与全局注册隔离、memo 冲突三元链/中头尾 unlink/去重/强异常 rehash 篡改检测、`SkipMode` 键区分、`evaluating` 重入与 LIFO 检查、终态不可覆盖、fail/abort 轻量缓存、跨 64 次扩容 `EntryRef` 与 body 稳定、memo 命中（最外层 match/fail 命中与嵌套命中）后的 `m_position`/`m_root` 约定、`Mark` 回溯后 memo/body 保留与命中不复制 body、非法 rewind 验证前不改状态、子规则失败根无部分根、Scope cut/reach/pred/attempt 隔离与规则 cut 边界（含 `ScopeStack` 显式边界参数与表/`RecognizerContext` 的 `cut_active()`/`cut_here()` 封装）、视图与游标栈操作及异常、`ParseResult` move-only/默认失败状态、typed 推导各正负案例、**declared 锚点不被 `Map` 透明候选遮蔽且与声明顺序/查询根无关**（回归）、**无 `element_type` 文法按真实输入 `Ctx` 推导 token 叶子与 `parse`/`ParseResult::reduce` 类型**（回归）、**`FixedValueActions`/`TypedRuleFor`/hook 检测的 `Actions` cvref 一致性**（回归）、reduce 值类别契约（move-only 按值、`T&&`、`const T&` 匹配而非 const 左值引用不匹配；`T&&` 与 `const T&` 并存选中 `T&&`）与 `reduce` 返回引用的 `remove_cvref` 结果类型、`commit`/`attempt` 包裹 `seq` 的位置参数透传与子规则返回 `std::tuple` 不拆参（回归）、固定 V 与 move-only hooks 检测、`ActionContext` 构造约束（`mark`/`input_size` 与复合 `slice` 要求）与无 `PEG_START` 文法的 `parse` 重载门控、`ActionContext`/`ArgRange` 行为及所有公开 `parse`/`reduce`/`recognize` 精确 `decltype` 与负向 concept。
   - 7 个新头文件每一个单独 `#include`（单头及与 `peglib.h` 组合两种）以 MSVC `/std:c++20 /EHsc /O2 /W4 /WX /utf-8`（不带 `/bigobj`）编译成 `.obj` 通过。
+  - **评审修正后复验（同日，MSVC 19.51.36260）**：修正锚点被 `Map` 遮蔽/单调性破坏、叶子默认猜 `char` 而不用真实 `Ctx`、`TypedRuleFor`/`FixedValueActions` cvref 不一致三处推导缺陷，完成上述 C++20 推导重构，并修 `ScopeStack` `boundary` 默认值、`lookup_or_open` 命中 `m_position`/`m_root`、`checked_u32` 重复实现、`ActionContext` 构造约束与 `parse.h` 默认模板参数简化后：4 个 R0 目标 Release 重新构建通过，CTest `peglib_recognition_table_test` 通过（**16 用例 / 279 断言**）；7 个头文件单头与 `peglib.h` 组合共 14 个 TU 及 `test/tidy_check.cpp` 以 `/std:c++20 /EHsc /O2 /W4 /WX /utf-8`（不带 `/bigobj`）直接 `cl /c` 编译通过；`recognition_table_test.cpp` 另以 `/Od /D_DEBUG /W4 /WX` 编译通过；全部改动 `.h`/`.cpp` 通过 `clang-format 22.1.3 --style=file --dry-run -Werror` 与 `include/` ASCII 检查。另用 `git show HEAD:...` 提取修正前三头做负面对照编译，确认旧实现确实产出锚点父规则类型 `long long`（应 `int`）、token `parse` 捷径 `std::optional<char>`（应 `std::optional<int>`）与 `TypedRuleFor<..., FixedV&> == true`（应 `false`），证明新回归测试确实锁住这三处缺陷。本轮按任务要求未重跑 Clang/clang-tidy 与 GCC；下文 clang-tidy 22.1.3 的 0 诊断记录对应修正前 R0 初版，后续提交 CI 前仍须按 CI compile database 复跑 tidy。
 
 #### 本地 R0 构建/测试依赖边界（为什么不全跑旧 ALL / 全部 CTest）
 
@@ -641,16 +650,16 @@ powershell -NoProfile -ExecutionPolicy Bypass `
 - 方法：`vswhere` 找最新带 MSVC x64 工具集的 VS，执行一次 `vcvars64.bat` 导出环境；每次样本直接启动 `cl.exe` 进程（`UseShellExecute=false`、`CreateNoWindow=true`，stdout/stderr 异步读取防死锁），**不计 vcvars 与 MSBuild 时间**。flags 为 `/nologo /std:c++20 /EHsc /O2 /DNDEBUG /W4 /WX /utf-8`，**故意不加 `/bigobj`**。编译耗时为该 `cl.exe` 进程墙钟时间（含进程创建）；峰值工作集为运行期 5 ms 轮询 `WorkingSet64` 最大值与退出前句柄可读的 `PeakWorkingSet64` 较大者（MSVC 14.51 在 `cl.exe` 进程内编译单 TU，不派生 `c1xx.exe`）；规模指标为生成的 `.obj` 字节数。
 - **口径限制**：R0 的 `parse`/`reduce`/`seal` 只有声明没有定义，本表测量的是**头文件解析 + C++20 约束/不动点类型推导 + 调用点与返回对象（如 `std::optional<move-only>`）封装代码**的编译成本与目标文件规模，不是 R1 识别器函数体或 R2 递归归约函数体的最终代码生成规模；R1/R2 必须用同一脚本/文法重新测量并对比。
 
-实测 3 个样本（2026-12-24，`cl.exe` FileVersion `19.51.36260.0`）：
+评审修正（含 `Ctx` 进推导、`ParseResult` 第三模板参数与 `consteval` 不动点重构）后重新实测 3 个样本（2026-12-24，`cl.exe` FileVersion `19.51.36260.0`）：
 
 | 模式 | 3 次编译耗时（ms） | 耗时 min–max（ms） | 峰值 WS 字节范围 | 峰值 WS（MiB，约） | `.obj` 字节 |
 |---|---|---|---|---|---:|
-| 1 `typed` | 1241 / 1204 / 1219 | 1204–1241 | 168,275,968–168,411,136 | 160.5–160.6 | **34,897** |
-| 2 `value_type` | 1206 / 1190 / 1175 | 1175–1206 | 166,219,776–167,153,664 | 158.5–159.4 | **34,859** |
-| 3 `all+reuse` | 1235 / 1215 / 1254 | 1215–1254 | 168,005,632–168,099,840 | 160.2–160.3 | **48,275** |
+| 1 `typed` | 1248 / 1245 / 1232 | 1232–1248 | 167,493,632–168,480,768 | 159.8–160.7 | **35,112** |
+| 2 `value_type` | 1220 / 1176 / 1241 | 1176–1241 | 166,252,544–167,301,120 | 158.6–159.6 | **35,046** |
+| 3 `all+reuse` | 1265 / 1249 / 1237 | 1237–1265 | 169,238,528–170,299,392 | 161.4–162.4 | **48,778** |
 
 观察（仅作后续阶段对照，不设性能硬门）：
 
-- 固定 V 与 typed 单模式耗时接近（最小值差约 29 ms），说明 R0 类型契约本身轻量，无 C1202/模板深度问题，也无需 `/bigobj`。
-- 三消费者+全组合 `.obj`（48,275 B）比单模式（约 34.9 KB）大约 **+38%**，但比两份独立模式 `.obj` 直接相加（69,756 B）少约 **30.8%**，符合“公共 `ParseResult`/表声明与调用胶水在 TU 内合并”的预期。峰值内存模式间差异在 1% 左右。
+- 固定 V 与 typed 单模式耗时接近（最小值差约 56 ms，区间重叠），与修正前 R0 初版基线（min 约 1,175–1,204 ms、约 160 MiB、`.obj` 34.9/34.9/48.3 KB）相比耗时与峰值内存基本持平，说明 C++20 偏特化 + `consteval` 重构没有带来编译规模回退；无 C1202/模板深度问题，也无需 `/bigobj`。
+- 三消费者+全组合 `.obj`（48,778 B）比单模式（约 35.0–35.1 KB）大约 **+39%**，但比两份独立模式 `.obj` 直接相加（70,158 B）少约 **30.5%**，符合“公共 `ParseResult`/表声明与调用胶水在 TU 内合并”的预期。峰值内存模式间差异在 1% 左右。
 - 头文件行数已在上表列出；后续 R1/R2 每阶段用同一探针重跑本脚本，观察识别函数体实例化一次与多个 Actions 各自归约实例化的真实增量，再决定共享计划拆分粒度。

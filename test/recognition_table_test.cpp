@@ -3,9 +3,11 @@
 
 #include "doctest.h"
 
+#include <concepts>
 #include <memory>
 #include <optional>
 #include <string>
+#include <tuple>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -316,6 +318,11 @@ TEST_CASE("recognition: lookup_or_open states, skip keys, reentry and immutabili
     CHECK(hit.entry == nested.entry);
     CHECK(table.open_rule_count() == 0);
     CHECK(table.entry_count() == entries_before_hit);
+    // A top-level match hit resumes table position at entry.source_end and
+    // records the hit entry as root (matching miss -> succeed).
+    CHECK(table.position() == 4);
+    CHECK(table.mark().input_position == 4);
+    CHECK(table.root_ref() == hit.entry);
 
     Lookup failing = table.lookup_or_open(rule, SkipMode::no_skip, 20);
     REQUIRE(failing.evaluate);
@@ -327,6 +334,24 @@ TEST_CASE("recognition: lookup_or_open states, skip keys, reentry and immutabili
     CHECK(fail_hit.status == MatchStatus::abort);
     CHECK_FALSE(fail_hit.evaluate);
     CHECK(fail_hit.entry == failing.entry);
+    CHECK(table.position() == 20);
+    CHECK(table.root_ref().is_nil());
+    CHECK(table.invariants_hold());
+
+    // A nested memo hit updates position to the matched end for table.mark(),
+    // but leaves m_root for the enclosing open rule to publish on succeed.
+    Lookup outer_again = table.lookup_or_open(other_rule, SkipMode::no_skip, 100);
+    REQUIRE(outer_again.evaluate);
+    Lookup nested_hit = table.lookup_or_open(rule, SkipMode::skip, 3);
+    CHECK_FALSE(nested_hit.evaluate);
+    CHECK(nested_hit.matched());
+    CHECK(table.position() == 4);
+    CHECK(table.mark().input_position == 4);
+    CHECK(table.root_ref().is_nil());
+    CHECK(table.invariants_hold());
+    table.push_child(nested_hit.entry);
+    table.succeed(outer_again.entry, 100 + 4);
+    CHECK(table.root_ref() == outer_again.entry);
     CHECK(table.invariants_hold());
 }
 
@@ -478,32 +503,33 @@ TEST_CASE("recognition: failed outer root publishes no partial root entry")
 TEST_CASE("recognition: ScopeStack cut, floor, isolation and rewind")
 {
     ScopeStack scopes;
-    scopes.push(ScopeKind::commit, 5);
-    CHECK_FALSE(scopes.cut_active());
-    scopes.apply_cut(true);
-    CHECK(scopes.cut_active());
-    CHECK(scopes.cut_here());
+    scopes.push(ScopeKind::commit, 5, 0);
+    CHECK_FALSE(scopes.cut_active(0));
+    scopes.apply_cut(true, 0);
+    CHECK(scopes.cut_active(0));
+    CHECK(scopes.cut_here(0));
 
-    scopes.push(ScopeKind::alt, 8);
+    scopes.push(ScopeKind::alt, 8, 0);
     CHECK(scopes.top().armed_at_entry);
-    CHECK_FALSE(scopes.cut_here());
+    CHECK_FALSE(scopes.cut_here(0));
+    CHECK_FALSE(scopes.cut_active(1));
     scopes.rewind_to(1);
     CHECK(scopes.depth() == 1);
-    CHECK(scopes.cut_active());
+    CHECK(scopes.cut_active(0));
 
     ScopeStack isolated;
-    isolated.push(ScopeKind::commit, 0);
-    isolated.apply_cut(true);
-    isolated.push(ScopeKind::pred, 3);
-    CHECK_FALSE(isolated.cut_active());
+    isolated.push(ScopeKind::commit, 0, 0);
+    isolated.apply_cut(true, 0);
+    isolated.push(ScopeKind::pred, 3, 0);
+    CHECK_FALSE(isolated.cut_active(0));
     isolated.pop();
-    CHECK(isolated.cut_active());
-    isolated.push(ScopeKind::attempt, 4);
-    CHECK_FALSE(isolated.cut_active());
+    CHECK(isolated.cut_active(0));
+    isolated.push(ScopeKind::attempt, 4, 0);
+    CHECK_FALSE(isolated.cut_active(0));
     isolated.pop();
 
     ScopeStack rep;
-    rep.push(ScopeKind::rep, 10);
+    rep.push(ScopeKind::rep, 10, 0);
     rep.iteration_matched(15);
     CHECK(rep.top().start == 15);
     CHECK(rep.lowest_reach(20) == 15);
@@ -520,21 +546,61 @@ TEST_CASE("recognition: ScopeStack cut, floor, isolation and rewind")
     table.cut();
     CHECK_FALSE(table.scopes().at(0).cut);
     CHECK_FALSE(table.scopes().cut_active(1));
+    CHECK_FALSE(table.cut_active());
+    CHECK_FALSE(table.cut_here());
     table.close_scope();
     table.fail(inner.entry, MatchStatus::fail);
     table.cut();
     CHECK(table.scopes().at(0).cut);
+    CHECK(table.cut_active());
+    CHECK(table.cut_here());
     table.fail(outer.entry, MatchStatus::abort);
+
+    // Table and RecognizerContext cut_active/cut_here use the innermost open
+    // rule's entry scope boundary rather than raw whole-stack depth 0.
+    std::string cut_input{"abc"};
+    peg::Context<char> cut_ctx{cut_input};
+    Table table2;
+    RecognizerContext rctx2{&cut_ctx, &table2};
+    Lookup outer2 = table2.lookup_or_open(rid(32), SkipMode::no_skip, 0);
+    table2.open_scope(ScopeKind::commit); // record 0, outer rule boundary = 0
+    rctx2.cut();
+    CHECK(rctx2.cut_active());
+    CHECK(rctx2.cut_here()); // record 0 was not armed at its own entry
+
+    Lookup inner2 = table2.lookup_or_open(rid(33), SkipMode::no_skip, 0); // boundary = 1
+    table2.open_scope(ScopeKind::alt);                                    // record 1
+    CHECK_FALSE(table2.cut_active()); // outer commit at record 0 is below inner boundary
+    CHECK_FALSE(table2.cut_here());
+
+    table2.open_scope(ScopeKind::commit); // record 2, armed_at_entry = false
+    rctx2.cut();                          // arms record 2 above inner boundary 1
+    CHECK(table2.cut_active());
+    CHECK(table2.cut_here());
+
+    table2.open_scope(ScopeKind::alt); // record 3, armed_at_entry = true
+    CHECK(table2.cut_active());
+    CHECK_FALSE(table2.cut_here()); // innermost scope was entered already armed
+
+    table2.close_scope();
+    table2.close_scope();
+    CHECK_FALSE(table2.cut_active()); // record 2 commit popped; back to record 1 alt
+    table2.close_scope();
+    table2.fail(inner2.entry, MatchStatus::fail);
+    CHECK(table2.cut_active()); // back in outer rule: record 0 commit still armed
+    table2.close_scope();
+    table2.fail(outer2.entry, MatchStatus::fail);
+    CHECK(table2.invariants_hold());
 
     // rewind drops scopes opened after mark but retains committed outer cut.
     ScopeStack rewind_scopes;
-    rewind_scopes.push(ScopeKind::commit, 0);
+    rewind_scopes.push(ScopeKind::commit, 0, 0);
     const std::size_t mark_depth = rewind_scopes.depth();
-    rewind_scopes.push(ScopeKind::alt, 2);
-    rewind_scopes.apply_cut(true);
+    rewind_scopes.push(ScopeKind::alt, 2, 0);
+    rewind_scopes.apply_cut(true, 0);
     rewind_scopes.rewind_to(mark_depth);
     CHECK(rewind_scopes.depth() == 1);
-    CHECK(rewind_scopes.cut_active());
+    CHECK(rewind_scopes.cut_active(0));
 }
 
 TEST_CASE("recognition: views, EntryCursor and ParseResult contracts")
@@ -910,8 +976,10 @@ TEST_CASE("recognition: public parse/reduce/recognize signature types")
     using Ctx = peg::Context<char>;
     using StartResult = decltype(ChainCalc::parse(std::declval<Ctx&>()));
     using RuleResult = decltype(ChainCalc::parse(ChainCalc::number, std::declval<Ctx&>()));
-    static_assert(std::is_same_v<StartResult, peg::ParseResult<ChainCalc, ChainCalc::expr_tag>>);
-    static_assert(std::is_same_v<RuleResult, peg::ParseResult<ChainCalc, ChainCalc::number_tag>>);
+    static_assert(
+        std::is_same_v<StartResult, peg::ParseResult<ChainCalc, ChainCalc::expr_tag, Ctx>>);
+    static_assert(
+        std::is_same_v<RuleResult, peg::ParseResult<ChainCalc, ChainCalc::number_tag, Ctx>>);
 
     static_assert(std::is_same_v<decltype(ChainCalc::parse(std::declval<Ctx&>(),
                                                            std::declval<ChainTypedA&>())),
@@ -937,8 +1005,347 @@ TEST_CASE("recognition: public parse/reduce/recognize signature types")
                                  MoveBox>);
 
     // An unsupported typed rule result cleanly removes shortcut and reduce.
-    using Unsupported = peg::ParseResult<ChainCalc, ChainCalc::term_tag>;
+    using Unsupported = peg::ParseResult<ChainCalc, ChainCalc::term_tag, Ctx>;
     static_assert(!HasReduceCall<Unsupported, NumberOnlyTyped>);
     static_assert(!HasRuleShortcutCall<ChainCalc, ChainCalc::term_tag, NumberOnlyTyped>);
+}
+
+// ---- R0 review regression fixtures ----------------------------------------
+
+// Two grammars differing in rule declaration order: anchored has declared
+// std::string but a body whose transparent candidate is num's long long.
+// Neither Map insertion nor query root may let long long shadow std::string.
+struct AnchorShadowOrderA : peg::recognition_grammar<AnchorShadowOrderA>
+{
+    RULE(num) { return +tok(digit); };
+    RULE(anchored, std::string) { return num; };
+    RULE(parent) { return anchored; };
+    RULE(pair_rule) { return anchored >> parent; };
+    PEG_START(parent);
+};
+
+struct AnchorShadowOrderB : peg::recognition_grammar<AnchorShadowOrderB>
+{
+    RULE(pair_rule) { return anchored >> parent; };
+    RULE(parent) { return anchored; };
+    RULE(anchored, std::string) { return num; };
+    RULE(num) { return +tok(digit); };
+    PEG_START(parent);
+};
+
+template<class G>
+struct AnchorShadowActions
+{
+    long long reduce(typename G::num_tag, peg::Span, std::vector<char>);
+    int reduce(typename G::parent_tag, peg::Span, std::string);
+    double reduce(typename G::pair_rule_tag, peg::Span, std::string, int);
+};
+
+struct TokenNoAlias : peg::recognition_grammar<TokenNoAlias>
+{
+    RULE(one) { return tok(any); };
+    RULE(many) { return +tok(any); };
+    PEG_START(one);
+};
+
+struct TokenNoAliasTyped
+{
+    int reduce(TokenNoAlias::one_tag, peg::Span, TokenElement t);
+    int reduce(TokenNoAlias::many_tag, peg::Span, std::vector<TokenElement> v);
+};
+
+struct MinimalTokenContext
+{
+    using value_type = TokenElement;
+};
+
+struct ValueCatGrammar : peg::recognition_grammar<ValueCatGrammar>
+{
+    RULE(base) { return +tok(digit); };
+    RULE(moved_pair) { return base >> base; };
+    RULE(rvalue_ref) { return base >> base; };
+    RULE(lvalue_only) { return base >> base; };
+    PEG_START(moved_pair);
+};
+
+struct ValueCatActions
+{
+    MoveBox reduce(ValueCatGrammar::base_tag, peg::Span, std::vector<char>);
+    MoveBox reduce(ValueCatGrammar::moved_pair_tag, peg::Span, MoveBox, MoveBox);
+    int reduce(ValueCatGrammar::rvalue_ref_tag, peg::Span, MoveBox&&, const MoveBox&);
+    long long reduce(ValueCatGrammar::lvalue_only_tag, peg::Span, MoveBox&, MoveBox&);
+};
+
+struct OverloadGrammar : peg::recognition_grammar<OverloadGrammar>
+{
+    RULE(text, std::string) { return +alpha; };
+    RULE(pick) { return text; };
+    PEG_START(pick);
+};
+
+struct RvalueFirstActions
+{
+    int reduce(OverloadGrammar::pick_tag, peg::Span, std::string&&);
+    long long reduce(OverloadGrammar::pick_tag, peg::Span, const std::string&);
+};
+
+struct ConstRefActions
+{
+    long long reduce(OverloadGrammar::pick_tag, peg::Span, const std::string&);
+};
+
+struct RefResultActions
+{
+    const int& reduce(OverloadGrammar::pick_tag, peg::Span, std::string);
+};
+
+struct TupleCommitGrammar : peg::recognition_grammar<TupleCommitGrammar>
+{
+    RULE(num) { return +tok(digit); };
+    RULE(committed) { return commit(num >> num); };
+    RULE(attempted) { return attempt(num >> num); };
+    RULE(tuple_child) { return num; };
+    RULE(tuple_parent) { return tuple_child >> num; };
+    PEG_START(tuple_parent);
+};
+
+struct TupleCommitActions
+{
+    int reduce(TupleCommitGrammar::num_tag, peg::Span, std::vector<char>);
+    long long reduce(TupleCommitGrammar::committed_tag, peg::Span, int, int);
+    double reduce(TupleCommitGrammar::attempted_tag, peg::Span, int, int);
+    std::tuple<int, int> reduce(TupleCommitGrammar::tuple_child_tag, peg::Span, int);
+    short reduce(TupleCommitGrammar::tuple_parent_tag, peg::Span, std::tuple<int, int>, int);
+};
+
+struct VoidValueActions
+{
+    using value_type = void;
+};
+
+struct MissingMarkInput
+{
+    std::size_t input_size() const noexcept { return 0; }
+};
+
+struct MissingSizeInput
+{
+    std::size_t mark() const noexcept { return 0; }
+};
+
+struct NonStringSliceInput
+{
+    std::size_t mark() const noexcept { return 3; }
+    std::size_t input_size() const noexcept { return 7; }
+    int slice(peg::Span) const noexcept { return 42; } // not convertible to std::string
+};
+
+struct NoStartGrammar : peg::recognition_grammar<NoStartGrammar>
+{
+    RULE(only, int) { return digit; };
+};
+
+struct EmptyTypedActions
+{};
+
+template<class G, class Ctx>
+concept HasStartOnlyParse = requires(Ctx& c) { G::parse(c); };
+
+template<class G, class Ctx, class A>
+concept HasStartShortcutParse = requires(Ctx& c, A& a) { G::parse(c, a); };
+
+TEST_CASE("recognition: declared anchors are never shadowed by inferred map entries")
+{
+    using ActsA = AnchorShadowActions<AnchorShadowOrderA>;
+    using ActsB = AnchorShadowActions<AnchorShadowOrderB>;
+
+    static_assert(peg::TypedRuleFor<AnchorShadowOrderA, AnchorShadowOrderA::num_tag, ActsA>);
+    static_assert(peg::TypedRuleFor<AnchorShadowOrderA, AnchorShadowOrderA::parent_tag, ActsA>);
+    static_assert(peg::TypedRuleFor<AnchorShadowOrderA, AnchorShadowOrderA::pair_rule_tag, ActsA>);
+    static_assert(
+        std::is_same_v<
+            peg::rule_semantic_value_t<AnchorShadowOrderA, AnchorShadowOrderA::num_tag, ActsA>,
+            long long>);
+    static_assert(
+        std::is_same_v<
+            peg::rule_semantic_value_t<AnchorShadowOrderA, AnchorShadowOrderA::anchored_tag, ActsA>,
+            std::string>);
+    static_assert(
+        std::is_same_v<
+            peg::rule_semantic_value_t<AnchorShadowOrderA, AnchorShadowOrderA::parent_tag, ActsA>,
+            int>);
+    static_assert(std::is_same_v<peg::rule_semantic_value_t<AnchorShadowOrderA,
+                                                            AnchorShadowOrderA::pair_rule_tag,
+                                                            ActsA>,
+                                 double>);
+
+    // Reversed declaration order and a different query root give the same
+    // per-rule types (monotonicity / root independence of Map).
+    static_assert(
+        std::is_same_v<
+            peg::rule_semantic_value_t<AnchorShadowOrderB, AnchorShadowOrderB::parent_tag, ActsB>,
+            int>);
+    static_assert(std::is_same_v<peg::rule_semantic_value_t<AnchorShadowOrderB,
+                                                            AnchorShadowOrderB::pair_rule_tag,
+                                                            ActsB>,
+                                 double>);
+    static_assert(
+        std::is_same_v<
+            peg::rule_semantic_value_t<AnchorShadowOrderB, AnchorShadowOrderB::anchored_tag, ActsB>,
+            std::string>);
+
+    // An anchor is valid for typed Actions even when Actions has no overloads.
+    static_assert(
+        peg::TypedRuleFor<AnchorShadowOrderA, AnchorShadowOrderA::anchored_tag, EmptyTypedActions>);
+}
+
+TEST_CASE("recognition: real Ctx drives leaf value types without element_type")
+{
+    using TokenCtx = peg::Context<TokenElement>;
+    static_assert(
+        peg::TypedRuleFor<TokenNoAlias, TokenNoAlias::one_tag, TokenNoAliasTyped, TokenCtx>);
+    static_assert(std::is_same_v<peg::rule_semantic_value_t<TokenNoAlias,
+                                                            TokenNoAlias::one_tag,
+                                                            TokenNoAliasTyped,
+                                                            TokenCtx>,
+                                 int>);
+    static_assert(std::is_same_v<peg::rule_semantic_value_t<TokenNoAlias,
+                                                            TokenNoAlias::many_tag,
+                                                            TokenNoAliasTyped,
+                                                            MinimalTokenContext>,
+                                 int>);
+
+    // parse(ctx, actions) uses TokenElement from ctx (not the default char guess).
+    static_assert(std::is_same_v<decltype(TokenNoAlias::parse(std::declval<TokenCtx&>(),
+                                                              std::declval<TokenNoAliasTyped&>())),
+                                 std::optional<int>>);
+    static_assert(std::is_same_v<decltype(TokenNoAlias::parse(TokenNoAlias::many,
+                                                              std::declval<TokenCtx&>(),
+                                                              std::declval<TokenNoAliasTyped&>())),
+                                 std::optional<int>>);
+
+    using TableResult = decltype(TokenNoAlias::parse(std::declval<TokenCtx&>()));
+    static_assert(std::is_same_v<TableResult,
+                                 peg::ParseResult<TokenNoAlias, TokenNoAlias::one_tag, TokenCtx>>);
+    static_assert(std::is_same_v<decltype(std::declval<TableResult&>().reduce(
+                                     std::declval<TokenNoAliasTyped&>())),
+                                 int>);
+
+    using ManyTableResult =
+        decltype(TokenNoAlias::parse(TokenNoAlias::many, std::declval<TokenCtx&>()));
+    static_assert(std::is_same_v<ManyTableResult,
+                                 peg::ParseResult<TokenNoAlias, TokenNoAlias::many_tag, TokenCtx>>);
+    static_assert(std::is_same_v<decltype(std::declval<ManyTableResult&>().reduce(
+                                     std::declval<TokenNoAliasTyped&>())),
+                                 int>);
+}
+
+TEST_CASE("recognition: Actions cvref handling and reduce value-category contract")
+{
+    // FixedValueActions strips cvref, so TypedRuleFor stays false for all cvrefs.
+    static_assert(peg::FixedValueActions<FixedMoveActions&>);
+    static_assert(peg::FixedValueActions<const FixedMoveActions&>);
+    static_assert(peg::FixedValueActions<FixedMoveActions&&>);
+    static_assert(!peg::FixedValueActions<VoidValueActions&>);
+    static_assert(!peg::FixedValueActions<const VoidValueActions>);
+    static_assert(!peg::TypedRuleFor<ChainCalc, ChainCalc::expr_tag, FixedMoveActions&>);
+    static_assert(!peg::TypedRuleFor<ChainCalc, ChainCalc::expr_tag, const FixedMoveActions&>);
+    static_assert(peg::TypedRuleFor<ChainCalc, ChainCalc::expr_tag, ChainTypedA&>);
+    static_assert(peg::TypedRuleFor<ChainCalc, ChainCalc::expr_tag, const ChainTypedA&>);
+    static_assert(peg::has_value_enter_v<FixedMoveActions&, ChainCalc::expr_tag>);
+    static_assert(peg::value_reduce_fits_v<FixedMoveActions&, ChainCalc::expr_tag>);
+    static_assert(peg::has_value_make_optional_v<const FixedMoveActions&>);
+
+    // Move-only by-value, T&& and const T& overloads all match rvalue probing;
+    // non-const lvalue-reference-only overloads do not (multi-arg branch fails).
+    static_assert(
+        peg::TypedRuleFor<ValueCatGrammar, ValueCatGrammar::moved_pair_tag, ValueCatActions>);
+    static_assert(std::is_same_v<peg::rule_semantic_value_t<ValueCatGrammar,
+                                                            ValueCatGrammar::moved_pair_tag,
+                                                            ValueCatActions>,
+                                 MoveBox>);
+    static_assert(std::is_same_v<peg::rule_semantic_value_t<ValueCatGrammar,
+                                                            ValueCatGrammar::rvalue_ref_tag,
+                                                            ValueCatActions>,
+                                 int>);
+    static_assert(
+        !peg::TypedRuleFor<ValueCatGrammar, ValueCatGrammar::lvalue_only_tag, ValueCatActions>);
+
+    // Coexisting T&& and const T& overloads select T&& for rvalue arguments.
+    static_assert(std::is_same_v<peg::rule_semantic_value_t<OverloadGrammar,
+                                                            OverloadGrammar::pick_tag,
+                                                            RvalueFirstActions>,
+                                 int>);
+    static_assert(
+        std::is_same_v<
+            peg::rule_semantic_value_t<OverloadGrammar, OverloadGrammar::pick_tag, ConstRefActions>,
+            long long>);
+
+    // reduce returning a reference type deduces its remove_cvref value type.
+    using PickCtx = peg::Context<char>;
+    static_assert(std::is_same_v<peg::rule_semantic_value_t<OverloadGrammar,
+                                                            OverloadGrammar::pick_tag,
+                                                            RefResultActions>,
+                                 int>);
+    static_assert(std::is_same_v<decltype(OverloadGrammar::parse(
+                                     std::declval<PickCtx&>(), std::declval<RefResultActions&>())),
+                                 std::optional<int>>);
+}
+
+TEST_CASE("recognition: commit/attempt sequence args and tuple child arguments")
+{
+    static_assert(peg::TypedRuleFor<TupleCommitGrammar,
+                                    TupleCommitGrammar::committed_tag,
+                                    TupleCommitActions>);
+    static_assert(std::is_same_v<peg::rule_semantic_value_t<TupleCommitGrammar,
+                                                            TupleCommitGrammar::committed_tag,
+                                                            TupleCommitActions>,
+                                 long long>);
+    static_assert(std::is_same_v<peg::rule_semantic_value_t<TupleCommitGrammar,
+                                                            TupleCommitGrammar::attempted_tag,
+                                                            TupleCommitActions>,
+                                 double>);
+    // A child rule returning std::tuple<int, int> is ONE positional argument
+    // in its parent sequence, not split into two separate int arguments.
+    static_assert(std::is_same_v<peg::rule_semantic_value_t<TupleCommitGrammar,
+                                                            TupleCommitGrammar::tuple_parent_tag,
+                                                            TupleCommitActions>,
+                                 short>);
+
+    using Ctx = peg::Context<char>;
+    static_assert(
+        std::is_same_v<decltype(TupleCommitGrammar::parse(TupleCommitGrammar::tuple_child,
+                                                          std::declval<Ctx&>(),
+                                                          std::declval<TupleCommitActions&>())),
+                       std::optional<std::tuple<int, int>>>);
+}
+
+TEST_CASE("recognition: ActionContext constructor constraints and start-tag gating")
+{
+    static_assert(std::is_constructible_v<ActionContext, peg::Context<char>&>);
+    static_assert(!std::is_constructible_v<ActionContext, const peg::Context<char>&>);
+    static_assert(!std::is_constructible_v<ActionContext, MissingMarkInput&>);
+    static_assert(!std::is_constructible_v<ActionContext, MissingSizeInput&>);
+    static_assert(std::is_constructible_v<ActionContext, NonStringSliceInput&>);
+    static_assert(!std::is_constructible_v<ActionContext, NonStringSliceInput&&>);
+
+    NonStringSliceInput input;
+    ActionContext actx{input};
+    CHECK(actx.position() == 3);
+    CHECK(actx.input_size() == 7);
+    CHECK_THROWS_AS((void)actx.slice(peg::Span{0, 1}), std::logic_error);
+
+    using Ctx = peg::Context<char>;
+    static_assert(!HasStartOnlyParse<NoStartGrammar, Ctx>);
+    static_assert(!HasStartShortcutParse<NoStartGrammar, Ctx, EmptyTypedActions>);
+    static_assert(HasStartOnlyParse<ChainCalc, Ctx>);
+    static_assert(
+        std::is_same_v<decltype(NoStartGrammar::parse(NoStartGrammar::only, std::declval<Ctx&>())),
+                       peg::ParseResult<NoStartGrammar, NoStartGrammar::only_tag, Ctx>>);
+    static_assert(
+        std::is_same_v<decltype(NoStartGrammar::parse(NoStartGrammar::only,
+                                                      std::declval<Ctx&>(),
+                                                      std::declval<EmptyTypedActions&>())),
+                       std::optional<int>>);
 }
 } // namespace

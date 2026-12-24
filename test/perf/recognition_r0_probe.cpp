@@ -173,10 +173,12 @@ static_assert(peg::has_value_make_list_v<BytecodeLikeActions>);
 static_assert(peg::has_value_make_optional_v<BytecodeLikeActions>);
 
 // Explicit rule entry points and one-call shortcut types.
-using StartTableResult = decltype(Calc::parse(std::declval<peg::Context<char>&>()));
-static_assert(std::is_same_v<StartTableResult, peg::ParseResult<Calc, Calc::expr_tag>>);
-static_assert(std::is_same_v<decltype(Calc::parse(Calc::list, std::declval<peg::Context<char>&>())),
-                             peg::ParseResult<Calc, Calc::list_tag>>);
+using ProbeContext = peg::Context<char>;
+using StartTableResult = decltype(Calc::parse(std::declval<ProbeContext&>()));
+static_assert(
+    std::is_same_v<StartTableResult, peg::ParseResult<Calc, Calc::expr_tag, ProbeContext>>);
+static_assert(std::is_same_v<decltype(Calc::parse(Calc::list, std::declval<ProbeContext&>())),
+                             peg::ParseResult<Calc, Calc::list_tag, ProbeContext>>);
 
 #if RECOGNITION_PROBE_MODE == 1
 int probe_typed_only(peg::Context<char>& ctx, AstActions& ast)

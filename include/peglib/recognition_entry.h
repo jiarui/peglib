@@ -37,14 +37,6 @@ constexpr std::uint32_t checked_u32(std::size_t value, const char* what)
     return static_cast<std::uint32_t>(value);
 }
 
-constexpr std::uint32_t checked_u32_index(std::size_t value, const char* what)
-{
-    if (value >= max_recognition_offset) {
-        throw std::length_error{what};
-    }
-    return static_cast<std::uint32_t>(value);
-}
-
 } // namespace detail
 
 // Grammar-local rule identity. Unlike detail::rule_number(), ids are unique
@@ -277,10 +269,8 @@ public:
     {
         BodyItem item;
         item.kind_ = BodyItemKind::choice;
-        item.first_ =
-            detail::checked_u32_index(winner, "peglib: choice winner exceeds 32-bit range");
-        item.second_ =
-            detail::checked_u32_index(branch_end, "peglib: branch end exceeds 32-bit range");
+        item.first_ = detail::checked_u32(winner, "peglib: choice winner exceeds 32-bit range");
+        item.second_ = detail::checked_u32(branch_end, "peglib: branch end exceeds 32-bit range");
         return item;
     }
 
@@ -352,9 +342,9 @@ private:
         }
         BodyItem item;
         item.kind_ = kind;
-        item.first_ = detail::checked_u32_index(count, "peglib: count exceeds 32-bit range");
-        item.second_ = detail::checked_u32_index(begin, "peglib: range begin exceeds 32-bit range");
-        item.third_ = detail::checked_u32_index(end, "peglib: range end exceeds 32-bit range");
+        item.first_ = detail::checked_u32(count, "peglib: count exceeds 32-bit range");
+        item.second_ = detail::checked_u32(begin, "peglib: range begin exceeds 32-bit range");
+        item.third_ = detail::checked_u32(end, "peglib: range end exceeds 32-bit range");
         return item;
     }
 

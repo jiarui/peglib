@@ -16,7 +16,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `PEG_GRAMMAR` parse executors and ACT semantics are unchanged.
 - Opt-in `peg::recognition_grammar<G>` exposes target `G::parse(ctx)` / `G::parse(rule, ctx)` /
   `G::parse(ctx, actions)` / `G::parse(rule, ctx, actions)` and `G::recognize` signatures returning
-  `ParseResult<G, Tag>` or typed/optional values without ACT or grammar-wide `NodeType`. Function bodies
+  `ParseResult<G, Tag, Ctx>` or typed/optional values without ACT or grammar-wide `NodeType`. Function bodies
   for recognition, seal and reduction are declared-only until R1/R2. `ActionContext`, `ArgRange<V>`,
   `EntryView`/`EntryCursor`/`EntryRange`/`RecognitionView` and static optional-hook concepts are defined.
 - `RecognitionTable` implements checked `RuleId`/`EntryRef`/`Offset`/`ItemIndex`, 28-byte
@@ -26,6 +26,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - R0 typed-action research uses bounded type-map fixed-point relaxation plus full branch verification:
   non-recursive rules and direct/mutual recursive SCCs with a non-recursive seed branch can omit local
   `RULE(name, T)` result types; pure type cycles without an anchor fail cleanly (`TypedRuleFor` false).
+- R0 review hardening of type deduction and skeleton contracts:
+  `RULE(name, T)` anchors are skipped by relaxation and checked before `Map` in pure lookup, so inferred
+  candidates never shadow anchors and lookup stays monotone. Leaf types are deduced from the real input
+  `Ctx` (`ParseResult<G, Tag, Ctx>` carries it into `reduce`) rather than a default `char` guess;
+  `element_type` now only backs context-free default-`Ctx` queries. `FixedValueActions`, `TypedRuleFor` and
+  fixed-value hook traits normalize `Actions` cvref. Typed `reduce` parameter probing is documented and
+  locked to rvalue `std::declval<Args>()` (move-only by-value support; R2 must forward arguments with the
+  same value category) and `remove_cvref_t` return types. Deduction is restructured into `node_value<E>`
+  pattern specializations with `static consteval run()` returning `box<T>`/`no_value` and an early-exit
+  `consteval` fixed-point function (removing `TypeState`/`lookup_only`, the `rule_value` negation ladder and
+  the `collapse_t`/`flat_args_t` round trip that split tuple-valued children). `ScopeStack` cut interfaces
+  require an explicit `boundary`, with rule-boundary wrappers on `RecognitionTable`/`RecognizerContext`;
+  `lookup_or_open` memo hits set `m_position` to `entry.source_end` on match and maintain outermost `m_root`;
+  the duplicate `checked_u32_index` helper is merged into `checked_u32`.
 - Tests, compile-only probes (`RECOGNITION_PROBE_MODE=1/2/3`) and the MSVC scale script
   `test/perf/recognition_r0_scale.ps1` are in place. Measurements and boundaries are in
   `docs/plan/RECOGNITION_TABLE.md` section 12.

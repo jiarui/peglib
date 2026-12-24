@@ -65,7 +65,12 @@ public:
         return m_records[index];
     }
 
-    void push(ScopeKind scope, std::size_t start, std::size_t boundary = 0)
+    // boundary is the enclosing rule's entry scope depth (0 only when the
+    // caller deliberately means the whole stack). Cut query/mutation methods
+    // below take boundary explicitly for the same reason; on a
+    // RecognitionTable use table.cut_active()/cut_here()/cut() which pass the
+    // innermost open rule's entry depth automatically.
+    void push(ScopeKind scope, std::size_t start, std::size_t boundary)
     {
         if (boundary > m_records.size()) {
             throw std::logic_error{"peglib: scope boundary exceeds scope depth"};
@@ -96,7 +101,7 @@ public:
         m_records.resize(depth);
     }
 
-    [[nodiscard]] bool cut_active(std::size_t boundary = 0) const noexcept
+    [[nodiscard]] bool cut_active(std::size_t boundary) const noexcept
     {
         if (boundary > m_records.size()) {
             boundary = m_records.size();
@@ -113,14 +118,14 @@ public:
         return false;
     }
 
-    [[nodiscard]] bool cut_here(std::size_t boundary = 0) const noexcept
+    [[nodiscard]] bool cut_here(std::size_t boundary) const noexcept
     {
         return !m_records.empty() && cut_active(boundary) && !m_records.back().armed_at_entry;
     }
 
     // Arms or disarms the nearest visible commit region at or above boundary
     // (the innermost open rule's scope depth at entry).
-    void apply_cut(bool active, std::size_t boundary = 0)
+    void apply_cut(bool active, std::size_t boundary)
     {
         if (boundary > m_records.size()) {
             throw std::logic_error{"peglib: cut boundary exceeds scope depth"};

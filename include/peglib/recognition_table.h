@@ -195,7 +195,13 @@ public:
 
     // Miss appends an evaluating entry and links it to its bucket in one
     // transaction, then opens its scratch frame. Done hit and evaluating
-    // reentry open no frame and return evaluate=false.
+    // reentry open no frame and return evaluate=false. On a match hit m_position
+    // becomes entry.source_end (the position the caller resumes input at after
+    // adopting the memoized match) and table.mark() agrees with it; on failure
+    // or reentry hits m_position stays position. When no rule frame is open, a
+    // matched hit also publishes m_root = found and a non-match clears m_root
+    // to nil, matching miss -> succeed / fail on an outermost rule. Inside an
+    // open outer rule m_root is left for that rule's own completion.
     RuleLookup lookup_or_open(RuleId rule, SkipMode skip, std::size_t position)
     {
         if (rule.is_nil()) {
@@ -203,8 +209,14 @@ public:
         }
         const Offset begin = detail::checked_u32(position, "peglib: position exceeds 32-bit range");
         if (EntryRef found = m_memo.find(rule, begin, skip, m_entries); !found.is_nil()) {
-            m_position = position;
-            return RuleLookup{found, status_of(m_entries[found.value()].flags), false};
+            const RecognitionEntry& entry = m_entries[found.value()];
+            const MatchStatus status = status_of(entry.flags);
+            if (m_scratch.open_rule_count() == 0) {
+                m_root = status == MatchStatus::match ? found : EntryRef::nil();
+            }
+            m_position = status == MatchStatus::match ? static_cast<std::size_t>(entry.source_end)
+                                                      : position;
+            return RuleLookup{found, status, false};
         }
         if (m_entries.size() >= max_recognition_offset) {
             throw std::length_error{"peglib: entry storage exceeds 32-bit capacity"};
@@ -256,9 +268,8 @@ public:
             throw std::length_error{"peglib: body storage exceeds 32-bit capacity"};
         }
         const ItemIndex body_begin =
-            detail::checked_u32_index(m_body.size(), "peglib: body index overflow");
-        const std::uint32_t body_count =
-            detail::checked_u32_index(count, "peglib: body count overflow");
+            detail::checked_u32(m_body.size(), "peglib: body index overflow");
+        const std::uint32_t body_count = detail::checked_u32(count, "peglib: body count overflow");
 
         if (count != 0) {
             const BodyItem* first = m_scratch.data() + frame_begin;
@@ -338,8 +349,12 @@ public:
     void close_scope() { m_scopes.pop(); }
 
     // R0 advances scope cut/floor state only; memo-bucket eviction below floor
-    // and its root/scratch protections are verified in R1.
+    // and its root/scratch protections are verified in R1. All three use the
+    // innermost open rule's entry scope depth as cut boundary, so a child
+    // rule's cut never arms a caller's commit across the rule boundary.
     void cut() { m_scopes.apply_cut(true, cut_boundary()); }
+    [[nodiscard]] bool cut_active() const noexcept { return m_scopes.cut_active(cut_boundary()); }
+    [[nodiscard]] bool cut_here() const noexcept { return m_scopes.cut_here(cut_boundary()); }
 
     void iteration_matched(std::size_t end)
     {
@@ -468,6 +483,8 @@ struct RecognizerContext
     }
 
     void cut() { table->cut(); }
+    [[nodiscard]] bool cut_active() const noexcept { return table->cut_active(); }
+    [[nodiscard]] bool cut_here() const noexcept { return table->cut_here(); }
 };
 
 } // namespace peg

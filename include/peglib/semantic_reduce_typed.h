@@ -7,12 +7,35 @@
 
 #include "peglib/semantic_actions.h"
 
+#include <cstddef>
+#include <tuple>
+#include <type_traits>
+#include <utility>
+
 namespace peg
 {
 namespace detail
 {
 
 // ---- Type-level rule result deduction ------------------------------------
+//
+// MSVC class-body instantiation constraint (verified on MSVC 19.51):
+// for G deriving from recognition_grammar<G> there is no G::node_type, while
+// bound_rule<G, Tag, Skip> declares
+//   template<class Ctx> using result_type = rule_result<G::node_type, Tag>;
+// which MSVC checks eagerly when the bound_rule class body is instantiated.
+// Instantiating seq/alt class bodies (their slot<T, I> holds a T value) or
+// querying is_container_v / map_children / expr_result on a bound expression
+// therefore fails to compile. Conversely:
+//   - class template partial specialization matching on node_value<seq<...>>
+//     or AllBranchesMatch<..., typelist<B...>, ...> does NOT instantiate the
+//     matched AST node types themselves;
+//   - zero-argument consteval functions taking all AST types as explicit
+//     template arguments (or static run() member templates) are safe;
+//   - by-value function/lambda arguments are safe ONLY for values that never
+//     contain bound_rule: box<V>/no_value results and typelist<RuleBinding...>
+//     or typelist<Tag...> (rule tags, not bound_rule). Never pass a typelist of
+//     bound expression nodes or std::type_identity<bound_rule> by value.
 
 template<class H, class List>
 struct PrependList;
@@ -47,14 +70,6 @@ struct ConcatLists<Head, Tail...>
     using type = concat_two_t<Head, typename ConcatLists<Tail...>::type>;
 };
 
-template<class List>
-struct ListSize;
-template<class... Ts>
-struct ListSize<typelist<Ts...>> : std::integral_constant<std::size_t, sizeof...(Ts)>
-{};
-template<class List>
-inline constexpr std::size_t list_size_v = ListSize<List>::value;
-
 template<class T, class List>
 struct ListContains;
 template<class T, class... Ts>
@@ -76,6 +91,15 @@ struct AddUniqueList<T, List, false>
 template<class T, class List>
 using add_unique_list_t = typename AddUniqueList<T, List>::type;
 
+template<class T>
+using box = std::type_identity<T>;
+
+struct no_value
+{};
+
+template<class B>
+concept boxed = requires { typename B::type; };
+
 template<class Tag, class R>
 struct RuleBinding
 {
@@ -83,36 +107,31 @@ struct RuleBinding
     using type = R;
 };
 
-template<class Tag, class List>
-struct FindBinding;
+// Linear lookup over RuleBinding entries (no base-class chain per step).
+// Returns box<R> when found and no_value otherwise.
 template<class Tag>
-struct FindBinding<Tag, typelist<>>
-{};
-
-template<class Tag, class Head, class... Rest>
-    requires std::is_same_v<Tag, typename Head::tag>
-struct FindBinding<Tag, typelist<Head, Rest...>>
+consteval auto find_binding(typelist<>)
 {
-    using type = typename Head::type;
-};
+    return no_value{};
+}
 
 template<class Tag, class Head, class... Rest>
-    requires(!std::is_same_v<Tag, typename Head::tag>)
-struct FindBinding<Tag, typelist<Head, Rest...>> : FindBinding<Tag, typelist<Rest...>>
-{};
+consteval auto find_binding(typelist<Head, Rest...>)
+{
+    if constexpr (std::is_same_v<Tag, typename Head::tag>) {
+        return box<typename Head::type>{};
+    } else {
+        return find_binding<Tag>(typelist<Rest...>{});
+    }
+}
 
 template<class Tag, class List>
-concept HasListBinding = requires { typename FindBinding<Tag, List>::type; };
+concept HasListBinding = boxed<decltype(find_binding<Tag>(List{}))>;
 
-template<class B, bool LookupOnly>
-struct TypeState
-{
-    using bindings = B;
-    static constexpr bool lookup_only = LookupOnly;
-};
-
-using empty_rule_state = TypeState<typelist<>, false>;
-
+// Fallback input context only used when callers query rule_semantic_value_t /
+// TypedRuleFor / ParseResult without an explicit Ctx. Real parse(ctx, ...)
+// entry points always pass the actual input Ctx (whose value_type is the true
+// element type of tok), so grammars need not declare element_type for parse.
 template<class G, class = void>
 struct grammar_element
 {
@@ -133,249 +152,312 @@ struct SemanticInputContext
     using value_type = Element;
 };
 
-template<class T>
-struct IsSemanticCombinator : std::false_type
-{};
-template<bool S, class... A>
-struct IsSemanticCombinator<seq<S, A...>> : std::true_type
-{};
-template<class... A>
-struct IsSemanticCombinator<alt<A...>> : std::true_type
-{};
-template<bool S, class A>
-struct IsSemanticCombinator<star<S, A>> : std::true_type
-{};
-template<bool S, class A>
-struct IsSemanticCombinator<plus<S, A>> : std::true_type
-{};
-template<bool S, class A>
-struct IsSemanticCombinator<times<S, A>> : std::true_type
-{};
-template<bool S, class A>
-struct IsSemanticCombinator<opt<S, A>> : std::true_type
-{};
+template<class G>
+using default_rule_context_t = SemanticInputContext<grammar_element_t<G>>;
+
+// Pure table lookup used inside relaxation: never expands other rule bodies.
+// Priority: fixed Actions::value_type, then RULE(name, T) declared anchor, then
+// current map binding. Checking declared before Map guarantees an anchor is
+// never shadowed by an inferred candidate.
+template<class Tag, class Actions, class Map>
+consteval auto lookup_rule()
+{
+    if constexpr (FixedValueActions<Actions>) {
+        return box<typename std::remove_cvref_t<Actions>::value_type>{};
+    } else if constexpr (!std::is_void_v<tag_declared_t<Tag>>) {
+        return box<tag_declared_t<Tag>>{};
+    } else {
+        return find_binding<Tag>(Map{});
+    }
+}
+
+// Positional arguments one node contributes to an enclosing sequence or a
+// rule branch: void contributes nothing, any non-void V contributes ONE V
+// (so a child whose value is std::tuple<...> stays a single tuple argument).
+template<class V>
+consteval auto value_args(box<V>)
+{
+    if constexpr (std::is_void_v<V>) {
+        return typelist<>{};
+    } else {
+        return typelist<V>{};
+    }
+}
+
+consteval auto value_args(no_value)
+{
+    return no_value{};
+}
+
+template<class... Bs>
+consteval auto non_void_boxes_to_args(Bs...)
+{
+    if constexpr (!(boxed<Bs> && ...)) {
+        return no_value{};
+    } else {
+        using Args = typename ConcatLists<std::conditional_t<std::is_void_v<typename Bs::type>,
+                                                             typelist<>,
+                                                             typelist<typename Bs::type>>...>::type;
+        return Args{};
+    }
+}
+
+// Single expression node value box (box<V> or no_value) for nesting inside
+// repetition/optional/alternation. node_value<E> depends only on the AST node
+// type E; the changing relaxation environment is a function template
+// parameter pack on run(), so one node_value<E> class serves all passes.
+template<class E>
+struct node_value
+{
+    template<class G, class Ctx, class Actions, class Map>
+    static consteval auto run()
+    {
+        if constexpr (requires { typename expr_result<Ctx, E>::type; }) {
+            return box<expr_result_t<Ctx, E>>{};
+        } else {
+            return no_value{};
+        }
+    }
+};
+
+struct VoidNodeValue
+{
+    template<class G, class Ctx, class Actions, class Map>
+    static consteval auto run()
+    {
+        return box<void>{};
+    }
+};
+
 template<class A>
-struct IsSemanticCombinator<commit<A>> : std::true_type
-{};
+struct RepValueOf
+{
+    template<class G, class Ctx, class Actions, class Map>
+    static consteval auto run()
+    {
+        using Child = decltype(node_value<A>::template run<G, Ctx, Actions, Map>());
+        if constexpr (boxed<Child>) {
+            return box<rep_of_t<typename Child::type>>{};
+        } else {
+            return no_value{};
+        }
+    }
+};
+
 template<class A>
-struct IsSemanticCombinator<attempt<A>> : std::true_type
-{};
-template<class A>
-struct IsSemanticCombinator<not_<A>> : std::true_type
-{};
-template<class A>
-struct IsSemanticCombinator<and_<A>> : std::true_type
-{};
-template<class A>
-struct IsSemanticCombinator<lexeme<A>> : std::true_type
-{};
+struct OptValueOf
+{
+    template<class G, class Ctx, class Actions, class Map>
+    static consteval auto run()
+    {
+        using Child = decltype(node_value<A>::template run<G, Ctx, Actions, Map>());
+        if constexpr (boxed<Child>) {
+            return box<opt_of_t<typename Child::type>>{};
+        } else {
+            return no_value{};
+        }
+    }
+};
+
+template<class... Bs>
+consteval auto seq_value_from(Bs...)
+{
+    if constexpr (!(boxed<Bs> && ...)) {
+        return no_value{};
+    } else {
+        using Values =
+            typename ConcatLists<std::conditional_t<std::is_void_v<typename Bs::type>,
+                                                    typelist<>,
+                                                    typelist<typename Bs::type>>...>::type;
+        return box<collapse_t<Values>>{};
+    }
+}
+
+template<class... Vs>
+consteval auto common_value_box(typelist<Vs...>)
+{
+    if constexpr (sizeof...(Vs) == 0) {
+        return no_value{};
+    } else {
+        using T0 = typename head<Vs...>::type;
+        if constexpr ((std::is_same_v<T0, Vs> && ...)) {
+            return box<T0>{};
+        } else {
+            return no_value{};
+        }
+    }
+}
+
+template<class... Bs>
+consteval auto alt_value_from(Bs...)
+{
+    if constexpr (!(boxed<Bs> && ...)) {
+        return no_value{};
+    } else {
+        return common_value_box(typelist<typename Bs::type...>{});
+    }
+}
+
+// node_value receives bound AST nodes (bind_t output). bind_t already opens
+// lexeme(e) into e with Skip=false, so there is intentionally no lexeme
+// specialization here (a lexeme specialization would be unreachable on bound
+// trees). bound_rule below resolves through lookup_rule and never touches
+// bound_rule's class body or result_type.
 template<>
-struct IsSemanticCombinator<cut_t> : std::true_type
+struct node_value<cut_t> : VoidNodeValue
 {};
-template<class G, class Tag, bool S>
-struct IsSemanticCombinator<bound_rule<G, Tag, S>> : std::true_type
+template<class A>
+struct node_value<not_<A>> : VoidNodeValue
 {};
-
-template<class G, class Tag, class Actions, class State, class Enable = void>
-struct rule_value
-{};
-
-template<class G, class E, class Actions, class State, class Enable = void>
-struct semantic_value
+template<class A>
+struct node_value<and_<A>> : VoidNodeValue
 {};
 
-template<class G, class Tag, class Actions, class State>
-concept HasRuleValue = requires { typename rule_value<G, Tag, Actions, State>::type; };
-
-template<class G, class E, class Actions, class State>
-concept HasSemanticValue = requires { typename semantic_value<G, E, Actions, State>::type; };
-
-template<class List>
-struct CommonValueOf;
-template<class T, class... Rest>
-    requires((std::is_same_v<T, Rest>) && ...)
-struct CommonValueOf<typelist<T, Rest...>>
+template<class G2, class Tag, bool Skip>
+struct node_value<bound_rule<G2, Tag, Skip>>
 {
-    using type = T;
+    template<class G, class Ctx, class Actions, class Map>
+    static consteval auto run()
+    {
+        return lookup_rule<Tag, Actions, Map>();
+    }
 };
 
-template<class G, class E, class Actions, class State>
-    requires(!IsSemanticCombinator<std::remove_cv_t<E>>::value) &&
-            requires { typename expr_result<SemanticInputContext<grammar_element_t<G>>, E>::type; }
-struct semantic_value<G, E, Actions, State, void>
+template<bool Skip, class... A>
+struct node_value<seq<Skip, A...>>
 {
-    using type = expr_result_t<SemanticInputContext<grammar_element_t<G>>, E>;
+    template<class G, class Ctx, class Actions, class Map>
+    static consteval auto run()
+    {
+        return seq_value_from(node_value<A>::template run<G, Ctx, Actions, Map>()...);
+    }
 };
 
-template<class G, class G2, class Tag, bool Skip, class Actions, class State>
-    requires HasRuleValue<G2, Tag, Actions, State>
-struct semantic_value<G, bound_rule<G2, Tag, Skip>, Actions, State, void>
+template<class... A>
+struct node_value<alt<A...>>
 {
-    using type = typename rule_value<G2, Tag, Actions, State>::type;
+    template<class G, class Ctx, class Actions, class Map>
+    static consteval auto run()
+    {
+        return alt_value_from(node_value<A>::template run<G, Ctx, Actions, Map>()...);
+    }
 };
 
-template<class G, bool Skip, class... A, class Actions, class State>
-    requires(HasSemanticValue<G, A, Actions, State> && ...)
-struct semantic_value<G, seq<Skip, A...>, Actions, State, void>
+template<bool Skip, class A>
+struct node_value<star<Skip, A>> : RepValueOf<A>
+{};
+template<bool Skip, class A>
+struct node_value<plus<Skip, A>> : RepValueOf<A>
+{};
+template<bool Skip, class A>
+struct node_value<times<Skip, A>> : RepValueOf<A>
+{};
+template<bool Skip, class A>
+struct node_value<opt<Skip, A>> : OptValueOf<A>
+{};
+
+template<class A>
+struct node_value<commit<A>>
 {
-    using type = collapse_t<
-        typename filter_void<typelist<>,
-                             typename semantic_value<G, A, Actions, State>::type...>::type>;
+    template<class G, class Ctx, class Actions, class Map>
+    static consteval auto run()
+    {
+        return node_value<A>::template run<G, Ctx, Actions, Map>();
+    }
 };
 
-template<class G, class Actions, class State, class... A>
-concept AltCommonValue = (HasSemanticValue<G, A, Actions, State> && ...) && requires {
-    typename CommonValueOf<typelist<typename semantic_value<G, A, Actions, State>::type...>>::type;
-};
-
-template<class G, class... A, class Actions, class State>
-    requires AltCommonValue<G, Actions, State, A...>
-struct semantic_value<G, alt<A...>, Actions, State, void>
+template<class A>
+struct node_value<attempt<A>>
 {
-    using type = typename CommonValueOf<
-        typelist<typename semantic_value<G, A, Actions, State>::type...>>::type;
+    template<class G, class Ctx, class Actions, class Map>
+    static consteval auto run()
+    {
+        return node_value<A>::template run<G, Ctx, Actions, Map>();
+    }
 };
 
-template<class G, bool Skip, class A, class Actions, class State>
-    requires HasSemanticValue<G, A, Actions, State>
-struct semantic_value<G, star<Skip, A>, Actions, State, void>
+// Branch positional argument list: seq contributes each non-void child value
+// directly (no collapse-to-tuple then flat_args round trip), and commit /
+// attempt forward their child's argument list transparently.
+template<class E>
+struct branch_args_of
 {
-    using type = rep_of_t<typename semantic_value<G, A, Actions, State>::type>;
+    template<class G, class Ctx, class Actions, class Map>
+    static consteval auto run()
+    {
+        return value_args(node_value<E>::template run<G, Ctx, Actions, Map>());
+    }
 };
 
-template<class G, bool Skip, class A, class Actions, class State>
-    requires HasSemanticValue<G, A, Actions, State>
-struct semantic_value<G, plus<Skip, A>, Actions, State, void>
+template<bool Skip, class... A>
+struct branch_args_of<seq<Skip, A...>>
 {
-    using type = rep_of_t<typename semantic_value<G, A, Actions, State>::type>;
+    template<class G, class Ctx, class Actions, class Map>
+    static consteval auto run()
+    {
+        return non_void_boxes_to_args(node_value<A>::template run<G, Ctx, Actions, Map>()...);
+    }
 };
 
-template<class G, bool Skip, class A, class Actions, class State>
-    requires HasSemanticValue<G, A, Actions, State>
-struct semantic_value<G, times<Skip, A>, Actions, State, void>
-{
-    using type = rep_of_t<typename semantic_value<G, A, Actions, State>::type>;
-};
+template<class A>
+struct branch_args_of<commit<A>> : branch_args_of<A>
+{};
 
-template<class G, bool Skip, class A, class Actions, class State>
-    requires HasSemanticValue<G, A, Actions, State>
-struct semantic_value<G, opt<Skip, A>, Actions, State, void>
-{
-    using type = opt_of_t<typename semantic_value<G, A, Actions, State>::type>;
-};
-
-template<class G, class A, class Actions, class State>
-    requires HasSemanticValue<G, A, Actions, State>
-struct semantic_value<G, commit<A>, Actions, State, void>
-{
-    using type = typename semantic_value<G, A, Actions, State>::type;
-};
-
-template<class G, class A, class Actions, class State>
-    requires HasSemanticValue<G, A, Actions, State>
-struct semantic_value<G, attempt<A>, Actions, State, void>
-{
-    using type = typename semantic_value<G, A, Actions, State>::type;
-};
-
-template<class G, class A, class Actions, class State>
-    requires HasSemanticValue<G, A, Actions, State>
-struct semantic_value<G, lexeme<A>, Actions, State, void>
-{
-    using type = typename semantic_value<G, A, Actions, State>::type;
-};
-
-template<class G, class A, class Actions, class State>
-struct semantic_value<G, not_<A>, Actions, State, void>
-{
-    using type = void;
-};
-
-template<class G, class A, class Actions, class State>
-struct semantic_value<G, and_<A>, Actions, State, void>
-{
-    using type = void;
-};
-
-template<class G, class Actions, class State>
-struct semantic_value<G, cut_t, Actions, State, void>
-{
-    using type = void;
-};
+template<class A>
+struct branch_args_of<attempt<A>> : branch_args_of<A>
+{};
 
 // Typed reduce outcome for one branch's positional Args. An invocable reduce
 // overload wins; otherwise a single-argument branch is transparent (identity)
 // and a zero-argument branch is void.
+//
+// Contract for R1/R2 (kept in sync with docs/plan/RECOGNITION_TABLE.md 12.5):
+//   - Parameters are probed with std::declval<Args>() (xvalues/rvalues) and
+//     std::declval<Span>(). This is required so move-only by-value parameters
+//     (e.g. AstNode lhs) match without attempting a copy construction; const
+//     T& and T&& overloads resolve just as they do for an rvalue argument.
+//     Non-const lvalue-reference-only parameters (e.g. vector<char>&) are not
+//     matched. R2 must pass reduced argument values with matching value
+//     category (e.g. std::move of local values / prvalues into reduce).
+//   - The result type is std::remove_cvref_t of reduce's return type: a
+//     reduce returning T& or const T& still deduces value type T.
 template<class Actions, class Tag, class... Args>
-concept RuleReduceInvocable = requires(Actions& a) {
+concept RuleReduceInvocable = requires(std::remove_cvref_t<Actions>& a) {
     a.reduce(std::declval<Tag>(), std::declval<Span>(), std::declval<Args>()...);
 };
 
-template<class Actions, class Tag, class Args, class Enable = void>
-struct BranchOutcome
-{};
+template<class Actions, class Tag>
+consteval auto outcome_from_branch_args(no_value)
+{
+    return no_value{};
+}
 
 template<class Actions, class Tag, class... Args>
-    requires RuleReduceInvocable<Actions, Tag, Args...>
-struct BranchOutcome<Actions, Tag, typelist<Args...>, void>
+consteval auto outcome_from_branch_args(typelist<Args...>)
 {
-    using type = std::remove_cvref_t<decltype(std::declval<Actions&>().reduce(
-        std::declval<Tag>(), std::declval<Span>(), std::declval<Args>()...))>;
-};
-
-template<class Actions, class Tag, class A>
-    requires(!RuleReduceInvocable<Actions, Tag, A>)
-struct BranchOutcome<Actions, Tag, typelist<A>, void>
-{
-    using type = std::remove_cvref_t<A>;
-};
-
-template<class Actions, class Tag>
-    requires(!RuleReduceInvocable<Actions, Tag>)
-struct BranchOutcome<Actions, Tag, typelist<>, void>
-{
-    using type = void;
-};
-
-template<class G, class Tag, class B, class Actions, class State, class Enable = void>
-struct BranchCandidate
-{};
-
-template<class G, class Tag, class B, class Actions, class State>
-    requires HasSemanticValue<G, B, Actions, State> &&
-             HasTypeMember<
-                 BranchOutcome<Actions,
-                               Tag,
-                               flat_args_t<typename semantic_value<G, B, Actions, State>::type>>>
-struct BranchCandidate<G, Tag, B, Actions, State, void>
-{
-private:
-    using BodyValue = typename semantic_value<G, B, Actions, State>::type;
-
-public:
-    using type = typename BranchOutcome<Actions, Tag, flat_args_t<BodyValue>>::type;
-};
-
-template<class G, class Tag, class B, class Actions, class State, class R>
-consteval bool branch_matches()
-{
-    if constexpr (HasTypeMember<BranchCandidate<G, Tag, B, Actions, State>>) {
-        return std::is_same_v<typename BranchCandidate<G, Tag, B, Actions, State>::type, R>;
+    if constexpr (RuleReduceInvocable<Actions, Tag, Args...>) {
+        using R = std::remove_cvref_t<decltype(std::declval<std::remove_cvref_t<Actions>&>().reduce(
+            std::declval<Tag>(), std::declval<Span>(), std::declval<Args>()...))>;
+        return box<R>{};
+    } else if constexpr (sizeof...(Args) == 1) {
+        return box<std::remove_cvref_t<typename head<Args...>::type>>{};
+    } else if constexpr (sizeof...(Args) == 0) {
+        return box<void>{};
     } else {
-        return false;
+        return no_value{};
     }
 }
 
-template<class G, class Tag, class List, class Actions, class State, class R>
-struct VerifyBranches;
-
-template<class G, class Tag, class... B, class Actions, class State, class R>
-struct VerifyBranches<G, Tag, typelist<B...>, Actions, State, R>
-    : std::bool_constant<(branch_matches<G, Tag, B, Actions, State, R>() && ...)>
-{};
+template<class G, class Tag, class B, class Ctx, class Actions, class Map>
+consteval auto branch_outcome()
+{
+    return outcome_from_branch_args<Actions, Tag>(
+        branch_args_of<B>::template run<G, Ctx, Actions, Map>());
+}
 
 // Collect rule tags referenced in an expression AST (stops at rule_ref, so
-// recursive rule bodies never recurse in type space).
+// recursive rule bodies never recurse in type space). Runs on the unbound
+// body AST (rule_ref children, no bound_rule), where is_container_v is safe.
 template<class E, class Enable = void>
 struct ExprRefs
 {
@@ -466,198 +548,176 @@ struct BodyBranches<alt<A...>>
     using type = typelist<A...>;
 };
 
-struct EmptyBox
-{};
-
-// First branch whose positional arguments and reduce overload are computable
-// using only the current map (lookup_only=true). Self/mutual unknown children
-// are skipped here and enter in a later relaxation pass.
-template<class G, class Tag, class List, class Actions, class MapState>
+// Branch lists are matched ONLY via class template partial specialization
+// (see the MSVC constraint note at the top of this detail block): B... are
+// never passed as by-value function arguments.
+template<class G, class Tag, class List, class Ctx, class Actions, class Map>
 struct FirstCandidate;
 
-template<class G, class Tag, class Actions, class MapState>
-struct FirstCandidate<G, Tag, typelist<>, Actions, MapState>
+template<class G, class Tag, class Ctx, class Actions, class Map>
+struct FirstCandidate<G, Tag, typelist<>, Ctx, Actions, Map>
 {
-    static consteval auto run() { return EmptyBox{}; }
+    static consteval auto run() { return no_value{}; }
 };
 
-template<class G, class Tag, class B, class... Rest, class Actions, class MapState>
-struct FirstCandidate<G, Tag, typelist<B, Rest...>, Actions, MapState>
+template<class G, class Tag, class B, class... Rest, class Ctx, class Actions, class Map>
+struct FirstCandidate<G, Tag, typelist<B, Rest...>, Ctx, Actions, Map>
 {
     static consteval auto run()
     {
-        if constexpr (HasTypeMember<BranchCandidate<G, Tag, B, Actions, MapState>>) {
-            return std::type_identity<
-                typename BranchCandidate<G, Tag, B, Actions, MapState>::type>{};
+        using Box = decltype(branch_outcome<G, Tag, B, Ctx, Actions, Map>());
+        if constexpr (boxed<Box>) {
+            return Box{};
         } else {
-            return FirstCandidate<G, Tag, typelist<Rest...>, Actions, MapState>::run();
+            return FirstCandidate<G, Tag, typelist<Rest...>, Ctx, Actions, Map>::run();
         }
     }
 };
 
-template<class G, class Tag, class Map, class Box>
-struct RelaxBoxResult
+template<class Tag, class Map>
+consteval auto relax_candidate(Map, no_value)
 {
-    using type = Map;
-};
-template<class G, class Tag, class Map, class R>
-struct RelaxBoxResult<G, Tag, Map, std::type_identity<R>>
+    return Map{};
+}
+
+template<class Tag, class Map, class R>
+consteval auto relax_candidate(Map, box<R>)
 {
-    using type = prepend_list_t<RuleBinding<Tag, R>, Map>;
-};
+    return prepend_list_t<RuleBinding<Tag, R>, Map>{};
+}
 
-template<class G, class Tag, class Map, class Actions>
-struct RelaxUnboundTag
+// Relax one rule tag into Map. Skips tags already bound in Map and tags with a
+// non-void RULE(name, T) declared anchor: anchors never enter Map, so Map only
+// grows with fresh bindings and a tag's lookup_rule result moves from unknown
+// (no binding) to at most one fixed binding and never changes afterwards.
+template<class G, class T, class Ctx, class Actions, class Map>
+consteval auto relax_tag()
 {
-private:
-    using BoundBody = bind_t<G, decltype(Tag::template body<G>()), true>;
-    using Branches = typename BodyBranches<BoundBody>::type;
-    using MapState = TypeState<Map, true>;
-    using Box = decltype(FirstCandidate<G, Tag, Branches, Actions, MapState>::run());
-
-public:
-    using type = typename RelaxBoxResult<G, Tag, Map, Box>::type;
-};
-
-template<class G, class Tag, class Map, class Actions, bool = HasListBinding<Tag, Map>>
-struct RelaxTagStep;
-
-template<class G, class Tag, class Map, class Actions>
-struct RelaxTagStep<G, Tag, Map, Actions, true>
-{
-    using type = Map;
-};
-
-template<class G, class Tag, class Map, class Actions>
-struct RelaxTagStep<G, Tag, Map, Actions, false>
-{
-    using type = typename RelaxUnboundTag<G, Tag, Map, Actions>::type;
-};
-
-template<class G, class List, class Map, class Actions>
-struct RelaxPass;
-template<class G, class Map, class Actions>
-struct RelaxPass<G, typelist<>, Map, Actions>
-{
-    using type = Map;
-};
-template<class G, class T, class... Rest, class Map, class Actions>
-struct RelaxPass<G, typelist<T, Rest...>, Map, Actions>
-{
-private:
-    using next_map = typename RelaxTagStep<G, T, Map, Actions>::type;
-
-public:
-    using type = typename RelaxPass<G, typelist<Rest...>, next_map, Actions>::type;
-};
-
-template<class G, class Tags, class Map, std::size_t Passes, class Actions>
-struct FixedPointMap;
-template<class G, class Tags, class Map, class Actions>
-struct FixedPointMap<G, Tags, Map, 0, Actions>
-{
-    using type = Map;
-};
-template<class G, class Tags, class Map, std::size_t Passes, class Actions>
-    requires(Passes > 0)
-struct FixedPointMap<G, Tags, Map, Passes, Actions>
-{
-private:
-    using next_map = typename RelaxPass<G, Tags, Map, Actions>::type;
-
-public:
-    using type = typename FixedPointMap<G, Tags, next_map, Passes - 1, Actions>::type;
-};
-
-template<class G, class Tag, class Actions, class MapState>
-consteval bool inferred_rule_verified()
-{
-    if constexpr (FixedValueActions<Actions> || (!std::is_void_v<tag_declared_t<Tag>>)) {
-        return true;
-    } else if constexpr (!HasListBinding<Tag, typename MapState::bindings>) {
-        return false;
+    if constexpr (HasListBinding<T, Map> || !std::is_void_v<tag_declared_t<T>> ||
+                  FixedValueActions<Actions>) {
+        return Map{};
     } else {
-        using R = typename FindBinding<Tag, typename MapState::bindings>::type;
-        using BoundBody = bind_t<G, decltype(Tag::template body<G>()), true>;
+        using BoundBody = bind_t<G, decltype(T::template body<G>()), true>;
         using Branches = typename BodyBranches<BoundBody>::type;
-        return VerifyBranches<G, Tag, Branches, Actions, MapState, R>::value;
+        return relax_candidate<T>(Map{}, FirstCandidate<G, T, Branches, Ctx, Actions, Map>::run());
     }
 }
 
-template<class G, class List, class Actions, class MapState>
-struct VerifyAllRules;
-template<class G, class... T, class Actions, class MapState>
-struct VerifyAllRules<G, typelist<T...>, Actions, MapState>
-    : std::bool_constant<(inferred_rule_verified<G, T, Actions, MapState>() && ...)>
+template<class G, class Ctx, class Actions, class Map>
+consteval auto relax_pass(typelist<>)
+{
+    return Map{};
+}
+
+template<class G, class Ctx, class Actions, class Map, class T, class... Rest>
+consteval auto relax_pass(typelist<T, Rest...>)
+{
+    using NextMap = decltype(relax_tag<G, T, Ctx, Actions, Map>());
+    return relax_pass<G, Ctx, Actions, NextMap>(typelist<Rest...>{});
+}
+
+// Constexpr/consteval function recursion stops at the first fixed point
+// (std::is_same_v<NextMap, Map>) instead of recursing to Passes == 0. Written
+// with if constexpr rather than std::conditional_t so the untaken recursive
+// branch is never instantiated.
+template<class G, class Tags, class Map, std::size_t Passes, class Ctx, class Actions>
+consteval auto fixed_point_map()
+{
+    if constexpr (Passes == 0) {
+        return Map{};
+    } else {
+        using NextMap = decltype(relax_pass<G, Ctx, Actions, Map>(Tags{}));
+        if constexpr (std::is_same_v<NextMap, Map>) {
+            return Map{};
+        } else {
+            return fixed_point_map<G, Tags, NextMap, Passes - 1, Ctx, Actions>();
+        }
+    }
+}
+
+template<class G, class Tag, class List, class Ctx, class Actions, class Map, class R>
+struct AllBranchesMatch;
+
+template<class G, class Tag, class... B, class Ctx, class Actions, class Map, class R>
+struct AllBranchesMatch<G, Tag, typelist<B...>, Ctx, Actions, Map, R>
+    : std::bool_constant<(
+          std::is_same_v<decltype(branch_outcome<G, Tag, B, Ctx, Actions, Map>()), box<R>> && ...)>
 {};
 
-template<class G, class Tag, class Actions>
+template<class G, class Tag, class Ctx, class Actions, class Map>
+consteval bool rule_verified()
+{
+    if constexpr (FixedValueActions<Actions> || !std::is_void_v<tag_declared_t<Tag>>) {
+        return true;
+    } else {
+        using Found = decltype(find_binding<Tag>(Map{}));
+        if constexpr (!boxed<Found>) {
+            return false;
+        } else {
+            using BoundBody = bind_t<G, decltype(Tag::template body<G>()), true>;
+            using Branches = typename BodyBranches<BoundBody>::type;
+            return AllBranchesMatch<G, Tag, Branches, Ctx, Actions, Map, typename Found::type>::
+                value;
+        }
+    }
+}
+
+template<class G, class List, class Ctx, class Actions, class Map>
+struct AllRulesVerified;
+
+template<class G, class... T, class Ctx, class Actions, class Map>
+struct AllRulesVerified<G, typelist<T...>, Ctx, Actions, Map>
+    : std::bool_constant<(rule_verified<G, T, Ctx, Actions, Map>() && ...)>
+{};
+
+template<class G, class Tag, class Ctx, class Actions>
 struct InferenceData
 {
     using tags = reachable_tags_t<G, Tag>;
-    using map = typename FixedPointMap<G, tags, typelist<>, list_size_v<tags>, Actions>::type;
-    using map_state = TypeState<map, true>;
+    using map = decltype(fixed_point_map<G, tags, typelist<>, tags::size, Ctx, Actions>());
     static constexpr bool ok =
-        HasListBinding<Tag, map> && VerifyAllRules<G, tags, Actions, map_state>::value;
+        HasListBinding<Tag, map> && AllRulesVerified<G, tags, Ctx, Actions, map>::value;
 };
 
-template<class G, class Tag, class Actions, class State, class Enable = void>
-struct inferred_rule
-{};
-
-template<class G, class Tag, class Actions, class State>
-    requires InferenceData<G, Tag, Actions>::ok
-struct inferred_rule<G, Tag, Actions, State, void>
+template<class G, class Tag, class Ctx, class Actions>
+consteval auto inferred_rule_box()
 {
-    using type = typename FindBinding<Tag, typename InferenceData<G, Tag, Actions>::map>::type;
-};
+    using Data = InferenceData<G, Tag, Ctx, Actions>;
+    if constexpr (Data::ok) {
+        return find_binding<Tag>(typename Data::map{});
+    } else {
+        return no_value{};
+    }
+}
 
-// Mutually exclusive resolution order:
+// Top-level rule resolution order (mutually exclusive via if constexpr):
 //   1. fixed Actions::value_type for every rule,
-//   2. binding in the current type map (verified or relaxation pass),
-//   3. RULE(name, T) local declared anchor,
-//   4. fixed-point inference over reachable rules (only when lookup_only is
-//      false; map lookups never recurse into other rule bodies).
-template<class G, class Tag, class Actions, class State>
-    requires FixedValueActions<Actions>
-struct rule_value<G, Tag, Actions, State, void>
+//   2. RULE(name, T) declared anchor (never shadowed by Map),
+//   3. fixed-point inference over reachable rules (pure lookup in Map during
+//      relaxation is lookup_rule above and never recurses into bodies).
+template<class G, class Tag, class Ctx, class Actions>
+consteval auto rule_box()
 {
-    using type = typename Actions::value_type;
-};
+    if constexpr (FixedValueActions<Actions>) {
+        return box<typename std::remove_cvref_t<Actions>::value_type>{};
+    } else if constexpr (!std::is_void_v<tag_declared_t<Tag>>) {
+        return box<tag_declared_t<Tag>>{};
+    } else {
+        return inferred_rule_box<G, Tag, Ctx, Actions>();
+    }
+}
 
-template<class G, class Tag, class Actions, class State>
-    requires(!FixedValueActions<Actions>) && HasListBinding<Tag, typename State::bindings>
-struct rule_value<G, Tag, Actions, State, void>
-{
-    using type = typename FindBinding<Tag, typename State::bindings>::type;
-};
-
-template<class G, class Tag, class Actions, class State>
-    requires(!FixedValueActions<Actions>) && (!HasListBinding<Tag, typename State::bindings>) &&
-            (!std::is_void_v<tag_declared_t<Tag>>)
-struct rule_value<G, Tag, Actions, State, void>
-{
-    using type = tag_declared_t<Tag>;
-};
-
-template<class G, class Tag, class Actions, class State>
-    requires(!FixedValueActions<Actions>) && (!HasListBinding<Tag, typename State::bindings>) &&
-            std::is_void_v<tag_declared_t<Tag>> && (!State::lookup_only) &&
-            HasTypeMember<inferred_rule<G, Tag, Actions, State>>
-struct rule_value<G, Tag, Actions, State, void>
-{
-    using type = typename inferred_rule<G, Tag, Actions, State>::type;
-};
+template<class G, class Tag, class Actions, class Ctx>
+concept HasRuleValue =
+    requires { typename decltype(rule_box<G, Tag, Ctx, std::remove_cvref_t<Actions>>())::type; };
 
 } // namespace detail
 
-template<class G, class Tag, class Actions>
-using rule_semantic_value_t = typename detail::
-    rule_value<G, Tag, std::remove_cvref_t<Actions>, detail::empty_rule_state>::type;
+template<class G, class Tag, class Actions, class Ctx = detail::default_rule_context_t<G>>
+using rule_semantic_value_t =
+    typename decltype(detail::rule_box<G, Tag, Ctx, std::remove_cvref_t<Actions>>())::type;
 
-template<class G, class Tag, class Actions>
-concept TypedRuleFor =
-    !FixedValueActions<Actions> &&
-    detail::HasRuleValue<G, Tag, std::remove_cvref_t<Actions>, detail::empty_rule_state>;
+template<class G, class Tag, class Actions, class Ctx = detail::default_rule_context_t<G>>
+concept TypedRuleFor = !FixedValueActions<Actions> && detail::HasRuleValue<G, Tag, Actions, Ctx>;
 
 } // namespace peg
