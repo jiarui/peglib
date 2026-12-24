@@ -17,3 +17,21 @@
 - 输出事务、AST undo journal、列表和 LR seed 所有权；
 - S0–S7 各阶段的改动范围、测试、性能门槛和停止条件；
 - Tree、Event、CaptureRecord 与 bytecode backend 的独立删除依赖。
+
+## RecognitionTable 与统一 SemanticActions
+
+[RecognitionTable：统一识别、packrat 与 SemanticActions](RECOGNITION_TABLE.md)
+[评审与实施背景：wolverine-lightray-big-barda.md](wolverine-lightray-big-barda.md)
+
+当前状态（2026-12-24）：`perf/recognition-table` 分支设计阶段，尚未修改解析器实现。
+
+目标是以 RULE 识别、RecognitionEntry 表和独立 SemanticActions 替代多套执行器：RecognitionEntry 同时承载识别产物与 packrat 答案，MemoBuckets 只保存 EntryRef，rewind/cut/seal 都是 RecognitionTable 操作。最终公开 API 围绕 `G::parse` 族收敛，并评审取消 `ACT(name)` 和旧 `parse_*` 入口。
+
+设计约定：
+
+- 默认 packrat，无 memo/静态省略 memo 留待重构后的新基线决定；
+- EntryRef 稳定，回溯恢复轻量 scratch/scope，不覆盖已发布 entry；
+- `parse(ctx, actions)` 直接归约，`parse(ctx)` 通过 seal 只发布最终接受路径；
+- typed Actions 与固定 `value_type` Actions 共用表，支持 AST/bytecode；
+- 新头文件按职责拆分，避免形成新的大型单体头；
+- 重构期不设逐阶段运行时间门，完整迁移后重新建立 benchmark 和性能目标。
