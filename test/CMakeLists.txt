@@ -107,7 +107,20 @@ peglib_add_test(peglib_test
 peglib_add_test(peglib_commit_test commit_test.cpp)
 peglib_add_test(peglib_direct_test direct_test.cpp)
 peglib_add_test(peglib_transaction_test transaction_test.cpp)
+peglib_add_test(peglib_recognition_table_test recognition_table_test.cpp)
 peglib_add_test(peglib_ast_undo_test ast_undo_test.cpp)
+
+# RecognitionTable R0 compile-only probes. They instantiate parse/reduce
+# declarations without linking (R1/R2 provide the bodies). Kept in ALL so
+# every compiler/warning configuration checks the no-ACT API examples.
+foreach(_mode IN ITEMS 1 2 3)
+    add_library(peglib_recognition_r0_probe_${_mode} OBJECT
+        perf/recognition_r0_probe.cpp)
+    target_link_libraries(peglib_recognition_r0_probe_${_mode}
+        PRIVATE peglib peglib_test_warnings)
+    target_compile_definitions(peglib_recognition_r0_probe_${_mode}
+        PRIVATE RECOGNITION_PROBE_MODE=${_mode})
+endforeach()
 target_include_directories(peglib_ast_undo_test PRIVATE
     ${PROJECT_SOURCE_DIR}/yueshi/include)
 

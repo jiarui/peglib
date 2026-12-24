@@ -1,0 +1,241 @@
+// SemanticActions contracts independent of grammar ACT members:
+//   - typed Actions: actions.reduce(Tag{}, Span, body values...)
+//   - fixed value_type Actions: enter<Tag>, reduce<Tag>(ActionContext&, EntryView,
+//     ArgRange<V>) and optional reduce_custom/leaf/list/optional hooks.
+// Also provides C++20 rule result deduction, including R0's fixed-point seed
+// experiment for recursive rules without local RULE(name, T) types.
+#pragma once
+
+#include "peglib/grammar.h"
+#include "peglib/recognition_entry.h"
+
+#include <concepts>
+#include <cstddef>
+#include <memory>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <type_traits>
+#include <utility>
+#include <vector>
+
+namespace peg
+{
+
+template<class T>
+inline constexpr char action_input_type_tag{};
+
+// Type-erased read-only access to the input Context during reduction. Function
+// pointers (not virtual calls) bridge Context types; typed hooks can also
+// recover their exact Context type with input<Ctx>() without RTTI.
+class ActionContext
+{
+public:
+    ActionContext() noexcept = default;
+
+    template<class Ctx>
+        requires(!std::is_const_v<Ctx> && !std::is_same_v<std::remove_cvref_t<Ctx>, ActionContext>)
+    explicit ActionContext(Ctx& input) noexcept
+        : m_input{std::addressof(input)}, m_type_tag{&action_input_type_tag<std::remove_cv_t<Ctx>>},
+          m_position{[](const void* p) noexcept -> std::size_t {
+              return static_cast<const Ctx*>(p)->mark();
+          }},
+          m_size{[](const void* p) noexcept -> std::size_t {
+              return static_cast<const Ctx*>(p)->input_size();
+          }}
+    {
+        if constexpr (requires(const Ctx& c, Span s) { c.slice(s); }) {
+            if constexpr (std::convertible_to<decltype(std::declval<const Ctx&>().slice(
+                                                  std::declval<Span>())),
+                                              std::string>) {
+                m_slice = [](const void* p, Span s) -> std::string {
+                    return static_cast<const Ctx*>(p)->slice(s);
+                };
+            }
+        }
+    }
+
+    template<class Input>
+    [[nodiscard]] bool has_input() const noexcept
+    {
+        using T = std::remove_cv_t<Input>;
+        return m_input != nullptr && m_type_tag == &action_input_type_tag<T>;
+    }
+
+    template<class Input>
+    [[nodiscard]] const std::remove_cv_t<Input>& input() const
+    {
+        using T = std::remove_cv_t<Input>;
+        if (!has_input<T>()) {
+            throw std::logic_error{"peglib: ActionContext holds a different input Context type"};
+        }
+        return *static_cast<const T*>(m_input);
+    }
+
+    [[nodiscard]] std::size_t position() const noexcept
+    {
+        return m_position ? m_position(m_input) : 0;
+    }
+
+    [[nodiscard]] std::size_t input_size() const noexcept { return m_size ? m_size(m_input) : 0; }
+
+    [[nodiscard]] std::string slice(Span span) const
+    {
+        if (!m_input || !m_slice) {
+            throw std::logic_error{"peglib: ActionContext input does not support string slicing"};
+        }
+        return m_slice(m_input, span);
+    }
+
+private:
+    const void* m_input = nullptr;
+    const void* m_type_tag = nullptr;
+    std::size_t (*m_position)(const void*) noexcept = nullptr;
+    std::size_t (*m_size)(const void*) noexcept = nullptr;
+    std::string (*m_slice)(const void*, Span) = nullptr;
+};
+
+// Contiguous arguments to a fixed-value reduce hook. Valid only for the
+// duration of the hook; recursive arena growth must not be triggered while a
+// caller retains pointers from this range.
+template<class V>
+class ArgRange
+{
+public:
+    using value_type = V;
+
+    constexpr ArgRange() noexcept = default;
+    constexpr ArgRange(V* data, std::size_t size) noexcept : m_span{data, size} {}
+    constexpr ArgRange(std::span<V> values) noexcept : m_span{values} {}
+
+    template<class U>
+        requires std::is_convertible_v<U*, V*>
+    constexpr ArgRange(ArgRange<U> other) noexcept : m_span{other.data(), other.size()}
+    {}
+
+    [[nodiscard]] constexpr auto begin() const noexcept { return m_span.begin(); }
+    [[nodiscard]] constexpr auto end() const noexcept { return m_span.end(); }
+    [[nodiscard]] constexpr V* data() const noexcept { return m_span.data(); }
+    [[nodiscard]] constexpr std::size_t size() const noexcept { return m_span.size(); }
+    [[nodiscard]] constexpr bool empty() const noexcept { return m_span.empty(); }
+
+    [[nodiscard]] V& operator[](std::size_t index) const noexcept { return m_span[index]; }
+
+private:
+    std::span<V> m_span{};
+};
+
+template<class Actions>
+concept FixedValueActions =
+    requires { typename Actions::value_type; } && !std::is_void_v<typename Actions::value_type>;
+
+namespace detail
+{
+
+template<class T>
+concept HasTypeMember = requires { typename T::type; };
+
+template<class Actions, class Tag>
+concept ValueEnterHook =
+    FixedValueActions<Actions> && requires(Actions& a, ActionContext& c, EntryView v) {
+        { a.template enter<Tag>(c, v) } -> std::same_as<void>;
+    };
+
+template<class Actions, class Tag>
+concept ValueReduceHook =
+    FixedValueActions<Actions> && requires(Actions& a, ActionContext& c, EntryView v) {
+        {
+            a.template reduce<Tag>(c, v, ArgRange<typename Actions::value_type>{})
+        } -> std::convertible_to<typename Actions::value_type>;
+    };
+
+template<class Actions, class Tag>
+concept ValueCustomHook = FixedValueActions<Actions> &&
+                          requires(Actions& a, ActionContext& c, EntryCursor& cursor, EntryView v) {
+                              {
+                                  a.template reduce_custom<Tag>(c, cursor, v)
+                              } -> std::convertible_to<typename Actions::value_type>;
+                          };
+
+template<class Actions, class E>
+concept ValueLeafHook =
+    FixedValueActions<Actions> && requires(Actions& a, ActionContext& c, Span s) {
+        { a.template leaf<E>(c, s) } -> std::convertible_to<typename Actions::value_type>;
+    };
+
+template<class Actions>
+concept ValueListHook = FixedValueActions<Actions> && requires(Actions& a, ActionContext& c) {
+    {
+        a.make_list(c, ArgRange<typename Actions::value_type>{})
+    } -> std::convertible_to<typename Actions::value_type>;
+};
+
+template<class Actions>
+concept ValueOptionalHook = FixedValueActions<Actions> && requires(Actions& a, ActionContext& c) {
+    {
+        a.make_optional(c, std::declval<typename Actions::value_type>(), bool{})
+    } -> std::convertible_to<typename Actions::value_type>;
+};
+
+template<class Tag, class = void>
+struct TagDeclared
+{
+    using type = void;
+};
+
+template<class Tag>
+    requires requires { typename Tag::declared; }
+struct TagDeclared<Tag, void>
+{
+    using type = typename Tag::declared;
+};
+
+template<class Actions, class LevelTag>
+concept ValueChainBeginHook = FixedValueActions<Actions> && requires(Actions& a, ActionContext& c) {
+    { a.template chain_begin<LevelTag>(c) } -> std::same_as<void>;
+};
+
+template<class Actions, class LevelTag>
+concept ValueChainStepHook = FixedValueActions<Actions> && requires(Actions& a, ActionContext& c) {
+    {
+        a.template chain_step<LevelTag>(c,
+                                        std::declval<typename Actions::value_type>(),
+                                        std::declval<typename Actions::value_type>(),
+                                        std::declval<typename Actions::value_type>())
+    } -> std::convertible_to<typename Actions::value_type>;
+};
+
+template<class Actions, class LevelTag>
+concept ValueChainFinishHook =
+    FixedValueActions<Actions> && requires(Actions& a, ActionContext& c) {
+        {
+            a.template chain_finish<LevelTag>(c, std::declval<typename Actions::value_type>())
+        } -> std::convertible_to<typename Actions::value_type>;
+    };
+
+template<class Tag>
+using tag_declared_t = typename TagDeclared<Tag>::type;
+
+} // namespace detail
+
+// Public compile-time capability queries used by R2's reducer dispatch.
+template<class Actions, class Tag>
+inline constexpr bool has_value_enter_v = detail::ValueEnterHook<Actions, Tag>;
+template<class Actions, class Tag>
+inline constexpr bool value_reduce_fits_v = detail::ValueReduceHook<Actions, Tag>;
+template<class Actions, class Tag>
+inline constexpr bool has_value_reduce_custom_v = detail::ValueCustomHook<Actions, Tag>;
+template<class Actions, class E>
+inline constexpr bool has_value_leaf_v = detail::ValueLeafHook<Actions, E>;
+template<class Actions>
+inline constexpr bool has_value_make_list_v = detail::ValueListHook<Actions>;
+template<class Actions>
+inline constexpr bool has_value_make_optional_v = detail::ValueOptionalHook<Actions>;
+template<class Actions, class LevelTag>
+inline constexpr bool has_chain_begin_v = detail::ValueChainBeginHook<Actions, LevelTag>;
+template<class Actions, class LevelTag>
+inline constexpr bool has_chain_step_v = detail::ValueChainStepHook<Actions, LevelTag>;
+template<class Actions, class LevelTag>
+inline constexpr bool has_chain_finish_v = detail::ValueChainFinishHook<Actions, LevelTag>;
+
+} // namespace peg

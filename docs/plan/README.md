@@ -23,7 +23,7 @@
 [RecognitionTable：统一识别、packrat 与 SemanticActions](RECOGNITION_TABLE.md)
 [评审与实施背景：wolverine-lightray-big-barda.md](wolverine-lightray-big-barda.md)
 
-当前状态（2026-12-24）：`perf/recognition-table` 分支设计阶段，尚未修改解析器实现。
+当前状态（2026-12-24）：`perf/recognition-table` 分支 **R0 已实施并通过 MSVC 验收**（新头文件 `recognition_entry.h`、`recognition_memo.h`、`recognition_scope.h`、`recognition_table.h`、`semantic_actions.h`、`semantic_reduce_typed.h`、`parse.h`；`peg::recognition_grammar<G>` 无 ACT API 示例与三消费者复用示例编译通过；Entry/BodyItem/MemoBuckets/Mark/rewind 基础不变量单测通过；MSVC 编译时间/峰值内存/`.obj` 规模已记录在主文档第 12 节）。`G::parse`/`seal`/`reduce` 函数体按阶段留给 R1/R2 定义；旧 `PEG_GRAMMAR` 执行器未改动。
 
 目标是以 RULE 识别、RecognitionEntry 表和独立 SemanticActions 替代多套执行器：RecognitionEntry 同时承载识别产物与 packrat 答案，MemoBuckets 只保存 EntryRef，rewind/cut/seal 都是 RecognitionTable 操作。最终公开 API 围绕 `G::parse` 族收敛，并评审取消 `ACT(name)` 和旧 `parse_*` 入口。
 
@@ -35,3 +35,12 @@
 - typed Actions 与固定 `value_type` Actions 共用表，支持 AST/bytecode；
 - 新头文件按职责拆分，避免形成新的大型单体头；
 - 重构期不设逐阶段运行时间门，完整迁移后重新建立 benchmark 和性能目标。
+
+本地 R0 门禁只构建受影响的 4 个目标并运行 R0 测试（R0–R2 新 API 通过 `<peglib/parse.h>` 显式 opt-in，不进旧伞头 `<peglib.h>`，旧目标与 compile-fail 用例均不依赖 R0 头）：
+
+```powershell
+cmake --build <build-dir> --config Release --target peglib_recognition_table_test peglib_recognition_r0_probe_1 peglib_recognition_r0_probe_2 peglib_recognition_r0_probe_3
+ctest --test-dir <build-dir> -C Release -R '^peglib_recognition_table_test$' --output-on-failure
+```
+
+旧执行器全套测试交给 CI 全矩阵（或本地改动共享旧头文件 / 进入 R3 迁移删除旧入口时）执行。

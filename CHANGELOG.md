@@ -6,6 +6,30 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added — RecognitionTable R0 table skeleton and SemanticActions API (experimental, opt-in)
+
+- R0 of `docs/plan/RECOGNITION_TABLE.md` adds the new architecture's entry/memo/scope/table headers
+  (`recognition_entry.h`, `recognition_memo.h`, `recognition_scope.h`, `recognition_table.h`),
+  `semantic_actions.h`, typed static result deduction in `semantic_reduce_typed.h`, and `parse.h`.
+  During R0–R2 the new API is included explicitly via `<peglib/parse.h>` and is deliberately not
+  pulled into `<peglib.h>`, so legacy targets do not gain header dependencies on it. Existing
+  `PEG_GRAMMAR` parse executors and ACT semantics are unchanged.
+- Opt-in `peg::recognition_grammar<G>` exposes target `G::parse(ctx)` / `G::parse(rule, ctx)` /
+  `G::parse(ctx, actions)` / `G::parse(rule, ctx, actions)` and `G::recognize` signatures returning
+  `ParseResult<G, Tag>` or typed/optional values without ACT or grammar-wide `NodeType`. Function bodies
+  for recognition, seal and reduction are declared-only until R1/R2. `ActionContext`, `ArgRange<V>`,
+  `EntryView`/`EntryCursor`/`EntryRange`/`RecognitionView` and static optional-hook concepts are defined.
+- `RecognitionTable` implements checked `RuleId`/`EntryRef`/`Offset`/`ItemIndex`, 28-byte
+  `RecognitionEntry` (entry and memo answer in one object), 16-byte `BodyItem`, `MemoBuckets` holding only
+  `EntryRef` heads and `memo_next` chains, LIFO scratch frames, `lookup_or_open`/`succeed`/`fail`,
+  3-field `Mark` and non-destructive `rewind`, scope cut/floor state, views and `invariants_hold()`.
+- R0 typed-action research uses bounded type-map fixed-point relaxation plus full branch verification:
+  non-recursive rules and direct/mutual recursive SCCs with a non-recursive seed branch can omit local
+  `RULE(name, T)` result types; pure type cycles without an anchor fail cleanly (`TypedRuleFor` false).
+- Tests, compile-only probes (`RECOGNITION_PROBE_MODE=1/2/3`) and the MSVC scale script
+  `test/perf/recognition_r0_scale.ps1` are in place. Measurements and boundaries are in
+  `docs/plan/RECOGNITION_TABLE.md` section 12.
+
 ### Added — experimental direct semantic reduction and rollback transactions (opt-in)
 
 - `grammar::parse_direct` and `grammar::recognize_direct` (in `include/peglib/direct.h`, pulled in by

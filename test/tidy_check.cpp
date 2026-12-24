@@ -15,6 +15,9 @@
 // function pointer, and a token leaf is named.
 
 #include "peglib.h"
+// R0-R2: experimental RecognitionTable headers are opt-in via peglib/parse.h
+// and reach CI clang-tidy through this dedicated TU, not through peglib.h.
+#include "peglib/parse.h"
 
 #include <optional>
 #include <string>
