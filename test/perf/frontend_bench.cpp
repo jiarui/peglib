@@ -1271,7 +1271,9 @@ void usage()
     std::cout
         << "usage: yueshi_frontend_bench [--quick] [--iterations N] [--suite all|corpus|micro]\n"
            "                            [--capture] [--diag-single] [--full-only] [--per-file]\n"
-           "                            [--frontend-ast-only] [--workload NAME] [file.lua ...]\n";
+           "                            [--frontend-ast-only] [--workload NAME] [file.lua ...]\n"
+           "  --quick: smoke mode (1 warmup + 1 timed iteration, overrides --iterations);\n"
+           "           covers corpus, micro, error inputs and recovery with full output checks.\n";
 }
 
 } // namespace
@@ -1293,6 +1295,7 @@ try {
     bool capture = false;
     bool diag_single = false;
     bool full_only = false;
+    bool quick = false;
     std::vector<std::filesystem::path> files;
     for (int i = 1; i < argc; ++i) {
         const std::string_view arg{argv[i]};
@@ -1303,7 +1306,7 @@ try {
         } else if (arg == "--full-only" || arg == "--frontend-ast-only") {
             full_only = true;
         } else if (arg == "--quick") {
-            iterations = 1;
+            quick = true;
         } else if (arg == "--iterations" && i + 1 < argc) {
             iterations = positive(argv[++i], "--iterations");
         } else if (arg == "--suite" && i + 1 < argc) {
@@ -1322,6 +1325,9 @@ try {
             usage();
             return 2;
         }
+    }
+    if (quick) {
+        iterations = 1;
     }
     require(suite == "all" || suite == "corpus" || suite == "micro", "unknown --suite: " + suite);
     require(selected_workload.empty() || files.empty(), "--workload cannot select among custom files");

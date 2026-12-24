@@ -30,7 +30,25 @@
 #   stats            the new yueshi_frontend_stats: records and events by kind
 #   memory           with -Memory: frontend_memory.ps1 on both sides
 #
-# -Quick runs one round of one iteration of each, a smoke test of the script;
+# -Quick is a smoke mode, never a performance measurement: one round of one
+# timed iteration (after one warmup), no settle loop, no phases, stats or
+# memory, and no memory executables required. Fingerprint/output checks still
+# cover every corpus file, every micro workload (including errors) and recovery.
+#
+# -Official <dir-or-exe> switches to the official Lua 5.4.8 reference comparison
+# instead of old/new A/B: -New holds yueshi_frontend_bench.exe and -Official
+# holds yueshi_official_bench.exe (either a directory containing it or the exe
+# itself); -Base is not needed. It pairs yueshi `frontend-ast` (--capture
+# --diag-single --full-only) against `official-full` (fresh lua_State +
+# luaL_loadbuffer + lua_close, which also does scope/codegen and never runs the
+# VM) in the same AB/BA rounds, plus yueshi self-control and official
+# self-control. Digests are checked for stability on each side separately (AST
+# vs binary dump are different outputs). Micro loads run one by one except
+# lex-scan (384 locals > Lua's limit of 200) and are never summed into a ratio.
+#
+#   powershell -File test/perf/frontend_pinned.ps1 -New build/test/Release `
+#       -Official build/test/Release -Out build-review/official
+#
 # -NoWait skips the settling: one calibration before each burst, for a machine
 # known to be idle.
 #
@@ -43,11 +61,12 @@
 #   powershell -File test/perf/frontend_pinned.ps1 -Base <dir> -New <dir> `
 #       -Chain <dir>,<dir>,<dir> -Out <dir>
 param(
-    [Parameter(Mandatory = $true)][string]$Base,
-    [Parameter(Mandatory = $true)][string]$New,
+    [string]$Base = "",
+    [string]$New = "",
     [Parameter(Mandatory = $true)][string]$Out,
     [string[]]$Chain = @(),
     [string]$Calibrate = "",
+    [string]$Official = "",
     [int]$Rounds = 8,
     [int]$Iterations = 20,
     [int]$PhaseRounds = 7,
@@ -64,6 +83,14 @@ param(
 $ErrorActionPreference = "Stop"
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 $inv = [System.Globalization.CultureInfo]::InvariantCulture
+if ($Official -ne "") {
+    if ($New -eq "") { throw "-New (the yueshi build directory) is required with -Official" }
+    if ($Base -ne "") { throw "-Base is not used with -Official; pass only -New and -Official" }
+    if ($Chain.Count -ne 0) { throw "-Chain cannot be combined with -Official" }
+    if ($Memory) { throw "-Memory is not part of the -Official reference mode" }
+} elseif ($Base -eq "" -or $New -eq "") {
+    throw "-Base and -New are required unless -Official is given"
+}
 if ($Quick) {
     $Rounds = 1
     $Iterations = 1
@@ -72,7 +99,7 @@ if ($Quick) {
     $MicroIterations = 1
     $SettleChecks = 2
 }
-$Base = (Resolve-Path $Base).Path
+if ($Base -ne "") { $Base = (Resolve-Path $Base).Path }
 $New = (Resolve-Path $New).Path
 # Under `powershell -File` the list arrives as one string with the commas in it.
 $Chain = @($Chain | ForEach-Object { $_ -split "," } | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne "" })
@@ -194,17 +221,37 @@ function Get-Median([double[]]$values) {
 }
 
 # ---------------------------------------------------------------- Setup ----
-$baseBench = Join-Path $Base "yueshi_frontend_bench.exe"
+$baseBench = ""
+$officialBench = ""
 $newBench = Join-Path $New "yueshi_frontend_bench.exe"
 $phases = Join-Path $New "yueshi_frontend_phases.exe"
 $stats = Join-Path $New "yueshi_frontend_stats.exe"
-# The bench every calibration runs: the baseline's, or in a chain the first
-# baseline's, so that the calibrations of the steps read the same.
-$calibrateBench = $baseBench
+if ($Official -ne "") {
+    $officialResolved = (Resolve-Path $Official).Path
+    if (Test-Path $officialResolved -PathType Container) {
+        $officialBench = Join-Path $officialResolved "yueshi_official_bench.exe"
+    } else {
+        $officialBench = $officialResolved
+    }
+}
+if ($Official -eq "") {
+    $baseBench = Join-Path $Base "yueshi_frontend_bench.exe"
+    $calibrateBench = $baseBench
+} else {
+    # In official mode calibration brackets yueshi (-New, or -Calibrate's bench).
+    $calibrateBench = $newBench
+}
 if ($Calibrate -ne "") {
     $calibrateBench = Join-Path (Resolve-Path $Calibrate).Path "yueshi_frontend_bench.exe"
 }
-foreach ($exe in @($baseBench, $newBench, $phases, $stats, $calibrateBench)) {
+$requiredExes = @($newBench, $calibrateBench)
+if ($Official -ne "") {
+    $requiredExes += $officialBench
+} else {
+    $requiredExes += $baseBench
+    if (-not $Quick) { $requiredExes += @($phases, $stats) }
+}
+foreach ($exe in $requiredExes) {
     if (-not (Test-Path $exe)) { throw "missing: $exe" }
 }
 if ($Memory) {
@@ -214,7 +261,7 @@ if ($Memory) {
         }
     }
 }
-$busy = @(Get-Process -Name "yueshi_frontend_*" -ErrorAction SilentlyContinue)
+$busy = @(Get-Process -Name "yueshi_frontend_*", "yueshi_official_bench" -ErrorAction SilentlyContinue)
 if ($busy.Count -ne 0) { throw "another frontend benchmark is running: $($busy.Id -join ', ')" }
 
 $script:calibrations = @()
@@ -225,13 +272,31 @@ function Invoke-Calibration([string]$label) {
     $rows = Invoke-Pinned $calibrateBench @("--capture", "--diag-single", "--iterations", "$Iterations", "--suite", "corpus") (Join-Path $Out "calibration.tsv")
     $times = @{}
     foreach ($row in $rows) { $times[(ConvertTo-CanonicalStage $row.stage)] = [double]$row.ms }
+    $officialMs = 0.0
+    if ($Official -ne "") {
+        $offRows = Invoke-Pinned $officialBench @("--suite", "corpus", "--iterations", "$Iterations") (Join-Path $Out "calibration-official.tsv")
+        foreach ($row in $offRows) {
+            if ($row.stage -eq "official-full" -and $row.workload -eq "corpus") { $officialMs = [double]$row.ms }
+        }
+        if ($officialMs -le 0) { throw "no official-full corpus calibration row" }
+        $times["official"] = $officialMs
+        Note ("calibration, {0}: yueshi lex {1}  parse-ast {2}  frontend-ast {3} ms | official-full {4} ms" -f `
+            $label, (Format-Ms $times["lex"]), (Format-Ms $times["parse-ast"]), (Format-Ms $times["frontend-ast"]), (Format-Ms $officialMs))
+    } else {
+        Note ("calibration, {0}: lex {1}  parse-ast {2}  frontend-ast {3} ms" -f $label, (Format-Ms $times["lex"]), (Format-Ms $times["parse-ast"]), (Format-Ms $times["frontend-ast"]))
+    }
     $when = Get-Date -Format HH:mm:ss
-    Note ("calibration, {0}: lex {1}  parse-ast {2}  frontend-ast {3} ms" -f $label, (Format-Ms $times["lex"]), (Format-Ms $times["parse-ast"]), (Format-Ms $times["frontend-ast"]))
-    $script:calibrations += [pscustomobject]@{ when = $when; label = $label; lex = $times["lex"]; parse = $times["parse-ast"]; full = $times["frontend-ast"] }
+    $script:calibrations += [pscustomobject]@{ when = $when; label = $label; lex = $times["lex"]; parse = $times["parse-ast"]; full = $times["frontend-ast"]; official = $officialMs }
     return $times
 }
 
 function Wait-Settled([string]$label) {
+    if ($Quick) {
+        if ($script:calibrations.Count -eq 0) {
+            $null = Invoke-Calibration "quick baseline calibration"
+        }
+        return
+    }
     if ($NoWait) {
         $null = Invoke-Calibration "before $label"
         return
@@ -240,7 +305,12 @@ function Wait-Settled([string]$label) {
     for ($check = 1; $check -le $SettleChecks; $check++) {
         $second = Invoke-Calibration "before $label, check $check"
         $spread = [math]::Abs($second["frontend-ast"] - $first["frontend-ast"])
-        if ($spread -le $Settle * [math]::Max($second["frontend-ast"], $first["frontend-ast"])) { return }
+        $ok = $spread -le $Settle * [math]::Max($second["frontend-ast"], $first["frontend-ast"])
+        if ($ok -and $Official -ne "") {
+            $offSpread = [math]::Abs($second["official"] - $first["official"])
+            $ok = $offSpread -le $Settle * [math]::Max($second["official"], $first["official"])
+        }
+        if ($ok) { return }
         Note ("not settled (frontend-ast {0} and {1} ms): waiting 30 s" -f (Format-Ms $first["frontend-ast"]), (Format-Ms $second["frontend-ast"]))
         $first = $second
         Start-Sleep -Seconds 30
@@ -575,6 +645,296 @@ function Add-MemoryTable {
     }
 }
 
+# ----------------------------------------------------- Official reference ----
+# lex-scan is excluded only for official Lua: its 384 locals exceed Lua's limit of 200.
+$officialMicroLoads = @("expr-dense", "stat-dispatch", "list-dense", "numeral-dense", "error-syntax", "error-lex")
+
+function Test-OfficialFingerprints {
+    Note "official fingerprints: yueshi cross-mode agreement and official per-side stability"
+    $modes = @(
+        @{ name = "tree"; arguments = @("--iterations", "1") },
+        @{ name = "capture"; arguments = @("--capture", "--iterations", "1") },
+        @{ name = "capture + single"; arguments = @("--capture", "--diag-single", "--iterations", "1") })
+    $referenceSemantic = @{}
+    $referenceFullDiag = @{}
+    $count = 0
+    foreach ($mode in $modes) {
+        $seen = @{}
+        foreach ($row in (Invoke-Pinned $newBench (@("--per-file") + $mode.arguments) (Join-Path $Out "fingerprint-yueshi.tsv"))) {
+            $key = "{0}/{1}" -f (ConvertTo-CanonicalStage $row.stage), $row.workload
+            if ($row.ok -ne "1") { throw "yueshi output check failed: $key" }
+            if ($seen.ContainsKey($key)) { throw "duplicate yueshi row: $key" }
+            $seen[$key] = $true
+            if ($mode.name -eq "tree") {
+                $referenceSemantic[$key] = $row.semantic_digest
+                $referenceFullDiag[$key] = $row.diagnostic_digest
+            } else {
+                if (-not $referenceSemantic.ContainsKey($key) -or $referenceSemantic[$key] -ne $row.semantic_digest) {
+                    throw "yueshi semantic fingerprint differs across executors: $key ($($mode.name))"
+                }
+                if ($mode.name -eq "capture" -and $referenceFullDiag[$key] -ne $row.diagnostic_digest) {
+                    throw "yueshi full diagnostic fingerprint differs between tree and capture: $key"
+                }
+            }
+            $count++
+        }
+        if ($referenceSemantic.Count -eq 0) { throw "no yueshi fingerprint rows" }
+    }
+    $offCorpus1 = @(Invoke-Pinned $officialBench @("--suite", "corpus", "--per-file", "--iterations", "1") (Join-Path $Out "fingerprint-official.tsv"))
+    $offCorpus2 = @(Invoke-Pinned $officialBench @("--suite", "corpus", "--per-file", "--iterations", "1") (Join-Path $Out "fingerprint-official-2.tsv"))
+    $byWorkload = @{}
+    foreach ($row in $offCorpus1) {
+        if ($row.ok -ne "1") { throw "official output check failed: $($row.workload)" }
+        $byWorkload[$row.workload] = $row
+    }
+    $corpusFiles = @($offCorpus1 | Where-Object { $_.workload -ne "corpus" })
+    if ($corpusFiles.Count -ne 33 -or -not $byWorkload.ContainsKey("corpus") -or [int]$byWorkload["corpus"].files -ne 33) {
+        throw "official corpus must cover all 33 files, got $($corpusFiles.Count)"
+    }
+    foreach ($row in $offCorpus2) {
+        $first = $byWorkload[$row.workload]
+        if ($null -eq $first -or $first.semantic_digest -ne $row.semantic_digest -or $first.diagnostic_digest -ne $row.diagnostic_digest) {
+            throw "official fingerprint unstable: $($row.workload)"
+        }
+    }
+    foreach ($load in $officialMicroLoads) {
+        $rows = @(Invoke-Pinned $officialBench @("--suite", "micro", "--workload", $load, "--iterations", "1") (Join-Path $Out "fingerprint-official-micro.tsv"))
+        if ($rows.Count -ne 1 -or $rows[0].ok -ne "1") { throw "official micro output check failed: $load" }
+    }
+    Note "official fingerprints: $count yueshi rows agree across executors; official 33 corpus files and $($officialMicroLoads.Count) micro loads ok"
+    [void]$body.AppendLine("## Fingerprints and output checks")
+    [void]$body.AppendLine("")
+    [void]$body.AppendLine("- yueshi: $count rows (``--per-file``, tree / capture / capture+single) all ``ok=1``; semantic digests")
+    [void]$body.AppendLine("  agree across the three modes and full-policy diagnostic digests agree between tree and capture.")
+    [void]$body.AppendLine("- official: all 33 corpus files plus suite total ``ok=1`` and digests stable across runs; the")
+    [void]$body.AppendLine("  6 supported micro workloads (including error-syntax and error-lex) all ``ok=1``.")
+    [void]$body.AppendLine("- yueshi AST digests and official bytecode-dump digests are different outputs and are never compared.")
+}
+
+function Invoke-ReferencePaired([string]$aExe, [string[]]$aArgs, [string]$bExe, [string[]]$bArgs, [string]$tag) {
+    $dir = Join-Path $Out "$tag.d"
+    if (Test-Path $dir) { Remove-Item $dir -Recurse }
+    New-Item -ItemType Directory -Path $dir | Out-Null
+    $samples = [ordered]@{}
+    for ($round = 0; $round -lt $Rounds; $round++) {
+        $order = @("A", "B")
+        if ($round % 2 -eq 1) { $order = @("B", "A") }
+        foreach ($side in $order) {
+            $exe = $aExe
+            $argList = $aArgs
+            if ($side -eq "B") { $exe = $bExe; $argList = $bArgs }
+            $rows = Invoke-Pinned $exe $argList (Join-Path $dir ("{0}-{1}.tsv" -f $side, $round))
+            foreach ($row in $rows) {
+                $key = $row.workload
+                if ($row.ok -ne "1") { throw "${tag}: output check failed for $key" }
+                if (-not $samples.Contains($key)) {
+                    $samples[$key] = @{
+                        A = @(); B = @()
+                        aSem = $null; aDiag = $null; bSem = $null; bDiag = $null
+                        aStage = ""; bStage = ""; bytes = [double]$row.bytes
+                    }
+                }
+                $entry = $samples[$key]
+                if ($side -eq "A") {
+                    if ($null -eq $entry.aSem) { $entry.aSem = $row.semantic_digest; $entry.aDiag = $row.diagnostic_digest; $entry.aStage = $row.stage }
+                    elseif ($entry.aSem -ne $row.semantic_digest -or $entry.aDiag -ne $row.diagnostic_digest) { throw "${tag}: A fingerprint changed for $key" }
+                    $entry["A"] += [double]$row.ms
+                } else {
+                    if ($null -eq $entry.bSem) { $entry.bSem = $row.semantic_digest; $entry.bDiag = $row.diagnostic_digest; $entry.bStage = $row.stage }
+                    elseif ($entry.bSem -ne $row.semantic_digest -or $entry.bDiag -ne $row.diagnostic_digest) { throw "${tag}: B fingerprint changed for $key" }
+                    $entry["B"] += [double]$row.ms
+                }
+            }
+        }
+    }
+    $results = [ordered]@{}
+    foreach ($key in $samples.Keys) {
+        $entry = $samples[$key]
+        if ($entry.A.Count -ne $Rounds -or $entry.B.Count -ne $Rounds) {
+            throw "${tag}: key $key is missing on one side (A=$($entry.A.Count), B=$($entry.B.Count))"
+        }
+        $aSorted = @($entry.A | Sort-Object)
+        $bSorted = @($entry.B | Sort-Object)
+        $aMedian = Get-Median ([double[]]$entry.A)
+        $bMedian = Get-Median ([double[]]$entry.B)
+        $ratios = @()
+        for ($r = 0; $r -lt $Rounds; $r++) { $ratios += $entry.A[$r] / $entry.B[$r] }
+        $ratios = @($ratios | Sort-Object)
+        $results[$key] = [pscustomobject]@{
+            aStage = $entry.aStage; bStage = $entry.bStage
+            aMs = $aMedian; bMs = $bMedian
+            aMib = ($entry.bytes / (1024.0 * 1024.0)) / ($aMedian / 1000.0)
+            bMib = ($entry.bytes / (1024.0 * 1024.0)) / ($bMedian / 1000.0)
+            ratio = $aMedian / $bMedian
+            ratioMin = $ratios[0]; ratioMax = $ratios[$ratios.Count - 1]
+            aMin = $aSorted[0]; aMax = $aSorted[$aSorted.Count - 1]
+            bMin = $bSorted[0]; bMax = $bSorted[$bSorted.Count - 1]
+        }
+    }
+    Note ("{0}: {1} paired rows, {2} rounds, both sides ok=1 and digests stable" -f $tag, $results.Count, $Rounds)
+    return ,$results
+}
+
+$script:burstResult = $null
+function Invoke-OfficialBurst([string]$label, [scriptblock]$bodyScript) {
+    if ($Quick) {
+        $script:burstResult = $null
+        & $bodyScript
+        return ,$script:burstResult
+    }
+    for ($attempt = 1; $attempt -le 3; $attempt++) {
+        Wait-Settled "$label (attempt $attempt)"
+        $before = $script:calibrations[$script:calibrations.Count - 1]
+        $script:burstResult = $null
+        & $bodyScript
+        $result = $script:burstResult
+        $null = Invoke-Calibration "after $label (attempt $attempt)"
+        $after = $script:calibrations[$script:calibrations.Count - 1]
+        $driftY = [math]::Abs($after.full - $before.full) / $before.full
+        $driftO = [math]::Abs($after.official - $before.official) / $before.official
+        if ($Quick -or ($driftY -le $Settle -and $driftO -le $Settle)) {
+            if ($driftY -gt $Settle -or $driftO -gt $Settle) {
+                Note ("warning: {0} drifted {1:P1} yueshi / {2:P1} official" -f $label, $driftY, $driftO)
+            }
+            return ,$result
+        }
+        Note ("calibration drift {0:P1} yueshi / {1:P1} official exceeds {2:P0}: remeasuring {3}" -f $driftY, $driftO, $Settle, $label)
+    }
+    throw "calibration drift exceeds $Settle after 3 attempts for $label; see $log"
+}
+
+if ($Official -ne "") {
+    $aCorpus = @("--capture", "--diag-single", "--full-only", "--suite", "corpus", "--per-file", "--iterations", "$Iterations")
+    $bCorpus = @("--suite", "corpus", "--per-file", "--iterations", "$Iterations")
+
+    Test-OfficialFingerprints
+
+    $abCorpus = Invoke-OfficialBurst "corpus yueshi vs official" {
+        $script:burstResult = Invoke-ReferencePaired $newBench $aCorpus $officialBench $bCorpus "official-corpus"
+    }
+    $ctrlYCorpus = Invoke-OfficialBurst "corpus yueshi control" {
+        $script:burstResult = Invoke-ReferencePaired $newBench $aCorpus $newBench $aCorpus "official-control-yueshi"
+    }
+    $ctrlOCorpus = Invoke-OfficialBurst "corpus official control" {
+        $script:burstResult = Invoke-ReferencePaired $officialBench $bCorpus $officialBench $bCorpus "official-control-official"
+    }
+
+    $microAb = [ordered]@{}
+    $microCtrlY = [ordered]@{}
+    $microCtrlO = [ordered]@{}
+    foreach ($load in $officialMicroLoads) {
+        $mIt = $MicroIterations
+        $aMicro = @("--capture", "--diag-single", "--full-only", "--suite", "micro", "--workload", $load, "--iterations", "$mIt")
+        $bMicro = @("--suite", "micro", "--workload", $load, "--iterations", "$mIt")
+        Invoke-OfficialBurst "micro $load" {
+            $microAb[$load] = Invoke-ReferencePaired $newBench $aMicro $officialBench $bMicro ("official-micro-" + $load)
+            if (-not $Quick) {
+                $microCtrlY[$load] = Invoke-ReferencePaired $newBench $aMicro $newBench $aMicro ("official-micro-control-yueshi-" + $load)
+                $microCtrlO[$load] = Invoke-ReferencePaired $officialBench $bMicro $officialBench $bMicro ("official-micro-control-official-" + $load)
+            }
+            $script:burstResult = $true
+        } | Out-Null
+    }
+
+    $expectedKeys = 34
+    if ($abCorpus.Count -ne $expectedKeys -or $ctrlYCorpus.Count -ne $expectedKeys -or $ctrlOCorpus.Count -ne $expectedKeys) {
+        throw "corpus comparison must pair 33 files plus the corpus total ($expectedKeys keys), got $($abCorpus.Count)"
+    }
+
+    $summary = New-Object System.Text.StringBuilder
+    [void]$summary.AppendLine("# Pinned official Lua reference comparison")
+    [void]$summary.AppendLine("")
+    if ($Quick) {
+        [void]$summary.AppendLine("**QUICK SMOKE RUN**: 1 round of 1 timed iteration (1 warmup), no settle loop, no drift")
+        [void]$summary.AppendLine("remeasurement. These numbers verify plumbing and output checks only; do not use them for")
+        [void]$summary.AppendLine("performance conclusions.")
+        [void]$summary.AppendLine("")
+    }
+    [void]$summary.AppendLine(("- CPU: {0}; every process pinned to logical processor {1} at high priority." -f $processorName, $Processor))
+    [void]$summary.AppendLine(("- yueshi A: ``{0}`` ``--capture --diag-single --full-only`` -> ``frontend-ast`` (source to AstDocument)." -f $newBench))
+    [void]$summary.AppendLine(("- official B: ``{0}`` -> ``official-full`` (fresh lua_State + luaL_loadbuffer + lua_close, Lua 5.4.8)." -f $officialBench))
+    [void]$summary.AppendLine(("- Rounds: {0} AB/BA rounds of {1} timed iterations (micro {2} iterations); main policy capture + diag_single." -f $Rounds, $Iterations, $MicroIterations))
+    [void]$summary.AppendLine("- **Engineering reference, not identical output**: unmodified official ``luaY_parser`` couples parsing")
+    [void]$summary.AppendLine("  with scope handling and Proto/bytecode codegen (no VM execution). ``official-full`` includes that codegen;")
+    [void]$summary.AppendLine("  no codegen time is estimated or subtracted. The ratio ``yueshi / official`` is time ratio")
+    [void]$summary.AppendLine("  ``median(yueshi ms) / median(official ms)`` (below 1 means yueshi is faster), computed within each round.")
+    [void]$summary.AppendLine("  Only ``frontend-ast`` (starts from source, like official) gets an official ratio; ``parse-ast`` below is")
+    [void]$summary.AppendLine("  pre-lexed Token to AST and is reported as internal breakdown only.")
+
+    [void]$body.AppendLine("## Calibrations")
+    [void]$body.AppendLine("")
+    [void]$body.AppendLine("Bracketing calibration runs (yueshi ``--capture --diag-single`` corpus and official corpus, ms).")
+    [void]$body.AppendLine(("Bursts require both sides' settle checks within {0:P0} and repeat once drift between brackets exceeds {0:P0}." -f $Settle))
+    [void]$body.AppendLine("")
+    [void]$body.AppendLine("| when | label | yueshi lex | yueshi parse-ast | yueshi frontend-ast | official-full |")
+    [void]$body.AppendLine("|---|---|---:|---:|---:|---:|")
+    foreach ($item in $script:calibrations) {
+        [void]$body.AppendLine(("| {0} | {1} | {2} | {3} | {4} | {5} |" -f $item.when, $item.label,
+            (Format-Ms $item.lex), (Format-Ms $item.parse), (Format-Ms $item.full), (Format-Ms $item.official)))
+    }
+    $medLex = Get-Median ([double[]]@($script:calibrations | ForEach-Object { $_.lex }))
+    $medParse = Get-Median ([double[]]@($script:calibrations | ForEach-Object { $_.parse }))
+    $medFull = Get-Median ([double[]]@($script:calibrations | ForEach-Object { $_.full }))
+    $medOff = Get-Median ([double[]]@($script:calibrations | ForEach-Object { $_.official }))
+    [void]$body.AppendLine("")
+    [void]$body.AppendLine(("Calibration medians: yueshi lex {0} ms, parse-ast {1} ms, frontend-ast {2} ms; official-full {3} ms." -f `
+        (Format-Ms $medLex), (Format-Ms $medParse), (Format-Ms $medFull), (Format-Ms $medOff)))
+    [void]$body.AppendLine("yueshi ``parse-ast`` is pre-lexed Token to AST (peglib parser cost without lexing); it is not divided by ``official-full``.")
+
+    [void]$body.AppendLine("")
+    [void]$body.AppendLine("## Corpus: yueshi frontend-ast vs official-full")
+    [void]$body.AppendLine("")
+    [void]$body.AppendLine("Total row first, then all 33 files. Controls are each program against itself in the same session.")
+    [void]$body.AppendLine("")
+    [void]$body.AppendLine("| workload | yueshi ms (range) | yueshi MiB/s | official ms (range) | official MiB/s | yueshi/official time | round ratio range | yueshi self ctrl | official self ctrl |")
+    [void]$body.AppendLine("|---|---|---:|---|---:|---:|---|---:|---:|")
+    $orderedKeys = @("corpus") + @($abCorpus.Keys | Where-Object { $_ -ne "corpus" } | Sort-Object)
+    foreach ($key in $orderedKeys) {
+        $r = $abCorpus[$key]
+        $cy = $ctrlYCorpus[$key]
+        $co = $ctrlOCorpus[$key]
+        if ($r.aStage -ne "frontend-ast" -or $r.bStage -ne "official-full") {
+            throw "unexpected stages for ${key}: $($r.aStage) vs $($r.bStage)"
+        }
+        $cyChange = ($cy.bMs - $cy.aMs) / $cy.aMs
+        $coChange = ($co.bMs - $co.aMs) / $co.aMs
+        [void]$body.AppendLine(("| {0} | {1} ({2}..{3}) | {4:F2} | {5} ({6}..{7}) | {8:F2} | {9:F3}x | {10:F2}x..{11:F2}x | {12:P1} | {13:P1} |" -f `
+            $key, (Format-Ms $r.aMs), (Format-Ms $r.aMin), (Format-Ms $r.aMax), $r.aMib, `
+            (Format-Ms $r.bMs), (Format-Ms $r.bMin), (Format-Ms $r.bMax), $r.bMib, `
+            $r.ratio, $r.ratioMin, $r.ratioMax, $cyChange, $coChange))
+    }
+
+    [void]$body.AppendLine("")
+    [void]$body.AppendLine("## Micro workloads (per workload, never summed)")
+    [void]$body.AppendLine("")
+    [void]$body.AppendLine("``lex-scan`` is omitted for official only (384 locals exceed Lua's 200-local limit). ``error-*`` rows")
+    [void]$body.AppendLine("time failing inputs and are listed separately from valid micro loads.")
+    [void]$body.AppendLine("")
+    [void]$body.AppendLine("| micro workload | yueshi ms | official ms | yueshi/official time | round ratio range | yueshi self ctrl | official self ctrl |")
+    [void]$body.AppendLine("|---|---:|---:|---:|---|---:|---:|")
+    foreach ($load in $officialMicroLoads) {
+        $r = $microAb[$load]["micro"]
+        $cyText = "-"
+        $coText = "-"
+        if (-not $Quick) {
+            $cy = $microCtrlY[$load]["micro"]
+            $co = $microCtrlO[$load]["micro"]
+            $cyText = (($cy.bMs - $cy.aMs) / $cy.aMs).ToString("P1", $inv)
+            $coText = (($co.bMs - $co.aMs) / $co.aMs).ToString("P1", $inv)
+        }
+        [void]$body.AppendLine(("| {0} | {1} | {2} | {3:F3}x | {4:F2}x..{5:F2}x | {6} | {7} |" -f `
+            $load, (Format-Ms $r.aMs), (Format-Ms $r.bMs), $r.ratio, $r.ratioMin, $r.ratioMax, $cyText, $coText))
+    }
+
+    $path = Join-Path $Out "summary.md"
+    [System.IO.File]::WriteAllText($path, ($summary.ToString() + $body.ToString()), (New-Object System.Text.UTF8Encoding $false))
+    Note "done: $path"
+    if ($keepAwake) { $null = $keepAwake::SetThreadExecutionState([uint32]2147483648) }
+    Write-Host ""
+    Write-Host ($summary.ToString() + $body.ToString())
+    exit 0
+}
+
 # ----------------------------------------------------------------- Run ------
 $single = @("--capture", "--diag-single", "--iterations", "$Iterations")
 $full = @("--capture", "--iterations", "$Iterations")
@@ -583,19 +943,19 @@ Test-Fingerprints
 
 Wait-Settled "A/B, single"
 $abSingle = Invoke-Paired $baseBench $newBench "ab-single" $single
-$null = Invoke-Calibration "after A/B, single"
+if (-not $Quick) { $null = Invoke-Calibration "after A/B, single" }
 
 Wait-Settled "control, single"
 $controlSingle = Invoke-Paired $newBench $newBench "control-single" $single
-$null = Invoke-Calibration "after control, single"
+if (-not $Quick) { $null = Invoke-Calibration "after control, single" }
 
 Wait-Settled "A/B, full"
 $abFull = Invoke-Paired $baseBench $newBench "ab-full" $full
-$null = Invoke-Calibration "after A/B, full"
+if (-not $Quick) { $null = Invoke-Calibration "after A/B, full" }
 
 Wait-Settled "control, full"
 $controlFull = Invoke-Paired $newBench $newBench "control-full" $full
-$null = Invoke-Calibration "after control, full"
+if (-not $Quick) { $null = Invoke-Calibration "after control, full" }
 
 # The directed loads on their own, end to end, single policy.
 $microLoads = @("lex-scan", "expr-dense", "stat-dispatch", "list-dense", "numeral-dense")
@@ -607,21 +967,23 @@ foreach ($load in $microLoads) {
         "--iterations", "$MicroIterations")
     $microAb[$load] = Invoke-Paired $baseBench $newBench "ab-single-$load" $loadArguments
     $microControl[$load] = Invoke-Paired $newBench $newBench "control-single-$load" $loadArguments
-    $null = Invoke-Calibration "after micro $load"
+    if (-not $Quick) { $null = Invoke-Calibration "after micro $load" }
 }
 
-Wait-Settled "phases"
-Invoke-Phases "corpus" $CorpusIterations
-Invoke-Phases "micro" $MicroIterations
-$null = Invoke-Calibration "after phases"
+if (-not $Quick) {
+    Wait-Settled "phases"
+    Invoke-Phases "corpus" $CorpusIterations
+    Invoke-Phases "micro" $MicroIterations
+    $null = Invoke-Calibration "after phases"
 
-Invoke-Stats "corpus"
-Invoke-Stats "micro"
-if ($Memory) {
-    Wait-Settled "memory"
-    Invoke-Memory "base" $Base
-    Invoke-Memory "new" $New
-    $null = Invoke-Calibration "after memory"
+    Invoke-Stats "corpus"
+    Invoke-Stats "micro"
+    if ($Memory) {
+        Wait-Settled "memory"
+        Invoke-Memory "base" $Base
+        Invoke-Memory "new" $New
+        $null = Invoke-Calibration "after memory"
+    }
 }
 
 # ------------------------------------------------------------- Summary ------
@@ -637,6 +999,12 @@ foreach ($set in @(@($abSingle, "A/B, single"), @($controlSingle, "control, sing
 $summary = New-Object System.Text.StringBuilder
 [void]$summary.AppendLine("# Pinned frontend comparison")
 [void]$summary.AppendLine("")
+if ($Quick) {
+    [void]$summary.AppendLine("**QUICK SMOKE RUN**: 1 round of 1 timed iteration (1 warmup), no settle loop, and")
+    [void]$summary.AppendLine("no phases, stats or memory. Fingerprint checks and corpus/micro/error/recovery")
+    [void]$summary.AppendLine("workloads all run. Numbers are not for performance conclusions.")
+    [void]$summary.AppendLine("")
+}
 [void]$summary.AppendLine(("- {0}; baseline bench ``{1}``, new bench, phases and stats ``{2}``." -f $processorName, $Base, $New))
 if ($Calibrate -ne "") {
     [void]$summary.AppendLine(("- every calibration ran the bench of ``{0}``." -f $Calibrate))
@@ -659,16 +1027,18 @@ foreach ($item in $script:calibrations) {
 
 Write-PairedTable "End to end" $abSingle $abFull $controlSingle $controlFull
 Write-MicroTable $microAb $microControl
-$corpusShown = @("lex_norecord_single_ms", "lex_capture_single_ms", "lex_events_norecord_single_ms", "lex_events_norecord_none_ms", "lex_events_single_ms",
-    "lex_events_fold_ms", "lex_capture_ms", "lex_events_ms", "parse_norecord_single_ms", "parse_capture_single_ms",
-    "parse_events_norecord_single_ms", "parse_events_norecord_none_ms", "parse_events_single_ms", "parse_capture_ms", "parse_events_ms",
-    "ast_fold_ms", "ast_event_fold_ms", "parse_capture_destroy_ms", "parse_events_destroy_ms")
-Add-PhaseTable "corpus" @("corpus") $corpusShown
-$microShown = @("lex_capture_single_ms", "lex_events_single_ms", "lex_events_fold_ms",
-    "parse_capture_single_ms", "parse_events_single_ms", "ast_fold_ms", "ast_event_fold_ms")
-Add-PhaseTable "micro" @("micro", "lex-scan", "expr-dense", "stat-dispatch") $microShown
-Add-StatsTable
-if ($Memory) { Add-MemoryTable }
+if (-not $Quick) {
+    $corpusShown = @("lex_norecord_single_ms", "lex_capture_single_ms", "lex_events_norecord_single_ms", "lex_events_norecord_none_ms", "lex_events_single_ms",
+        "lex_events_fold_ms", "lex_capture_ms", "lex_events_ms", "parse_norecord_single_ms", "parse_capture_single_ms",
+        "parse_events_norecord_single_ms", "parse_events_norecord_none_ms", "parse_events_single_ms", "parse_capture_ms", "parse_events_ms",
+        "ast_fold_ms", "ast_event_fold_ms", "parse_capture_destroy_ms", "parse_events_destroy_ms")
+    Add-PhaseTable "corpus" @("corpus") $corpusShown
+    $microShown = @("lex_capture_single_ms", "lex_events_single_ms", "lex_events_fold_ms",
+        "parse_capture_single_ms", "parse_events_single_ms", "ast_fold_ms", "ast_event_fold_ms")
+    Add-PhaseTable "micro" @("micro", "lex-scan", "expr-dense", "stat-dispatch") $microShown
+    Add-StatsTable
+    if ($Memory) { Add-MemoryTable }
+}
 
 $path = Join-Path $Out "summary.md"
 [System.IO.File]::WriteAllText($path, ($summary.ToString() + $body.ToString()), (New-Object System.Text.UTF8Encoding $false))

@@ -421,11 +421,23 @@ int memory_main(int argc, char** argv)
 }
 #endif
 
+std::vector<Workload> official_micro(std::string_view selected = {})
+{
+    auto items = micro();
+    items.erase(std::remove_if(items.begin(),
+                               items.end(),
+                               [](const Workload& item) { return item.name == "lex-scan"; }),
+                items.end());
+    return select_workload(std::move(items), selected);
+}
+
 void usage()
 {
     std::cout << "usage: yueshi_official_bench [--quick] [--iterations N]\n"
-                 "                             [--suite corpus|micro] [--per-file]\n"
-                 "                             [--workload NAME]\n";
+                 "                             [--suite corpus|micro|all] [--per-file]\n"
+                 "                             [--workload NAME]\n"
+                 "  --quick: smoke mode (1 warmup + 1 timed iteration, overrides --iterations);\n"
+                 "           by default runs corpus and micro (all except lex-scan) including errors.\n";
 }
 
 } // namespace
@@ -439,14 +451,17 @@ try {
     std::string suite = "corpus";
     std::string selected_workload;
     bool per_file = false;
+    bool quick = false;
+    bool suite_given = false;
     for (int i = 1; i < argc; ++i) {
         const std::string_view arg{argv[i]};
         if (arg == "--quick") {
-            iterations = 1;
+            quick = true;
         } else if (arg == "--iterations" && i + 1 < argc) {
             iterations = positive(argv[++i], "--iterations");
         } else if (arg == "--suite" && i + 1 < argc) {
             suite = argv[++i];
+            suite_given = true;
         } else if (arg == "--workload" && i + 1 < argc) {
             selected_workload = argv[++i];
         } else if (arg == "--per-file") {
@@ -460,18 +475,27 @@ try {
             return 2;
         }
     }
-    require(suite == "corpus" || suite == "micro", "unknown --suite: " + suite);
-    require(suite == "corpus" || !selected_workload.empty(),
+    if (quick) {
+        iterations = 1;
+        if (!suite_given) {
+            suite = "all";
+        }
+    }
+    require(suite == "corpus" || suite == "micro" || (suite == "all" && quick),
+            "unknown --suite: " + suite);
+    require(suite == "corpus" || suite == "all" || !selected_workload.empty(),
             "official --suite micro needs --workload; lex-scan exceeds Lua's local-variable limit");
     require(selected_workload != "lex-scan",
             "official Lua rejects lex-scan: 384 locals exceed its limit of 200");
     std::cout << "suite\tstage\tworkload\tfiles\tbytes\titerations\tms\tmib_s\ttokens"
                  "\tnodes\tmemo\tsemantic_digest\tdiagnostic_digest\tmode\tok\n";
-    if (suite == "corpus") {
+    if (suite == "corpus" || suite == "all") {
         run_suite(select_workload(corpus(YUESHI_CORPUS_DIR), selected_workload),
                   "corpus", iterations, per_file);
     }
-    if (suite == "micro") {
+    if (suite == "all") {
+        run_suite(official_micro(), "micro", iterations, per_file);
+    } else if (suite == "micro") {
         run_suite(select_workload(micro(), selected_workload), "micro", iterations, per_file);
     }
     return 0;

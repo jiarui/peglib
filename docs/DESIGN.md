@@ -702,7 +702,9 @@ tree/capture 入口在 `parser_{tree,capture}_{full,single}.cpp` 分四种组合
   （`token` 的链是 47 个叶子，`ops` 是 33 个）。表是同一份 FIRST 的另一个后端，不是第二份分析；
   短链、宽字符、TokenID、非常量 body 和未知 FIRST 都留在比较链。只给长链建表还有编译时间上的
   原因：MSVC 在常量求值里每次读到嵌套规则的 `constexpr` 表都重新算一遍，给每条规则都建表时
-  `lex.cpp` 的编译时间明显变长。
+  `lex.cpp` 的编译时间明显变长。链长（`capture_first_leaves`）按形状保守计数：规则引用一律视为
+  可能空匹配，序列因此会继续看后续元素；已在当前规则路径（`Seen`）上的规则引用计 0。计数用
+  `if constexpr` 丢弃未选中分支，非空叶子之后的序列尾部不再实例化，保证规则环不会无限实例化。
 - **正规扫描。** 连续输入上，单叶子的 `*` / `+`（`capture_scalar_repeat`）是数组上的指针循环，
   结束后 `reset` 到停下的位置：消费的元素相同，之后记录的是同一个终止期望（`Context` 为此公开
   `contiguous_data()`，分页输入返回空指针）。repetition 的 child 是 `*(A… | S)`、S 是已分类的单元素

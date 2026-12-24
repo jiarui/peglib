@@ -6,6 +6,47 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed — FIRST-table chain length no longer instantiates discarded recursive branches
+
+- `capture_first_leaves` computed its value with `?:`, which instantiates both sides' types even when the
+  condition is false. Its rule-cycle `Seen` guard and its non-nullable sequence-head shortcut therefore never
+  stopped template instantiation: a recursive rule graph whose FIRST is known, non-nullable and
+  character-based (for example a JSON `value`/`object`/`array` cycle with a `ws` rule entering
+  `recognize_capture`) exceeded MSVC's default template depth (`C2999`, depth 1000).
+- Both sites now use an immediately invoked lambda with `if constexpr` (the same idiom as
+  `capture_left_reentry`). Unselected branches are discarded, numeric chain-length results are unchanged,
+  and recursive grammars on this path compile. Covered by compile-time `static_assert`s and full/single,
+  contiguous/paged tree/capture parity tests in `test/capture_deterministic_test.cpp`.
+
+### Added — quick, official-reference and generic PEG benchmark protocols
+
+- **Quick smoke contract**: `yueshi_frontend_bench --quick` and `yueshi_official_bench --quick` run one warmup
+  plus one timed iteration (`--quick` overrides `--iterations`), covering all 33 corpus files and micro/error
+  workloads (for official, all except `lex-scan`) with fingerprints computed outside timing. `peglib_bench
+  --quick` uses its reduced inputs with one warmup and one timed iteration. `frontend_pinned.ps1 -Quick` skips
+  settle loops, per-burst calibrations, phases, stats and memory while keeping core pinning and fingerprint
+  checks. Quick numbers are smoke checks, never performance conclusions.
+- **Official Lua engineering reference**: `frontend_pinned.ps1 -Official <dir-or-exe>` compares yueshi
+  `frontend-ast` (`--capture --diag-single --full-only`) against Lua 5.4.8 `official-full` (`luaL_loadbuffer`)
+  in the same pinned AB/BA rounds, with per-side fingerprint stability checks, `ok=1` and all 33 files
+  required, yueshi and official self-controls, 5% settle and bracket-drift remeasurement, and per-workload
+  micro tables (never summed into an official micro ratio). Digests are not compared between AST and bytecode
+  outputs, and only source-starting `frontend-ast` is divided by `official-full`.
+- **Generic PEG benchmark**: `bench.cpp` emits 14-column TSV (`pair`, `workload`, `nodes`, `memo`,
+  `matcher_calls`, `mode`, `semantic_digest`, `diagnostic_digest`, ...), preserves the nine legacy workloads
+  and their sizes/iterations by default, and adds `json` recognition (tree `parse` vs capture
+  `recognize_capture`, valid and failure inputs), non-LR `TypedArith` `parse_ast` vs sparse
+  `parse_ast_capture` (valid and failure), LR `CaptureExprLR` and `LrArith` pairs, and `memo-revisit` (17
+  branch revisits of the same rule/position, reporting memo entries and `matcher` call counts). Selection
+  flags `--mode`, `--executor`, `--iterations` and `--warmup` are supported, and each run verifies `ok=1` and
+  same-`pair` `semantic_digest` equality. `generic_pinned.ps1` adds pinned formal/quick A/B and tree-vs-capture
+  runs with self-controls; `paired.sh` reads TSV columns and actual workload rows dynamically.
+- **Independent generic memory and stats**: MSVC-only `peglib_bench_memory` and `peglib_bench_rss` plus
+  `generic_memory.ps1` report per-parse cumulative allocated bytes, allocation count, live peak, retained
+  bytes at end of parse (asserting zero live bytes after scope teardown) and uninstrumented process working
+  set/private peaks for the four new suites. `peglib_capture_stats --capture-stats` now reports CaptureStats
+  rows for non-LR sparse and two LR entries. Timing targets keep all instrumentation macros disabled.
+
 ### Added — direct separated-list actions and AST list accounting
 
 - A rule whose body is `x >> *(separator >> x)` or `x >> +(separator >> x)`, with a void separator,

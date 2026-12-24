@@ -113,6 +113,83 @@ inline std::string lua_like_chunk(std::size_t n_statements, std::size_t terms_pe
     return s;
 }
 
+// Non-left-recursive typed arithmetic source (numbers, parens, unary minus,
+// '+' / '-' / '*', no spaces, no division so values stay exact and small).
+inline std::string numeric_arithmetic(std::size_t n_terms)
+{
+    std::string s;
+    s.reserve(16 * n_terms + 1);
+    for (std::size_t i = 0; i < n_terms; ++i) {
+        const char a = static_cast<char>('1' + (i % 8));
+        const char b = static_cast<char>('1' + ((i / 3) % 8));
+        const char c = static_cast<char>('1' + (i % 5));
+        switch (i % 4) {
+        case 0:
+            s += "(-";
+            s += a;
+            s += '+';
+            s += b;
+            s += ")*";
+            s += c;
+            break;
+        case 1:
+            s += '(';
+            s += a;
+            s += '+';
+            s += b;
+            s += ")*";
+            s += c;
+            break;
+        case 2:
+            s += a;
+            s += "*(";
+            s += b;
+            s += '-';
+            s += c;
+            s += ')';
+            break;
+        default:
+            s += '-';
+            s += a;
+            s += '+';
+            s += b;
+            break;
+        }
+        if (i + 1 < n_terms)
+            s += (i % 3 == 0) ? '-' : '+';
+    }
+    return s;
+}
+
+// Wide JSON array with one middle value `"tru"` (a failed keyword prefix):
+// exercises ordered-choice failure summaries mid-input, not just at EOF.
+inline std::string json_corrupt_array(std::size_t n)
+{
+    std::string s = wide_json_array(n);
+    // Each element is `{"k":0}` (7 bytes) plus one ',' separator.
+    if (n >= 2) {
+        const std::size_t element = n / 2;
+        const std::size_t offset = 1 + element * 8;
+        s.replace(offset, 7, "{\"k\":tru}");
+    }
+    return s;
+}
+
+// N segments of `dddddddd,` (8 digits and a comma): every comma is neither a
+// letter branch nor eof, so each segment retries the same item rule at the
+// segment start on every failing branch before the final bare item matches.
+inline std::string memo_revisit_input(std::size_t n_segments)
+{
+    std::string s;
+    s.reserve(9 * n_segments);
+    for (std::size_t i = 0; i < n_segments; ++i) {
+        for (char d = '1'; d <= '8'; ++d)
+            s += d;
+        s += ',';
+    }
+    return s;
+}
+
 } // namespace peglib_bench::fixtures
 
 #endif // PEGLIB_PERF_FIXTURES_HPP

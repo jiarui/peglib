@@ -347,5 +347,17 @@ if(PEGLIB_BUILD_BENCHMARKS)
         endforeach()
         target_compile_definitions(yueshi_official_memory PRIVATE
             YUESHI_OFFICIAL_ALLOCATION_TRACKING)
+
+        # Generic PEG memory drivers: separate from timing targets so global
+        # operator new tracking or psapi never perturbs throughput runs.
+        foreach(memory_target IN ITEMS peglib_bench_memory peglib_bench_rss)
+            add_executable(${memory_target} perf/bench.cpp)
+            target_link_libraries(${memory_target} PRIVATE peglib peglib_test_warnings psapi)
+            target_include_directories(${memory_target} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/perf)
+            target_compile_definitions(${memory_target} PRIVATE PEGLIB_GENERIC_MEMORY_DRIVER)
+            target_link_options(${memory_target} PRIVATE /STACK:8388608)
+        endforeach()
+        target_compile_definitions(peglib_bench_memory PRIVATE
+            PEGLIB_GENERIC_ALLOCATION_TRACKING)
     endif()
 endif()

@@ -791,3 +791,100 @@ TEST_CASE("capture regular scan: ordered numeral recognition, values and paged f
         CHECK(paged.expected.empty());
     }
 }
+
+namespace
+{
+
+// Two tiny rules that reach each other through a rule reference: the Seen
+// cycle guard of capture_first_leaves must stop instantiation on a's re-entry.
+struct PEG_GRAMMAR(CaptureFirstLeavesCycle, void)
+{
+    RULE(a) { return b | ch('x'); };
+    RULE(b) { return ch('b') | a; };
+    PEG_START(a);
+};
+
+using CycleARef = peg::detail::bound_rule<CaptureFirstLeavesCycle,
+                                          CaptureFirstLeavesCycle::a_tag,
+                                          true>;
+static_assert(peg::detail::capture_first_leaves<CycleARef>::value == 2);
+
+using LeafType = peg::ch<char>;
+using OptLeafType = peg::opt<false, LeafType>;
+using AltPairType = peg::alt<LeafType, LeafType>;
+static_assert(peg::detail::capture_first_leaves<
+                  peg::seq<false, LeafType, AltPairType>>::value == 1);
+static_assert(peg::detail::capture_first_leaves<
+                  peg::seq<false, OptLeafType, AltPairType>>::value == 3);
+
+// JSON-shaped cycle with a nullable ws rule and non-nullable delimiters: the
+// rule's FIRST is known, non-nullable and character-based, so FIRST tables
+// instantiate capture_first_leaves over the rule graph.
+struct PEG_GRAMMAR(CaptureCyclicFirstJson, void)
+{
+    RULE(ws) { return *ch(' '); };
+    RULE(number) { return +digit; };
+    RULE(atom) { return number | (ch('(') >> value >> ch(')')); };
+    RULE(value) { return atom | (ch('[') >> list >> ch(']')); };
+    RULE(list) { return value >> *(ch(',') >> value); };
+    RULE(json) { return ws >> value >> ws; };
+    PEG_START(json);
+};
+
+using CyclicValueBody = peg::detail::bind_t<
+    CaptureCyclicFirstJson,
+    decltype(CaptureCyclicFirstJson::value_tag::template body<CaptureCyclicFirstJson>()),
+    true>;
+static_assert(peg::detail::capture_first_leaves<CyclicValueBody>::value == 3);
+
+template<class G, class Tag, class Diag>
+Outcome run_void_recognition(const std::string& input, bool capture)
+{
+    peg::Context<char, void, Diag> context{input};
+    const peg::rule_ref<Tag> rule{};
+    const bool matched = capture ? G::recognize_capture(rule, context)
+                                 : G::parse(rule, context);
+    return outcome_of<Diag>(context, matched);
+}
+
+template<class G, class Tag, class Diag>
+Outcome run_void_paged_recognition(const std::string& path)
+{
+    peg::FileSource<char, 8> source{path};
+    peg::Context<char, void, Diag> context{std::move(source)};
+    const peg::rule_ref<Tag> rule{};
+    return outcome_of<Diag>(context, G::recognize_capture(rule, context));
+}
+
+template<class G, class Tag>
+void check_void_recognition_alike(const std::string& input)
+{
+    static int serial = 0;
+    const v2test::TmpFile file{"void-first-leaves-" + std::to_string(serial++) + ".tmp", input};
+    check_same(run_void_recognition<G, Tag, peg::diag_full>(input, true),
+               run_void_recognition<G, Tag, peg::diag_full>(input, false),
+               run_void_paged_recognition<G, Tag, peg::diag_full>(file.path));
+    check_same(run_void_recognition<G, Tag, peg::diag_single>(input, true),
+               run_void_recognition<G, Tag, peg::diag_single>(input, false),
+               run_void_paged_recognition<G, Tag, peg::diag_single>(file.path));
+}
+
+} // namespace
+
+TEST_CASE("capture FIRST leaves: recursive rule cycles terminate and agree across executors")
+{
+    for (const std::string input : {std::string{""}, std::string{" "}, std::string{"1"},
+                                    std::string{" (1, [2, 34]) "}, std::string{"[1,2,]"},
+                                    std::string{"[1, x]"}, std::string{"("},
+                                    std::string{"[1,2"}, std::string{"(1))"}}) {
+        check_void_recognition_alike<CaptureCyclicFirstJson, CaptureCyclicFirstJson::json_tag>(input);
+        check_void_recognition_alike<CaptureCyclicFirstJson, CaptureCyclicFirstJson::value_tag>(input);
+        check_void_recognition_alike<CaptureCyclicFirstJson, CaptureCyclicFirstJson::list_tag>(input);
+        check_void_recognition_alike<CaptureCyclicFirstJson, CaptureCyclicFirstJson::atom_tag>(input);
+    }
+    for (const std::string input : {std::string{"x"}, std::string{"b"}, std::string{"bx"},
+                                    std::string{"y"}, std::string{""}}) {
+        check_void_recognition_alike<CaptureFirstLeavesCycle, CaptureFirstLeavesCycle::a_tag>(input);
+        check_void_recognition_alike<CaptureFirstLeavesCycle, CaptureFirstLeavesCycle::b_tag>(input);
+    }
+}

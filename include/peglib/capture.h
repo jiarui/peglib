@@ -3026,9 +3026,16 @@ template<class Seen, class Head, class... Rest>
 struct capture_first_leaves_seq<Seen, Head, Rest...>
 {
     // The head decides, unless it can match empty: then the rest is asked too.
-    static constexpr std::size_t value =
-        capture_first_leaves<Head, Seen>::value +
-        (capture_nullable<Head, Seen>::value ? capture_first_leaves_seq<Seen, Rest...>::value : 0);
+    // if constexpr discards the unselected branch so a non-nullable head never
+    // instantiates the rest's recursion chain.
+    static constexpr std::size_t value = [] {
+        if constexpr (capture_nullable<Head, Seen>::value) {
+            return capture_first_leaves<Head, Seen>::value +
+                   capture_first_leaves_seq<Seen, Rest...>::value;
+        } else {
+            return capture_first_leaves<Head, Seen>::value;
+        }
+    }();
 };
 template<bool Skip, class... A, class Seen>
 struct capture_first_leaves<seq<Skip, A...>, Seen> : capture_first_leaves_seq<Seen, A...>
@@ -3058,12 +3065,17 @@ struct capture_first_leaves<times<Skip, A>, Seen> : capture_first_leaves<A, Seen
 template<class G, class Tag, bool Skip, class... Seen>
 struct capture_first_leaves<bound_rule<G, Tag, Skip>, typelist<Seen...>>
 {
-    // A rule on the path is not looked through again.
-    static constexpr std::size_t value =
-        (std::is_same_v<Tag, Seen> || ...)
-            ? 0
-            : capture_first_leaves<bind_t<G, decltype(Tag::template body<G>()), Skip>,
-                                   typelist<Seen..., Tag>>::value;
+    // A rule on the path is not looked through again. if constexpr keeps the
+    // unselected recursive instantiation from being formed (a ternary would
+    // instantiate both sides and recurse forever on rule cycles).
+    static constexpr std::size_t value = [] {
+        if constexpr ((std::is_same_v<Tag, Seen> || ...)) {
+            return std::size_t{0};
+        } else {
+            return capture_first_leaves<bind_t<G, decltype(Tag::template body<G>()), Skip>,
+                                        typelist<Seen..., Tag>>::value;
+        }
+    }();
 };
 
 // The FIRST table of one rule for one element type. The rule is one the table
