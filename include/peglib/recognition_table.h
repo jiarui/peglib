@@ -1,15 +1,17 @@
 // RecognitionTable: sole owner of rule entries, accepted bodies, memo buckets,
-// active scratch frames, scopes and root identity. Lookup/publish/rewind are
-// implemented in R0; expression recognition, cut memo eviction and seal land
-// in R1/R2 (seal is declared here for the target API shape).
+// active scratch frames, scopes and root identity. Lookup/publish/rewind and
+// cut-floor memo link eviction are implemented; expression recognition lives
+// in recognizer_*.h and seal is declared here for R2.
 #pragma once
 
 #include "peglib/recognition_memo.h"
 #include "peglib/recognition_scope.h"
 
+#include <algorithm>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -96,6 +98,16 @@ public:
             throw std::logic_error{"peglib: rewind crosses innermost open rule frame"};
         }
         m_items.resize(new_size);
+    }
+
+    // Replaces a placeholder item of the innermost open rule frame; index is
+    // relative to that frame's start, matching push() and body_item_count().
+    void set_item(std::uint32_t relative_index, BodyItem item)
+    {
+        if (m_frames.empty() || relative_index >= size() - m_frames.back().scratch_begin) {
+            throw std::out_of_range{"peglib: ScratchStack::set_item outside innermost frame"};
+        }
+        m_items[m_frames.back().scratch_begin + relative_index] = item;
     }
 
     void clear() noexcept
@@ -344,15 +356,46 @@ public:
         m_position = mark_value.input_position;
     }
 
-    void open_scope(ScopeKind kind) { m_scopes.push(kind, m_position, cut_boundary()); }
+    void open_scope(ScopeKind kind) { open_scope(kind, m_position); }
+
+    void open_scope(ScopeKind kind, std::size_t position)
+    {
+        m_scopes.push(kind, position, cut_boundary());
+    }
 
     void close_scope() { m_scopes.pop(); }
 
-    // R0 advances scope cut/floor state only; memo-bucket eviction below floor
-    // and its root/scratch protections are verified in R1. All three use the
-    // innermost open rule's entry scope depth as cut boundary, so a child
-    // rule's cut never arms a caller's commit across the rule boundary.
-    void cut() { m_scopes.apply_cut(true, cut_boundary()); }
+    // Non-throwing close for scope guards that track their own open count.
+    void close_scope_noexcept() noexcept { m_scopes.pop_noexcept(); }
+
+    // Body-relative size of the innermost open rule frame's scratch items
+    // (0 when no rule frame is open).
+    [[nodiscard]] std::uint32_t body_item_count() const noexcept
+    {
+        return m_scratch.open_rule_count() == 0
+                   ? 0u
+                   : static_cast<std::uint32_t>(m_scratch.size() -
+                                                m_scratch.frames().back().scratch_begin);
+    }
+
+    // Replaces one BodyItem in the innermost open rule frame by its
+    // body-relative index (used to patch choice/optional/repetition/group
+    // placeholder headers in place once their ranges are known).
+    void set_scratch_item(std::uint32_t relative_index, BodyItem item)
+    {
+        m_scratch.set_item(relative_index, item);
+    }
+
+    // Cut/floor state uses the innermost open rule's entry scope depth as cut
+    // boundary, so a child rule's cut never arms a caller's commit across the
+    // rule boundary. Bucket-link sweeps run amortized on floor advances
+    // (cut / iteration_matched), never per rule lookup, so raw table-level
+    // callers that query below the current floor between sweeps are unaffected.
+    void cut()
+    {
+        m_scopes.apply_cut(true, cut_boundary());
+        maybe_sweep_memo();
+    }
     [[nodiscard]] bool cut_active() const noexcept { return m_scopes.cut_active(cut_boundary()); }
     [[nodiscard]] bool cut_here() const noexcept { return m_scopes.cut_here(cut_boundary()); }
 
@@ -360,6 +403,65 @@ public:
     {
         m_scopes.iteration_matched(end);
         m_position = end;
+        maybe_sweep_memo();
+    }
+
+    [[nodiscard]] std::size_t lowest_reach() const noexcept
+    {
+        return m_scopes.lowest_reach(m_position);
+    }
+
+    // Drops memo bucket links strictly below lowest_reach() while keeping
+    // entries, bodies and answer fields intact. Protected links: every open
+    // frame entry, evaluating entries, lr_seed entries, m_root and every child
+    // EntryRef present in active scratch frames. Protected EntryRefs are
+    // collected, sorted and deduplicated before any bucket chain is modified,
+    // so a failed allocation leaves all links untouched. Returns the number
+    // of links removed.
+    std::size_t sweep_memo_below_floor()
+    {
+        const std::size_t floor = lowest_reach();
+        std::vector<EntryRef> protected_refs;
+        protected_refs.reserve(m_scratch.size() + m_scratch.open_rule_count() + 1);
+        if (!m_root.is_nil()) {
+            protected_refs.push_back(m_root);
+        }
+        for (const ScratchStack::Frame& frame : m_scratch.frames()) {
+            protected_refs.push_back(frame.entry);
+        }
+        const BodyItem* scratch_items = m_scratch.data();
+        for (std::uint32_t i = 0; i < m_scratch.size(); ++i) {
+            if (scratch_items[i].kind() == BodyItemKind::child) {
+                protected_refs.push_back(scratch_items[i].child_ref());
+            }
+        }
+        std::sort(protected_refs.begin(), protected_refs.end());
+        protected_refs.erase(std::unique(protected_refs.begin(), protected_refs.end()),
+                             protected_refs.end());
+
+        const Offset threshold = floor >= max_recognition_offset
+                                     ? std::numeric_limits<Offset>::max()
+                                     : static_cast<Offset>(floor);
+        const std::size_t removed = m_memo.unlink_below(threshold, m_entries, protected_refs);
+        m_swept_memo_links = m_memo.size();
+        return removed;
+    }
+
+    // Removes an entry from memo buckets without changing its answer. Used by
+    // rule exception cleanup after publishing a synthetic fail so a later
+    // reuse of the same table never serves that exception-interrupted answer.
+    void unlink_from_memo(EntryRef ref)
+    {
+        if (ref.is_nil() || static_cast<std::size_t>(ref.value()) >= m_entries.size()) {
+            return;
+        }
+        if (!has_flag(m_entries[ref.value()].flags, EntryFlags::memo_linked)) {
+            return;
+        }
+        m_memo.unlink(ref, m_entries);
+        if (m_swept_memo_links > m_memo.size()) {
+            m_swept_memo_links = m_memo.size();
+        }
     }
 
     // R2: returns a compact immutable table reachable from root (the caller
@@ -423,6 +525,14 @@ public:
     }
 
 private:
+    // Same amortized doubling-plus-slack schedule as Context (2 * m_swept + 64).
+    void maybe_sweep_memo()
+    {
+        if (m_memo.size() >= 2 * m_swept_memo_links + 64) {
+            sweep_memo_below_floor();
+        }
+    }
+
     [[nodiscard]] std::size_t cut_boundary() const noexcept
     {
         return m_scratch.open_rule_count() == 0
@@ -456,6 +566,7 @@ private:
     [[no_unique_address]] AuxiliaryData m_auxiliary;
     EntryRef m_root = EntryRef::nil();
     std::size_t m_position = 0;
+    std::size_t m_swept_memo_links = 0;
 };
 
 static_assert(sizeof(RecognitionTable::Mark) == sizeof(std::size_t) + 2 * sizeof(std::uint32_t));
@@ -485,6 +596,29 @@ struct RecognizerContext
     void cut() { table->cut(); }
     [[nodiscard]] bool cut_active() const noexcept { return table->cut_active(); }
     [[nodiscard]] bool cut_here() const noexcept { return table->cut_here(); }
+
+    // Synchronizing helpers: every position write updates input and table
+    // m_position together so input->mark() == table->position() always holds.
+    [[nodiscard]] std::size_t position() const noexcept { return input->mark(); }
+    void set_position(std::size_t pos)
+    {
+        input->reset(pos);
+        table->set_position(pos);
+    }
+    void reset(std::size_t pos) { set_position(pos); }
+    void next()
+    {
+        input->next();
+        table->set_position(input->mark());
+    }
+    void open_scope(ScopeKind kind) { table->open_scope(kind, input->mark()); }
+    void close_scope() { table->close_scope(); }
+    void iteration_matched(std::size_t end)
+    {
+        table->iteration_matched(end);
+        input->reset(end);
+    }
+    [[nodiscard]] std::size_t lowest_reach() const noexcept { return table->lowest_reach(); }
 };
 
 } // namespace peg

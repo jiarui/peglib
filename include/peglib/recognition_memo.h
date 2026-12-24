@@ -5,6 +5,7 @@
 
 #include "peglib/recognition_entry.h"
 
+#include <algorithm>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
@@ -127,8 +128,8 @@ public:
         ++m_size;
     }
 
-    // Unlinks without touching entries_, body ranges or answers. Cut uses this
-    // to drop unreachable bucket links; failed/rewound entries stay allocated.
+    // Unlinks without touching entries_, body ranges or answers. Cut sweeps use
+    // this to drop unreachable bucket links; entries and bodies stay allocated.
     void unlink(EntryRef ref, EntryStorage& entries)
     {
         check_ref(ref, entries);
@@ -190,6 +191,55 @@ public:
             }
         }
         m_buckets.swap(next_buckets);
+    }
+
+    // Single-pass removal of bucket links for published entries with
+    // source_begin < floor. protected_sorted must be sorted and contain no
+    // duplicates (binary searched by EntryRef). Entries still being evaluated
+    // and lr_seed entries are always kept. Allocation-free and noexcept: only
+    // chain links, memo_next and link flags are touched; entry answers and
+    // bodies stay intact. Returns the number of links removed.
+    std::size_t unlink_below(Offset floor,
+                             EntryStorage& entries,
+                             const std::vector<EntryRef>& protected_sorted) noexcept
+    {
+        std::size_t removed = 0;
+        if (m_buckets.empty() || m_size == 0) {
+            return 0;
+        }
+        const auto is_protected = [&](EntryRef ref) noexcept {
+            return std::binary_search(protected_sorted.begin(), protected_sorted.end(), ref);
+        };
+        for (EntryRef& head : m_buckets) {
+            EntryRef current = head;
+            EntryRef previous = EntryRef::nil();
+            while (!current.is_nil()) {
+                if (current.value() >= entries.size()) {
+                    return removed; // corrupt index: stop rather than walk out of bounds
+                }
+                RecognitionEntry& entry = entries[current.value()];
+                const EntryRef next = entry.memo_next;
+                const bool drop = entry.source_begin < floor &&
+                                  status_of(entry.flags) != MatchStatus::evaluating &&
+                                  !has_flag(entry.flags, EntryFlags::lr_seed) &&
+                                  !is_protected(current);
+                if (drop) {
+                    if (previous.is_nil()) {
+                        head = next;
+                    } else {
+                        entries[previous.value()].memo_next = next;
+                    }
+                    entry.memo_next = EntryRef::nil();
+                    entry.flags &= ~(EntryFlags::memo_linked | EntryFlags::memo_pinned);
+                    --m_size;
+                    ++removed;
+                } else {
+                    previous = current;
+                }
+                current = next;
+            }
+        }
+        return removed;
     }
 
     void clear(EntryStorage& entries) noexcept

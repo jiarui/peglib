@@ -6,6 +6,42 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added — RecognitionTable R1 default packrat recognition core (experimental, opt-in)
+
+- R1 of `docs/plan/RECOGNITION_TABLE.md` implements the non-LR packrat recognizer and defines
+  `recognition_grammar::recognize(ctx)` / `recognize(rule, ctx)` (Drop semantic body output, memo answers
+  retained). `detail::rec::recognize_into_table<G, Tag, Ctx, Build>` provides the reusable internal
+  Build/Drop entry. `G::parse`, `ParseResult::reduce` and `RecognitionTable::seal` remain declared-only
+  for R2, and `<peglib/parse.h>` remains opt-in via `<peglib/parse.h>` and is not pulled into `<peglib.h>`.
+- Recognizer templates traverse the unbound AST (`rule_ref` children) directly, never instantiating
+  `bound_rule` class bodies and never referencing `Actions`. They use C++20 concepts, `std::type_identity`
+  overloads on static `constexpr` member functions with zero-argument `consteval` public wrappers, and fold
+  expressions (no `enable_if`/`void_t` or trait inheritance chains). Built with MSVC `/W4 /WX` in Release and
+  Debug without C4717/C4702 and without needing `/bigobj`.
+- Leaves and combinators cover `seq`/`alt`/repetition/optional/predicates/`lexeme`/`commit`/`cut`/`attempt`,
+  all scalar/value leaves and `matcher` (invalid spans throw `std::logic_error`), following legacy
+  `repeat_parse`/`predicate_parse`/cut protocols and partial-match position behavior. Default packrat memo
+  keys `(rule, source_begin, SkipMode)` distinguish `SkipMode`; `match` hits push one `child` into an open
+  parent frame without copying bodies; non-LR `evaluating` reentry fails as a seed without Warth LR growth.
+- New headers `static_info.h`, `static_effects.h`, `choice_plan.h`, `rule_plan.h` and five `recognizer_*.h`
+  provide FIRST/nullability/left-effects/cut/abort analysis, `RecChoicePlan`, shared-prefix `RecPrefixPlan`
+  factoring, `BodyItemShape` and exact Build BodyItem contract (including the new trailing `BodyItemKind::group`
+  while keeping `BodyItem` 16 bytes), plus separated-list and operator-chain static tables independent of
+  `ACT`/`has_action`/`bound_rule`. Drop records no BodyItems.
+- Cut/floor updates stay immediate in `ScopeStack` while memo bucket links are swept amortized on cut/rep
+  floor advances (`2 * m_swept + 64`) or explicitly via `sweep_memo_below_floor()`, protecting `m_root`,
+  open frames/scratch child refs, `evaluating` and `lr_seed` entries without deleting entries or bodies.
+  Rule evaluation guards unwind scratch/scope/position on exceptions and unlink exception-interrupted
+  entries so a table can be reused safely. `G::_peg_skipper`, reachable `PEG_RECOVER`, non-`diag_none`
+  contexts are rejected by `static_assert`; a runtime-installed skipper or active `ConsumingFold` throws
+  `std::logic_error`.
+- Tests and tools: `peglib_recognition_core_test` (`recognition_plan_test.cpp`, `recognition_core_test.cpp`,
+  28 cases / 2,067,076 assertions including CommitCore differential, packrat/cut/floor/memo/sweep/move-only
+  checks, a static-type BodyItem consumer simulator and 19 rule entries compared against legacy `diag_none`
+  over 5,000+ random strings), three `recognition_r1_probe.cpp` OBJECT targets doubling as the clang-tidy TU,
+  and `test/perf/recognition_r1_scale.ps1`. MSVC Release/Debug/ASan, clang-tidy 22.1.3, single-header and
+  old-target zero-rebuild gates and scale numbers are recorded in `docs/plan/RECOGNITION_TABLE.md` section 13.
+
 ### Added — RecognitionTable R0 table skeleton and SemanticActions API (experimental, opt-in)
 
 - R0 of `docs/plan/RECOGNITION_TABLE.md` adds the new architecture's entry/memo/scope/table headers

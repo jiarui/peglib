@@ -121,6 +121,20 @@ foreach(_mode IN ITEMS 1 2 3)
     target_compile_definitions(peglib_recognition_r0_probe_${_mode}
         PRIVATE RECOGNITION_PROBE_MODE=${_mode})
 endforeach()
+
+# RecognitionTable R1 recognition core tests and compile-scale / clang-tidy
+# probes. R1 probe includes only <peglib/parse.h> and <peglib/context.h>.
+peglib_add_test(peglib_recognition_core_test
+    recognition_plan_test.cpp
+    recognition_core_test.cpp)
+foreach(_mode IN ITEMS 1 2 3)
+    add_library(peglib_recognition_r1_probe_${_mode} OBJECT
+        perf/recognition_r1_probe.cpp)
+    target_link_libraries(peglib_recognition_r1_probe_${_mode}
+        PRIVATE peglib peglib_test_warnings)
+    target_compile_definitions(peglib_recognition_r1_probe_${_mode}
+        PRIVATE RECOGNITION_R1_PROBE_MODE=${_mode})
+endforeach()
 target_include_directories(peglib_ast_undo_test PRIVATE
     ${PROJECT_SOURCE_DIR}/yueshi/include)
 

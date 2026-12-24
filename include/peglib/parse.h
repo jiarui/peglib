@@ -3,15 +3,15 @@
 //   auto v      = G::parse(ctx, actions);     // recognize + direct reduction
 //   bool ok     = G::recognize(ctx);          // Drop semantic body output
 //
-// R0 scope: signatures, ParseResult ownership/move contract and compile-only
-// API examples. The function bodies below are declared, not defined: R1 adds
-// recognition and R2 adds reduction/seal. Linking R0 probe objects is therefore
-// intentionally not required. Until R3 retires the legacy bool parse(ctx) on
-// PEG_GRAMMAR, new-API grammars opt in with:
+// R1 scope: recognition is defined (G::recognize two overloads run the packrat
+// recognizer with Drop body output and diag_none contexts). G::parse four
+// overloads, ParseResult::reduce and RecognitionTable::seal remain declared,
+// not defined, until R2 adds reduction/seal. Until R3 retires the legacy bool
+// parse(ctx) on PEG_GRAMMAR, new-API grammars opt in with:
 //     struct Calc : peg::recognition_grammar<Calc> { ... };
 #pragma once
 
-#include "peglib/recognition_table.h"
+#include "peglib/recognizer_rule.h"
 #include "peglib/semantic_reduce_typed.h"
 
 #include <optional>
@@ -227,11 +227,20 @@ public:
 
     template<class Ctx>
         requires(requires { Derived::_peg_start; })
-    static bool recognize(Ctx& ctx);
+    static bool recognize(Ctx& ctx)
+    {
+        using Tag = typename decltype(Derived::_peg_start)::tag;
+        RecognitionTable table;
+        return detail::rec::recognize_into_table<Derived, Tag, Ctx, false>(ctx, table);
+    }
 
     template<class Tag, class Ctx>
         requires detail::GrammarRuleTag<Derived, Tag>
-    static bool recognize(rule_ref<Tag>, Ctx& ctx);
+    static bool recognize(rule_ref<Tag>, Ctx& ctx)
+    {
+        RecognitionTable table;
+        return detail::rec::recognize_into_table<Derived, Tag, Ctx, false>(ctx, table);
+    }
 };
 
 } // namespace peg

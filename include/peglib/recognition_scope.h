@@ -6,6 +6,7 @@
 #include "peglib/recognition_entry.h"
 
 #include <algorithm>
+#include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -87,6 +88,13 @@ public:
         if (m_records.empty()) {
             throw std::logic_error{"peglib: ScopeStack::pop on empty stack"};
         }
+        m_records.pop_back();
+    }
+
+    // Guard cleanup path: caller guarantees depth() > 0.
+    void pop_noexcept() noexcept
+    {
+        assert(!m_records.empty());
         m_records.pop_back();
     }
 

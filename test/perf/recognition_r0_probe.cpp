@@ -59,6 +59,7 @@ struct Calc : peg::recognition_grammar<Calc>
     PEG_START(expr);
 };
 
+// R1 recognize() requires diag_none Context; all API type checks below use this alias.
 // No local RULE(name, T) types: number, list, term, factor and recursive expr
 // all infer AstNode from non-recursive seed branches + branch verification.
 struct AstActions
@@ -173,7 +174,7 @@ static_assert(peg::has_value_make_list_v<BytecodeLikeActions>);
 static_assert(peg::has_value_make_optional_v<BytecodeLikeActions>);
 
 // Explicit rule entry points and one-call shortcut types.
-using ProbeContext = peg::Context<char>;
+using ProbeContext = peg::Context<char, void, peg::diag_none>;
 using StartTableResult = decltype(Calc::parse(std::declval<ProbeContext&>()));
 static_assert(
     std::is_same_v<StartTableResult, peg::ParseResult<Calc, Calc::expr_tag, ProbeContext>>);
@@ -181,7 +182,7 @@ static_assert(std::is_same_v<decltype(Calc::parse(Calc::list, std::declval<Probe
                              peg::ParseResult<Calc, Calc::list_tag, ProbeContext>>);
 
 #if RECOGNITION_PROBE_MODE == 1
-int probe_typed_only(peg::Context<char>& ctx, AstActions& ast)
+int probe_typed_only(peg::Context<char, void, peg::diag_none>& ctx, AstActions& ast)
 {
     auto start_value = Calc::parse(ctx, ast);
     auto list_value = Calc::parse(Calc::list, ctx, ast);
@@ -196,7 +197,7 @@ int probe_typed_only(peg::Context<char>& ctx, AstActions& ast)
 }
 
 #elif RECOGNITION_PROBE_MODE == 2
-int probe_value_only(peg::Context<char>& ctx, BytecodeLikeActions& sem)
+int probe_value_only(peg::Context<char, void, peg::diag_none>& ctx, BytecodeLikeActions& sem)
 {
     auto start_value = Calc::parse(ctx, sem);
     auto list_value = Calc::parse(Calc::list, ctx, sem);
@@ -211,7 +212,7 @@ int probe_value_only(peg::Context<char>& ctx, BytecodeLikeActions& sem)
 }
 
 #else
-int probe_all_and_reuse(peg::Context<char>& ctx,
+int probe_all_and_reuse(peg::Context<char, void, peg::diag_none>& ctx,
                         AstActions& ast,
                         IrActions& ir,
                         BytecodeLikeActions& sem)
@@ -245,7 +246,7 @@ int probe_all_and_reuse(peg::Context<char>& ctx,
 
 } // namespace recognition_r0_probe
 
-int recognition_r0_probe_entry(peg::Context<char>& ctx,
+int recognition_r0_probe_entry(peg::Context<char, void, peg::diag_none>& ctx,
                                recognition_r0_probe::AstActions& ast,
                                recognition_r0_probe::IrActions& ir,
                                recognition_r0_probe::BytecodeLikeActions& sem)

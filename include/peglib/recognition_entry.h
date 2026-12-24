@@ -230,13 +230,26 @@ enum class BodyItemKind : std::uint8_t
     leaf,       // first = source begin, second = source end
     choice,     // first = winner branch, second = body-relative end of branch items
     repetition, // first = count, second/third = [begin, end) in owning body items
-    optional    // first = 0 or 1, second/third = [begin, end) in owning body items
+    optional,   // first = 0 or 1, second/third = [begin, end) in owning body items
+    group       // first = 0, second/third = [begin, end) of one variable iteration
 };
 
 // Compact control/body item. Body-item ranges are relative to the owning rule
 // entry's body (not absolute BodyStorage indices), so seal can relocate an
 // entry's body without rewriting its items. Void leaves, sequences and
-// predicates record nothing.
+// predicates record nothing; Drop recognition records no BodyItems at all.
+//
+// R1 Build layout contract (header before its range; sibling follows range_end):
+//   - child / leaf: one item per matched rule_ref / value leaf.
+//   - choice at k: winner items are [k + 1, branch_end()).
+//   - optional at k: inner items are [range_begin(), range_end()) with
+//     range_begin() == k + 1; count() is 0 or 1.
+//   - repetition at k: [range_begin(), range_end()) with range_begin() == k + 1
+//     holds count() rounds. For a zero-shape child the range is empty; for a
+//     one-shape child it holds count() child/leaf items; for a variable-shape
+//     child it holds count() flat groups, each [group header][inner items]
+//     where group.range_begin() == group header index + 1 and the next group
+//     header is at group.range_end() (last group ends at repetition range_end).
 class BodyItem
 {
 public:
@@ -282,6 +295,11 @@ public:
     static BodyItem optional(bool present, std::size_t range_begin, std::size_t range_end)
     {
         return make_range(BodyItemKind::optional, present ? 1u : 0u, range_begin, range_end);
+    }
+
+    static BodyItem group(std::size_t range_begin, std::size_t range_end)
+    {
+        return make_range(BodyItemKind::group, 0, range_begin, range_end);
     }
 
     [[nodiscard]] constexpr BodyItemKind kind() const noexcept { return kind_; }
@@ -357,7 +375,8 @@ private:
 
     constexpr void require_range() const
     {
-        if (kind_ != BodyItemKind::repetition && kind_ != BodyItemKind::optional) {
+        if (kind_ != BodyItemKind::repetition && kind_ != BodyItemKind::optional &&
+            kind_ != BodyItemKind::group) {
             throw std::logic_error{"peglib: BodyItem has no body-item range"};
         }
     }
