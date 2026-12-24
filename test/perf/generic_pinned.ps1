@@ -4,6 +4,10 @@
 #   powershell -File test/perf/generic_pinned.ps1 -Base build-old/test/Release `
 #       -New build-new/test/Release -Out build-review/generic-ab
 #
+# Capture-none vs direct comparison inside peglib_bench_none.exe:
+#   powershell -File test/perf/generic_pinned.ps1 -New build-perf-msvc/test/Release `
+#       -Kind direct -Policy none -Modes json,ast,memo -Out build-review/direct-ab
+#
 # Tree vs capture comparison inside -New (interleaved AB/BA processes):
 #   powershell -File test/perf/generic_pinned.ps1 -New build-perf-msvc/test/Release `
 #       -Kind executors -Modes json,ast,lr,memo -Out build-review/generic-exec
@@ -17,7 +21,7 @@ param(
     [Parameter(Mandatory = $true)][string]$New,
     [Parameter(Mandatory = $true)][string]$Out,
     [string]$Kind = "",
-    [ValidateSet("full", "single", "both")][string]$Policy = "both",
+    [ValidateSet("full", "single", "none", "both")][string]$Policy = "both",
     [string]$Modes = "",
     [int]$Rounds = 8,
     [int]$Iterations = 20,
@@ -35,7 +39,7 @@ if ($Base -ne "") { $Base = (Resolve-Path $Base).Path }
 if ($Kind -eq "") {
     if ($Base -ne "") { $Kind = "ab" } else { $Kind = "executors" }
 }
-if ($Kind -ne "ab" -and $Kind -ne "executors") { throw "-Kind must be ab or executors" }
+if ($Kind -ne "ab" -and $Kind -ne "executors" -and $Kind -ne "direct") { throw "-Kind must be ab, executors or direct" }
 if ($Kind -eq "ab" -and $Base -eq "") { throw "-Base is required for Kind=ab" }
 if ($Modes -eq "") {
     if ($Kind -eq "ab") { $Modes = "all" } else { $Modes = "json,ast,lr,memo" }
@@ -109,6 +113,7 @@ $processorName = (Get-CimInstance Win32_Processor | Select-Object -First 1).Name
 function Get-BenchExe([string]$dir, [string]$policyName) {
     $name = "peglib_bench.exe"
     if ($policyName -eq "single") { $name = "peglib_bench_single.exe" }
+    if ($policyName -eq "none") { $name = "peglib_bench_none.exe" }
     $exe = Join-Path $dir $name
     if (-not (Test-Path $exe)) { throw "missing: $exe" }
     return $exe
@@ -125,6 +130,7 @@ function Get-IterArgs {
 $script:calibrations = @()
 $calibrateExe = Get-BenchExe $New "full"
 $script:calibrateArgs = @("--mode", $Modes) + (Get-IterArgs)
+if ($Kind -eq "direct") { $script:calibrateArgs += @("--executor", "capture") }
 if ($Policy -eq "single") { $calibrateExe = Get-BenchExe $New "single" }
 
 function Invoke-Calibration([string]$label) {
@@ -284,17 +290,20 @@ if ($Quick) {
 [void]$summary.AppendLine(("- CPU: {0}; processes pinned to logical processor {1} at high priority." -f $processorName, $Processor))
 [void]$summary.AppendLine(("- Kind: {0}; policy: {1}; --mode {2}; {3} AB/BA rounds; inner iterations: {4}." -f $Kind, $Policy, $Modes, $Rounds, $(if ($Quick) { "1 (quick)" } elseif ($Iterations -eq 0) { "built-in per-row default" } else { "$Iterations (--iterations)" })))
 [void]$summary.AppendLine("- Every row checks ok=1, stable per-side semantic/diagnostic digests across rounds, and stable")
-[void]$summary.AppendLine("  nodes/memo/matcher counts. `ab` also requires A and B semantic and diagnostic digests equal")
-[void]$summary.AppendLine("  (full against full, single against single). `executors` requires tree and capture semantic")
+[void]$summary.AppendLine("  nodes/memo/matcher counts. ``ab`` also requires A and B semantic and diagnostic digests equal")
+[void]$summary.AppendLine("  (full against full, single against single). ``executors`` requires tree and capture semantic")
 [void]$summary.AppendLine("  digests equal (value and consumed position).")
 
 $policies = @($Policy)
 if ($Policy -eq "both") { $policies = @("full", "single") }
+if ($Kind -eq "direct") { $policies = @("none") }
+elseif ($Policy -eq "none") { $policies = @("none") }
 
 foreach ($pol in $policies) {
     $script:calibrateExe = Get-BenchExe $New $pol
     $iterArgs = Get-IterArgs
     $script:calibrateArgs = @("--mode", $Modes) + $iterArgs
+    if ($Kind -eq "direct") { $script:calibrateArgs += @("--executor", "capture") }
 
     [void]$body.AppendLine("")
     [void]$body.AppendLine("## Policy: $pol")
@@ -346,7 +355,7 @@ foreach ($pol in $policies) {
                 (Format-Ms $r.bMs), (Format-Ms $r.bMin), (Format-Ms $r.bMax), $r.change, `
                 $r.ratioMin, $r.ratioMax, $c.change, $r.aNodes, $r.bNodes, $r.aMemo, $r.bMemo))
         }
-    } else {
+    } elseif ($Kind -eq "executors") {
         $exeN = Get-BenchExe $New $pol
         $aArgs = @("--mode", $Modes) + $iterArgs + @("--executor", "tree")
         $bArgs = @("--mode", $Modes) + $iterArgs + @("--executor", "capture")
@@ -399,6 +408,55 @@ foreach ($pol in $policies) {
                 $key, (Format-Ms $r.aMs), (Format-Ms $r.aMin), (Format-Ms $r.aMax), `
                 (Format-Ms $r.bMs), (Format-Ms $r.bMin), (Format-Ms $r.bMax), $r.ratioBA, `
                 $r.ratioMin, $r.ratioMax, $ctChange, $ccChange, $r.aNodes, $r.aMemo, $r.aMatch, $r.bMatch))
+        }
+    } elseif ($Kind -eq "direct") {
+        $exeN = Get-BenchExe $New "none"
+        $aArgs = @("--mode", $Modes) + $iterArgs + @("--executor", "capture")
+        $bArgs = @("--mode", $Modes) + $iterArgs + @("--executor", "direct")
+
+        $preA = @(Invoke-Pinned $exeN (@("--mode", $Modes, "--iterations", "1", "--executor", "capture")) (Join-Path $Out "preflight-direct-$pol-capture.tsv"))
+        $preB = @(Invoke-Pinned $exeN (@("--mode", $Modes, "--iterations", "1", "--executor", "direct")) (Join-Path $Out "preflight-direct-$pol-direct.tsv"))
+        $mapB = @{}
+        foreach ($r in $preB) { $mapB[$r.pair] = $r }
+        $pairedCount = 0
+        foreach ($r in $preA) {
+            if ($mapB.ContainsKey($r.pair)) {
+                $o = $mapB[$r.pair]
+                if ($o.semantic_digest -ne $r.semantic_digest) {
+                    throw "preflight capture-none/direct-none semantic digest differs for $($r.pair)"
+                }
+                ++$pairedCount
+            }
+        }
+        if ($pairedCount -eq 0) { throw "no shared capture-none/direct-none pairs in preflight" }
+        Note ("preflight direct ${pol}: {0} capture-none/direct-none pairs match semantically" -f $pairedCount)
+
+        [void]$body.AppendLine(("- Binary: ``{0}``; A = capture diag_none, B = direct. Same-binary interleaved AB/BA." -f $exeN))
+        [void]$body.AppendLine(("- Preflight: {0} pairs share semantic_digest. `direct/capture` below 1 means direct is faster." -f $pairedCount))
+        [void]$body.AppendLine("- Controls are capture vs capture and direct vs direct in the same session.")
+        [void]$body.AppendLine("")
+        [void]$body.AppendLine("| pair | capture-none ms (range) | direct-none ms (range) | direct/capture time | round B/A range | capture self ctrl | direct self ctrl | matcher calls capture -> direct |")
+        [void]$body.AppendLine("|---|---|---|---|---|---|---|---|")
+
+        $cross = Invoke-MeasuredBurst "capture-none vs direct-none $pol" {
+            $script:burstResult = Invoke-GenericPaired $exeN $aArgs $exeN $bArgs "direct-$pol" $true
+        }
+        $ctrlA = Invoke-MeasuredBurst "capture-none self control $pol" {
+            $script:burstResult = Invoke-GenericPaired $exeN $aArgs $exeN $aArgs "ctrl-capture-none-$pol" $true
+        }
+        $ctrlB = Invoke-MeasuredBurst "direct-none self control $pol" {
+            $script:burstResult = Invoke-GenericPaired $exeN $bArgs $exeN $bArgs "ctrl-direct-none-$pol" $true
+        }
+        foreach ($key in $cross.Keys) {
+            $r = $cross[$key]
+            $ca = $ctrlA[$key]
+            $cb = $ctrlB[$key]
+            $caChange = $(if ($null -ne $ca) { $ca.change.ToString("P1", $inv) } else { "-" })
+            $cbChange = $(if ($null -ne $cb) { $cb.change.ToString("P1", $inv) } else { "-" })
+            [void]$body.AppendLine(("| {0} | {1} ({2}..{3}) | {4} ({5}..{6}) | {7:F3}x | {8:F3}x..{9:F3}x | {10} | {11} | {12} -> {13} |" -f `
+                $key, (Format-Ms $r.aMs), (Format-Ms $r.aMin), (Format-Ms $r.aMax), `
+                (Format-Ms $r.bMs), (Format-Ms $r.bMin), (Format-Ms $r.bMax), $r.ratioBA, `
+                $r.ratioMin, $r.ratioMax, $caChange, $cbChange, $r.aMatch, $r.bMatch))
         }
     }
 }

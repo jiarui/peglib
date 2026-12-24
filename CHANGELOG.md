@@ -6,6 +6,31 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added — experimental direct semantic reduction and rollback transactions (opt-in)
+
+- `grammar::parse_direct` and `grammar::recognize_direct` (in `include/peglib/direct.h`, pulled in by
+  `peglib.h`) implement a direct typed-reduction executor: rule ACTs run at local rule-body match and values
+  travel along the C++ call stack instead of through `SemanticEvent` and a post-parse fold.
+  `recognize_direct` instantiates `Drop` everywhere, runs zero ACTs and writes zero semantic events while
+  keeping the same recognition and diagnostic policy. These are new experimental entry points; existing
+  `parse`/`parse_ast*`/`parse_tree`/`parse_ast_capture` behavior is unchanged.
+- Build/Drop propagation, `ChoicePlan`, public prefix factoring with move-only shared prefix values, separated
+  lists, rule loops, literal trie, regular scans, operator chains, scalar token loops, cut/attempt tracking and
+  continuous/paged input. Unsupported capabilities (left recursion, skipper, recovery, unregistered custom
+  leaves, active `ConsumingFold`) are rejected explicitly rather than silently rerouted. Custom leaves can
+  opt in through `peg::direct_custom_leaf<E>`.
+- Generic `SemanticTransaction<Backend>` and `UndoJournal` in `include/peglib/transaction.h`, plus tracked
+  `AstDocument` construction (`AstUndoBackend`, `ChunkedStore` block release and synthetic text rollback).
+  `parserconv::make_ast`/`doc_add_text` select tracked construction at compile time only when given a tracked
+  `DirectContext`; ordinary capture calls have no added runtime branch. Rollback tests verify LIFO destruction,
+  address stability, exact `node_count`, zero-allocation rewind and throwing-constructor guards.
+- Gates and deliberate non-default decisions (documented in `docs/plan/DIRECT_SEMANTICS.md` section 17):
+  `recognize_direct` on typed grammars beats capture-none recognition by ~5.2x–5.5x with -99% live event peak
+  memory; long scalar Build and `memo-revisit` also win. Full direct AST construction with undo was slower
+  than capture on speculative workloads even in the monotonic no-log prototype, so per the plan's S4 gate
+  Lua's default parser/lexer AST path is not switched and no legacy executor components are deleted.
+
+
 ### Fixed — FIRST-table chain length no longer instantiates discarded recursive branches
 
 - `capture_first_leaves` computed its value with `?:`, which instantiates both sides' types even when the
@@ -32,8 +57,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   required, yueshi and official self-controls, 5% settle and bracket-drift remeasurement, and per-workload
   micro tables (never summed into an official micro ratio). Digests are not compared between AST and bytecode
   outputs, and only source-starting `frontend-ast` is divided by `official-full`.
-- **Generic PEG benchmark**: `bench.cpp` emits 14-column TSV (`pair`, `workload`, `nodes`, `memo`,
-  `matcher_calls`, `mode`, `semantic_digest`, `diagnostic_digest`, ...), preserves the nine legacy workloads
+- **Generic PEG benchmark**: `bench.cpp` emits 16-column TSV (`pair`, `workload`, `nodes`, `memo`,
+  `matcher_calls`, `mode`, `semantic_digest`, `diagnostic_digest`, `consumed`, `counters`), preserves the nine legacy workloads
   and their sizes/iterations by default, and adds `json` recognition (tree `parse` vs capture
   `recognize_capture`, valid and failure inputs), non-LR `TypedArith` `parse_ast` vs sparse
   `parse_ast_capture` (valid and failure), LR `CaptureExprLR` and `LrArith` pairs, and `memo-revisit` (17

@@ -4,12 +4,13 @@
 // Output is tab-separated with a header line (never registered with ctest):
 //
 //   pair  workload  suite  bytes  iters  ms  mib_s  nodes  memo  matcher_calls
-//   mode  semantic_digest  diagnostic_digest  ok
+//   mode  semantic_digest  diagnostic_digest  ok  consumed  counters
+//   `mode` carries executor/policy (e.g. direct-ast/diag_none on peglib_bench_none).
 //
 // Modes:
 //   --mode all|legacy,json,ast,lr,memo   comma-separated suite selection
 //                                       (default: all)
-//   --executor all|tree|capture         executor filter (default: all)
+//   --executor all|tree|capture|direct executor filter (default: all; direct opt-in outside diag_none build)
 //   --iterations N --warmup N           override inner timed/warmup counts
 //                                       (default keeps historical sizes/counts)
 //   --quick                             smoke mode: reduced input sizes,
@@ -159,6 +160,9 @@ namespace
 #if defined(PEGLIB_BENCH_DIAG_SINGLE)
 using DiagPolicy = peg::diag_single;
 inline constexpr const char* diag_policy_name = "diag_single";
+#elif defined(PEGLIB_BENCH_DIAG_NONE)
+using DiagPolicy = peg::diag_none;
+inline constexpr const char* diag_policy_name = "diag_none";
 #else
 using DiagPolicy = peg::diag_full;
 inline constexpr const char* diag_policy_name = "diag_full";
@@ -230,6 +234,26 @@ std::string value_semantic_digest(const CtxT& ctx, const std::optional<peg::Span
     if (value) {
         h.number(value->start);
         h.number(value->end);
+    }
+    h.number(value ? ctx.mark() : ctx.furthest_failure_pos());
+    return h.str();
+}
+
+template<class CtxT, class T>
+std::string list_semantic_digest(const CtxT& ctx, const std::optional<std::vector<T>>& value)
+{
+    Fingerprint h;
+    h.text("peglib-bench-list-v1");
+    h.number(value.has_value() ? 1 : 0);
+    if (value) {
+        h.number(value->size());
+        for (const auto& item : *value) {
+            if constexpr (std::is_same_v<T, char>) {
+                h.number(static_cast<unsigned char>(item));
+            } else {
+                h.number(static_cast<std::uint64_t>(item));
+            }
+        }
     }
     h.number(value ? ctx.mark() : ctx.furthest_failure_pos());
     return h.str();
@@ -374,6 +398,30 @@ struct PEG_GRAMMAR(TypedArith, long long)
     };
     RULE(root, long long) { return expr >> eof; };
     PEG_START(root);
+};
+
+struct PEG_GRAMMAR(NumericList, std::vector<long long>)
+{
+    RULE(num, long long) { return lexeme(+tok(digit)); };
+    ACT(num) = [](peg::Span, std::vector<char> digits) -> long long {
+        long long value = 0;
+        for (const char c : digits)
+            value = value * 10 + (c - '0');
+        return value;
+    };
+    RULE(list, std::vector<long long>) { return num >> *(ch(',') >> num); };
+    ACT(list) = [](long long first, std::vector<long long> rest) -> std::vector<long long> {
+        rest.insert(rest.begin(), first);
+        return rest;
+    };
+    RULE(root, std::vector<long long>) { return list >> eof; };
+    PEG_START(root);
+};
+
+struct PEG_GRAMMAR(LongScalar, std::vector<char>)
+{
+    RULE(chars, std::vector<char>) { return lexeme(+tok(digit)); };
+    PEG_START(chars);
 };
 
 // Non-LR void arithmetic grammar for legacy backtracking.
@@ -561,12 +609,14 @@ struct RowResult
     std::string semantic_digest;
     std::string diagnostic_digest;
     bool ok{true};
+    std::size_t consumed{0};
+    std::string counters{"-"};
 };
 
 [[maybe_unused]] void print_header()
 {
     std::printf("pair\tworkload\tsuite\tbytes\titers\tms\tmib_s\tnodes\tmemo\tmatcher_calls"
-                "\tmode\tsemantic_digest\tdiagnostic_digest\tok\n");
+                "\tmode\tsemantic_digest\tdiagnostic_digest\tok\tconsumed\tcounters\n");
 }
 
 [[maybe_unused]] void print_result(const RowResult& r)
@@ -574,7 +624,7 @@ struct RowResult
     const double ms = r.ms;
     const double mib_s = ms > 0 ? (static_cast<double>(r.bytes) / (1024.0 * 1024.0)) / (ms / 1000.0)
                                 : 0.0;
-    std::printf("%s\t%s\t%s\t%zu\t%d\t%.6f\t%.3f\t%zu\t%zu\t%zu\t%s\t%s\t%s\t%d\n",
+    std::printf("%s\t%s\t%s\t%zu\t%d\t%.6f\t%.3f\t%zu\t%zu\t%zu\t%s\t%s\t%s\t%d\t%zu\t%s\n",
                 r.pair,
                 r.workload,
                 r.suite,
@@ -588,7 +638,9 @@ struct RowResult
                 r.mode.c_str(),
                 r.semantic_digest.c_str(),
                 r.diagnostic_digest.c_str(),
-                r.ok ? 1 : 0);
+                r.ok ? 1 : 0,
+                r.consumed,
+                r.counters.c_str());
 }
 
 // Fresh-context timed row. `fn(ctx, canonical, sem, diag)` must only touch
@@ -610,10 +662,13 @@ RowResult run_fresh(const char* pair,
     std::string scratch1;
     std::string scratch2;
     bool ok = true;
+    std::size_t consumed = 0;
+    std::string counters = "-";
     {
         auto ctx = make_ctx(input);
         ctx.memo_limit(memo_limit);
         const Obs obs = fn(ctx, true, sem, diag);
+        consumed = ctx.mark();
         ok = obs.ok && !sem.empty();
     }
     for (int i = 0; i < warmup; ++i) {
@@ -636,7 +691,7 @@ RowResult run_fresh(const char* pair,
     const double secs = std::chrono::duration<double>(t1 - t0).count();
     const double mean_ms = (secs / static_cast<double>(iters)) * 1000.0;
     return {pair, name, suite, input.size(), iters, mean_ms, 0, last, std::move(mode),
-            std::move(sem), std::move(diag), ok};
+            std::move(sem), std::move(diag), ok, consumed, counters};
 }
 
 template<class CtxT, class MakeCtx, class Fn>
@@ -704,6 +759,16 @@ bool end_failure(Ctx& ctx)
 [[maybe_unused]] std::string capture_rec_mode_name()
 {
     return std::string{"capture-recognize/"} + diag_policy_name;
+}
+
+[[maybe_unused]] std::string direct_ast_mode_name()
+{
+    return std::string{"direct-ast/"} + diag_policy_name;
+}
+
+[[maybe_unused]] std::string direct_rec_mode_name()
+{
+    return std::string{"direct-recognize/"} + diag_policy_name;
 }
 
 [[maybe_unused]] std::string capture_ast_mode_name()
@@ -833,7 +898,8 @@ struct SuiteSelection
     return true;
 }
 
-[[maybe_unused]] void run_json_suite(std::vector<RowResult>& out, const RunShape& shape, bool do_tree, bool do_capture)
+[[maybe_unused]] void run_json_suite(std::vector<RowResult>& out, const RunShape& shape, bool do_tree, bool do_capture,
+                  bool do_direct)
 {
     const bool quick = shape.quick;
     const int json_wide_n = quick ? 400 : 4000;
@@ -850,7 +916,7 @@ struct SuiteSelection
     auto make_ctx = [](std::string_view in) { return Ctx{in}; };
     auto tree_fn = [](Ctx& ctx, bool canonical, std::string& sem, std::string& diag) {
         const bool p = Json::parse(ctx);
-        const bool ok = p ? ctx.ended() : ctx.has_error();
+        const bool ok = p ? ctx.ended() : (Ctx::diagnostics_enabled ? ctx.has_error() : true);
         if (canonical) {
             sem = rec_semantic_digest(ctx, p);
             diag = diagnostic_digest_of(ctx);
@@ -859,7 +925,7 @@ struct SuiteSelection
     };
     auto cap_fn = [](Ctx& ctx, bool canonical, std::string& sem, std::string& diag) {
         const bool p = Json::recognize_capture(ctx);
-        const bool ok = p ? ctx.ended() : ctx.has_error();
+        const bool ok = p ? ctx.ended() : (Ctx::diagnostics_enabled ? ctx.has_error() : true);
         if (canonical) {
             sem = rec_semantic_digest(ctx, p);
             diag = diagnostic_digest_of(ctx);
@@ -887,9 +953,29 @@ struct SuiteSelection
         out.push_back(run_fresh<Ctx>("json-mid-failure", "json mid failure capture", "json", corrupt, warmup,
                                      iters, capture_rec_mode_name(), Ctx::no_memo_limit, make_ctx, cap_fn));
     }
+    if (do_direct) {
+        auto dir_fn = [](Ctx& ctx, bool canonical, std::string& sem, std::string& diag) {
+            const bool p = Json::recognize_direct(ctx);
+            const bool ok = p ? ctx.ended() : (Ctx::diagnostics_enabled ? ctx.has_error() : true);
+            if (canonical) {
+                sem = rec_semantic_digest(ctx, p);
+                diag = diagnostic_digest_of(ctx);
+            }
+            return obs_of(ctx, ok);
+        };
+        out.push_back(run_fresh<Ctx>("json-wide-rec", "json wide rec direct", "json", wide, warmup, iters,
+                                     direct_rec_mode_name(), Ctx::no_memo_limit, make_ctx, dir_fn));
+        out.push_back(run_fresh<Ctx>("json-deep-rec", "json deep rec direct", "json", deep, warmup, iters,
+                                     direct_rec_mode_name(), Ctx::no_memo_limit, make_ctx, dir_fn));
+        out.push_back(run_fresh<Ctx>("json-unclosed-rec", "json unclosed direct", "json", unclosed, warmup, iters,
+                                     direct_rec_mode_name(), Ctx::no_memo_limit, make_ctx, dir_fn));
+        out.push_back(run_fresh<Ctx>("json-mid-failure", "json mid failure direct", "json", corrupt, warmup,
+                                     iters, direct_rec_mode_name(), Ctx::no_memo_limit, make_ctx, dir_fn));
+    }
 }
 
-[[maybe_unused]] void run_ast_suite(std::vector<RowResult>& out, const RunShape& shape, bool do_tree, bool do_capture)
+[[maybe_unused]] void run_ast_suite(std::vector<RowResult>& out, const RunShape& shape, bool do_tree, bool do_capture,
+                 bool do_direct)
 {
     const bool quick = shape.quick;
     const int warmup = shape.warmup;
@@ -919,7 +1005,7 @@ struct SuiteSelection
     };
     auto tree_fail = [](Ctx& ctx, bool canonical, std::string& sem, std::string& diag) {
         const auto r = TypedArith::parse_ast(ctx);
-        const bool ok = !r.has_value() && ctx.has_error();
+        const bool ok = !r.has_value() && (Ctx::diagnostics_enabled ? ctx.has_error() : true);
         if (canonical) {
             sem = value_semantic_digest(ctx, r);
             diag = diagnostic_digest_of(ctx);
@@ -928,7 +1014,7 @@ struct SuiteSelection
     };
     auto cap_fail = [](Ctx& ctx, bool canonical, std::string& sem, std::string& diag) {
         const auto r = TypedArith::parse_ast_capture(ctx);
-        const bool ok = !r.has_value() && ctx.has_error() && ctx.node_count() == 0 && ctx.memo_count() == 0;
+        const bool ok = !r.has_value() && (Ctx::diagnostics_enabled ? ctx.has_error() : true) && ctx.node_count() == 0 && ctx.memo_count() == 0;
         if (canonical) {
             sem = value_semantic_digest(ctx, r);
             diag = diagnostic_digest_of(ctx);
@@ -948,6 +1034,153 @@ struct SuiteSelection
         out.push_back(run_fresh<Ctx>("typed-arith-failure", "typed arith failure capture", "ast", failure,
                                      warmup, iters, capture_ast_mode_name(), Ctx::no_memo_limit, make_ctx,
                                      cap_fail));
+    }
+    if (do_capture && (do_direct || !Ctx::diagnostics_enabled)) {
+        auto rec_cap_ok = [](Ctx& ctx, bool canonical, std::string& sem, std::string& diag) {
+            const bool r = TypedArith::recognize_capture(ctx);
+            const bool ok = r && ctx.ended() && ctx.node_count() == 0 && ctx.memo_count() == 0;
+            if (canonical) {
+                sem = rec_semantic_digest(ctx, r);
+                diag = diagnostic_digest_of(ctx);
+            }
+            return obs_of(ctx, ok);
+        };
+        auto rec_cap_fail = [](Ctx& ctx, bool canonical, std::string& sem, std::string& diag) {
+            const bool r = TypedArith::recognize_capture(ctx);
+            const bool ok = !r && (Ctx::diagnostics_enabled ? ctx.has_error() : true) &&
+                            ctx.node_count() == 0 && ctx.memo_count() == 0;
+            if (canonical) {
+                sem = rec_semantic_digest(ctx, r);
+                diag = diagnostic_digest_of(ctx);
+            }
+            return obs_of(ctx, ok);
+        };
+        out.push_back(run_fresh<Ctx>("typed-arith-rec", "typed arith rec capture", "ast", valid,
+                                     warmup, iters, capture_rec_mode_name(),
+                                     Ctx::no_memo_limit, make_ctx, rec_cap_ok));
+        out.push_back(run_fresh<Ctx>("typed-arith-rec-failure", "typed arith rec fail capture", "ast",
+                                     failure, warmup, iters, capture_rec_mode_name(),
+                                     Ctx::no_memo_limit, make_ctx, rec_cap_fail));
+    }
+    if (do_direct) {
+        auto rec_dir_ok = [](Ctx& ctx, bool canonical, std::string& sem, std::string& diag) {
+            const bool r = TypedArith::recognize_direct(ctx);
+            const bool ok = r && ctx.ended() && ctx.node_count() == 0 && ctx.memo_count() == 0;
+            if (canonical) {
+                sem = rec_semantic_digest(ctx, r);
+                diag = diagnostic_digest_of(ctx);
+            }
+            return obs_of(ctx, ok);
+        };
+        auto rec_dir_fail = [](Ctx& ctx, bool canonical, std::string& sem, std::string& diag) {
+            const bool r = TypedArith::recognize_direct(ctx);
+            const bool ok = !r && (Ctx::diagnostics_enabled ? ctx.has_error() : true) &&
+                            ctx.node_count() == 0 && ctx.memo_count() == 0;
+            if (canonical) {
+                sem = rec_semantic_digest(ctx, r);
+                diag = diagnostic_digest_of(ctx);
+            }
+            return obs_of(ctx, ok);
+        };
+        out.push_back(run_fresh<Ctx>("typed-arith-rec", "typed arith rec direct", "ast", valid,
+                                     warmup, iters, direct_rec_mode_name(),
+                                     Ctx::no_memo_limit, make_ctx, rec_dir_ok));
+        out.push_back(run_fresh<Ctx>("typed-arith-rec-failure", "typed arith rec fail direct", "ast",
+                                     failure, warmup, iters, direct_rec_mode_name(),
+                                     Ctx::no_memo_limit, make_ctx, rec_dir_fail));
+    }
+    if (do_direct) {
+        auto dir_valid = [](Ctx& ctx, bool canonical, std::string& sem, std::string& diag) {
+            const auto r = TypedArith::parse_direct(ctx);
+            const bool ok = r.has_value() && ctx.ended() && ctx.node_count() == 0 && ctx.memo_count() == 0;
+            if (canonical) {
+                sem = value_semantic_digest(ctx, r);
+                diag = diagnostic_digest_of(ctx);
+            }
+            return obs_of(ctx, ok);
+        };
+        auto dir_fail = [](Ctx& ctx, bool canonical, std::string& sem, std::string& diag) {
+            const auto r = TypedArith::parse_direct(ctx);
+            const bool ok = !r.has_value() && (Ctx::diagnostics_enabled ? ctx.has_error() : true) &&
+                            ctx.node_count() == 0 && ctx.memo_count() == 0;
+            if (canonical) {
+                sem = value_semantic_digest(ctx, r);
+                diag = diagnostic_digest_of(ctx);
+            }
+            return obs_of(ctx, ok);
+        };
+        out.push_back(run_fresh<Ctx>("typed-arith", "typed arith direct", "ast", valid, warmup, iters,
+                                     direct_ast_mode_name(), Ctx::no_memo_limit, make_ctx, dir_valid));
+        out.push_back(run_fresh<Ctx>("typed-arith-failure", "typed arith failure direct", "ast", failure,
+                                     warmup, iters, direct_ast_mode_name(), Ctx::no_memo_limit, make_ctx, dir_fail));
+    }
+    if (do_capture && (do_direct || !Ctx::diagnostics_enabled)) {
+        const auto list_input = [&] {
+            std::string text;
+            for (int i = 0; i < (quick ? 80 : 800); ++i) {
+                if (i) text.push_back(',');
+                text += std::to_string(i % 97);
+            }
+            return text;
+        }();
+        auto list_cap = [](Ctx& ctx, bool canonical, std::string& sem, std::string& diag) {
+            const auto r = NumericList::parse_ast_capture(ctx);
+            const bool ok = r.has_value() && ctx.ended() && ctx.node_count() == 0 && ctx.memo_count() == 0;
+            if (canonical) {
+                sem = list_semantic_digest(ctx, r);
+                diag = diagnostic_digest_of(ctx);
+            }
+            return obs_of(ctx, ok);
+        };
+        out.push_back(run_fresh<Ctx>("numeric-list", "numeric list capture", "ast", list_input, warmup, iters,
+                                     capture_ast_mode_name(), Ctx::no_memo_limit, make_ctx, list_cap));
+        const std::string scalar_input(quick ? 400 : 16000, '9');
+        auto scalar_cap = [](Ctx& ctx, bool canonical, std::string& sem, std::string& diag) {
+            const auto r = LongScalar::parse_ast_capture(ctx);
+            const bool ok = r.has_value() && ctx.ended() && ctx.node_count() == 0 && ctx.memo_count() == 0;
+            if (canonical) {
+                sem = list_semantic_digest(ctx, r);
+                diag = diagnostic_digest_of(ctx);
+            }
+            return obs_of(ctx, ok);
+        };
+        out.push_back(run_fresh<Ctx>("long-scalar-num", "long scalar capture", "ast", scalar_input,
+                                     warmup, iters, capture_ast_mode_name(), Ctx::no_memo_limit, make_ctx,
+                                     scalar_cap));
+    }
+    if (do_direct) {
+        const auto list_input = [&] {
+            std::string text;
+            for (int i = 0; i < (quick ? 80 : 800); ++i) {
+                if (i) text.push_back(',');
+                text += std::to_string(i % 97);
+            }
+            return text;
+        }();
+        auto list_dir = [](Ctx& ctx, bool canonical, std::string& sem, std::string& diag) {
+            const auto r = NumericList::parse_direct(ctx);
+            const bool ok = r.has_value() && ctx.ended() && ctx.node_count() == 0 && ctx.memo_count() == 0;
+            if (canonical) {
+                sem = list_semantic_digest(ctx, r);
+                diag = diagnostic_digest_of(ctx);
+            }
+            return obs_of(ctx, ok);
+        };
+        out.push_back(run_fresh<Ctx>("numeric-list", "numeric list direct", "ast", list_input, warmup, iters,
+                                     direct_ast_mode_name(), Ctx::no_memo_limit, make_ctx, list_dir));
+        const std::string scalar_input(quick ? 400 : 16000, '9');
+        auto scalar_dir = [](Ctx& ctx, bool canonical, std::string& sem, std::string& diag) {
+            const auto r = LongScalar::parse_direct(ctx);
+            const bool ok = r.has_value() && ctx.ended() && ctx.node_count() == 0 && ctx.memo_count() == 0;
+            if (canonical) {
+                sem = list_semantic_digest(ctx, r);
+                diag = diagnostic_digest_of(ctx);
+            }
+            return obs_of(ctx, ok);
+        };
+        out.push_back(run_fresh<Ctx>("long-scalar-num", "long scalar direct", "ast", scalar_input,
+                                     warmup, iters, direct_ast_mode_name(), Ctx::no_memo_limit, make_ctx,
+                                     scalar_dir));
     }
 }
 
@@ -1024,7 +1257,8 @@ struct SuiteSelection
     }
 }
 
-[[maybe_unused]] void run_memo_suite(std::vector<RowResult>& out, const RunShape& shape, bool do_tree, bool do_capture)
+[[maybe_unused]] void run_memo_suite(std::vector<RowResult>& out, const RunShape& shape, bool do_tree, bool do_capture,
+                   bool do_direct)
 {
     const bool quick = shape.quick;
     const int segments = quick ? 200 : 2000;
@@ -1053,6 +1287,20 @@ struct SuiteSelection
             capture_rec_mode_name(), Ctx::no_memo_limit, make_ctx,
             [](MemoCtx& ctx, bool canonical, std::string& sem, std::string& diag) {
                 const bool p = MemoRevisit::recognize_capture(ctx);
+                const bool ok = p && ctx.ended() && ctx.memo_count() == 0;
+                if (canonical) {
+                    sem = rec_semantic_digest(ctx, p);
+                    diag = diagnostic_digest_of(ctx);
+                }
+                return obs_of(ctx, ok);
+            }));
+    }
+    if (do_direct) {
+        out.push_back(run_fresh<MemoCtx>(
+            "memo-revisit", "memo revisit direct", "memo", input, warmup, iters,
+            direct_rec_mode_name(), Ctx::no_memo_limit, make_ctx,
+            [](MemoCtx& ctx, bool canonical, std::string& sem, std::string& diag) {
+                const bool p = MemoRevisit::recognize_direct(ctx);
                 const bool ok = p && ctx.ended() && ctx.memo_count() == 0;
                 if (canonical) {
                     sem = rec_semantic_digest(ctx, p);
@@ -1376,6 +1624,14 @@ enum class MemKind
     lr_capture,
     memo_tree,
     memo_capture,
+    json_capture_none,
+    json_direct_none,
+    ast_capture_none,
+    ast_direct_none,
+    list_capture_none,
+    list_direct_none,
+    typed_rec_capture_none,
+    typed_rec_direct_none,
 };
 
 struct MemCase
@@ -1401,6 +1657,19 @@ std::vector<MemCase> mem_cases(bool quick)
     const auto memo = peglib_bench::fixtures::memo_revisit_input(quick ? 200 : 2000);
     cases.push_back({"memo", "memo-revisit-tree", MemKind::memo_tree, memo});
     cases.push_back({"memo", "memo-revisit-capture", MemKind::memo_capture, memo});
+    cases.push_back({"json", "json-wide-capture-none", MemKind::json_capture_none, wide});
+    cases.push_back({"json", "json-wide-direct-none", MemKind::json_direct_none, wide});
+    cases.push_back({"ast", "typed-arith-capture-none", MemKind::ast_capture_none, arith});
+    cases.push_back({"ast", "typed-arith-direct-none", MemKind::ast_direct_none, arith});
+    std::string list_input;
+    for (int i = 0; i < (quick ? 80 : 800); ++i) {
+        if (i) list_input.push_back(',');
+        list_input += std::to_string(i % 97);
+    }
+    cases.push_back({"ast", "list-capture-none", MemKind::list_capture_none, list_input});
+    cases.push_back({"ast", "list-direct-none", MemKind::list_direct_none, list_input});
+    cases.push_back({"ast", "typed-arith-rec-capture-none", MemKind::typed_rec_capture_none, arith});
+    cases.push_back({"ast", "typed-arith-rec-direct-none", MemKind::typed_rec_direct_none, arith});
     return cases;
 }
 
@@ -1460,6 +1729,50 @@ MemOutcome run_mem_case(MemKind kind, const std::string& input)
         MemoCtx ctx{input, MemoUser{}};
         const bool ok = MemoRevisit::recognize_capture(ctx) && ctx.ended() &&
                         ctx.memo_count() == 0;
+        return {obs_of(ctx, ok), current_live_bytes()};
+    }
+    case MemKind::json_capture_none: {
+        peg::Context<char, void, peg::diag_none> ctx{input};
+        const bool ok = Json::recognize_capture(ctx) && ctx.ended();
+        return {obs_of(ctx, ok), current_live_bytes()};
+    }
+    case MemKind::json_direct_none: {
+        peg::Context<char, void, peg::diag_none> ctx{input};
+        const bool ok = Json::recognize_direct(ctx) && ctx.ended();
+        return {obs_of(ctx, ok), current_live_bytes()};
+    }
+    case MemKind::ast_capture_none: {
+        peg::Context<char, void, peg::diag_none> ctx{input};
+        const auto r = TypedArith::parse_ast_capture(ctx);
+        const bool ok = r.has_value() && ctx.ended();
+        return {obs_of(ctx, ok), current_live_bytes()};
+    }
+    case MemKind::ast_direct_none: {
+        peg::Context<char, void, peg::diag_none> ctx{input};
+        const auto r = TypedArith::parse_direct(ctx);
+        const bool ok = r.has_value() && ctx.ended();
+        return {obs_of(ctx, ok), current_live_bytes()};
+    }
+    case MemKind::list_capture_none: {
+        peg::Context<char, void, peg::diag_none> ctx{input};
+        const auto r = NumericList::parse_ast_capture(ctx);
+        const bool ok = r.has_value() && ctx.ended();
+        return {obs_of(ctx, ok), current_live_bytes()};
+    }
+    case MemKind::list_direct_none: {
+        peg::Context<char, void, peg::diag_none> ctx{input};
+        const auto r = NumericList::parse_direct(ctx);
+        const bool ok = r.has_value() && ctx.ended();
+        return {obs_of(ctx, ok), current_live_bytes()};
+    }
+    case MemKind::typed_rec_capture_none: {
+        peg::Context<char, void, peg::diag_none> ctx{input};
+        const bool ok = TypedArith::recognize_capture(ctx) && ctx.ended();
+        return {obs_of(ctx, ok), current_live_bytes()};
+    }
+    case MemKind::typed_rec_direct_none: {
+        peg::Context<char, void, peg::diag_none> ctx{input};
+        const bool ok = TypedArith::recognize_direct(ctx) && ctx.ended();
         return {obs_of(ctx, ok), current_live_bytes()};
     }
     }
@@ -1602,8 +1915,8 @@ int timing_main(int argc, char** argv)
             }
         } else if (arg == "--executor" && i + 1 < argc) {
             executor = argv[++i];
-            if (executor != "all" && executor != "tree" && executor != "capture") {
-                std::fprintf(stderr, "--executor must be all, tree or capture\n");
+            if (executor != "all" && executor != "tree" && executor != "capture" && executor != "direct") {
+                std::fprintf(stderr, "--executor must be all, tree, capture or direct\n");
                 return 2;
             }
         } else if (arg == "--capture-lr") {
@@ -1644,8 +1957,10 @@ int timing_main(int argc, char** argv)
         sel = {false, false, false, true, false};
     }
 
-    const bool do_tree = executor != "capture" && !lr_capture_only;
-    const bool do_capture = executor != "tree" && !lr_tree_only;
+    constexpr bool none_build = !Ctx::diagnostics_enabled;
+    const bool do_tree = executor != "capture" && executor != "direct" && !lr_capture_only;
+    const bool do_capture = executor != "tree" && executor != "direct" && !lr_tree_only;
+    const bool do_direct = executor == "direct" || (none_build && executor == "all");
 
     RunShape shape;
     shape.quick = quick;
@@ -1661,13 +1976,15 @@ int timing_main(int argc, char** argv)
     }
 
     std::vector<RowResult> rows;
-    if (sel.legacy && executor != "capture")
-        run_legacy_suite(rows, shape);
+    if constexpr (Ctx::diagnostics_enabled) {
+        if (sel.legacy && executor != "capture" && executor != "direct")
+            run_legacy_suite(rows, shape);
+    }
     if (sel.json)
-        run_json_suite(rows, shape, do_tree, do_capture);
+        run_json_suite(rows, shape, do_tree, do_capture, do_direct);
     if (sel.ast)
-        run_ast_suite(rows, shape, do_tree, do_capture);
-    if (sel.lr) {
+        run_ast_suite(rows, shape, do_tree, do_capture, do_direct);
+    if (sel.lr && (do_tree || do_capture)) {
         run_lr_suite(rows, shape, do_tree, do_capture, true);
         if (legacy_lr && !mode_given) {
             rows.erase(std::remove_if(rows.begin(),
@@ -1679,7 +1996,7 @@ int timing_main(int argc, char** argv)
         }
     }
     if (sel.memo)
-        run_memo_suite(rows, shape, do_tree, do_capture);
+        run_memo_suite(rows, shape, do_tree, do_capture, do_direct);
 
     const bool ok = verify_results(rows);
     print_header();

@@ -477,6 +477,8 @@ public:
 
     // A fold value copies by default. The explicit consuming parse entries
     // enable a move from mutable contiguous input during the final fold only.
+    [[nodiscard]] bool consuming_fold_active() const noexcept { return m_consuming_fold; }
+
     [[nodiscard]] value_type fold_at(std::size_t offset)
     {
         if (m_consuming_fold) {

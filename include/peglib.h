@@ -29,4 +29,5 @@
 
 #include "peglib/core.h"
 #include "peglib/capture.h"
+#include "peglib/direct.h"
 #include "peglib/file.h"

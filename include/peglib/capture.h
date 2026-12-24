@@ -4681,6 +4681,9 @@ public:
         return capture_expr(ctx, body, choice);
     }
 
+    const Body& expression() const noexcept { return body; }
+    const CaptureChoicePlan<Body, Ctx>& choice_plan() const noexcept { return choice; }
+
 private:
     Body body;
     CaptureChoicePlan<Body, Ctx> choice;
@@ -5619,13 +5622,15 @@ void capture_trie_record_pass(std::index_sequence<I...>,
     ((keep = capture_trie_record_step<I>(keep, limit, trie, depth, path, input, body, start)), ...);
 }
 
-template<class... A, class Ctx, bool Sparse, class Cut>
-CaptureResult capture_trie_run(CaptureContext<Ctx, Sparse, Cut>& ctx,
+template<class CtxT, class... A>
+CaptureResult capture_trie_run(CtxT& ctx,
                                const CaptureLiteralTrie<A...>& trie,
                                const alt<A...>& body)
 {
     using Trie = CaptureLiteralTrie<A...>;
-    static_assert(sizeof(typename Ctx::value_type) == 1, "peglib: internal: a literal trie over 8-bit elements");
+    using TrieInput = std::remove_reference_t<decltype(*ctx.input)>;
+    static_assert(sizeof(typename TrieInput::value_type) == 1,
+                  "peglib: internal: a literal trie over 8-bit elements");
     auto& input = *ctx.input;
     const std::size_t start = input.mark();
     const std::size_t size = input.input_size();

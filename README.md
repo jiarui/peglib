@@ -214,9 +214,24 @@ std::pair<std::string, std::string>)`); the others take the grammar's.
 | `G::parse_tree(ctx)`, `G::parse_tree(G::rule, ctx)` | `peg::TreeNode*` or `nullptr`: the structure, for inspection |
 | `G::parse_ast(ctx)`, `G::parse_ast(G::rule, ctx)` | `std::optional<result type>` |
 | `G::parse_ast_capture(ctx)`, `G::parse_ast_capture(G::rule, ctx)` | experimental capture executor, the same AST result |
+| `G::recognize_direct(ctx)`, `G::recognize_direct(G::rule, ctx)` | experimental direct pure recognition (`bool`), no events or ACT |
+| `G::parse_direct(ctx)`, `G::parse_direct(G::rule, ctx)` | experimental direct local reduction (`std::optional<result type>`, opt-in ACT contract below) |
 | `G::parse_ast_consuming(...)`, `G::parse_ast_capture_consuming(...)` | move fold values out of mutable contiguous input after successful recognition |
 | `G::parse_string(input)`, `G::parse_string(G::rule, input)` | `bool`, from a `std::string_view` |
 | `G::to_dot()`, `G::to_dot(G::rule)` | the Graphviz picture, a `std::string` |
+
+The `*_direct` entries run a separate opt-in execution model (details and measured
+boundaries in [docs/PERFORMANCE.md](docs/PERFORMANCE.md) section 3.7 and
+[docs/plan/DIRECT_SEMANTICS.md](docs/plan/DIRECT_SEMANTICS.md) section 17).
+`parse_direct` runs an action as soon as a rule body matches locally and passes
+typed child values on the C++ stack, so an action can run on a branch that later
+backtracks (its local value is then destroyed), and an action exception aborts the
+parse immediately. `recognize_direct` is different: it statically forces `Drop`
+everywhere, calls no `ACT` and writes no semantic events, while keeping the same
+rule recognition and diagnostic policy. Both require a non-left-recursive grammar
+without skipper or recovery and reject active `ConsumingFold` rather than silently
+falling back to another action protocol. Existing `parse`, `parse_ast*`,
+`parse_tree` and `parse_ast_capture` contracts are unchanged.
 
 The Context owns the input's view, the memo, the node arena and the error
 state. One Context, one input; it can be reused for later parses on the same
@@ -739,7 +754,9 @@ tests into its `ctest`.
 
 `peglib.h` remains the complete umbrella. To reduce compilation work, include
 `peglib/core.h` for tree parsing over memory, add `peglib/capture.h` only for
-`parse_ast_capture`, and add `peglib/file.h` only for `FileSource`/`from_file`.
+`parse_ast_capture`, add `peglib/direct.h` for the experimental direct entries
+(`direct.h` includes `capture.h`), and add `peglib/file.h` only for
+`FileSource`/`from_file`.
 `Diagnostic::format` is provided by `peglib/diagnostic_format.h` (also included
 by `file.h`). The capture and file headers provide opt-in out-of-line member
 definitions and adapters, so grammar types keep one definition in every TU.

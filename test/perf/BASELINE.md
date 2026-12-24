@@ -16,6 +16,7 @@ reference numbers still cited by `DESIGN.md`.
 | question | tool | section |
 |---|---|---|
 | Parse time, recognition, AST fold, LR, memo revisit? | `peglib_bench` (`diag_full`), `peglib_bench_single` (`diag_single`) | [Workloads](#workloads) |
+| Capture `diag_none` vs direct `Drop`/`Build` (`parse_direct`/`recognize_direct`)? | `peglib_bench_none` + `generic_pinned.ps1 -Kind direct -Policy none` | [Generic benchmark protocol](#generic-benchmark-protocol) |
 | Core-pinned formal A/B or tree/capture timing with self-controls? | `generic_pinned.ps1` (or non-pinned `paired.sh`) | [Generic benchmark protocol](#generic-benchmark-protocol) |
 | Allocation calls/bytes, live peak, retained state, process peaks? | `peglib_bench_memory` + `peglib_bench_rss` via `generic_memory.ps1` | [Independent memory and counters](#independent-memory-and-counters) |
 | Capture frames, LR growth, records/events, log storage? | `peglib_capture_stats --capture-stats` | [Independent memory and counters](#independent-memory-and-counters) |
@@ -26,7 +27,11 @@ reference numbers still cited by `DESIGN.md`.
 
 ```sh
 cmake -S . -B build-bench -DPEGLIB_BUILD_BENCHMARKS=ON
-cmake --build build-bench --target peglib_bench peglib_bench_single peglib_capture_stats
+cmake --build build-bench --target peglib_bench peglib_bench_single peglib_bench_none peglib_capture_stats
+# Experimental direct semantic entry probe (capture diag_none vs direct):
+build-bench/test/Release/peglib_bench_none --quick
+build-bench/test/Release/peglib_bench_none --executor capture --mode ast --quick
+build-bench/test/Release/peglib_bench_none --executor direct --mode ast --quick
 
 build-bench/test/peglib_bench                       # diag_full, default all suites
 build-bench/test/peglib_bench --quick               # smoke: reduced sizes, 1 warmup + 1 timed
@@ -46,6 +51,8 @@ powershell -File test/perf/generic_memory.ps1 `
 # Core-pinned formal generic comparisons (Windows PowerShell):
 powershell -File test/perf/generic_pinned.ps1 -Base <old Release dir> -New <new Release dir> -Out <out dir>
 powershell -File test/perf/generic_pinned.ps1 -New build-bench/test/Release -Kind executors -Out <out dir>
+powershell -File test/perf/generic_pinned.ps1 -New build-bench/test/Release `
+    -Kind direct -Policy none -Modes json,ast,memo -Out <direct-out dir>
 
 # Non-pinned shell AB/BA and compile-time measurement:
 sh test/perf/paired.sh <old>/test/peglib_bench <new>/test/peglib_bench 8 -- --mode legacy
@@ -68,8 +75,10 @@ formal runs (on battery S0 standby this laptop enters modern standby after three
 minutes and can stay slow for minutes after waking). Timing runs must not share
 the machine with builds or other CPU-heavy work.
 
-`peglib_bench` prints TSV with a header and 14 columns:
-`pair workload suite bytes iters ms mib_s nodes memo matcher_calls mode semantic_digest diagnostic_digest ok`.
+The generic timing binaries print TSV with a header and 16 columns:
+`pair workload suite bytes iters ms mib_s nodes memo matcher_calls mode semantic_digest diagnostic_digest ok consumed counters`.
+The last two columns are the canonical-pass consumed position (`ctx.mark()`) and a
+reserved executor/counters field (`-` when not populated).
 `workload` is globally unique; rows of one logical workload share `pair`. The
 legacy `workload` names and timed bodies are unchanged from the original baseline
 (including `json end failure` calling `take_error()` inside the timed region and
@@ -112,8 +121,24 @@ invalidation.
 
 Four additional suites compare tree and capture executors on the same grammar and
 input (`--mode all|legacy,json,ast,lr,memo`, comma-separated, default `all`;
-`--executor all|tree|capture`, default `all`). Grammars are in `bench.cpp`,
-inputs in `fixtures.hpp`.
+`--executor all|tree|capture|direct`, default `all`). Grammars are in `bench.cpp`,
+inputs in `fixtures.hpp`. `peglib_bench`/`peglib_bench_single` keep their historical
+default row set; direct rows appear in those binaries only when `--executor direct`
+is passed. `peglib_bench_none` (`PEGLIB_BENCH_DIAG_NONE`, `Context<..., diag_none>`)
+includes capture-none and direct rows for `--mode all`, and `--executor direct`
+selects only the direct rows. Direct-only `pair` additions are:
+
+- `typed-arith-rec` / `typed-arith-rec-failure`: pure recognition of the typed
+  `TypedArith` grammar (`TypedArith::recognize_capture` vs `TypedArith::recognize_direct`).
+  This is the key comparison where capture still writes semantic events during
+  recognition while direct `Drop` writes none.
+- `numeric-list`: `NumericList` (`x >> *(sep >> x)` list with ACT) comparing
+  `parse_ast_capture` and `parse_direct`.
+- `long-scalar-num`: `LongScalar` (`+tok(digit)` value vector) comparing
+  `parse_ast_capture` and `parse_direct`.
+- `json-*-rec` and `memo-revisit` and `typed-arith` also get `direct-.../diag_none`
+  rows under `peglib_bench_none` sharing the existing `pair` ids (semantic digests
+  verified equal).
 
 | suite / `pair` | rows (`workload`) | grammar & entry | default input / iters | what it checks and stresses |
 |---|---|---|---|---|
@@ -168,8 +193,22 @@ drifted numbers).
   Pair key is `pair`; preflight and every round require tree and capture
   `semantic_digest` to match. Tree-vs-tree and capture-vs-capture self-controls
   bound noise.
+- `-Kind direct` (use with `-Policy none` or omitted; script runs policy `none`):
+  `peglib_bench_none.exe` on `-New` with A = `--executor capture` (capture `diag_none`)
+  and B = `--executor direct`. Preflight and rounds require equal `semantic_digest`
+  on shared `pair` keys. Controls are capture-none vs capture-none and direct vs
+  direct. Use `-Modes json,ast,memo` for the non-LR direct-covered pairs.
+- S1 ABI comparison: build `peglib_direct_abi_bench` and run it (no `--quick` for
+  2,000 inner iterations); its map file at `test/direct_abi.map` records entry and
+  core evaluator symbol addresses.
 - `-Quick`: 1 round of 1 timed iteration with no settle loop (smoke only, never a
   performance conclusion).
+- S1 ABI comparison: build `peglib_direct_abi_bench` and run it (no `--quick` for
+  2,000 inner iterations); its map file at `test/direct_abi.map` records entry and
+  core evaluator symbol addresses.
+- S2 template scale: compile `test/perf/direct_compile_probe.cpp` three times with
+  `DIRECT_PROBE_MODE=1` (Build `parse_direct` only), `2` (Drop `recognize_direct`
+  only) and `3` (both), recording compile time, compiler peak memory and `.obj` size.
 - Different groups use different process flags and inner loop counts, so compare
   absolute times only within one group and compute ratios within each alternating
   round.

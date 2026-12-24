@@ -604,6 +604,22 @@ struct grammar
     template<class Ctx>
     [[nodiscard]] static auto parse_ast_capture_consuming(Ctx& ctx);
 
+    // Experimental direct semantic reduction: ACT runs when a rule body
+    // matches locally and typed values pass along the call stack. recognize_direct
+    // runs the same executor with every output dropped and calls no ACT.
+    template<class Tag, class Ctx>
+    [[nodiscard]] static std::optional<detail::rule_result<NodeType, Tag>>
+    parse_direct(rule_ref<Tag> rule, Ctx& ctx);
+
+    template<class Ctx>
+    [[nodiscard]] static auto parse_direct(Ctx& ctx);
+
+    template<class Tag, class Ctx>
+    [[nodiscard]] static bool recognize_direct(rule_ref<Tag> rule, Ctx& ctx);
+
+    template<class Ctx>
+    [[nodiscard]] static bool recognize_direct(Ctx& ctx);
+
     // Graphviz DOT digraph of the rules reachable from the start rule (or
     // from a given rule): a node per rule, an edge per reference, the start
     // rule with a double border, the skipper on a dashed edge. Rules that

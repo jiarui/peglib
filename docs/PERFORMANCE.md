@@ -15,8 +15,8 @@
 - **不改写文法求收益**：主线不修改现有 `RULE`、`ACT`、`PEG_START` 等文法定义，不要求手工左因子化、
   优先级改写、分支重排、插入 cut 或改变 trivia 结构。公开 API 可以扩展。改写文法的实验只能作对照，
   用来估计自动计划的上限。
-- **语义等价有回退**：保持 PEG 有序选择、回溯、左递归、cut、skipper、恢复与动作语义（ACT 只在最终
-  接受路径执行）。`diag_full` 保留完整期望集合，`diag_single` 约定最远位置和一个期望，`diag_none`
+- **语义等价有回退**：默认执行路径保持 PEG 有序选择、回溯、左递归、cut、skipper、恢复与动作语义（ACT 只在最终
+  接受路径执行）。新增的实验入口 `parse_direct` 采用显式选择加入（opt-in）的局部 ACT 契约（见 3.7），不改变任何既有入口的契约。`diag_full` 保留完整期望集合，`diag_single` 约定最远位置和一个期望，`diag_none`
   不承诺诊断内容。快速路径无法静态证明等价时，按既有契约回退到通用路径，或在不支持的能力上显式拒绝。
 - **收益必须有测试与测量支撑**：性能数字必须伴随 Token/AST/诊断指纹检查和完整测试。减少节点、记录或
   memo 数可以是优化手段，但不能以计数下降代替时间验收，也不能为了维持旧计数保留无效工作。
@@ -77,7 +77,7 @@ capture 仅 38.0 KB / 79 次。问题属于通用执行模型，Lua 只是放大
 
 ### 2.2 当前两条执行路径与剩余热点
 
-当前库保留两个执行器：
+当前库主路径保留两个执行器，另有一个显式 opt-in 的实验性第三执行器（`parse_direct`/`recognize_direct`，见 3.7，未默认启用）：
 
 - **tree 兼容执行器**：完整 memo、`TreeNode`、LR、cut、skipper、recovery 与 `diag_full`/`diag_single`
   语义，是公开默认和正确性差分参照。
@@ -399,6 +399,45 @@ AstText / TextRef                                       // 16 B 视图 (offset, 
   迁移，也不扩张全类型 tuple continuation 模板。operator chain 的 `Rest` 预留也暂缓，直到有证据表明 vector
   扩容成本高于新增层级计数或预扫描的成本。
 
+### 3.7 直接语义归约实验入口（direct S0–S4 实施与门槛结论）
+
+执行计划和逐阶段数据见 [DIRECT_SEMANTICS.md](plan/DIRECT_SEMANTICS.md) 第 17 节。直接路径不建 `TreeNode`、
+`CaptureRecord` 或 `SemanticEvent`：识别过程中子规则局部成功即执行 ACT，把类型化值沿 C++ 调用栈交给父 ACT，
+根成功时产物已生成。公开入口为 `grammar::parse_direct`（`optional<R>`）和 `grammar::recognize_direct`（`bool`，
+全图 `Drop`，从不调用 ACT），文法仍写原有 `RULE`/`ACT`/`PEG_START`。
+
+- **静态 `Build/Drop` 需求与共享计划**：`parse_direct` 从根 `Build` 构造值，`recognize_direct` 从根 `Drop` 只识别；
+  sequence 对产生非 void 参数的子项 `Build`、其余 `Drop`，predicate 内部强制 `Drop`。复用 `StaticInfo`、
+  `CaptureChoicePlan`、`CaptureRulePlan` 的 body/choice 表、literal trie、`SeparatedList`/`RuleLoop`/`RegularScan`
+  形状、公共前缀 `prefix_probe` 和多层 operator chain。`TrackCut` 按 `capture_cut_free_v` 选择零 cut 作用域或
+  `LRFrame` 跟踪协议；支持连续/分页输入和 full/single 诊断。
+- **与 capture 不同的显式 ACT 契约**：局部成功的 ACT 在随后被回溯的分支上已经执行过，其局部返回值由 RAII 析构；
+  ACT 异常立即终止解析并展开（不做延迟异常日志）；外部副作用需自行构造器化，或放在 `parse_direct` 返回成功之后。
+  能力边界显式拒绝（非 LR、无 skipper、无 recovery、无未 opt-in 自定义叶子，入口检查拒绝活动 `ConsumingFold`），
+  不会静默回退到另一种 ACT 契约。自定义叶子可用 `direct_custom_leaf<E>` trait 显式 opt-in。
+- **S1 物理 ABI 结论**：`DirectResult<T>`（`optional<T>`）在 MSVC 探针上快于 out-slot（三次中位比后者快约 31%，out-slot 慢约 45%）和栈闭包函数指针
+  continuation（慢约 51%）；嵌套泛型 lambda continuation 原型触发 MSVC 模板/内联爆炸（>6 分钟、4.5 GB 编译内存），
+  不采用。
+- **S3 通用门结论（`capture diag_none` 对 `direct` 同二进制 8 轮 AB/BA × 20）**：
+  - 最强场景是**有值文法的纯识别 Drop**：`TypedArith` 的 `recognize_direct` 相对 `recognize_capture`（后者仍写稀疏
+    事件但不 fold）在成功识别为 **0.192x**、尾部失败为 **0.185x**（约 5.2x/5.4x），实时识别内存峰值从 2.44 MB 降到
+    22,976 B（Context 自身基线，-99.1%）。
+  - 长标量 Build（`+tok` 字符列表）时间约 **0.19x**，`memo-revisit` Drop 约 **0.83x**；小值 `typed-arith` AST Build
+    **0.893x**（1.751 ms 对 1.960 ms）且 AST/事件实时高水位大幅降低（-93.2%，2.50 MB → 169 KB，累计分配 -83.6%）。
+  - 无 count 自然扩容曾让列表 `vector` 产生额外分配与 retained 容量浪费；`+tok` 改为先精确计数再 reserve、成功列表
+    重排到精确容量（separated `rest` 预留 `size+1` 给首部插入）后，列表 allocation calls 与 capture 持平（828 对 830），
+    累计分配约 -59%，实时峰值约 -72%，retained 与 capture 完全一致；列表时间仍略慢（约 1.18x–1.19x）。
+- **S4 AST undo 门槛决定（停止 Lua 全图 direct AST 默认化）**：通用 `SemanticTransaction<Backend>`、8 字节 `UndoOp`
+  全局逆序日志和 `AstDocument` 的 `AstUndoBackend`（块级分配/析构分离、文本 offset 回滚、编译期 `make_ast` tracked 分支）
+  已实现并通过回滚/地址稳定/异常安全/零分配 rewind 测试。但在含 750 个投机节点被丢弃的 AST 负载上，真回滚节点数与
+  retained 虽与 capture 完全一致、实时峰值内存还低约 65%，direct undo 时间却是 capture 事件+fold 的约 **1.61x**；
+  关键是**不写日志也不回滚的单调原型本身就已约 1.51x**。这说明慢因是最终路径确定前的投机 AST/vector 构造，不是 undo
+  日志字节，压缩日志无法挽救。因此按门槛停止推进 Lua 默认 parser/lexer direct AST 替换，也不执行 `parse` 改名或
+  Tree/Event/CaptureRecord/fold 删除（bytecode backend 仍依赖 `fold_semantic_rule` 事件游标）。
+- **诊断重算对照决定**：LuaParser 的 full/single 诊断在测试样例上 `recognize_direct` 与 `recognize_capture` 完全一致，
+  但 `diag_full` 大前缀失败重算上 direct 仍慢约 1.5x（重复 FIRST 预检补齐后），所以 yueshi 现有失败诊断回退保留
+  `recognize_capture`，不为统一而切换变慢的路径。
+
 ## 4. Benchmark、内存与正确性验收
 
 详细命令、参数和 TSV 列定义分别维护在 [FRONTEND_BASELINE.md](../test/perf/FRONTEND_BASELINE.md) 与
@@ -418,6 +457,12 @@ AstText / TextRef                                       // 16 B 视图 (offset, 
 - **跨轮纪律**：不同轮次、机器、编译器、编译选项或电源状态的绝对时间不拼接；比值只在同一轮交替内计算。
   尤其禁止把内部 A/B 的 yueshi 中位时间除以另一轮的官方时间得出“官方比值”。官方 micro 只逐负载报告 6 个适用
   负载，绝不合成官方 micro 总分。微秒级负载（如 `error-lex` 官方 ~7 µs）只报量级或加大内层 batch 再比。
+- **直接语义对照（`peglib_bench_none`）**：`peglib_bench_none.exe` 固定 `Context<..., diag_none>`，提供
+  capture none 行与 `direct` 行；`--executor capture` 与 `--executor direct` 分别选择单侧，`--executor all` 同时输出。
+  配对方使用相同 `pair` 名并检查 `semantic_digest` 一致（`mode` 以 `capture-.../diag_none` 与 `direct-.../diag_none` 区分），
+  TSV 在原有列后追加 `consumed` 和 `counters`。正式配对用 `generic_pinned.ps1 -Kind direct -Policy none`，比较器自动
+  使用 `--executor capture` 对 `--executor direct` 做同二进制 AB/BA 和两侧自对照。默认 full/single 的 `peglib_bench`
+  仅在显式 `--executor direct` 时输出 direct 行，避免改变历史提交间 A/B 的行键集合。
 - **通用 PEG 的四个观察面**：`peglib_bench`（`diag_full`）与 `peglib_bench_single`（`diag_single`）包含
   保持旧名与旧计时体的 `legacy` 9 行（含 `json end failure` 计时体内 `take_error()` 和 `memo_limit(0)` 的
   `diag positional text`），以及四个 tree/capture 配对套件：
@@ -445,11 +490,14 @@ AstText / TextRef                                       // 16 B 视图 (offset, 
 | `retained_bytes` | 解析返回后结果仍持有的字节，采样时点必须写明：通用 capture 驱动在 `ctx` 仍在作用域时采样，故包含 Context 保留的诊断/期望缓冲、不含已释放的 capture 日志，且标量 AST（`long long`/`Span`）本身无堆负载；前端 `AstDocument` 包含自有源码与共享文本；官方是 `lua_close` 前 live 的 `lua_State`+Proto。三者所有权不同，**不判等、不算比值**。作用域退出后驱动断言 `live_bytes == 0`，验证无泄漏/逃逸。 |
 | 进程峰值 WS / Private | 只从未插桩（未替换 `operator new`、无统计宏）的 `rss` 进程用 `GetProcessMemoryInfo` 读取，包含启动、源码加载与 warmup，避免分配头插桩污染进程峰值。通用驱动会交叉核对插桩与未插桩两边的 `bytes/nodes/memo/matcher_calls/ok` 一致。 |
 
-工具分工：`peglib_bench_memory`/`peglib_bench_rss` + `generic_memory.ps1`（通用 8 个 case，每 case 独立进程）、
+工具分工：`peglib_bench_memory`/`peglib_bench_rss` + `generic_memory.ps1`（通用基础 case 及新增 direct none 对照、
+  列表与 typed 纯识别 case，每 case 独立进程，用 `--list` 枚举）、
 `yueshi_frontend_memory`/`yueshi_frontend_rss` + `frontend_memory.ps1`（前端每文件独立进程，支持 `-Capture`
 `-DiagSingle` 和直接 `--ownership` 容量分解）、官方 `yueshi_official_memory`/`_rss`（自定义 `lua_Alloc`）、
 `peglib_capture_stats --capture-stats`（非 LR sparse 与 LR 各入口的帧、事件/记录分类、LR 尝试/增长/seed 命中与
-日志存储计数）、`yueshi_frontend_phases` 与 `yueshi_frontend_stats`（阶段分解与规则/事件计数）。
+日志存储计数）、`yueshi_frontend_phases` 与 `yueshi_frontend_stats`（阶段分解与规则/事件计数）。S1/S4 专用原型：
+`peglib_direct_abi_bench`（三种结果 ABI 时间与移动/析构/MAP 函数尺寸）、`peglib_transaction_bench`（AST 单调原型/undo/capture
+同轮轮转交错计时）和 `peglib_transaction_memory`（AST 三模式的分配、实时峰值与 retained）。
 `memory_usage()` 已拆分列表元素大小、容量、未用容量、列表数和块数，避免把 `vector` 内嵌头重复算作分配块开销。
 
 ### 4.3 正确性与保留门槛
@@ -462,8 +510,9 @@ AstText / TextRef                                       // 16 B 视图 (offset, 
   错误负载都报错且位置一致。覆盖重叠前缀、nullable、未知谓词（含超集分类 trait）、cut/Abort（含自定义叶子
   Abort）、matcher 回退、动作异常与 `EscapeError`、move-only 值、LR 回退与跨入口诊断、连续/分页输入、环状 FIRST
   模板深度回归。
-- 动作只在最终接受路径执行（或按显式 pure 契约执行）；`diag_none` 重算路径下动作与动作异常最多一次；完整
-  诊断的既有 memo/quiet/LR 回放不被破坏。
+- 默认路径与 capture 的动作只在最终接受路径执行（或按显式 pure 契约执行）；`diag_none` 重算路径下动作与动作异常
+  最多一次；完整诊断的既有 memo/quiet/LR 回放不被破坏。实验 `parse_direct` 单独按其 opt-in 契约测试局部成功执行、
+  回溯分支局部值析构和立即异常，不与“动作只跑一次”断言混测。
 - 时间和内存同时报告：若某改动用 full 成本换 single 收益、或用错误路径/内存换成功吞吐，必须同时给出两组同轮
   数据并写明适用边界，不只挑有利的一组。计数下降本身不构成保留理由。
 
@@ -586,6 +635,7 @@ benchmark 前置条件（官方同轮工程参照 + 同指纹自身 AB/BA + 通�
 | 静态循环扩展（12-22） | `SeparatedListPlan` → `RuleLoopPlan` → `RegularScanPlan`（none 限定） | single corpus lex -5.3%、`full` 30.68 → 29.89 ms（-2.6%），`numeral-dense` -8.8%；分隔列表时间持平但消除了确定的临时列表分配。 |
 | 列表直构与容器复用（12-22 末） | 单 `std::vector<T>` ACT 重载（旧签名优先）、已知数预留、`block` 原地 compact | 内部轮 single `frontend-ast` 28.17 → 27.555 ms（-2.2%）、`ast_event_fold` -12.28%、分配调用 -9.8%；corpus 列表未用容量降至约 1.5%。 |
 | 当前官方同轮参照（12-23） | 固定上述引擎，按统一官方协议测量 | yueshi `frontend-ast` 30.932 ms 对官方 9.025 ms = **3.427x**（工程参照，含官方 codegen、输出 AST 对 Proto）。 |
+| 直接语义 direct S0–S4（12-24） | `parse_direct`/`recognize_direct`、Build/Drop、完整静态计划与 `AstUndoBackend` | 实验入口保留：typed 纯识别 Drop **0.192x**、长标量 Build **0.191x**、typed 识别实时峰值 **-99.1%**；全图 AST 单调原型即慢于 capture（undo/capture 1.61x），按 S4 门槛不默认替换、不改名或删旧执行器。 |
 
 跨阶段保留的通用教训（前端具体历史数字见 `FRONTEND_BASELINE.md` 末节）：
 

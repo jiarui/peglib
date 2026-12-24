@@ -64,7 +64,23 @@ namespace ys
         template<class Ctx, class T>
         AstNode make_ast(Ctx& c, T&& node)
         {
-            return c.user().doc->make<std::remove_cvref_t<T>>(std::forward<T>(node));
+            if constexpr (requires {
+                              c.template direct_make_output<std::remove_cvref_t<T>>(std::forward<T>(node));
+                          }) {
+                return c.template direct_make_output<std::remove_cvref_t<T>>(std::forward<T>(node));
+            } else {
+                return c.user().doc->make<std::remove_cvref_t<T>>(std::forward<T>(node));
+            }
+        }
+
+        template<class Ctx>
+        AstText doc_add_text(Ctx& c, std::string_view text)
+        {
+            if constexpr (requires { c.direct_add_text(text); }) {
+                return c.direct_add_text(text);
+            } else {
+                return c.user().doc->add_text(text);
+            }
         }
 
         // A token's text remains a zero-copy AstText view into the shared
@@ -796,7 +812,7 @@ namespace ys
                 if (node.name.method) {
                     Param self;
                     self.kind = Param::Kind::Name;
-                    self.name = c.user().doc->add_text("self");
+                    self.name = doc_add_text(c, "self");
                     node.body.params.insert(node.body.params.begin(), std::move(self));
                 }
                 node.start = bstart(c, sp);

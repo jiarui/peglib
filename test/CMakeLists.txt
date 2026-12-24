@@ -105,6 +105,11 @@ peglib_add_test(peglib_test
     token_test.cpp)
 
 peglib_add_test(peglib_commit_test commit_test.cpp)
+peglib_add_test(peglib_direct_test direct_test.cpp)
+peglib_add_test(peglib_transaction_test transaction_test.cpp)
+peglib_add_test(peglib_ast_undo_test ast_undo_test.cpp)
+target_include_directories(peglib_ast_undo_test PRIVATE
+    ${PROJECT_SOURCE_DIR}/yueshi/include)
 
 # Cross-platform frontend tests for the owning TokenStream, compact
 # StreamToken text references, AST fold/move semantics, and compatibility
@@ -113,6 +118,11 @@ peglib_add_test(peglib_yueshi_frontend_test
     yueshi_frontend_test.cpp)
 target_link_libraries(peglib_yueshi_frontend_test PRIVATE peglib_yueshi_frontend)
 target_include_directories(peglib_yueshi_frontend_test PRIVATE
+    ${PROJECT_SOURCE_DIR}/yueshi/include)
+
+peglib_add_test(peglib_yueshi_direct_test yueshi_direct_test.cpp)
+target_link_libraries(peglib_yueshi_direct_test PRIVATE peglib_yueshi_frontend)
+target_include_directories(peglib_yueshi_direct_test PRIVATE
     ${PROJECT_SOURCE_DIR}/yueshi/include)
 
 # Existing yueshi lexer/parser unit tests also build as peglib tests,
@@ -263,7 +273,7 @@ if(PEGLIB_BUILD_BENCHMARKS)
         target_compile_definitions(peglib_lua_548 PRIVATE _CRT_SECURE_NO_WARNINGS)
     endif()
 
-    foreach(bench_target IN ITEMS peglib_bench peglib_bench_single peglib_capture_stats)
+    foreach(bench_target IN ITEMS peglib_bench peglib_bench_single peglib_bench_none peglib_capture_stats)
         add_executable(${bench_target}
             perf/bench.cpp)
         target_link_libraries(${bench_target} PRIVATE peglib peglib_test_warnings)
@@ -283,7 +293,29 @@ if(PEGLIB_BUILD_BENCHMARKS)
             target_link_options(${bench_target} PRIVATE /STACK:8388608)
         endif()
     endforeach()
+    add_executable(peglib_transaction_bench
+        perf/transaction_bench.cpp)
+    target_link_libraries(peglib_transaction_bench PRIVATE peglib peglib_test_warnings)
+    target_include_directories(peglib_transaction_bench PRIVATE
+        ${PROJECT_SOURCE_DIR}/yueshi/include)
+
+    add_executable(peglib_transaction_memory
+        perf/transaction_bench.cpp)
+    target_link_libraries(peglib_transaction_memory PRIVATE peglib peglib_test_warnings)
+    target_include_directories(peglib_transaction_memory PRIVATE
+        ${PROJECT_SOURCE_DIR}/yueshi/include)
+    target_compile_definitions(peglib_transaction_memory PRIVATE
+        PEGLIB_TXN_MEMORY_DRIVER PEGLIB_TXN_ALLOC_TRACKING)
+
+    add_executable(peglib_direct_abi_bench
+        perf/direct_abi_bench.cpp)
+    target_link_libraries(peglib_direct_abi_bench PRIVATE peglib peglib_test_warnings)
+    if(MSVC)
+        target_link_options(peglib_direct_abi_bench PRIVATE
+            /STACK:8388608 /INCREMENTAL:NO "/MAP:${CMAKE_CURRENT_BINARY_DIR}/direct_abi.map")
+    endif()
     target_compile_definitions(peglib_bench_single PRIVATE PEGLIB_BENCH_DIAG_SINGLE)
+    target_compile_definitions(peglib_bench_none PRIVATE PEGLIB_BENCH_DIAG_NONE)
     target_compile_definitions(peglib_capture_stats PRIVATE PEGLIB_CAPTURE_STATS)
 
     # Frontend benchmarks need no runtime evaluator. Keep them here, outside
