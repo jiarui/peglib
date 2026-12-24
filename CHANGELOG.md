@@ -35,10 +35,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   entries so a table can be reused safely. `G::_peg_skipper`, reachable `PEG_RECOVER`, non-`diag_none`
   contexts are rejected by `static_assert`; a runtime-installed skipper or active `ConsumingFold` throws
   `std::logic_error`.
+- Hardening and review follow-ups on R1: `classified` predicates and matchers are only probed through
+  `F::contains` when a `RecClassContains` concept check confirms `F::contains(const Elem&)` is callable and
+  bool-convertible; predicates otherwise fall back to exact `p.f(e)` and matchers conservatively report
+  possible match on non-EOF input so FIRST/ChoicePlan never skip a matching branch. Non-`table_mode` alts
+  (token ids, wide characters, mixed keys) run one direct FIRST-skipping `alt_branches` pass instead of
+  classify-then-rescan and hold no static `RecChoicePlan` copy. `recognize_repeat_loop` constructs its
+  `ScopeDepthGuard` before `open_scope`, and `sweep_memo_below_floor` reserves scratch frame capacity only.
+  Public `G::recognize` constrains `Ctx` with `requires detail::rec::DiagNoneContext<Ctx>` plus the internal
+  `static_assert` backstop; the R0 signature test now probes `recognize`'s `bool` return type with a
+  `diag_none` `Context` while leaving all `parse` assertions and the 16-case / 279-assertion counts unchanged.
 - Tests and tools: `peglib_recognition_core_test` (`recognition_plan_test.cpp`, `recognition_core_test.cpp`,
-  28 cases / 2,067,076 assertions including CommitCore differential, packrat/cut/floor/memo/sweep/move-only
-  checks, a static-type BodyItem consumer simulator and 19 rule entries compared against legacy `diag_none`
-  over 5,000+ random strings), three `recognition_r1_probe.cpp` OBJECT targets doubling as the clang-tidy TU,
+  31 cases / 2,460,924 assertions including CommitCore differential, packrat/cut/floor/memo/sweep/move-only
+  checks, classified `contains` fallback and scope-guard regressions, a static-type BodyItem consumer
+  simulator and 19 rule entries compared against legacy `diag_none` over 5,000+ random strings), three
+  `recognition_r1_probe.cpp` OBJECT targets doubling as the clang-tidy TU,
   and `test/perf/recognition_r1_scale.ps1`. MSVC Release/Debug/ASan, clang-tidy 22.1.3, single-header and
   old-target zero-rebuild gates and scale numbers are recorded in `docs/plan/RECOGNITION_TABLE.md` section 13.
 

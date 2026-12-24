@@ -22,8 +22,8 @@ MatchStatus recognize_repeat_loop(peg::RecognizerContext<Ctx>& rctx,
 {
     const bool unbounded = max_rep < 0;
     const auto entry_mark = rctx.mark();
-    rctx.open_scope(unbounded ? ScopeKind::rep : ScopeKind::bounded);
     ScopeDepthGuard scope_guard{*rctx.table};
+    rctx.open_scope(unbounded ? ScopeKind::rep : ScopeKind::bounded);
 
     std::uint32_t header_rel = 0;
     if constexpr (Build) {

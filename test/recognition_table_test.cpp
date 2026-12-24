@@ -988,9 +988,11 @@ TEST_CASE("recognition: public parse/reduce/recognize signature types")
                                                            std::declval<Ctx&>(),
                                                            std::declval<FixedMoveActions&>())),
                                  std::optional<MoveBox>>);
-    static_assert(std::is_same_v<decltype(ChainCalc::recognize(std::declval<Ctx&>())), bool>);
+    // R1 recognize is constrained to diag_none contexts; return type stays bool.
+    using RecCtx = peg::Context<char, void, peg::diag_none>;
+    static_assert(std::is_same_v<decltype(ChainCalc::recognize(std::declval<RecCtx&>())), bool>);
     static_assert(
-        std::is_same_v<decltype(ChainCalc::recognize(ChainCalc::number, std::declval<Ctx&>())),
+        std::is_same_v<decltype(ChainCalc::recognize(ChainCalc::number, std::declval<RecCtx&>())),
                        bool>);
 
     // Same sealed table, three consumers with three unrelated output types.

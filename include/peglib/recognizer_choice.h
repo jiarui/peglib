@@ -1,7 +1,8 @@
-// Alternation recognition: generic ordered branches, FIRST dispatch and
-// RecChoicePlan dispatch, plus shared rule-prefix factoring via RecPrefixPlan.
-// force_generic=true runs pure sequential branches with no FIRST skips, used
-// by tests to prove plan acceleration is observationally equivalent.
+// Alternation recognition: generic ordered branches, FIRST dispatch (8-bit
+// character table via RecChoicePlan; single-pass FIRST skip for other keys),
+// plus shared rule-prefix factoring via RecPrefixPlan. force_generic=true runs
+// pure sequential branches with no FIRST skips, used by tests to prove plan
+// acceleration is observationally equivalent.
 #pragma once
 
 #include "peglib/choice_plan.h"
@@ -207,18 +208,27 @@ recognize_alt_expr(peg::RecognizerContext<Ctx>& rctx, const E& e, bool force_gen
             status = alt_factored<G, Skip, Build>(rctx, e, header_rel, entry_mark, branch_mark);
         } else {
             using Plan = RecChoicePlan<G, E, Ctx>;
-            static const Plan plan{e};
-            const RecChoiceEntry ce = plan.choose(*rctx.input);
-            if (ce.result == RecChoiceResult::no_match) {
-                rctx.rewind(entry_mark);
-                status = MatchStatus::fail;
-            } else if (ce.result == RecChoiceResult::direct) {
-                status = alt_branches<G, Skip, Build>(
-                    rctx, e, ce.first, ce.first + 1, true, header_rel, entry_mark, branch_mark);
-            } else if (ce.result == RecChoiceResult::group) {
-                status = alt_branches<G, Skip, Build>(
-                    rctx, e, ce.first, E::arity, true, header_rel, entry_mark, branch_mark);
+            if constexpr (Plan::table_mode) {
+                static const Plan plan{e};
+                const RecChoiceEntry ce = plan.choose(*rctx.input);
+                if (ce.result == RecChoiceResult::no_match) {
+                    rctx.rewind(entry_mark);
+                    status = MatchStatus::fail;
+                } else if (ce.result == RecChoiceResult::direct) {
+                    status = alt_branches<G, Skip, Build>(
+                        rctx, e, ce.first, ce.first + 1, true, header_rel, entry_mark, branch_mark);
+                } else if (ce.result == RecChoiceResult::group) {
+                    status = alt_branches<G, Skip, Build>(
+                        rctx, e, ce.first, E::arity, true, header_rel, entry_mark, branch_mark);
+                } else {
+                    status = alt_branches<G, Skip, Build>(
+                        rctx, e, 0, E::arity, true, header_rel, entry_mark, branch_mark);
+                }
             } else {
+                // Non-table keys (token_id, wide elements, mixed/unknown kinds):
+                // one ordered FIRST-skipping pass avoids classifying all branches
+                // and then scanning them a second time in alt_branches, and keeps
+                // no static AST copy for these alt nodes.
                 status = alt_branches<G, Skip, Build>(
                     rctx, e, 0, E::arity, true, header_rel, entry_mark, branch_mark);
             }

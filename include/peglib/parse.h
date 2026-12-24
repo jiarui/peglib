@@ -225,8 +225,10 @@ public:
     static auto parse(rule_ref<Tag>, Ctx& ctx, Actions& actions)
         -> detail::shortcut_result_t<Derived, Tag, Actions, Ctx>;
 
+    // R1 supports diag_none contexts only (R3 widens this constraint as
+    // full/single diagnostics land); internal static_assert stays as backstop.
     template<class Ctx>
-        requires(requires { Derived::_peg_start; })
+        requires(requires { Derived::_peg_start; }) && detail::rec::DiagNoneContext<Ctx>
     static bool recognize(Ctx& ctx)
     {
         using Tag = typename decltype(Derived::_peg_start)::tag;
@@ -235,7 +237,7 @@ public:
     }
 
     template<class Tag, class Ctx>
-        requires detail::GrammarRuleTag<Derived, Tag>
+        requires detail::GrammarRuleTag<Derived, Tag> && detail::rec::DiagNoneContext<Ctx>
     static bool recognize(rule_ref<Tag>, Ctx& ctx)
     {
         RecognitionTable table;

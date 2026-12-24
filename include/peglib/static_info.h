@@ -214,6 +214,13 @@ constexpr bool rec_pred_classified()
     }
 }
 
+// F::contains(const Elem&) is callable and returns bool-convertible (the second
+// half of capture.h's predicate_class / matcher_class contract, as a concept).
+template<class F, class Elem>
+concept RecClassContains = requires(const rec_clean_t<Elem>& e) {
+    { F::contains(e) } -> std::convertible_to<bool>;
+};
+
 template<class F>
 constexpr bool rec_pred_first_known()
 {
@@ -221,22 +228,20 @@ constexpr bool rec_pred_first_known()
 }
 
 template<class F, class Elem>
-constexpr bool rec_pred_class_contains(const Elem& e)
+constexpr bool rec_pred_class_known_for()
 {
-    if constexpr (requires(const Elem& x) { F::contains(x); }) {
-        return static_cast<bool>(F::contains(e));
-    } else {
-        return false;
-    }
+    return rec_pred_classified<F>() && RecClassContains<F, Elem>;
 }
 
 template<class F, class Elem>
 constexpr bool rec_pred_first_matches(const pred_t<F>& p, const Elem& e)
 {
-    if constexpr (rec_builtin_pred<F>() || !rec_pred_classified<F>()) {
-        return p.f(e);
+    // classified without a usable contains for Elem has an unknown class:
+    // fall back to the exact predicate instead of treating it as no-match.
+    if constexpr (rec_builtin_pred<F>() || !rec_pred_class_known_for<F, Elem>()) {
+        return static_cast<bool>(p.f(e));
     } else {
-        return rec_pred_class_contains<F>(e);
+        return static_cast<bool>(F::contains(e));
     }
 }
 
@@ -270,13 +275,9 @@ constexpr bool rec_matcher_first_known()
 }
 
 template<class F, class Elem>
-constexpr bool rec_matcher_class_contains(const Elem& e)
+constexpr bool rec_matcher_class_known_for()
 {
-    if constexpr (requires(const Elem& x) { F::contains(x); }) {
-        return static_cast<bool>(F::contains(e));
-    } else {
-        return false;
-    }
+    return rec_matcher_classified<F>() && RecClassContains<F, Elem>;
 }
 
 enum class RecKeyKind : unsigned char
@@ -673,10 +674,17 @@ constexpr bool rec_first_matches(Ctx& ctx, const E& e)
         return !ctx.ended() && rec_pred_first_matches(e, ctx.current());
     } else if constexpr (rec_is_matcher_v<Clean>) {
         using F = std::remove_cv_t<decltype(e.f)>;
-        if (ctx.ended() || !rec_matcher_classified<F>()) {
+        using Elem = rec_clean_t<decltype(ctx.current())>;
+        if constexpr (!rec_matcher_classified<F>()) {
             return false;
+        } else if constexpr (!rec_matcher_class_known_for<F, Elem>()) {
+            // Class unknown for this element type: non-EOF probes conservatively
+            // return true so !matches never excludes the branch; zero_width=false
+            // still excludes EOF.
+            return !ctx.ended();
+        } else {
+            return !ctx.ended() && static_cast<bool>(F::contains(ctx.current()));
         }
-        return rec_matcher_class_contains<F>(ctx.current());
     } else {
         return false;
     }

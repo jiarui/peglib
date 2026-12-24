@@ -90,6 +90,59 @@ using SBody = rec_rule_body_t<StaticGrammar, Tag>;
 using Ctx = peg::Context<char, void, peg::diag_none>;
 using TokCtx = peg::Context<PlanTok, void, peg::diag_none>;
 
+struct PlanNotBool
+{};
+
+struct PredClassifiedNoContains
+{
+    static constexpr bool classified = true;
+    constexpr bool operator()(char c) const noexcept { return c == 'a'; }
+};
+
+struct PredClassifiedWrongArgContains
+{
+    static constexpr bool classified = true;
+    static constexpr bool contains(PlanTok) noexcept { return true; }
+    constexpr bool operator()(char c) const noexcept { return c == 'a'; }
+};
+
+struct MatchClassifiedNoContains
+{
+    static constexpr bool classified = true;
+    static constexpr bool zero_width = false;
+    std::optional<peg::Span> operator()(Ctx& ctx, peg::Span sp) const
+    {
+        if (sp.start < ctx.input_size() && ctx.at(sp.start) == 'a') {
+            return peg::Span{sp.start, sp.start + 1u};
+        }
+        return std::nullopt;
+    }
+};
+
+struct MatchClassifiedBadReturnContains
+{
+    static constexpr bool classified = true;
+    static constexpr bool zero_width = false;
+    static constexpr PlanNotBool contains(char) noexcept { return {}; }
+    std::optional<peg::Span> operator()(Ctx& ctx, peg::Span sp) const
+    {
+        if (sp.start < ctx.input_size() && ctx.at(sp.start) == 'a') {
+            return peg::Span{sp.start, sp.start + 1u};
+        }
+        return std::nullopt;
+    }
+};
+
+static_assert(!RecClassContains<PredClassifiedNoContains, char>);
+static_assert(!RecClassContains<PredClassifiedWrongArgContains, char>);
+static_assert(!RecClassContains<MatchClassifiedBadReturnContains, char>);
+static_assert(!rec_pred_class_known_for<PredClassifiedNoContains, char>());
+static_assert(!rec_pred_class_known_for<PredClassifiedWrongArgContains, char>());
+static_assert(rec_pred_class_known_for<ClassifiedPred, char>());
+static_assert(!rec_matcher_class_known_for<MatchClassifiedNoContains, char>());
+static_assert(!rec_matcher_class_known_for<MatchClassifiedBadReturnContains, char>());
+static_assert(rec_matcher_class_known_for<LBracketMatcher, char>());
+
 TEST_CASE("recognition plan: body item shapes and expression concepts")
 {
     using SR = peg::rule_ref<StaticGrammar::d_tag>;
@@ -274,6 +327,50 @@ TEST_CASE("recognition plan: dispatchable FIRST skip never excludes a matching b
         CHECK(rec_first_matches<StaticGrammar>(mctx, me));
         mctx.next();
         CHECK_FALSE(rec_first_matches<StaticGrammar>(mctx, me));
+    }
+
+    // classified=true without a usable contains must never produce false negatives.
+    check_first_skip_soundness(peg::pred(PredClassifiedNoContains{}), inputs);
+    check_first_skip_soundness(peg::pred(PredClassifiedWrongArgContains{}), inputs);
+    check_first_skip_soundness(peg::matcher(MatchClassifiedNoContains{}), inputs);
+    check_first_skip_soundness(peg::matcher(MatchClassifiedBadReturnContains{}), inputs);
+
+    {
+        std::string s = "ab";
+        Ctx c{s};
+        const auto p1 = peg::pred(PredClassifiedNoContains{});
+        const auto p2 = peg::pred(PredClassifiedWrongArgContains{});
+        CHECK(rec_first_matches<StaticGrammar>(c, p1));
+        CHECK(rec_first_matches<StaticGrammar>(c, p2));
+        c.next();
+        CHECK_FALSE(rec_first_matches<StaticGrammar>(c, p1)); // exact p.f fallback on 'b'
+        CHECK_FALSE(rec_first_matches<StaticGrammar>(c, p2));
+
+        const auto m1 = peg::matcher(MatchClassifiedNoContains{});
+        const auto m2 = peg::matcher(MatchClassifiedBadReturnContains{});
+        CHECK(rec_first_matches<StaticGrammar>(c, m1)); // unknown class: conservative true
+        CHECK(rec_first_matches<StaticGrammar>(c, m2));
+        c.reset(s.size());
+        CHECK_FALSE(rec_first_matches<StaticGrammar>(c, m1)); // EOF excluded for zero_width=false
+        CHECK_FALSE(rec_first_matches<StaticGrammar>(c, m2));
+    }
+
+    // A matcher without usable contains must not cause RecChoicePlan to exclude
+    // the ordered choice: it never yields no_match while that branch is present.
+    {
+        const auto e = peg::matcher(MatchClassifiedNoContains{}) | peg::ch('z');
+        using Plan = RecChoicePlan<StaticGrammar, decltype(e), Ctx>;
+        static_assert(Plan::supported && Plan::table_mode);
+        const Plan plan{e};
+        for (const std::string s :
+             {std::string{"a"}, std::string{"q"}, std::string{"z"}, std::string{""}}) {
+            Ctx c{s};
+            const RecChoiceEntry ce = plan.choose(c);
+            if (!s.empty()) {
+                CHECK(ce.result != RecChoiceResult::no_match);
+                CHECK(ce.first == 0u);
+            }
+        }
     }
 }
 

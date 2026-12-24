@@ -416,13 +416,15 @@ public:
     // frame entry, evaluating entries, lr_seed entries, m_root and every child
     // EntryRef present in active scratch frames. Protected EntryRefs are
     // collected, sorted and deduplicated before any bucket chain is modified,
-    // so a failed allocation leaves all links untouched. Returns the number
-    // of links removed.
+    // so any vector growth from child items also finishes before links are
+    // touched and a failed allocation leaves all links untouched. Reserve
+    // covers root and open frames only so large leaf/group runs do not inflate
+    // the temporary buffer. Returns the number of links removed.
     std::size_t sweep_memo_below_floor()
     {
         const std::size_t floor = lowest_reach();
         std::vector<EntryRef> protected_refs;
-        protected_refs.reserve(m_scratch.size() + m_scratch.open_rule_count() + 1);
+        protected_refs.reserve(m_scratch.open_rule_count() + 1);
         if (!m_root.is_nil()) {
             protected_refs.push_back(m_root);
         }

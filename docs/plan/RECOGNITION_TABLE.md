@@ -703,7 +703,7 @@ R1 按第 10 节第 2 项落地**默认 packrat 识别核心**，公开入口只
 - **支持范围**：非 LR、无 skipper、无 recovery、`diag_none`；执行器分派为纯编译期函数模板（无 `std::function`、无逐规则临时 `vector`、无逐 entry 虚调用），模板参数**不含 `Actions`**（`G, Tag, Skip, Build, Ctx`），识别只实例化一次，多个 Actions 在 R2 只实例化各自归约。
 - **显式拒绝（不静默改道）**：
   - `G` 含 `_peg_skipper`：`recognize_into_table` `static_assert` 拒绝；可达规则 `Tag` 含 `has_recover<G>()`：`recognize_rule` 内 `static_assert` 拒绝（不株连未被引用的规则）。
-  - `Ctx` 诊断非 `diag_none`：`DiagNoneContext` concept + `static_assert` 拒绝默认 `Context<char>`（`diag_full`/`diag_single`），防止调用方误以为已产出完整诊断；R1 识别本身在 `diag_none` 下不记录叶诊断（也不调 `make_node()`）。
+  - `Ctx` 诊断非 `diag_none`：公开 `G::recognize` 两个重载以 `requires detail::rec::DiagNoneContext<Ctx>` 在重载约束层排除默认 `Context<char>`（`diag_full`/`diag_single`），内部 `recognize_into_table` 同时保留 `static_assert(DiagNoneContext<Ctx>)` 作直接内部调用的兜底，防止调用方误以为已产出完整诊断；R1 识别本身在 `diag_none` 下不记录叶诊断（也不调 `make_node()`）。R0 `test/recognition_table_test.cpp` 中 `recognize` 两行返回类型断言的探测上下文同步改为 `diag_none`（`RecCtx`），`parse` 相关断言与全部 16 例 / 279 断言计数不变（取舍经过见 §13.9 建议 A）。
   - 保留 `PegExpr` 与 `detail::cut_check<BodyExpr>` 编译期检查（`cut` 词法边界与 legacy 完全一致）。
   - 运行时 `input.has_skipper()` 为真（外部手动安装 skipper）或 `input.consuming_fold_active()` 为真（用 `requires` 检测成员是否存在）：抛 `std::logic_error`。
   - **非 LR 重入**：`evaluating` 重入按种子失败返回 `MatchStatus::fail`，不做 Warth seed/grow；这是本阶段明确的语义边界（§7.3），纯左递归或纯环文法可干净终止，左递归能力支持与否留 R3 决策。
@@ -719,7 +719,7 @@ R1 按第 10 节第 2 项落地**默认 packrat 识别核心**，公开入口只
    - 恒返回的 `if constexpr` 分支一律配 `else` 块（或最终 `else` 内含 `return`），不跟裸语句，避免 Debug `/W4 /WX` 下的 **C4702**。
    - 命名避开 `peg` 全局叶对象名（如局部变量 `any` 会触发 `/W4` 下 **C4459** 隐藏全局 `peg::any`）。
 4. **异常安全纪律**：
-   - `ScopeDepthGuard`（`noexcept` 析构，只调非抛的 `close_scope_noexcept`）在组合子异常展开时把 scope 栈收回到打开前深度；对显式 `rewind(mark)` 已弹到同深度的情形幂等不重复弹栈。
+   - `ScopeDepthGuard`（`noexcept` 析构，只调非抛的 `close_scope_noexcept`）在组合子异常展开时把 scope 栈收回到打开前深度；对显式 `rewind(mark)` 已弹到同深度的情形幂等不重复弹栈。所有组合子（含 `recognize_repeat_loop`，评审修复后）都保证**先构造 guard 再 `open_scope`**，使 guard 记录的 `m_depth` 确为打开前深度。
    - 每个新算规则 `lookup_or_open` miss 后建 `RuleEvalGuard`（记录 `body_mark`）。正常 `succeed`/`fail` 后 `release()`。异常展开时 guard 先 `rewind(body_mark)`（收回本规则残留 scratch 与 scope、恢复位置）再 `fail(ref, fail)`（发布失败并关闭最内层帧），然后 `table->unlink_from_memo(ref)` **把这条因异常中断而合成发布的 `fail` 从 memo 桶链摘除**——这样复用同一 `RecognitionTable` 重新识别时不会命中“因异常而未算完”的伪失败答案；guard 的 `catch (...) { std::terminate(); }` 兜底保证析构不抛异常。LIFO 展开保证嵌套内层规则先各自收尾，`succeed`/`fail` 的 LIFO 检查全部成立。外层 `recognize_into_table` 的 `catch (...)` 在恢复输入/表位置到 `start_pos` 后原样 `throw;`。
 
 ### 13.3 头文件清单与实测行数
@@ -739,26 +739,26 @@ expr.h (既有)
 
 | 文件 | 行数（clang-format 22.1.3 后） | R1 内容 |
 |---|---:|---|
-| `static_info.h`（新增） | 685 | 未绑定 AST 概念集、`DiagNoneContext`、`rec_rule_body` 缓存、谓词/matcher 分类（`requires`+`if constexpr`）、`rec_nullable`、`rec_first`/`rec_first_matches`、`RecKeyKind`/`RecEffect` |
+| `static_info.h`（新增） | 693 | 未绑定 AST 概念集、`DiagNoneContext`、`rec_rule_body` 缓存、谓词/matcher 分类（`requires`+`if constexpr`、`RecClassContains` 与 `rec_pred_class_known_for`/`rec_matcher_class_known_for` 校验 `contains` 可调用且返回可转 bool）、`rec_nullable`、`rec_first`/`rec_first_matches`、`RecKeyKind`/`RecEffect` |
 | `static_effects.h`（新增） | 401 | `rec_may_left_recurse`（含直接/间接左递归）、`rec_left_effects`、`RecStaticInfo`（`dispatchable` = `first_known && !nullable && effects==none`）、`rec_reaches_cut`/`rec_cut_free`、`rec_may_abort` |
 | `choice_plan.h`（新增） | 343 | `RecChoicePlan<G, Alt, Ctx>`（8 位字符 256 项 `std::array` 缓存表；其他键按 `classify` 现算；`no_match`/`direct`/`group`/`generic`）与 `RecPrefixPlan`（未绑定 `rule_ref` 共享前缀，`count>=2` 且 `PrefixTag` 非左递归） |
 | `rule_plan.h`（新增） | 414 | `BodyItemShapeKind`/`body_item_shape_v`、透明转发与三 shape；`recognize_expr`/`recognize_rule` 前置声明与 `RuleMatch`；`RecSeparatedListInfo`/`rec_separated_list_v`；未绑定 chain 层形状/`RecChain`/`rec_chain_table`（64 槽 `RecChainTable`）/`rec_chain_v`/`rec_chain_level_of`（不依赖 `ACT`/`has_action`/`bound_rule`） |
 | `recognizer_scan.h`（新增） | 469 | `ScopeDepthGuard`、`run_joint_skipper` 集中挂点（R3 接 skipper，R1 验证无 skipper 后为空操作）、标量叶/字面量叶/值叶/`matcher` 识别（非法 span 抛 `logic_error`）、`rec_regular_scan` 计划与纯指针 `RegularScanner` 工具 |
 | `recognizer_sequence.h`（新增） | 119 | `seq`（关节 skip 挂点 + 逗号 fold + `status` 短路 + 失败 rewind）、`!`/`&`（`pred` scope，无论结果 rewind 清 scratch，子 `abort` 原样传播）、`lexeme`（`Skip=false` 下传）、`commit`（`commit` scope 上查 `cut_active` 把 `fail` 转 `abort`，成功不留 cut）、`attempt`（唯一把 `abort` 降级为 `fail`） |
 | `recognizer_repeat.h`（新增） | 142 | `star`/`plus`/`times`/`opt` 精确复刻 `repeat_parse`（`rep`/`bounded` scope、`iteration_matched` 在 `++count` 后无进展判断前、最小次数不足返回普通 `fail`、子 `abort` 传播），写 `repetition`/`optional`/`group` 头并原地 `set_scratch_item` 补丁 |
-| `recognizer_choice.h`（新增） | 233 | `alt_branches` 顺序循环、`RecChoicePlan` 分派、`alt_factored` 共享规则前缀路径（前缀 `child` 留在胜者切片内，尾部失败回 `tail_mark` 保留前缀项，尾部全失败清前缀项再试非共享分支）、`force_generic` 纯顺序对照入口 |
+| `recognizer_choice.h`（新增） | 243 | `alt_branches` 顺序循环、`RecChoicePlan` 8 位字符表分派与非表键单趟 FIRST 跳过、`alt_factored` 共享规则前缀路径（前缀 `child` 留在胜者切片内，尾部失败回 `tail_mark` 保留前缀项，尾部全失败清前缀项再试非共享分支）、`force_generic` 纯顺序对照入口 |
 | `recognizer_rule.h`（新增） | 224 | `RuleEvalGuard`、`recognize_rule`（`SkipMode` 键、`lookup_or_open`/`succeed`/`fail`/memo 三态命中/重入种子失败/统一 `push_child`）、`recognize_expr` 总分派、`recognize_into_table` 两个入口 |
-| `parse.h`（修改，237→246） | 246 | 包含 `recognizer_rule.h`；定义 `G::recognize` 两个重载；`parse`/`reduce`/`seal` 继续仅声明 |
+| `parse.h`（修改，237→248） | 248 | 包含 `recognizer_rule.h`；定义 `G::recognize` 两个重载（公开 `requires` 约束 `diag_none`）；`parse`/`reduce`/`seal` 继续仅声明 |
 
-对 R0 头的小幅修改（R0 单测 `recognition_table_test.cpp` 一字未改）：
+对 R0 头的小幅修改（R1 初版未改 `recognition_table_test.cpp`；后续契约澄清仅把其中 `recognize` 两行类型断言的探测上下文改为 `diag_none`，见 §13.9）：
 
 - `recognition_entry.h`（631→650）：`BodyItemKind` 末尾加 `group`、`BodyItem::group` 工厂、`require_range` 放行 `group`、注释写入完整布局契约；保持 `BodyItem` 16 B。
 - `recognition_memo.h`（283→333）：`MemoBuckets::unlink_below`（单趟原地链拼接、无分配 `noexcept`、返回摘除数、保护 `evaluating`/`lr_seed`/`protected_sorted`）。
 - `recognition_scope.h`（188→196）：新增 `pop_noexcept`（既有 `pop()` 抛错行为不变）。
-- `recognition_table.h`（490→624）：`ScratchStack::set_item`（body 相对下标，限当前最内层帧）；`RecognitionTable` 加 `open_scope(kind, pos)` 双参重载（原单参委托它）、`body_item_count()`、`set_scratch_item()`、`close_scope_noexcept()`、`lowest_reach()`、`sweep_memo_below_floor()`、`unlink_from_memo()` 与私有 `m_swept_memo_links`；`cut()`/`iteration_matched()` 接摊销 sweep（注释同步更新）；`RecognizerContext` 加 `position`/`set_position`/`reset`/`next`/`open_scope(kind)`/`close_scope`/`iteration_matched`/`lowest_reach` 同步辅助（原有 `mark`/`rewind`/`cut` 签名不变）。`invariants_hold()` 检查项保持 R0 原样。
+- `recognition_table.h`（490→626）：`ScratchStack::set_item`（body 相对下标，限当前最内层帧）；`RecognitionTable` 加 `open_scope(kind, pos)` 双参重载（原单参委托它）、`body_item_count()`、`set_scratch_item()`、`close_scope_noexcept()`、`lowest_reach()`、`sweep_memo_below_floor()`、`unlink_from_memo()` 与私有 `m_swept_memo_links`；`cut()`/`iteration_matched()` 接摊销 sweep（注释同步更新）；`RecognizerContext` 加 `position`/`set_position`/`reset`/`next`/`open_scope(kind)`/`close_scope`/`iteration_matched`/`lowest_reach` 同步辅助（原有 `mark`/`rewind`/`cut` 签名不变）。`invariants_hold()` 检查项保持 R0 原样。
 - 另对 `test/perf/recognition_r0_probe.cpp` 做了一处集成适配：其 `ProbeContext`/`ctx` 参数类型从 `peg::Context<char>`（`diag_full`）改为 `peg::Context<char, void, peg::diag_none>`。原因是 R0 探针在 `recognize` 仅声明时就对 `diag_full` 实例化了调用点，而 R1 按边界给 `recognize` 加了 `diag_none` 静态断言；改为 `diag_none` 后全部 R0 API 类型 `static_assert` 原样保留并编译通过（§12.7 的 R0 快照数字仍是当时仅声明时的测量）。
 
-所有新增/修改头均低于 800 行拆分硬上限。`recognizer_sequence.h`（119 行）与 `recognizer_repeat.h`（142 行）因各自单一职责族较小而低于 300 行目标带下沿，刻意不为凑行数拆散族内共享循环或填注释；其余新增头为 224–685 行（`static_info.h` 与 `static_effects.h` 即为把首版 1212 行单文件按职责拆开的结果）。纯类型与值层面：`sizeof(RecognitionEntry)==28`、`sizeof(BodyItem)==16`、`sizeof(ScopeRecord)==12`、`sizeof(RecChoiceEntry)==8` 均有 `static_assert` 锁定。
+所有新增/修改头均低于 800 行拆分硬上限。`recognizer_sequence.h`（119 行）与 `recognizer_repeat.h`（142 行）因各自单一职责族较小而低于 300 行目标带下沿，刻意不为凑行数拆散族内共享循环或填注释；其余新增头为 224–693 行（`static_info.h` 与 `static_effects.h` 即为把首版 1212 行单文件按职责拆开的结果；行数为评审修复后实测）。纯类型与值层面：`sizeof(RecognitionEntry)==28`、`sizeof(BodyItem)==16`、`sizeof(ScopeRecord)==12`、`sizeof(RecChoiceEntry)==8` 均有 `static_assert` 锁定。
 
 ### 13.4 BodyItem 契约与 R2 消费约定摘要
 
@@ -770,16 +770,16 @@ expr.h (既有)
 
 ### 13.5 测试规模与差分方法
 
-CTest 可执行测试共两个 R0/R1 目标（`test/recognition_table_test.cpp` 一字未改）：
+CTest 可执行测试共两个 R0/R1 目标（`test/recognition_table_test.cpp` 除 `recognize` 两行类型断言的探测上下文改为 `diag_none` 外原样）：
 
 | 可执行目标 | 源文件 | test case | 断言数 | 说明 |
 |---|---|---:|---:|---|
-| `peglib_recognition_table_test` | `recognition_table_test.cpp` | 16 | 279 | R0 原样回归，全部通过 |
-| `peglib_recognition_core_test` | `recognition_plan_test.cpp`（8 例）+ `recognition_core_test.cpp`（20 例） | **28** | **2,067,076** | R1 新增，全部通过 |
+| `peglib_recognition_table_test` | `recognition_table_test.cpp` | 16 | 279 | R0 回归（`recognize` 探测上下文为 `diag_none`，16/279 不变），全部通过 |
+| `peglib_recognition_core_test` | `recognition_plan_test.cpp`（8 例）+ `recognition_core_test.cpp`（23 例） | **31** | **2,460,924** | R1 新增（含评审修复新增 3 例），全部通过 |
 
-`recognition_plan_test.cpp`（8 例 / 4,098 断言）覆盖：`BodyItemShape` 与概念映射、`rec_nullable`/`RecFirst`/`RecStaticInfo`（含 `classified`/`zero_width` matcher 与 `commit`/`attempt`/`any_t` 边界）、`rec_may_left_recurse`（直接与互递归左递归、右递归不误报）、`rec_cut_free`/`rec_reaches_cut`/`rec_may_abort`、**`dispatchable && !matches` 必不匹配的安全性性质测试**（对 20 个纯表达式 AST 在 25 个样本串的所有起点调用未绑定 `e.parse` 验证跳过安全）、`RecChoicePlan`（字符表 `direct`/`group`/`no_match`/`generic`、EOF `m_outside`、非 dispatchable 尾分支行为、token_id 大编号无表界现算、混合/unknown kind）、`RecPrefixPlan` 正负例（裸 `rule_ref` 与 `seq` 混排共享、左递归 `PrefixTag` 拒绝）、`RecSeparatedListInfo` 正负例、chain 层表 `Levels`/`Base`/`count`/`rec_chain_table`/`rec_chain_level_of` 与多类负例（跨层重复算子、void `tok_is` 算子、Base 可达 cut、>64 算子防越界）、`RegularScanner` 与未绑定 `expr.parse` 在纯标量正则 AST 上的位置/结果差分。
+`recognition_plan_test.cpp`（8 例 / 4,436 断言）覆盖：`BodyItemShape` 与概念映射、`rec_nullable`/`RecFirst`/`RecStaticInfo`（含 `classified`/`zero_width` matcher 与 `commit`/`attempt`/`any_t` 边界）、`rec_may_left_recurse`（直接与互递归左递归、右递归不误报）、`rec_cut_free`/`rec_reaches_cut`/`rec_may_abort`、**`dispatchable && !matches` 必不匹配的安全性性质测试**（对纯表达式 AST 在样本串所有起点调用未绑定 `e.parse` 验证跳过安全；评审补充覆盖缺 `contains`、错误参数 `contains`、返回非 bool 可转换类型 `contains` 的 `classified` `pred`/`matcher`，并断言 `pred` 回退精确 `p.f`、`matcher` 非 EOF 保守探为真而 EOF 仍排除）、`RecChoicePlan`（字符表 `direct`/`group`/`no_match`/`generic`、EOF `m_outside`、非 dispatchable 尾分支行为、token_id 大编号无表界现算、混合/unknown kind，以及无 `contains` matcher 不错产 `no_match`）、`RecPrefixPlan` 正负例（裸 `rule_ref` 与 `seq` 混排共享、左递归 `PrefixTag` 拒绝）、`RecSeparatedListInfo` 正负例、chain 层表 `Levels`/`Base`/`count`/`rec_chain_table`/`rec_chain_level_of` 与多类负例（跨层重复算子、void `tok_is` 算子、Base 可达 cut、>64 算子防越界）、`RegularScanner` 与未绑定 `expr.parse` 在纯标量正则 AST 上的位置/结果差分。
 
-`recognition_core_test.cpp`（20 例 / 2,062,978 断言）覆盖：
+`recognition_core_test.cpp`（23 例 / 2,456,488 断言）覆盖：
 
 1. **全部叶与位置**：所有叶类型在首/中/尾/EOF 与非零起点 `k`（`ctx.reset(k)` 后 `source_begin == k`、`span` 起点为 `k`）的 match/fail、消费长度；`lit` 部分匹配失败回起点；`eol` 的 `\r\n`/`\n`/`\r`；Build/Drop 一致性、Drop 下 `body_storage_size()==0` 而 entry `match` 状态与 `source_end` 保留。
 2. **CommitCore 12 条规则移植差分**：`commit_test.cpp` 的 `CommitCore` 实际有 **12** 条 `RULE`（比计划文字“11 条”多 `exact_choice`/`a` 等全部列出），本测试把 **12 条全部**移植到 `recognition_grammar` 并与原样 `peg::grammar<CommitLegacy, void>` 在 `Context<char, void, diag_none>` 上差分：固定用例全起点 + 固定种子 **2,500** 条随机串，比对 `bool`、`ctx.mark()`、根发布状态（区分 `fail` 与 `abort`）以及 Build/Drop 一致。
@@ -806,7 +806,8 @@ CTest 可执行测试共两个 R0/R1 目标（`test/recognition_table_test.cpp` 
    - 差分文法通过 **X-macro `DIFF_BODIES(M)`** 把同一份表达式文本展开进 `DiffRec : recognition_grammar`（无 ACT）和 `DiffLegacy : peg::grammar<..., void>`。对 `DiffLegacy` 的值型体规则加空泛型 `ACT(name) = [](auto&&...) {};` 绕过 legacy `rule_entity` 的无 ACT 结果类型 `static_assert`（`action_matches` 对泛型 lambda 与 `Result=void` 恒真，而 legacy `parse` 只识别从不执行 ACT），使所有 `bound_rule` 结果类型统一为 `void`、避开 legacy `alt_result` 类型不一致限制；
    - **19 个非左递归规则入口**（编译期 `static_assert(!rec_may_left_recurse)` 全部锁定）覆盖全部叶、组合子、commit/cut/attempt、`lexeme`、谓词、`tok`/`tok_lit`/`matcher`、分隔列表、右嵌套括号递归、`choice` 计划分支与共享前缀 `rp`（`count==3` 触发 `alt_factored`）；对每个入口跑固定边界/curated 输入全起点 + 固定种子 **5,000 条随机短字符串**（部分随机串从非零起点 `k` 开始），合计 **超过 95,000 个随机差分规则案例**（实际计数器断言 `counter >= 19*5000`，另加全部 curated 案例）。每个案例比较 legacy `parse` 的 `bool` 与 `ctx.mark()`、Build 与 Drop 的 `bool`/`pos`/根发布状态/根 `root_ref()` 一致性以及 Build/Drop **全部 entry 元组逐项相等**；对全部 curated 与每第 4 条随机串做完整 memo/table `invariants_hold` 与 Build 成功根 body 的递归消费模拟器校验。
    - **计划加速 vs 强制通用顺序等价**：对 `fa`（`RecPrefixPlan` 启用）、`ch4`（`RecChoicePlan`）和含 `commit` 的 `cut_alt` 在固定 + 1,500 条随机串上分别调用 `recognize_alt_expr(..., force_generic=false/true)` 独立走规则发布，断言状态、位置、body 逐项内容（`child` 按所指 entry 的 `(rule, span)` 比较）完全一致且双方都能被消费模拟器零剩余消费完。
-9. **异常安全、公开 API 与能力拒绝**：第 5 层嵌套规则内 `matcher` 抛 `std::runtime_error("boom-expected")`（同时现场有多个开放规则帧和 `alt` scope），捕获后消息原样不变、`open_rule_count()==0`、`scratch_size()==0`、`scope_depth()==0`、`invariants_hold()` 为真、位置回非零 `start_pos`、无遗留 `evaluating` entry；随后**复用同一 `RecognitionTable` 与同一 `Context`** 关闭抛出开关重新识别至 EOF 成功并过消费模拟器；非法 `matcher` span 两种抛 `logic_error` 路径同样清理完整且同表可复用。`G::recognize` 两个公开重载的返回类型与行为、R2 保留的 `G::parse` 精确 `decltype` 返回类型锁定；`has_skipper()` 运行时为真与 `ConsumingFold` 活跃期识别均抛 `logic_error` 且恢复后立即可识别。
+9. **异常安全、公开 API 与能力拒绝**：第 5 层嵌套规则内 `matcher` 抛 `std::runtime_error("boom-expected")`（同时现场有多个开放规则帧和 `alt` scope），捕获后消息原样不变、`open_rule_count()==0`、`scratch_size()==0`、`scope_depth()==0`、`invariants_hold()` 为真、位置回非零 `start_pos`、无遗留 `evaluating` entry；随后**复用同一 `RecognitionTable` 与同一 `Context`** 关闭抛出开关重新识别至 EOF 成功并过消费模拟器；非法 `matcher` span 两种抛 `logic_error` 路径同样清理完整且同表可复用。`G::recognize` 两个公开重载的返回类型与行为（另以概念静态断言锁定 `diag_none` 满足公开 `requires` 约束而 `diag_full`/`diag_single` 不满足）、R2 保留的 `G::parse` 精确 `decltype` 返回类型锁定；`has_skipper()` 运行时为真与 `ConsumingFold` 活跃期识别均抛 `logic_error` 且恢复后立即可识别。
+10. **评审修复定向回归（3 个新增用例）**：(a) 缺 `contains`、错误参数 `contains`、返回非 bool 可转换类型 `contains` 的 `classified` 谓词与 matcher 文法与 legacy 在 curated 全起点与 1,500 条随机串上差分，覆盖 `Build`、Drop 内部入口、公开 `G::recognize` 三路的成败/位置/根状态一致、表不变量与 `verify_root_body`；(b) 无外层规则帧、`Build=false`、纯叶 `matcher` 在首轮迭代即抛错时直接调用 `recognize_star_expr`/`recognize_plus_expr`/`recognize_opt_expr`（此时场内没有任何 `RuleEvalGuard`，只能由循环自己的 `ScopeDepthGuard` 收栈），断言捕获异常后 `scope_depth()==0`、`open_rule_count()==0`、`scratch_size()==0` 且不变量成立（此测试在修复前会因 rep/bounded scope 残留而失败）；(c) `token_id` 非表模式 `alt`（纯 dispatchable 算子分支与含 `attempt` 非 dispatchable 混合分支）在 3,000 组随机 token 序列上按 4 个入口与 legacy 差分。
 
 差分 oracle 的两处工程细节（只用于测试，不进库）：(a) 上文的空泛型 `ACT` 只为绕过旧执行器静态结果类型约束，识别期从不执行；(b) chain legacy oracle 把 `num` 与括号 token 写成纯 `tok_is` void 叶而非 `tok(tok_is)`——因为 `tok_t::parse` 只是包装 `inner.parse` 的结果节点而消费位置与成败完全由 `inner` 决定，识别完全等价，同时避免 legacy `expr.h` 的 `alt_result` 对分支表达式结果类型一致性的要求。新 `recognition_grammar` 侧两种 `tok`/`tok_is` 写法的文法各自都与同一 legacy oracle 差分通过，传递证明它们识别结果相同。
 
@@ -817,12 +818,14 @@ CTest 可执行测试共两个 R0/R1 目标（`test/recognition_table_test.cpp` 
 | 门禁 | 命令/方法要点 | 结果 |
 |---|---|---|
 | MSVC Release 定向构建 | `cmake -S . -B build-r0-msvc -G "Visual Studio 18 2026" -A x64 -DCMAKE_CONFIGURATION_TYPES=Release`；构建 `peglib_recognition_table_test`、`peglib_recognition_core_test`、`peglib_recognition_r0_probe_1/2/3`、`peglib_recognition_r1_probe_1/2/3`、`peglib_commit_test`、`peglib_direct_test`（继承 `/W4 /WX /utf-8 /bigobj`） | 全部 10 个目标通过、0 告警 |
-| MSVC Release CTest | `ctest --test-dir build-r0-msvc -C Release -R '^(peglib_recognition_table_test\|peglib_recognition_core_test\|peglib_commit_test\|peglib_direct_test)$' --output-on-failure` | **4/4 通过**（约 1.12 s；R0 测试 16/279，R1 测试 28/2,067,076） |
-| MSVC Debug 定向构建与 CTest | `cmake -S . -B build-r1-msvc -G "Visual Studio 18 2026" -A x64`；只构建上述 8 个 R0/R1 目标（`--config Debug`）后 `ctest --test-dir build-r1-msvc -C Debug -R '^(peglib_recognition_table_test\|peglib_recognition_core_test)$' --output-on-failure` | 8 目标全部 `/W4 /WX` 通过（无 C4702/C4717）；**CTest 2/2 通过**（单独无并行负载时总耗时约 6.81 s；最终格式化复跑与其他构建并行时约 13.83 s，均 0 失败） |
-| MSVC ASan（Release） | `build-r1-asan-msvc` 以 `-DCMAKE_CXX_FLAGS="/EHsc /Zi /fsanitize=address"`、`-DCMAKE_EXE_LINKER_FLAGS=/DEBUG`、`-DCMAKE_CONFIGURATION_TYPES=Release` 配置（保留 `/EHsc`，否则覆盖默认 flags 会关异常；加 `/Zi` 消除 `/WX` 下的 C5072），构建两个测试目标，复制 `VC/Tools/MSVC/14.51.36231/bin/Hostx64/x64/clang_rt.asan_dynamic-x86_64.dll` 到测试 exe 同目录后跑 CTest | **CTest 2/2 通过，0 ASan 报告**（16/279 与 28/2,067,076 全过）。核实有效性：`dumpbin /dependents` 确认测试 exe 导入 `clang_rt.asan_dynamic-x86_64.dll`；另编译运行故意 `malloc` 越界写的阳性对照程序，ASan 如期报 `AddressSanitizer` 并以非零码退出（阳性对照临时产物已删除） |
-| VS 自带 clang-tidy 22.1.3 | 二进制 `C:\Program Files\Microsoft Visual Studio\18\Community\VC\Tools\Llvm\x64\bin\clang-tidy.exe`，在 `vcvars64.bat` 导出的 MSVC `INCLUDE` 环境下对 `test/perf/recognition_r1_probe.cpp` 加载仓库根 `.clang-tidy`（`WarningsAsErrors: '*'`）跑 `RECOGNITION_R1_PROBE_MODE=1/2/3` 三种实例化，不加任何 `NOLINT` | **R1 新头与探针自身 0 条告警**：按 `--header-filter` 限定 R1 核心头时三种模式退出码均为 **0**、诊断 **0**；不加 `header-filter` 覆盖默认 `.clang-tidy` 全量输出时，`clang-diagnostic-error` 为 **0**，全文件只剩 **2 条既有旧头基线告警**：`context.h:1039` 与 `expr.h:1585` 的 `bugprone-branch-clone`（在未修改的 R0 探针 `recognition_r0_probe.cpp` 上用同一命令同样原样复现这 2 条，归属确认为旧头基线而非 R1 代码，未改旧头或 `.clang-tidy`）。`test/tidy_check.cpp` 未修改（它经 `<peglib.h>` 拉入 `direct.h` 的既有 Clang 解析问题，按计划不在 R1 顺手修） |
-| 单头自包含 + `<peglib.h>` 共存（无 `/bigobj`） | 14 个头（9 个新增 R1 头 + `recognition_entry.h`/`recognition_memo.h`/`recognition_scope.h`/`recognition_table.h`/`parse.h`）各写“只含该头 + 该族最小触发实例化代码”的 TU，分别以**单独包含**和**先含 `<peglib.h>` 再含该头**两种顺序共 28 个 TU，用 `cl /nologo /std:c++20 /EHsc /O2 /DNDEBUG /W4 /WX /utf-8`（**不加 `/bigobj`**）编译为 `.obj` | **28/28 全部通过（0 失败、0 告警）**。两个 R1 测试 `.cpp` 另以 `/Od /D_DEBUG /MTd /W4 /WX` 编译通过（CMake 测试目标标准含 `/bigobj`；不带 `/bigobj` 时 `recognition_plan_test.cpp` 也能过，而体量很大的 `recognition_core_test.cpp` 触发 MSVC `C1128` 目标文件段数上限，与代码告警无关，仓库测试目标本就有 `/bigobj`） |
-| 旧执行器零耦合/零重编实证 | 在 Release 先定向构建 `peglib_commit_test`、`peglib_direct_test`；记录两目标 `.obj` 与 `.exe` 的 `LastWriteTimeUtc.Ticks` 与 .NET SHA-256；对全部 9 个新增 R1 头与 5 个修改的 R0 识别头 `parse.h` **仅 touch mtime**（不改内容）；再 `--target` 构建这两个旧目标 | 两旧 `.cpp` **均未重编**（构建日志无对应源文件编译项），两 `.obj` 与 `.exe` 的 **mtime ticks 与 SHA-256 前后完全相等**。对照组随后构建 R0/R1 测试目标：`recognition_core_test.cpp` 确实重编、`recognition_core_test.obj` mtime 前进（证明 touch 对依赖图有效）。随后同 4 项 CTest 全过 |
+| MSVC Release CTest | `ctest --test-dir build-r0-msvc -C Release -R '^(peglib_recognition_table_test\|peglib_recognition_core_test\|peglib_commit_test\|peglib_direct_test)$' --output-on-failure` | **4/4 通过**（评审修复后复跑约 1.1–2.3 s；R0 测试 16/279，R1 测试 31/2,460,924） |
+| MSVC Debug 定向构建与 CTest（初版实测） | `cmake -S . -B build-r1-msvc -G "Visual Studio 18 2026" -A x64`；只构建上述 8 个 R0/R1 目标（`--config Debug`）后 `ctest --test-dir build-r1-msvc -C Debug -R '^(peglib_recognition_table_test\|peglib_recognition_core_test)$' --output-on-failure` | 8 目标全部 `/W4 /WX` 通过（无 C4702/C4717）；**CTest 2/2 通过**（单独无并行负载时总耗时约 6.81 s；最终格式化复跑与其他构建并行时约 13.83 s，均 0 失败；对应当时 28 例断言集） |
+| MSVC ASan（Release，初版实测） | `build-r1-asan-msvc` 以 `-DCMAKE_CXX_FLAGS="/EHsc /Zi /fsanitize=address"`、`-DCMAKE_EXE_LINKER_FLAGS=/DEBUG`、`-DCMAKE_CONFIGURATION_TYPES=Release` 配置（保留 `/EHsc`，否则覆盖默认 flags 会丢 `/EHsc`；加 `/Zi` 消除 `/WX` 下的 C5072），构建两个测试目标，复制 `VC/Tools/MSVC/14.51.36231/bin/Hostx64/x64/clang_rt.asan_dynamic-x86_64.dll` 到测试 exe 同目录后跑 CTest | **CTest 2/2 通过，0 ASan 报告**（16/279 与 28/2,067,076 全过，为初版断言集）。核实有效性：`dumpbin /dependents` 确认测试 exe 导入 `clang_rt.asan_dynamic-x86_64.dll`；另编译运行故意 `malloc` 越界写的阳性对照程序，ASan 如期报 `AddressSanitizer` 并以非零码退出（阳性对照临时产物已删除） |
+
+> 复测口径说明：上表中 Debug 与 ASan 两行保留 **R1 初版（提交 `a5b783d`）实测值**；评审修复后按用户要求只复跑了 Release 定向构建/CTest、clang-tidy、单头、零重编与编译规模测量，**未重跑 Debug 与 ASan**。修复均为局部 `constexpr` 判定与栈 guard 顺序调整，但不能据此声称新代码已跑过 ASan。
+| VS 自带 clang-tidy 22.1.3 | 二进制 `C:\Program Files\Microsoft Visual Studio\18\Community\VC\Tools\Llvm\x64\bin\clang-tidy.exe`，在 `vcvars64.bat` 导出的 MSVC `INCLUDE` 环境下对 `test/perf/recognition_r1_probe.cpp` 加载仓库根 `.clang-tidy`（`WarningsAsErrors: '*'`）跑 `RECOGNITION_R1_PROBE_MODE=1/2/3` 三种实例化，不加任何 `NOLINT` | **R1 新头与探针自身 0 条告警**：按 `--header-filter` 限定 R1 核心头时三种模式退出码均为 **0**、诊断 **0**；不限 `--header-filter` 的全量输出诊断列表中除 **2 条既有旧头基线项**：`context.h:1039` 与 `expr.h:1585` 的 `bugprone-branch-clone` 外为空（这 2 条因 `.clang-tidy` 的 `WarningsAsErrors: '*'` 显示为 `error` 并使全量运行退出码非零，但诊断码仍归 `bugprone-branch-clone`，无源码前端编译错误；在未修改的 R0 探针 `recognition_r0_probe.cpp` 上同样复现这 2 条，归属确认为旧头基线而非 R1 代码，未改旧头或 `.clang-tidy`）。评审修复后按同一方法复跑结论不变（限定 R1 头 `--header-filter` 三种模式 exit 0 / 0 诊断；全量输出仍只有这 2 条旧头项，0 条其他告警）。`test/tidy_check.cpp` 未修改（它经 `<peglib.h>` 拉入 `direct.h` 的既有 Clang 解析问题，按计划不在 R1 顺手修） |
+| 单头自包含 + `<peglib.h>` 共存（无 `/bigobj`） | 14 个头（9 个新增 R1 头 + `recognition_entry.h`/`recognition_memo.h`/`recognition_scope.h`/`recognition_table.h`/`parse.h`）各写“只含该头 + 该族最小触发实例化代码”的 TU，分别以**单独包含**和**先含 `<peglib.h>` 再含该头**两种顺序共 28 个 TU，用 `cl /nologo /std:c++20 /EHsc /O2 /DNDEBUG /W4 /WX /utf-8`（**不加 `/bigobj`**）编译为 `.obj` | **28/28 全部通过（0 失败、0 告警）**。两个 R1 测试 `.cpp` 另以 `/Od /D_DEBUG /MTd /W4 /WX` 编译通过（CMake 测试目标标准含 `/bigobj`；不带 `/bigobj` 时 `recognition_plan_test.cpp` 也能过，而体量很大的 `recognition_core_test.cpp` 触发 MSVC `C1128` 目标文件段数上限，与代码告警无关，仓库测试目标本就有 `/bigobj`）。评审修复后重跑 14 个相关头的“单含目标头”与“先含 `<peglib.h>` 再含目标头”共 **28 个 TU**（`/O2 /W4 /WX`、无 `/bigobj`）**28/28 通过**，`recognition_r1_probe_1/2/3` 模板实例化 TU 亦在 CMake 目标下通过 |
+| 旧执行器零耦合/零重编实证 | 在 Release 先定向构建 `peglib_commit_test`、`peglib_direct_test`；记录两目标 `.obj` 与 `.exe` 的 `LastWriteTimeUtc.Ticks` 与 .NET SHA-256；对全部 9 个新增 R1 头与 5 个修改的 R0 识别头 `parse.h` **仅 touch mtime**（不改内容）；再 `--target` 构建这两个旧目标 | 两旧 `.cpp` **均未重编**（构建日志无对应源文件编译项），两 `.obj` 与 `.exe` 的 **mtime ticks 与 SHA-256 前后完全相等**。对照组随后构建 R0/R1 测试目标：`recognition_core_test.cpp` 确实重编、`recognition_core_test.obj` mtime 前进（证明 touch 对依赖图有效）。随后同 4 项 CTest 全过。评审修复后再次 touch 全部 14 个识别相关头（含本轮改动的全部 5 个头）定向构建两旧目标，`commit_test.obj`/`direct_test.obj` 与两个 `.exe` 的 mtime ticks 均保持不变、无源文件重编（产物字节与刚跑过 4/4 CTest 的版本完全一致） |
 | 格式、ASCII、diff | VS 18 `clang-format.exe`（22.1.3）`--style=file` 对所有改动/新增 `include/`、`test/` `.h`/`.cpp` 执行 `-i` 后 `--dry-run -Werror`；`LC_ALL=C grep -rn '[^[:print:][:space:]]' include --include='*.h'`；`git diff --check` | 全部通过：格式 dry-run 0 违规，ASCII grep 无输出，`git diff --check` 无空白错误；源码统一 LF 换行，工作区 `git status` 仅含本阶段预期改动文件 |
 
 ### 13.7 MSVC 编译规模基线（无 `/bigobj`，3 样本）
@@ -835,15 +838,17 @@ CTest 可执行测试共两个 R0/R1 目标（`test/recognition_table_test.cpp` 
   - mode 3（`both`）：实例化 `G::recognize` 2 个、`Build=true` 7 个、`Build=false` 内部入口 1 个、token Build 2 个，加 `ParseResult`/`G::parse` 声明类型 `static_assert`（不链接）。
 - 新增 `test/perf/recognition_r1_scale.ps1`：沿用 R0 脚本方法（`vswhere` 找 VS、`vcvars64.bat` 导出一次环境后每次直接启动 `cl.exe` 进程、5 ms 轮询 `WorkingSet64` 与可读 `PeakWorkingSet64` 取大、stdout/stderr 异步读防死锁），flags 为 `/nologo /std:c++20 /EHsc /O2 /DNDEBUG /W4 /WX /utf-8`，**不加 `/bigobj`**，默认 `-Samples 3`，输出 JSON/CSV/summary 到 `build-recognition-r1-scale`。
 
-实测数据（2026-12-24，`cl.exe` FileVersion `19.51.36260.0`，ProductVersion `14.51.36260.0`，无并行负载单独运行）：
+实测数据（评审修复后于 2026-12-24 重测，`cl.exe` FileVersion `19.51.36260.0`，ProductVersion `14.51.36260.0`，无并行负载单独运行）：
 
 | R1 模式 | 3 次编译耗时（ms，按样本顺序） | min–max（ms） | 峰值 WS 3 样本字节 | 峰值 WS（MiB） | `.obj` 字节 |
 |---|---|---|---|---|---:|
-| 1 `drop` | 4253 / 4685 / 4867 | 4253–4867 | 230,547,456 / 231,243,776 / 230,940,672 | 219.9–220.5 | **4,306,255** |
-| 2 `build` | 6878 / 5932 / 5012 | 5012–6878 | 261,857,280 / 261,914,624 / 261,861,376 | 249.7–249.8 | **7,539,999** |
-| 3 `both` | 4984 / 6679 / 8793 | 4984–8793 | 256,933,888 / 256,937,984 / 256,978,944 | 245.0–245.1 | **8,496,475** |
+| 1 `drop` | 6052 / 5687 / 5614 | 5614–6052 | 235,642,880 / 235,655,168 / 235,622,400 | 224.7 | **4,305,730** |
+| 2 `build` | 6936 / 7110 / 7364 | 6936–7364 | 253,579,264 / 253,612,032 / 253,681,664 | 241.8–241.9 | **7,046,028** |
+| 3 `both` | 7198 / 7347 / 7617 | 7198–7617 | 251,895,808 / 251,990,016 / 252,035,072 | 240.2–240.4 | **8,002,176** |
 
-同机对照：用同一脚本方法重跑**当前分支上的 R0 探针**（`test/perf/recognition_r0_scale.ps1`，输出目录 `build-recognition-r0-scale-after-r1`）：
+与 R1 初版快照对照：`.obj` 在 `drop` 基本不变（4,306,255→4,305,730 B），在 `build` 由 7,539,999 降到 **7,046,028 B**（约 −0.49 MB）、`both` 由 8,496,475 降到 **8,002,176 B**（约 −0.49 MB）——主要来自非表键 `alt` 不再实例化静态 `RecChoicePlan` 与 `classify` 二次扫描路径；峰值 WS 在 `build`/`both` 由约 249.8/245.1 MiB 降到约 241.9/240.4 MiB，`drop` 单次运行由约 220 到 224.7 MiB（3 样本墙钟仍含秒级环境噪声，故仍只记基线不设硬门）。
+
+同机对照（R1 初版同机快照）：用同一脚本方法重跑**当前分支上的 R0 探针**（`test/perf/recognition_r0_scale.ps1`，输出目录 `build-recognition-r0-scale-after-r1`）：
 
 | R0 探针在 R1 代码下模式 | 3 次编译耗时（ms） | min–max（ms） | 峰值 WS 范围（字节） | 峰值 WS（MiB，约） | `.obj` 字节 |
 |---|---|---|---|---|---:|
@@ -854,7 +859,7 @@ CTest 可执行测试共两个 R0/R1 目标（`test/recognition_table_test.cpp` 
 观察与口径说明（**仅作 R1 起点基线记录，不设编译时间/体积硬门**）：
 
 1. **R1 测的是真实识别器函数体实例化规模**，与 §12.7 R0“`recognize`/`parse`/`reduce` 只有声明时的纯调用胶水”口径完全不同：R0 探针在 R1 定义 `recognize` 后重测，`.obj` 也从 §12.7 快照的约 35 KB 涨到 **1.44–1.57 MB**（仅 Drop `recognize` 被真正实例化后含识别代码体），耗时从约 1.2 s 涨到约 4 s、峰值 WS 从约 160 MiB 到约 176–179 MiB——这正是 R0 文档预告的“声明口径”与“识别器本体口径”的差异。
-2. R1 探针本身也比 R0 `Calc`（5 规则、无 `ACT`）大得多（`ProbeGrammar` 约 20 条规则 + 两套 5 层 token chain 文法），且 mode 2/3 一次实例化 15 个 `Build=true` 或 Build+Drop 混合的多规则入口模板（`recognize_rule<G, Tag, Skip, Build, Ctx>` 按规则 Tag 各自实例化）。因此三种模式 `.obj` 为 4.31–8.50 MB，峰值内存约 220–250 MiB；3 样本耗时区间显示单进程墙钟有秒级噪声（如 mode 3 的 4.98–8.79 s 与其最低值与 mode 1 接近），故只记基线不设时间门。
+2. R1 探针本身也比 R0 `Calc`（5 规则、无 `ACT`）大得多（`ProbeGrammar` 约 20 条规则 + 两套 5 层 token chain 文法），且 mode 2/3 一次实例化 15 个 `Build=true` 或 Build+Drop 混合的多规则入口模板（`recognize_rule<G, Tag, Skip, Build, Ctx>` 按规则 Tag 各自实例化）。因此三种模式 `.obj` 为 4.31–8.00 MB，峰值内存约 224–242 MiB；3 样本耗时区间显示单进程墙钟有秒级噪声，故只记基线不设时间门。
 3. **跨消费者零重复实例化结构已落实**：R1 识别模板只依赖 `(G, Tag, Skip, Build, Ctx)`，不含任何 `Actions` 类型；R2 接入 typed/FixedV 归约时多个 Actions 复用同一组已实例化的识别函数体，不会把识别器再实例化 N 份。后续若要压编译体积/内存，候选方向（留给 R4/R5 结合运行时 benchmark 评估，不在 R1 擅改语义）包括：非模板公共运行路径、减少单 TU 中重复入口模板或按规则族合并冷路径；R1 已保证**无需 `/bigobj`、无 C1202 模板深度问题**。
 
 ### 13.8 留给 R2 / R3 的边界与已知限制
@@ -862,3 +867,20 @@ CTest 可执行测试共两个 R0/R1 目标（`test/recognition_table_test.cpp` 
 - **R2（Actions 与表发布）**：定义 `RecognitionTable::seal(EntryRef)&&`、`ParseResult::reduce` 与 `G::parse` 四个重载（复用 `detail::rec::recognize_into_table<..., Build=true>` 或归约直通路径）；按 §6.3/§13.4 契约消费 `choice`/`optional`/`repetition`/`group`/`child`/`leaf`（建议 R2 单测直接复用/对照 R1 测试的游标推进逻辑）；在 `seal` 可达性复制时回收不可达投机 entry 与被 `sweep` 解除链接的孤儿 entry；接入 yueshi AST/bytecode、typed/FixedV 多消费者与异常归约；按 §12.5.4 控制类型映射共享与模板深度。
 - **R3（能力与迁移）**：接入 `PEG_SKIPPER`（集中挂点 `run_joint_skipper` 与各关节 `Skip` 参数已就位，识别时需同时更新 `m_position`/位置一致性并明确 skipper 的 memo 策略与 `SkipMode` 键语义）、`PEG_RECOVER`（解除可达规则 `static_assert` 并写回 recovery 答案）、左递归能力边界决策（R1 目前对 `evaluating` 重入统一按种子失败，**对 `G::recognize` 调用方意味着左递归文法不会自动获得 legacy LR 匹配结果**——R3 决定迁移或显式拒绝 LR 入口，调用方迁移前不得把 LR 文法的 R1 `recognize` 结果当作 legacy LR 结果）；`diag_full`/`diag_single` 诊断摘要与失败摘要 memo 重放、分页输入 `release_before`（`InputContext` 非 const 释放接口）；R3 再决定把新入口合入 `PEG_GRAMMAR`/`<peglib.h>` 并同步 `test/tidy_check.cpp` 与全量 CI 编译矩阵。
 - **本轮按用户约束未做的验证**：未运行 GCC 或 Clang 编译器的构建/测试矩阵；`direct.h:273` 在 Clang 下的既有解析错误与旧头 2 条 `bugprone-branch-clone` 基线未在本轮顺手修改（`tidy_check.cpp` 未动）。提交 CI 前如需全编译器矩阵结果，应在 CI 上跑现有 `ci.yml` 与 `quality.yml`。
+
+### 13.9 评审修复与建议取舍（2026-12-24）
+
+R1 初版提交 `a5b783d` 后做了一轮独立代码评审（通读新头并对照 `expr.h`/`context.h`/`capture.h` 复核语义，并用临时 MSVC 探针实测复现疑点；探针与临时产物已全部清理，未进库）。确认并处理如下：
+
+1. **[已修] `classified = true` 但缺少可用 `contains` 时分支被错误跳过（可复现误报不匹配）**：
+   - 根因：`rec_pred_classified`/`rec_matcher_classified` 只查 `F::classified`（后者另查 `zero_width`），而 `rec_pred_class_contains`/`rec_matcher_class_contains` 在 `F::contains` 不可用时静默返回 `false`。于是 `RecStaticInfo::dispatchable` 为真且 `rec_first_matches` 恒为假，FIRST/ChoicePlan 把本该匹配的分支当作“确定不匹配”跳过。实测 `(pred(P) >> 'x') | ('a' >> 'z')`（`P` 的 `operator()` 匹配 `'a'`、`classified=true` 但无 `contains`）在 `"ax"` 上 legacy 匹配、R1 返回失败；`matcher` 同类声明亦复现。
+   - 修复（对齐 `capture.h` 中 `predicate_class`/`matcher_class` 的契约——`classified` 必须与可用 `contains` 同时提供，缺成员即类未知、走通用顺序路径）：
+     - 新增 `concept RecClassContains`：`requires(const rec_clean_t<Elem>& e) { { F::contains(e) } -> std::convertible_to<bool>; }`，以及 `rec_pred_class_known_for<F, Elem>()` 与 `rec_matcher_class_known_for<F, Elem>()`（同时要求 `rec_*_classified` 与该 concept）。纯 C++20 `concept`/`requires`/`if constexpr`，无 `void_t`/`enable_if`，全程 `if constexpr` 分支不实例化非法的 `F::contains` 调用，无 `readability-else-after-return` 风险。
+     - `pred`（`rec_pred_first_matches`）：`!rec_pred_class_known_for<F, Elem>()`（含 `classified=false`、无 `contains`、参数类型不可接收 `Elem`、返回类型不可转 bool）时直接回退 `static_cast<bool>(p.f(e))`——精确谓词，`!matches => 不能匹配` 无条件成立。`Elem` 由 `ctx.current()` 实参推导，对真实 `Ctx` 与字符 `RecKeyProbe`（`Key == Ctx::value_type`）得到同一 `Elem`，分类判定一致。
+     - `matcher`（`rec_first_matches` 的 `matcher` 分支）：缺可用 `contains` 时**不能**用假值排除分支；该分支改为 `return !ctx.ended();`——非 EOF 一律保守返回 `true`（不跳过该分支，交由真实 `e.f` 判定成败），EOF 返回 `false`（与 `capture_first<matcher_t>::matches` 在 `ctx.ended()` 时返回 `false` 一致，也与 `matcher` 可 `dispatchable` 所要求的 `zero_width=false` 契约一致）。这样 `RecStaticInfo::dispatchable` 保持纯 `Ctx` 无关常量不变，`classify` 与 `alt_branches` 两处调用 `Info::matches` 的条件天然一致，无需改签名或维护两份判定条件。
+   - 测试：plan 与 core 新增上述静态断言、性质测试和 legacy 三路差分（见 §13.5 第 10 项），初版复现样本在修复后全部与 legacy 一致。
+2. **[已修] `recognize_repeat_loop` 的 `ScopeDepthGuard` 顺序**：原实现先 `open_scope` 再构造 guard，使 `m_depth` 比循环打开前多 1；公开入口下虽被外层规则 `RuleEvalGuard` 兜底掩盖，但在无外层规则帧直接调用循环且内部抛错时会残留一个 `rep`/`bounded` scope（实测残留 `scope_depth()==1`）。已改为先建 guard 再 `open_scope`，并补充无任何内层 `RuleEvalGuard` 参与的三种循环直接调用异常测试。
+3. **评审建议逐项取舍**：
+   - **建议 A（给公开 `G::recognize` 加 `requires DiagNoneContext<Ctx>`）：采纳（经用户确认后同步澄清 R0 测试探测上下文）**。初评时直接加 `requires` 触发 MSVC C2672，原因是 R0 测试 `test/recognition_table_test.cpp:976,991-994` 在测 `recognize` 返回类型 `bool` 时顺手复用了上方给 `parse` 定义的局部 `using Ctx = peg::Context<char>`（`diag_full`），使非求值 `decltype(ChainCalc::recognize(...))` 要求 `diag_full` 下签名也可选中；这不是 `RECOGNITION_TABLE.md` §3.1 规定的契约（§3.1 只要求返回 `bool`），且 `diag_none` 只是 R1 阶段边界、R3 才会按能力扩展诊断。把能力限制放在函数体 `static_assert` 虽能靠“非求值 `decltype` 不实例化函数体”同时满足两者，但会让公开 `requires` 探测在 `diag_full` 上假阳性（约束探测说可调、实调硬报错）。经用户确认按更清晰契约落地：公开 `G::recognize` 加 `requires detail::rec::DiagNoneContext<Ctx>`（内部 `static_assert` 保留兜底），R0 测试中 `recognize` 两行改用局部 `RecCtx = peg::Context<char, void, peg::diag_none>` 探测，`parse` 的 `Ctx` 与全部 `parse` 断言原样不动，仍为 16 例 / 279 断言；core 测试补概念正反向断言（`diag_none` 两个重载满足约束，`diag_full`/`diag_single` 均不满足）。
+   - **建议 B（非表模式 `RecChoicePlan` 重复扫描与静态 AST 拷贝）：采纳**。`RecChoicePlan` 类本身及其 `choose`/`entry`/`classify` 行为完全保留（直接构造它的测试与调用方不受影响）。识别入口 `recognize_alt_expr` 改为只在 `if constexpr (Plan::table_mode)`（8 位字符且 key 为字符）下实例化 `static const Plan plan` 并走表查询；其余键类型（`token_id`、宽字符、混合/未知 kind）直接执行单趟 `alt_branches(..., 0, E::arity, use_first_skip=true, ...)`。原路径在非表模式下先 `classify` 全分支算候选数、再由 `alt_branches` 重扫一遍并重复 `matches` 探针，新路径一遍完成且无额外静态 AST 拷贝，复测 `build`/`both` 模式 `.obj` 各减小约 0.49 MB。已由 token_id 随机差分与全部既有 legacy 差分验证等价。
+   - **建议 C（`sweep_memo_below_floor` 临时 vector 预留过大）：采纳**。`protected_refs.reserve` 由 `m_scratch.size() + open_rule_count() + 1`（把 `leaf`/`group`/`choice` 头都算进预留）改为 `m_scratch.open_rule_count() + 1`（只覆盖 `m_root` 与开放帧数）。其余 `child` 引用经 `push_back` 摊销增长，所有收集、`sort`、`unique` 与可能的重分配仍发生在调用无分配 `noexcept` 的 `unlink_below` 修改任何桶链之前，强异常保证不变；显式与摊销 sweep 测试全部通过。

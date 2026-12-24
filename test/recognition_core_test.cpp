@@ -2060,6 +2060,317 @@ TEST_CASE("recognition core: public G::recognize works and R1 capability boundar
     }
 }
 
+template<class G, class C>
+concept CanRecognizeStart = requires(C& c) { G::recognize(c); };
+
+template<class G, class Tag, class C>
+concept CanRecognizeRule = requires(peg::rule_ref<Tag> r, C& c) { G::recognize(r, c); };
+
+static_assert(CanRecognizeStart<LeafGrammar, Ctx>);
+static_assert(CanRecognizeRule<LeafGrammar, LeafGrammar::p_tok_tag, Ctx>);
+static_assert(!CanRecognizeStart<LeafGrammar, peg::Context<char>>);
+static_assert(!CanRecognizeRule<LeafGrammar, LeafGrammar::p_tok_tag, peg::Context<char>>);
+static_assert(!CanRecognizeStart<LeafGrammar, peg::Context<char, void, peg::diag_single>>);
+static_assert(!CanRecognizeRule<LeafGrammar,
+                                LeafGrammar::p_tok_tag,
+                                peg::Context<char, void, peg::diag_single>>);
+
+struct ClassifiedPredNoContains
+{
+    static constexpr bool classified = true;
+    bool operator()(char c) const noexcept { return c == 'a'; }
+};
+
+struct ClassifiedPredWrongContains
+{
+    static constexpr bool classified = true;
+    static constexpr bool contains(int*) noexcept { return true; }
+    bool operator()(char c) const noexcept { return c == 'a'; }
+};
+
+struct ClassifiedMatchNoContains
+{
+    static constexpr bool classified = true;
+    static constexpr bool zero_width = false;
+    std::optional<Span> operator()(Ctx& c, Span sp) const
+    {
+        if (sp.start < c.input_size() && c.at(sp.start) == 'a') {
+            return Span{sp.start, sp.start + 1u};
+        }
+        return std::nullopt;
+    }
+};
+
+struct ClassifiedNotBool
+{};
+
+struct ClassifiedMatchNonBoolContains
+{
+    static constexpr bool classified = true;
+    static constexpr bool zero_width = false;
+    static constexpr ClassifiedNotBool contains(char) noexcept { return {}; }
+    std::optional<Span> operator()(Ctx& c, Span sp) const
+    {
+        if (sp.start < c.input_size() && (c.at(sp.start) == 'a' || c.at(sp.start) == 'b')) {
+            return Span{sp.start, sp.start + 1u};
+        }
+        return std::nullopt;
+    }
+};
+
+#define CG_BODIES(M)                                                                               \
+    M(m_nc, peg::matcher(ClassifiedMatchNoContains{}))                                             \
+    M(m_nb, peg::matcher(ClassifiedMatchNonBoolContains{}))                                        \
+    M(pc1, (peg::pred(ClassifiedPredNoContains{}) >> ch('x')) | (ch('a') >> ch('z')))              \
+    M(pc2, peg::pred(ClassifiedPredNoContains{}) | ch('b'))                                        \
+    M(pc3, (peg::pred(ClassifiedPredWrongContains{}) >> ch('x')) | (ch('a') >> ch('z')))           \
+    M(pc4, peg::pred(ClassifiedPredWrongContains{}) | ch('b'))                                     \
+    M(mc1, (m_nc >> ch('x')) | (ch('a') >> ch('z')))                                               \
+    M(mc2, (m_nb >> ch('x')) | (ch('a') >> ch('z')))                                               \
+    M(mix, ((m_nc | peg::pred(ClassifiedPredNoContains{})) >> -ch('q')) | (m_nb | ch('b')))
+
+#define CG_REC_RULE(name, ...)                                                                     \
+    RULE(name)                                                                                     \
+    {                                                                                              \
+        return (__VA_ARGS__);                                                                      \
+    };
+#define CG_LEG_RULE(name, ...)                                                                     \
+    RULE(name)                                                                                     \
+    {                                                                                              \
+        return (__VA_ARGS__);                                                                      \
+    };                                                                                             \
+    ACT(name) = [](auto&&...) {                                                                    \
+    };
+
+struct ClassGapRec : peg::recognition_grammar<ClassGapRec>
+{
+    CG_BODIES(CG_REC_RULE)
+    PEG_START(mix);
+};
+struct ClassGapLeg : peg::grammar<ClassGapLeg, void>
+{
+    CG_BODIES(CG_LEG_RULE)
+    PEG_START(mix);
+};
+
+#undef CG_LEG_RULE
+#undef CG_REC_RULE
+
+template<class Tag>
+void check_classified_gap_one(peg::rule_ref<Tag> leg_handle,
+                              const std::string& s,
+                              std::size_t start)
+{
+    Ctx lc{s};
+    lc.reset(start);
+    const bool lok = ClassGapLeg::parse(leg_handle, lc);
+    const std::size_t lpos = lc.mark();
+
+    Ctx bc{s};
+    bc.reset(start);
+    RecognitionTable bt;
+    const RunResult br = run_rec<ClassGapRec, Tag, true>(bc, bt);
+
+    Ctx dc{s};
+    dc.reset(start);
+    RecognitionTable dt;
+    const RunResult dr = run_rec<ClassGapRec, Tag, false>(dc, dt);
+
+    Ctx pc{s};
+    pc.reset(start);
+    const bool pok = ClassGapRec::recognize(peg::rule_ref<Tag>{}, pc);
+
+    CAPTURE(s);
+    CAPTURE(start);
+    CHECK(br.ok == lok);
+    CHECK(br.pos == lpos);
+    CHECK(dr.ok == lok);
+    CHECK(dr.pos == lpos);
+    CHECK(pok == lok);
+    CHECK(pc.mark() == lpos);
+    CHECK(br.root_status == dr.root_status);
+    check_clean_table(bt);
+    check_clean_table(dt);
+    if (br.ok) {
+        verify_root_body<ClassGapRec, Tag>(bt);
+    }
+}
+
+TEST_CASE("recognition core: classified without usable contains matches legacy via safe fallback")
+{
+    check_classified_gap_one(ClassGapLeg::pc1, "ax", 0);
+    check_classified_gap_one(ClassGapLeg::pc2, "a", 0);
+    check_classified_gap_one(ClassGapLeg::mc1, "ax", 0);
+    check_classified_gap_one(ClassGapLeg::mc2, "bx", 0);
+    check_classified_gap_one(ClassGapLeg::mix, "a", 0);
+
+    const std::vector<std::string> curated = {
+        "", "a", "b", "ax", "az", "bx", "bz", "bq", "ba", "ab", "aq", "bb", "x"};
+    for (const auto& s : curated) {
+        for (std::size_t start = 0; start <= s.size(); ++start) {
+            check_classified_gap_one(ClassGapLeg::pc1, s, start);
+            check_classified_gap_one(ClassGapLeg::pc2, s, start);
+            check_classified_gap_one(ClassGapLeg::pc3, s, start);
+            check_classified_gap_one(ClassGapLeg::pc4, s, start);
+            check_classified_gap_one(ClassGapLeg::mc1, s, start);
+            check_classified_gap_one(ClassGapLeg::mc2, s, start);
+            check_classified_gap_one(ClassGapLeg::mix, s, start);
+        }
+    }
+
+    std::mt19937 rng_gen{777123};
+    const std::string alphabet = "abxzq";
+    for (int i = 0; i < 1500; ++i) {
+        const std::size_t len = rng_gen() % 12u;
+        std::string s;
+        for (std::size_t k = 0; k < len; ++k) {
+            s.push_back(alphabet[rng_gen() % alphabet.size()]);
+        }
+        const std::size_t start = (!s.empty() && i % 4 == 0) ? (rng_gen() % (s.size() + 1u)) : 0u;
+        check_classified_gap_one(ClassGapLeg::pc1, s, start);
+        check_classified_gap_one(ClassGapLeg::pc3, s, start);
+        check_classified_gap_one(ClassGapLeg::mc1, s, start);
+        check_classified_gap_one(ClassGapLeg::mc2, s, start);
+        check_classified_gap_one(ClassGapLeg::mix, s, start);
+    }
+}
+
+TEST_CASE(
+    "recognition core: ScopeDepthGuard unwinds repetition and optional scopes without rule frame")
+{
+    const auto item = peg::matcher(+[](Ctx& c, Span sp) -> std::optional<Span> {
+        if (sp.start < c.input_size() && c.at(sp.start) == '!') {
+            throw std::runtime_error{"loop-guard-boom"};
+        }
+        if (sp.start >= c.input_size()) {
+            return std::nullopt;
+        }
+        return Span{sp.start, sp.start + 1u};
+    });
+
+    // Build=false and a leaf kid open no inner rule frames: only the loop's own
+    // ScopeDepthGuard can pop the rep/bounded scope on exception.
+    for (int kind = 0; kind < 3; ++kind) {
+        std::string s = "!abc"; // throws inside first iteration for star, plus and opt
+        Ctx c{s};
+        RecognitionTable t;
+        peg::RecognizerContext<Ctx> rctx{&c, &t};
+        bool caught = false;
+        try {
+            if (kind == 0) {
+                (void)recognize_star_expr<LeafGrammar, true, false>(rctx, *item);
+            } else if (kind == 1) {
+                (void)recognize_plus_expr<LeafGrammar, true, false>(rctx, +item);
+            } else {
+                (void)recognize_opt_expr<LeafGrammar, true, false>(rctx, -item);
+            }
+        } catch (const std::runtime_error& e) {
+            caught = std::string{e.what()} == "loop-guard-boom";
+        }
+        CHECK(caught);
+        CHECK(t.scope_depth() == 0u);
+        CHECK(t.open_rule_count() == 0u);
+        CHECK(t.scratch_size() == 0u);
+        CHECK(t.invariants_hold());
+    }
+}
+
+struct TokIdCtx
+{
+    int id = 0;
+};
+
+struct TokenAltRec : peg::recognition_grammar<TokenAltRec>
+{
+    RULE(a) { return peg::tok(peg::tok_is<TokIdCtx, int>{10}); };
+    RULE(b) { return peg::tok(peg::tok_is<TokIdCtx, int>{11}); };
+    RULE(ops) { return peg::tok_is<TokIdCtx, int>{40} | peg::tok_is<TokIdCtx, int>{41}; };
+    RULE(dispatch)
+    {
+        return (a | b | peg::tok_is<TokIdCtx, int>{12}) | (ops >> a) |
+               (attempt(ops) >> peg::tok_is<TokIdCtx, int>{43});
+    };
+    PEG_START(dispatch);
+};
+struct TokenAltLeg : peg::grammar<TokenAltLeg, void>
+{
+    RULE(a) { return peg::tok(peg::tok_is<TokIdCtx, int>{10}); };
+    ACT(a) = [](auto&&...) {
+    };
+    RULE(b) { return peg::tok(peg::tok_is<TokIdCtx, int>{11}); };
+    ACT(b) = [](auto&&...) {
+    };
+    RULE(ops) { return peg::tok_is<TokIdCtx, int>{40} | peg::tok_is<TokIdCtx, int>{41}; };
+    ACT(ops) = [](auto&&...) {
+    };
+    RULE(dispatch)
+    {
+        return (a | b | peg::tok_is<TokIdCtx, int>{12}) | (ops >> a) |
+               (attempt(ops) >> peg::tok_is<TokIdCtx, int>{43});
+    };
+    ACT(dispatch) = [](auto&&...) {
+    };
+    PEG_START(dispatch);
+};
+
+using TokenIdTestCtx = peg::Context<TokIdCtx, void, peg::diag_none>;
+
+template<class Tag>
+void check_token_alt_one(peg::rule_ref<Tag> leg_handle,
+                         const std::vector<TokIdCtx>& toks,
+                         std::size_t start)
+{
+    TokenIdTestCtx lc{toks};
+    lc.reset(start);
+    const bool lok = TokenAltLeg::parse(leg_handle, lc);
+    const std::size_t lpos = lc.mark();
+
+    TokenIdTestCtx bc{toks};
+    bc.reset(start);
+    RecognitionTable bt;
+    const RunResult br = run_rec<TokenAltRec, Tag, true>(bc, bt);
+
+    TokenIdTestCtx dc{toks};
+    dc.reset(start);
+    RecognitionTable dt;
+    const RunResult dr = run_rec<TokenAltRec, Tag, false>(dc, dt);
+
+    CAPTURE(start);
+    CHECK(br.ok == lok);
+    CHECK(br.pos == lpos);
+    CHECK(dr.ok == lok);
+    CHECK(dr.pos == lpos);
+    CHECK(br.root_status == dr.root_status);
+    check_clean_table(bt);
+    check_clean_table(dt);
+    if (br.ok) {
+        verify_root_body<TokenAltRec, Tag>(bt);
+    }
+}
+
+TEST_CASE("recognition core: token_id non-table alt path matches legacy")
+{
+    static_assert(!RecChoicePlan<TokenAltRec,
+                                 rec_rule_body_t<TokenAltRec, TokenAltRec::ops_tag>,
+                                 TokenIdTestCtx>::table_mode);
+
+    std::mt19937 rng_gen{314159};
+    const int ids[] = {10, 11, 12, 40, 41, 43, 99};
+    for (int i = 0; i < 3000; ++i) {
+        std::vector<TokIdCtx> toks;
+        const std::size_t len = rng_gen() % 10u;
+        for (std::size_t k = 0; k < len; ++k) {
+            toks.push_back(TokIdCtx{ids[rng_gen() % 7u]});
+        }
+        const std::size_t start =
+            (!toks.empty() && i % 5 == 0) ? (rng_gen() % (toks.size() + 1u)) : 0u;
+        check_token_alt_one(TokenAltLeg::ops, toks, start);
+        check_token_alt_one(TokenAltLeg::a, toks, start);
+        check_token_alt_one(TokenAltLeg::b, toks, start);
+        check_token_alt_one(TokenAltLeg::dispatch, toks, start);
+    }
+}
+
 // ===========================================================================
 // 19 non-LR rule entries x (curated + 5000 random strings) differential vs legacy
 // ===========================================================================
