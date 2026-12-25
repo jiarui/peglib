@@ -1,8 +1,10 @@
 // Fixed-point rule result map inference and full branch verification for
 // typed SemanticActions (R0 deduction model, separated into its own header
-// in R2 so semantic_reduce_typed.h holds runtime reduction). Optional
-// RULE(name, T) anchors seed relaxation; relaxation only adds bindings to Map
-// and never overrides anchors, so lookup results are monotone.
+// in R2 so semantic_reduce_typed.h holds runtime reduction). RULE(name, T)
+// anchors and static Reducer result seeds seed relaxation; neither enters Map,
+// and relaxation only adds bindings to Map and never overrides anchors or
+// seeds, so lookup results are monotone. Top-level rule_box always runs full
+// graph verification over InferenceData for non-fixed value_type Actions.
 #pragma once
 
 #include "peglib/semantic_node_types.h"
@@ -54,15 +56,16 @@ consteval auto relax_candidate(Map, box<R>)
     return prepend_list_t<RuleBinding<Tag, R>, Map>{};
 }
 
-// Relax one rule tag into Map. Skips tags already bound in Map and tags with a
-// non-void RULE(name, T) declared anchor: anchors never enter Map, so Map only
-// grows with fresh bindings and a tag's lookup_rule result moves from unknown
-// (no binding) to at most one fixed binding and never changes afterwards.
+// Relax one rule tag into Map. Skips tags already bound in Map, tags with a
+// non-void RULE(name, T) declared anchor and tags with a static Reducer seed:
+// neither anchors nor seeds enter Map, so Map only grows with fresh bindings
+// and a tag's lookup_rule result moves from unknown (no binding) to at most one
+// fixed binding and never changes afterwards.
 template<class G, class T, class Ctx, class Actions, class Map>
 consteval auto relax_tag()
 {
     if constexpr (HasListBinding<T, Map> || !std::is_void_v<tag_declared_t<T>> ||
-                  !std::is_void_v<action_result_hint_t<Actions, T>> || FixedValueActions<Actions>) {
+                  boxed<decltype(reducer_seed_box<Actions, T>())> || FixedValueActions<Actions>) {
         return Map{};
     } else {
         using BoundBody = bind_t<G, decltype(T::template body<G>()), true>;
@@ -117,11 +120,11 @@ consteval bool rule_verified()
 {
     if constexpr (FixedValueActions<Actions> || !std::is_void_v<tag_declared_t<Tag>>) {
         return true;
-    } else if constexpr (!std::is_void_v<action_result_hint_t<Actions, Tag>>) {
-        using HintR = action_result_hint_t<Actions, Tag>;
+    } else if constexpr (boxed<decltype(reducer_seed_box<Actions, Tag>())>) {
+        using SeedR = typename decltype(reducer_seed_box<Actions, Tag>())::type;
         using BoundBody = bind_t<G, decltype(Tag::template body<G>()), true>;
         using Branches = typename BodyBranches<BoundBody>::type;
-        return AllBranchesMatch<G, Tag, Branches, Ctx, Actions, Map, HintR>::value;
+        return AllBranchesMatch<G, Tag, Branches, Ctx, Actions, Map, SeedR>::value;
     } else {
         using Found = decltype(find_binding<Tag>(Map{}));
         if constexpr (!boxed<Found>) {
@@ -145,43 +148,36 @@ struct AllRulesVerified<G, typelist<T...>, Ctx, Actions, Map>
 
 // One type map per top-level query (G, Tag, Ctx, Actions). Runtime typed
 // reduction must look child rules up in this shared Map via lookup_rule and
-// never instantiate InferenceData per child rule tag.
+// never instantiate InferenceData per child rule tag. ok requires the root
+// type to resolve via lookup_rule (fixed value_type / anchor / seed / Map) AND
+// every reachable rule to pass rule_verified, even when the root itself is an
+// anchor or seed rule.
 template<class G, class Tag, class Ctx, class Actions>
 struct InferenceData
 {
     using tags = reachable_tags_t<G, Tag>;
     using map = decltype(fixed_point_map<G, tags, typelist<>, tags::size, Ctx, Actions>());
-    static constexpr bool ok =
-        HasListBinding<Tag, map> && AllRulesVerified<G, tags, Ctx, Actions, map>::value;
+    static constexpr bool ok = boxed<decltype(lookup_rule<Tag, Actions, map>())> &&
+                               AllRulesVerified<G, tags, Ctx, Actions, map>::value;
 };
 
-template<class G, class Tag, class Ctx, class Actions>
-consteval auto inferred_rule_box()
-{
-    using Data = InferenceData<G, Tag, Ctx, Actions>;
-    if constexpr (Data::ok) {
-        return find_binding<Tag>(typename Data::map{});
-    } else {
-        return no_value{};
-    }
-}
-
-// Top-level rule resolution order (mutually exclusive via if constexpr):
-//   1. fixed Actions::value_type for every rule,
-//   2. RULE(name, T) declared anchor (never shadowed by Map),
-//   3. fixed-point inference over reachable rules (pure lookup in Map during
-//      relaxation is lookup_rule above and never recurses into bodies).
+// Top-level rule resolution for non-fixed value_type Actions always goes
+// through the verified shared InferenceData map (root type read via
+// lookup_rule so anchored/seeded roots resolve without entering Map). Priority
+// inside lookup_rule is anchor, then Reducer seed, then Map; fixed Actions
+// value_type short-circuits above without instantiating InferenceData.
 template<class G, class Tag, class Ctx, class Actions>
 consteval auto rule_box()
 {
     if constexpr (FixedValueActions<Actions>) {
         return box<typename std::remove_cvref_t<Actions>::value_type>{};
-    } else if constexpr (!std::is_void_v<tag_declared_t<Tag>>) {
-        return box<tag_declared_t<Tag>>{};
-    } else if constexpr (!std::is_void_v<action_result_hint_t<Actions, Tag>>) {
-        return box<action_result_hint_t<Actions, Tag>>{};
     } else {
-        return inferred_rule_box<G, Tag, Ctx, Actions>();
+        using Data = InferenceData<G, Tag, Ctx, Actions>;
+        if constexpr (Data::ok) {
+            return lookup_rule<Tag, Actions, typename Data::map>();
+        } else {
+            return no_value{};
+        }
     }
 }
 

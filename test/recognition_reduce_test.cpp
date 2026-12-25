@@ -46,76 +46,105 @@ struct CalcR2 : peg::recognition_grammar<CalcR2>
 
 struct CalcTyped
 {
-    long long reduce(CalcR2::number_tag, peg::Span, const std::vector<char>& digits)
+    struct NumberReducer
     {
-        long long n = 0;
-        for (char c : digits) {
-            n = n * 10 + (c - '0');
+        long long operator()(peg::Span, const std::vector<char>& digits)
+        {
+            long long n = 0;
+            for (char c : digits) {
+                n = n * 10 + (c - '0');
+            }
+            return n;
         }
-        return n;
-    }
+    };
 
-    long long
-    reduce(CalcR2::term_tag, peg::Span, long long first, const std::vector<long long>& rest)
+    struct TermReducer
     {
-        long long acc = first;
-        for (long long v : rest) {
-            acc *= v;
+        long long operator()(peg::Span, long long first, const std::vector<long long>& rest)
+        {
+            long long acc = first;
+            for (long long v : rest) {
+                acc *= v;
+            }
+            return acc;
         }
-        return acc;
-    }
+    };
 
-    long long reduce(CalcR2::expr_tag,
-                     peg::Span,
-                     long long first,
-                     const std::vector<std::tuple<char, long long>>& rest)
+    struct ExprReducer
     {
-        long long acc = first;
-        for (const auto& item : rest) {
-            const char op = std::get<0>(item);
-            const long long rhs = std::get<1>(item);
-            acc = op == '+' ? acc + rhs : acc - rhs;
+        long long
+        operator()(peg::Span, long long first, const std::vector<std::tuple<char, long long>>& rest)
+        {
+            long long acc = first;
+            for (const auto& item : rest) {
+                const char op = std::get<0>(item);
+                const long long rhs = std::get<1>(item);
+                acc = op == '+' ? acc + rhs : acc - rhs;
+            }
+            return acc;
         }
-        return acc;
-    }
+    };
 
-    long long reduce(CalcR2::list_tag, peg::Span, std::vector<long long> values)
+    struct ListReducer
     {
-        long long sum = 0;
-        for (long long v : values) {
-            sum += v;
+        long long operator()(peg::Span, std::vector<long long> values)
+        {
+            long long sum = 0;
+            for (long long v : values) {
+                sum += v;
+            }
+            return sum;
         }
-        return sum;
-    }
+    };
+
+    NumberReducer reducer(CalcR2::number_tag) { return {}; }
+    TermReducer reducer(CalcR2::term_tag) { return {}; }
+    ExprReducer reducer(CalcR2::expr_tag) { return {}; }
+    ListReducer reducer(CalcR2::list_tag) { return {}; }
 };
 
 struct IrTyped
 {
-    std::string reduce(CalcR2::number_tag, peg::Span, const std::vector<char>& digits)
+    struct NumberReducer
     {
-        return "N(" + std::string(digits.begin(), digits.end()) + ")";
-    }
-    std::string reduce(CalcR2::factor_tag, peg::Span, std::string v) { return v; }
-    std::string
-    reduce(CalcR2::term_tag, peg::Span, std::string first, const std::vector<std::string>& rest)
-    {
-        std::string out = first;
-        for (const auto& s : rest) {
-            out += "*" + s;
+        std::string operator()(peg::Span, const std::vector<char>& digits)
+        {
+            return "N(" + std::string(digits.begin(), digits.end()) + ")";
         }
-        return out;
-    }
-    std::string reduce(CalcR2::expr_tag,
-                       peg::Span,
-                       std::string first,
-                       const std::vector<std::tuple<char, std::string>>& rest)
+    };
+    struct FactorReducer
     {
-        std::string out = first;
-        for (const auto& item : rest) {
-            out += std::string(1, std::get<0>(item)) + std::get<1>(item);
+        std::string operator()(peg::Span, std::string v) { return v; }
+    };
+    struct TermReducer
+    {
+        std::string operator()(peg::Span, std::string first, const std::vector<std::string>& rest)
+        {
+            std::string out = first;
+            for (const auto& s : rest) {
+                out += "*" + s;
+            }
+            return out;
         }
-        return out;
-    }
+    };
+    struct ExprReducer
+    {
+        std::string operator()(peg::Span,
+                               std::string first,
+                               const std::vector<std::tuple<char, std::string>>& rest)
+        {
+            std::string out = first;
+            for (const auto& item : rest) {
+                out += std::string(1, std::get<0>(item)) + std::get<1>(item);
+            }
+            return out;
+        }
+    };
+
+    NumberReducer reducer(CalcR2::number_tag) { return {}; }
+    FactorReducer reducer(CalcR2::factor_tag) { return {}; }
+    TermReducer reducer(CalcR2::term_tag) { return {}; }
+    ExprReducer reducer(CalcR2::expr_tag) { return {}; }
 };
 
 static_assert(!peg::FixedValueActions<CalcTyped>);
@@ -128,37 +157,54 @@ static_assert(
 // Both signatures present: normal positional signature must win.
 struct BothSepActions
 {
-    long long reduce(CalcR2::number_tag, peg::Span, const std::vector<char>& d)
+    struct NumberReducer
     {
-        return CalcTyped{}.reduce(CalcR2::number_tag{}, peg::Span{}, d);
-    }
-    long long
-    reduce(CalcR2::sep_pair_tag, peg::Span, long long first, const std::vector<long long>& rest)
+        long long operator()(peg::Span, const std::vector<char>& d)
+        {
+            return CalcTyped{}.reducer(CalcR2::number_tag{})(peg::Span{}, d);
+        }
+    };
+    struct SepPairReducer
     {
-        (void)rest;
-        return first * 1000;
-    }
-    long long reduce(CalcR2::sep_pair_tag, peg::Span, std::vector<long long> all)
-    {
-        return static_cast<long long>(all.size());
-    }
+        long long operator()(peg::Span, long long first, const std::vector<long long>& rest)
+        {
+            (void)rest;
+            return first * 1000;
+        }
+        long long operator()(peg::Span, std::vector<long long> all)
+        {
+            return static_cast<long long>(all.size());
+        }
+    };
+
+    NumberReducer reducer(CalcR2::number_tag) { return {}; }
+    SepPairReducer reducer(CalcR2::sep_pair_tag) { return {}; }
 };
 
 // Only the 1-vector overload: separated-list fallback seeds and verifies.
 struct SepOnlyActions
 {
-    long long reduce(CalcR2::number_tag, peg::Span, const std::vector<char>& d)
+    struct NumberReducer
     {
-        return CalcTyped{}.reduce(CalcR2::number_tag{}, peg::Span{}, d);
-    }
-    long long reduce(CalcR2::sep_pair_tag, peg::Span, const std::vector<long long>& all)
-    {
-        long long sum = 0;
-        for (long long v : all) {
-            sum += v;
+        long long operator()(peg::Span, const std::vector<char>& d)
+        {
+            return CalcTyped{}.reducer(CalcR2::number_tag{})(peg::Span{}, d);
         }
-        return sum + 77;
-    }
+    };
+    struct SepPairReducer
+    {
+        long long operator()(peg::Span, const std::vector<long long>& all)
+        {
+            long long sum = 0;
+            for (long long v : all) {
+                sum += v;
+            }
+            return sum + 77;
+        }
+    };
+
+    NumberReducer reducer(CalcR2::number_tag) { return {}; }
+    SepPairReducer reducer(CalcR2::sep_pair_tag) { return {}; }
 };
 
 static_assert(peg::TypedRuleFor<CalcR2, CalcR2::sep_pair_tag, SepOnlyActions, DiagCtx>);
@@ -323,17 +369,27 @@ TEST_CASE("recognition R2: separated list call modes and priority")
         int called = 0;
         struct CountingActions
         {
+            struct NumberReducer
+            {
+                int* calls;
+                long long operator()(peg::Span, const std::vector<char>&)
+                {
+                    ++*calls;
+                    return 0;
+                }
+            };
+            struct ListReducer
+            {
+                int* calls;
+                long long operator()(peg::Span, std::vector<long long>)
+                {
+                    ++*calls;
+                    return 0;
+                }
+            };
             int* calls;
-            long long reduce(CalcR2::number_tag, peg::Span, const std::vector<char>&)
-            {
-                ++*calls;
-                return 0;
-            }
-            long long reduce(CalcR2::list_tag, peg::Span, std::vector<long long>)
-            {
-                ++*calls;
-                return 0;
-            }
+            NumberReducer reducer(CalcR2::number_tag) { return {calls}; }
+            ListReducer reducer(CalcR2::list_tag) { return {calls}; }
         } counting{&called};
         auto v = CalcR2::parse(CalcR2::list, ctx, counting);
         CHECK_FALSE(v.has_value());
@@ -369,50 +425,75 @@ struct ShapeG : peg::recognition_grammar<ShapeG>
 
 struct ShapeActions
 {
-    long long reduce(ShapeG::num_tag, peg::Span, const std::vector<char>& d)
+    struct NumReducer
     {
-        long long n = 0;
-        for (char c : d) {
-            n = n * 10 + (c - '0');
+        long long operator()(peg::Span, const std::vector<char>& d)
+        {
+            long long n = 0;
+            for (char c : d) {
+                n = n * 10 + (c - '0');
+            }
+            return n;
         }
-        return n;
-    }
-    std::tuple<long long, long long> reduce(ShapeG::pair_r_tag, peg::Span, long long a, long long b)
+    };
+    struct PairReducer
     {
-        return {a, b};
-    }
-    long long reduce(ShapeG::use_tuple_tag,
-                     peg::Span,
-                     std::tuple<long long, long long> t,
-                     peg::Span lit_sp,
-                     std::optional<long long> opt_v)
-    {
-        long long sum = std::get<0>(t) * 1000 + std::get<1>(t) * 100;
-        sum += static_cast<long long>(lit_sp.end - lit_sp.start) * 10;
-        if (opt_v) {
-            sum += *opt_v;
+        std::tuple<long long, long long> operator()(peg::Span, long long a, long long b)
+        {
+            return {a, b};
         }
-        return sum;
-    }
-    long long
-    reduce(ShapeG::nested_wrap_tag, peg::Span, std::tuple<long long, long long> pair_v, char sep)
+    };
+    struct UseTupleReducer
     {
-        return std::get<0>(pair_v) * 100 + std::get<1>(pair_v) * 10 + (sep == ';' ? 3 : 0);
-    }
-    // Anchor RULE(anchor_long, long long) converts int reduce result to long long.
-    int reduce(ShapeG::anchor_long_tag, peg::Span, long long n) { return static_cast<int>(n + 1); }
-    long long reduce(ShapeG::anchor_parent_tag, peg::Span, long long a, long long b)
+        long long operator()(peg::Span,
+                             std::tuple<long long, long long> t,
+                             peg::Span lit_sp,
+                             std::optional<long long> opt_v)
+        {
+            long long sum = std::get<0>(t) * 1000 + std::get<1>(t) * 100;
+            sum += static_cast<long long>(lit_sp.end - lit_sp.start) * 10;
+            if (opt_v) {
+                sum += *opt_v;
+            }
+            return sum;
+        }
+    };
+    struct NestedWrapReducer
     {
-        return a * 1000 + b;
-    }
-    long long reduce(ShapeG::lex_wrap_tag, peg::Span, long long a, long long b)
+        long long operator()(peg::Span, std::tuple<long long, long long> pair_v, char sep)
+        {
+            return std::get<0>(pair_v) * 100 + std::get<1>(pair_v) * 10 + (sep == ';' ? 3 : 0);
+        }
+    };
+    // Anchor RULE(anchor_long, long long) converts int Reducer result to long long.
+    struct AnchorLongReducer
     {
-        return a * 10 + b;
-    }
-    long long reduce(ShapeG::match_leaf_tag, peg::Span, peg::Span leaf_sp)
+        int operator()(peg::Span, long long n) { return static_cast<int>(n + 1); }
+    };
+    struct AnchorParentReducer
     {
-        return static_cast<long long>(leaf_sp.end - leaf_sp.start) * 7;
-    }
+        long long operator()(peg::Span, long long a, long long b) { return a * 1000 + b; }
+    };
+    struct LexWrapReducer
+    {
+        long long operator()(peg::Span, long long a, long long b) { return a * 10 + b; }
+    };
+    struct MatchLeafReducer
+    {
+        long long operator()(peg::Span, peg::Span leaf_sp)
+        {
+            return static_cast<long long>(leaf_sp.end - leaf_sp.start) * 7;
+        }
+    };
+
+    NumReducer reducer(ShapeG::num_tag) { return {}; }
+    PairReducer reducer(ShapeG::pair_r_tag) { return {}; }
+    UseTupleReducer reducer(ShapeG::use_tuple_tag) { return {}; }
+    NestedWrapReducer reducer(ShapeG::nested_wrap_tag) { return {}; }
+    AnchorLongReducer reducer(ShapeG::anchor_long_tag) { return {}; }
+    AnchorParentReducer reducer(ShapeG::anchor_parent_tag) { return {}; }
+    LexWrapReducer reducer(ShapeG::lex_wrap_tag) { return {}; }
+    MatchLeafReducer reducer(ShapeG::match_leaf_tag) { return {}; }
 };
 
 static_assert(peg::TypedRuleFor<ShapeG, ShapeG::use_tuple_tag, ShapeActions, DiagCtx>);
@@ -486,11 +567,15 @@ struct TokG : peg::recognition_grammar<TokG>
 
 struct TokTyped
 {
-    TokenElem reduce(TokG::one_tag, peg::Span, TokenElem got, peg::Span rule_sp)
+    struct OneReducer
     {
-        (void)rule_sp;
-        return got;
-    }
+        TokenElem operator()(peg::Span, TokenElem got, peg::Span rule_sp)
+        {
+            (void)rule_sp;
+            return got;
+        }
+    };
+    OneReducer reducer(TokG::one_tag) { return {}; }
 };
 
 TEST_CASE("recognition R2: token Context leaf value and partial match span")
@@ -528,22 +613,41 @@ struct VoidG : peg::recognition_grammar<VoidG>
 
 struct VoidActions
 {
-    std::vector<int>* log;
-    void reduce(VoidG::side_tag, peg::Span sp) { log->push_back(static_cast<int>(sp.start)); }
-    long long reduce(VoidG::num_tag, peg::Span, const std::vector<char>& d)
+    struct SideReducer
     {
-        long long n = 0;
-        for (char c : d) {
-            n = n * 10 + (c - '0');
+        std::vector<int>* log;
+        void operator()(peg::Span sp) { log->push_back(static_cast<int>(sp.start)); }
+    };
+    struct NumReducer
+    {
+        long long operator()(peg::Span, const std::vector<char>& d)
+        {
+            long long n = 0;
+            for (char c : d) {
+                n = n * 10 + (c - '0');
+            }
+            return n;
         }
-        return n;
-    }
-    long long reduce(VoidG::both_tag, peg::Span, long long n)
+    };
+    struct BothReducer
     {
-        log->push_back(1000 + static_cast<int>(n));
-        return n * 2;
-    }
+        std::vector<int>* log;
+        long long operator()(peg::Span, long long n)
+        {
+            log->push_back(1000 + static_cast<int>(n));
+            return n * 2;
+        }
+    };
+
+    std::vector<int>* log;
+    SideReducer reducer(VoidG::side_tag) { return {log}; }
+    NumReducer reducer(VoidG::num_tag) { return {}; }
+    BothReducer reducer(VoidG::both_tag) { return {log}; }
 };
+
+static_assert(
+    std::is_same_v<decltype(peg::detail::reducer_seed_box<VoidActions, VoidG::side_tag>()),
+                   peg::detail::box<void>>);
 
 static_assert(peg::TypedRuleFor<VoidG, VoidG::side_tag, VoidActions, DiagCtx>);
 static_assert(
@@ -618,10 +722,14 @@ struct NdG : peg::recognition_grammar<NdG>
 
 struct NdActions
 {
-    NoDef reduce(NdG::one_tag, peg::Span, const std::vector<char>& d)
+    struct OneReducer
     {
-        return NoDef{static_cast<int>(d.size())};
-    }
+        NoDef operator()(peg::Span, const std::vector<char>& d)
+        {
+            return NoDef{static_cast<int>(d.size())};
+        }
+    };
+    OneReducer reducer(NdG::one_tag) { return {}; }
 };
 
 TEST_CASE("recognition R2: move-only non-default-constructible typed result")
@@ -659,26 +767,47 @@ struct SealG : peg::recognition_grammar<SealG>
 
 struct SealActions
 {
+    struct SubReducer
+    {
+        long long operator()(peg::Span, char c) { return c - '0'; }
+    };
+    struct JunkReducer
+    {
+        long long operator()(peg::Span, char a, char b)
+        {
+            (void)a;
+            (void)b;
+            return 0;
+        }
+    };
+    struct BadReducer
+    {
+        long long operator()(peg::Span) { return 0; }
+    };
+    struct ZeroReducer
+    {
+        int* zero_calls;
+        long long operator()(peg::Span)
+        {
+            ++*zero_calls;
+            return 9;
+        }
+    };
+    struct RootReducer
+    {
+        long long operator()(peg::Span, long long a, long long b, long long z1, long long z2)
+        {
+            // Root body is alternation: winner branch has 4 non-void rule_ref children.
+            return a * 1000 + b * 100 + z1 * 10 + z2;
+        }
+    };
+
     int* zero_calls;
-    long long reduce(SealG::sub_tag, peg::Span, char c) { return c - '0'; }
-    long long reduce(SealG::junk_tag, peg::Span, char a, char b)
-    {
-        (void)a;
-        (void)b;
-        return 0;
-    }
-    long long reduce(SealG::bad_tag, peg::Span) { return 0; }
-    long long reduce(SealG::zero_tag, peg::Span)
-    {
-        ++*zero_calls;
-        return 9;
-    }
-    long long
-    reduce(SealG::root_tag, peg::Span, long long a, long long b, long long z1, long long z2)
-    {
-        // Root body is alternation: winner branch has 4 non-void rule_ref children.
-        return a * 1000 + b * 100 + z1 * 10 + z2;
-    }
+    SubReducer reducer(SealG::sub_tag) { return {}; }
+    JunkReducer reducer(SealG::junk_tag) { return {}; }
+    BadReducer reducer(SealG::bad_tag) { return {}; }
+    ZeroReducer reducer(SealG::zero_tag) { return {zero_calls}; }
+    RootReducer reducer(SealG::root_tag) { return {}; }
 };
 
 // Root winner branch is alt inside seq: SealActions root overload above receives branch args
@@ -807,16 +936,23 @@ struct MemoActG : peg::recognition_grammar<MemoActG>
 
 struct CountDigActions
 {
+    struct DigReducer
+    {
+        int* calls;
+        long long operator()(peg::Span sp, char c)
+        {
+            ++*calls;
+            return static_cast<long long>((sp.start + 1) * 100 + (c - '0'));
+        }
+    };
+    struct TopReducer
+    {
+        long long operator()(peg::Span, long long a, long long b) { return a * 10000 + b; }
+    };
+
     int* calls;
-    long long reduce(MemoActG::dig_tag, peg::Span sp, char c)
-    {
-        ++*calls;
-        return static_cast<long long>((sp.start + 1) * 100 + (c - '0'));
-    }
-    long long reduce(MemoActG::top_tag, peg::Span, long long a, long long b)
-    {
-        return a * 10000 + b;
-    }
+    DigReducer reducer(MemoActG::dig_tag) { return {calls}; }
+    TopReducer reducer(MemoActG::top_tag) { return {}; }
 };
 
 TEST_CASE("recognition R2: memo entries from predicates reduce once per accepted reference")
@@ -889,36 +1025,63 @@ struct TrackG : peg::recognition_grammar<TrackG>
 
 struct TrackGood
 {
-    TBox reduce(TrackG::leafv_tag, peg::Span, const std::vector<char>&) { return TBox{1}; }
-    TBox reduce(TrackG::add_tag, peg::Span, TBox a, TBox b)
+    struct LeafReducer
     {
-        (void)b;
-        return a;
-    }
-    TBox reduce(TrackG::sum_tag, peg::Span, TBox a, TBox b)
+        TBox operator()(peg::Span, const std::vector<char>&) { return TBox{1}; }
+    };
+    struct AddReducer
     {
-        (void)b;
-        return a;
-    }
+        TBox operator()(peg::Span, TBox a, TBox b)
+        {
+            (void)b;
+            return a;
+        }
+    };
+    struct SumReducer
+    {
+        TBox operator()(peg::Span, TBox a, TBox b)
+        {
+            (void)b;
+            return a;
+        }
+    };
+
+    LeafReducer reducer(TrackG::leafv_tag) { return {}; }
+    AddReducer reducer(TrackG::add_tag) { return {}; }
+    SumReducer reducer(TrackG::sum_tag) { return {}; }
 };
 
 struct TrackThrowAtSum
 {
-    bool* enable;
-    TBox reduce(TrackG::leafv_tag, peg::Span, const std::vector<char>&) { return TBox{1}; }
-    TBox reduce(TrackG::add_tag, peg::Span, TBox a, TBox b)
+    struct LeafReducer
     {
-        (void)b;
-        return a;
-    }
-    TBox reduce(TrackG::sum_tag, peg::Span, TBox a, TBox b)
+        TBox operator()(peg::Span, const std::vector<char>&) { return TBox{1}; }
+    };
+    struct AddReducer
     {
-        (void)b;
-        if (*enable) {
-            throw BoomError{"sum-action-boom"};
+        TBox operator()(peg::Span, TBox a, TBox b)
+        {
+            (void)b;
+            return a;
         }
-        return a;
-    }
+    };
+    struct SumReducer
+    {
+        bool* enable;
+        TBox operator()(peg::Span, TBox a, TBox b)
+        {
+            (void)b;
+            if (*enable) {
+                throw BoomError{"sum-action-boom"};
+            }
+            return a;
+        }
+    };
+
+    bool* enable;
+    LeafReducer reducer(TrackG::leafv_tag) { return {}; }
+    AddReducer reducer(TrackG::add_tag) { return {}; }
+    SumReducer reducer(TrackG::sum_tag) { return {enable}; }
 };
 
 TEST_CASE(
@@ -986,14 +1149,18 @@ struct SimpleFixedActions
 
 struct LegacyNumActions
 {
-    long long reduce(LegacyCalcR2::number_tag, peg::Span, const std::vector<char>& d)
+    struct NumberReducer
     {
-        long long n = 0;
-        for (char c : d) {
-            n = n * 10 + (c - '0');
+        long long operator()(peg::Span, const std::vector<char>& d)
+        {
+            long long n = 0;
+            for (char c : d) {
+                n = n * 10 + (c - '0');
+            }
+            return n;
         }
-        return n;
-    }
+    };
+    NumberReducer reducer(LegacyCalcR2::number_tag) { return {}; }
 };
 
 TEST_CASE("recognition R2: one sealed table serves multiple consumers and moves safely")
@@ -1042,63 +1209,81 @@ TEST_CASE("recognition R2: one sealed table serves multiple consumers and moves 
     CHECK(moved.reduce(calc_act) == expected_num);
 }
 
-// Actions result_type<Tag> hint priority and interaction with RULE(name, T) anchors.
-struct HintGrammar : peg::recognition_grammar<HintGrammar>
+// Reducer static seed priority and interaction with RULE(name, T) anchors.
+struct SeedPrioG : peg::recognition_grammar<SeedPrioG>
 {
     RULE(num) { return +tok(digit); };
     RULE(anchored, int) { return num; };
     RULE(unanchored) { return num >> ch('+') >> num; };
-    RULE(cyc_a) { return cyc_b >> ch('x'); };
-    RULE(cyc_b) { return cyc_a; };
     PEG_START(unanchored);
 };
 
-struct HintActions
+struct SeedPrioActions
 {
-    // Hint says long long for all tags; RULE(anchored, int) anchor must win over hint.
-    template<class Tag>
-    using result_type = long long;
-
-    long long reduce(HintGrammar::num_tag, peg::Span, const std::vector<char>& d)
+    struct NumReducer
     {
-        long long n = 0;
-        for (char c : d) {
-            n = n * 10 + (c - '0');
+        using result_type = long long;
+        long long operator()(peg::Span, const std::vector<char>& d)
+        {
+            long long n = 0;
+            for (char c : d) {
+                n = n * 10 + (c - '0');
+            }
+            return n;
         }
-        return n;
-    }
-    // Note: rule cyc_a and cyc_b form a pure type cycle without branches calling reduce;
-    // hint still supplies their lookup type for parents, and their own reduce
-    // branches are resolved at reduction instantiation.
-    long long reduce(HintGrammar::unanchored_tag, peg::Span, long long a, long long b)
+    };
+    // result_type seed is short, but RULE(anchored, int) declared anchor must win.
+    struct AnchorReducer
     {
-        return a + b;
-    }
+        using result_type = short;
+        short operator()(peg::Span, long long n) { return static_cast<short>(n); }
+    };
+    struct UnanchoredReducer
+    {
+        long long operator()(peg::Span, long long a, long long b) { return a + b; }
+    };
+
+    NumReducer reducer(SeedPrioG::num_tag) { return {}; }
+    AnchorReducer reducer(SeedPrioG::anchored_tag) { return {}; }
+    UnanchoredReducer reducer(SeedPrioG::unanchored_tag) { return {}; }
 };
 
-static_assert(peg::TypedRuleFor<HintGrammar, HintGrammar::unanchored_tag, HintActions, DiagCtx>);
+static_assert(peg::TypedRuleFor<SeedPrioG, SeedPrioG::unanchored_tag, SeedPrioActions, DiagCtx>);
 static_assert(
     std::is_same_v<
-        peg::rule_semantic_value_t<HintGrammar, HintGrammar::anchored_tag, HintActions, DiagCtx>,
+        peg::rule_semantic_value_t<SeedPrioG, SeedPrioG::anchored_tag, SeedPrioActions, DiagCtx>,
         int>);
 static_assert(
     std::is_same_v<
-        peg::rule_semantic_value_t<HintGrammar, HintGrammar::unanchored_tag, HintActions, DiagCtx>,
+        peg::rule_semantic_value_t<SeedPrioG, SeedPrioG::unanchored_tag, SeedPrioActions, DiagCtx>,
         long long>);
+// Both reachable rules (num, unanchored) carry static seeds, so relaxation adds
+// nothing to Map (seeds never enter Map).
+static_assert(
+    std::is_same_v<
+        typename peg::detail::
+            InferenceData<SeedPrioG, SeedPrioG::unanchored_tag, DiagCtx, SeedPrioActions>::map,
+        peg::detail::typelist<>>);
 
-TEST_CASE("recognition R2: Actions result_type hint priority and anchor precedence")
+TEST_CASE("recognition R2: Reducer seed priority and anchor precedence")
 {
     std::string src = "3+4";
     DiagCtx ctx{src};
-    HintActions act;
-    auto v = HintGrammar::parse(ctx, act);
+    SeedPrioActions act;
+    auto v = SeedPrioG::parse(ctx, act);
     REQUIRE(v.has_value());
-    CHECK(*v == 7); // unanchored branch args resolve num via hint long long -> 3 + 4
+    CHECK(*v == 7); // unanchored branch args resolve num via seed long long -> 3 + 4
 
     ctx.reset(0);
-    auto p = HintGrammar::parse(HintGrammar::unanchored, ctx);
+    auto p = SeedPrioG::parse(SeedPrioG::unanchored, ctx);
     REQUIRE(static_cast<bool>(p));
     CHECK(p.reduce(act) == 7);
+
+    ctx.reset(0);
+    auto anchored_v = SeedPrioG::parse(SeedPrioG::anchored, ctx, act);
+    REQUIRE(anchored_v.has_value());
+    static_assert(std::is_same_v<std::remove_cvref_t<decltype(*anchored_v)>, int>);
+    CHECK(*anchored_v == 3); // anchor int wins over short seed at runtime too
 }
 
 TEST_CASE("recognition R2: free parse_recognition works on legacy PEG_GRAMMAR types")
@@ -1120,6 +1305,824 @@ TEST_CASE("recognition R2: free parse_recognition works on legacy PEG_GRAMMAR ty
     REQUIRE(opt.has_value());
     CHECK(*opt == 27);
     CHECK(ctx.mark() == 2u);
+}
+
+// ---------------------------------------------------------------------------
+// Single-entry reducer(Tag{}) API: seeds, transparent/void behavior, value
+// categories, selected-mode verification and root short-circuit regressions.
+// ---------------------------------------------------------------------------
+
+// 1. Pure type-parameter cycle isomorphic to Lua pow_exp / unop_exp.
+struct PNode
+{
+    int val = 0;
+};
+
+struct PowUnopG : peg::recognition_grammar<PowUnopG>
+{
+    RULE(simple) { return +tok(digit); };
+    RULE(pow_exp) { return simple >> -(tok(ch('^')) >> unop_exp); };
+    RULE(unop_exp) { return *tok(ch('-')) >> pow_exp; };
+    RULE(wrap) { return simple; };
+    PEG_START(pow_exp);
+};
+
+struct SimplePNodeReducer
+{
+    PNode operator()(peg::Span, const std::vector<char>& d)
+    {
+        int n = 0;
+        for (char c : d) {
+            n = n * 10 + (c - '0');
+        }
+        return PNode{n};
+    }
+};
+
+// Form A: named Reducers. PowReducer has no result_type (single explicit-return
+// operator() extracted); UnopReducer uses local result_type.
+struct PowUnopActionsA
+{
+    struct PowReducer
+    {
+        PNode operator()(peg::Span, PNode lhs, std::optional<std::tuple<char, PNode>> rhs)
+        {
+            return rhs ? PNode{lhs.val * std::get<1>(*rhs).val} : lhs;
+        }
+    };
+    struct UnopReducer
+    {
+        using result_type = PNode;
+        PNode operator()(peg::Span, std::vector<char> ops, PNode operand)
+        {
+            return PNode{static_cast<int>(ops.size()) * 100 + operand.val};
+        }
+    };
+
+    SimplePNodeReducer reducer(PowUnopG::simple_tag) { return {}; }
+    PowReducer reducer(PowUnopG::pow_exp_tag) { return {}; }
+    UnopReducer reducer(PowUnopG::unop_exp_tag) { return {}; }
+};
+
+// Form B: one template<class Tag> auto reducer(Tag) returning explicit-return
+// lambdas; tags without a branch return void (no Reducer -> transparent).
+struct PowUnopActionsB
+{
+    int pow_calls = 0;
+
+    template<class Tag>
+    auto reducer(Tag)
+    {
+        if constexpr (std::is_same_v<Tag, PowUnopG::pow_exp_tag>) {
+            return
+                [this](peg::Span, PNode lhs, std::optional<std::tuple<char, PNode>> rhs) -> PNode {
+                    ++pow_calls;
+                    return rhs ? PNode{lhs.val * std::get<1>(*rhs).val} : lhs;
+                };
+        } else if constexpr (std::is_same_v<Tag, PowUnopG::unop_exp_tag>) {
+            return [](peg::Span, std::vector<char> ops, PNode operand) -> PNode {
+                return PNode{static_cast<int>(ops.size()) * 100 + operand.val};
+            };
+        } else if constexpr (std::is_same_v<Tag, PowUnopG::simple_tag>) {
+            return [](peg::Span, const std::vector<char>& d) -> PNode {
+                int n = 0;
+                for (char c : d) {
+                    n = n * 10 + (c - '0');
+                }
+                return PNode{n};
+            };
+        }
+    }
+};
+
+// Negative control: templated operator() Reducers without result_type give no
+// static seed, so neither cycle rule can compute its branch Args... first.
+struct LatePowUnopActions
+{
+    struct LatePowReducer
+    {
+        template<class A, class B>
+        PNode operator()(peg::Span, A, B);
+    };
+    struct LateUnopReducer
+    {
+        template<class A, class B>
+        PNode operator()(peg::Span, A, B);
+    };
+
+    SimplePNodeReducer reducer(PowUnopG::simple_tag) { return {}; }
+    LatePowReducer reducer(PowUnopG::pow_exp_tag) { return {}; }
+    LateUnopReducer reducer(PowUnopG::unop_exp_tag) { return {}; }
+};
+
+static_assert(peg::TypedRuleFor<PowUnopG, PowUnopG::pow_exp_tag, PowUnopActionsA, DiagCtx>);
+static_assert(peg::TypedRuleFor<PowUnopG, PowUnopG::unop_exp_tag, PowUnopActionsA, DiagCtx>);
+static_assert(peg::TypedRuleFor<PowUnopG, PowUnopG::wrap_tag, PowUnopActionsA, DiagCtx>);
+static_assert(std::is_same_v<
+              peg::rule_semantic_value_t<PowUnopG, PowUnopG::pow_exp_tag, PowUnopActionsA, DiagCtx>,
+              PNode>);
+static_assert(
+    std::is_same_v<
+        peg::rule_semantic_value_t<PowUnopG, PowUnopG::unop_exp_tag, PowUnopActionsA, DiagCtx>,
+        PNode>);
+static_assert(std::is_same_v<
+              decltype(peg::detail::reducer_seed_box<PowUnopActionsA, PowUnopG::pow_exp_tag>()),
+              peg::detail::box<PNode>>);
+static_assert(
+    std::is_same_v<decltype(peg::detail::reducer_seed_box<PowUnopActionsA, PowUnopG::wrap_tag>()),
+                   peg::detail::no_value>);
+
+static_assert(peg::TypedRuleFor<PowUnopG, PowUnopG::pow_exp_tag, PowUnopActionsB, DiagCtx>);
+static_assert(peg::TypedRuleFor<PowUnopG, PowUnopG::unop_exp_tag, PowUnopActionsB, DiagCtx>);
+static_assert(peg::TypedRuleFor<PowUnopG, PowUnopG::wrap_tag, PowUnopActionsB, DiagCtx>);
+
+static_assert(!peg::TypedRuleFor<PowUnopG, PowUnopG::pow_exp_tag, LatePowUnopActions, DiagCtx>);
+static_assert(!peg::TypedRuleFor<PowUnopG, PowUnopG::unop_exp_tag, LatePowUnopActions, DiagCtx>);
+static_assert(peg::TypedRuleFor<PowUnopG, PowUnopG::wrap_tag, LatePowUnopActions, DiagCtx>);
+
+TEST_CASE("recognition R2: Reducer seeds break pure type cycles without ACT or RULE anchors")
+{
+    PowUnopActionsA a;
+    {
+        std::string src = "2^3";
+        DiagCtx ctx{src};
+        auto v = PowUnopG::parse(ctx, a);
+        REQUIRE(v.has_value());
+        CHECK(v->val == 6);
+        CHECK(ctx.mark() == 3u);
+    }
+    {
+        std::string src = "2^3";
+        DiagCtx ctx{src};
+        auto p = PowUnopG::parse(ctx);
+        REQUIRE(static_cast<bool>(p));
+        CHECK(p.reduce(a).val == 6);
+    }
+    {
+        std::string src = "-2^3";
+        DiagCtx ctx{src};
+        auto v = PowUnopG::parse(PowUnopG::unop_exp, ctx, a);
+        REQUIRE(v.has_value());
+        CHECK(v->val == 106);
+    }
+
+    PowUnopActionsB b;
+    {
+        std::string src = "2^3";
+        DiagCtx ctx{src};
+        auto v = PowUnopG::parse(ctx, b);
+        REQUIRE(v.has_value());
+        CHECK(v->val == 6);
+        CHECK(b.pow_calls == 2); // outer pow_exp and inner pow_exp inside unop_exp
+    }
+    {
+        std::string src = "7";
+        DiagCtx ctx{src};
+        auto w = PowUnopG::parse(PowUnopG::wrap, ctx, b);
+        REQUIRE(w.has_value());
+        CHECK(w->val == 7);
+        CHECK(b.pow_calls == 2); // wrap is transparent: pow Reducer not called
+    }
+}
+
+// 2. ResultOnlyReducer on pure transparent cycles (direct root queries) and void.
+struct PureTransCycleG : peg::recognition_grammar<PureTransCycleG>
+{
+    RULE(cyc_a) { return cyc_b >> ch('x'); };
+    RULE(cyc_b) { return cyc_a; };
+    PEG_START(cyc_a);
+};
+
+struct TransCycleSeedA
+{
+    peg::ResultOnlyReducer<long long> reducer(PureTransCycleG::cyc_a_tag) { return {}; }
+};
+
+struct TransCycleNoSeed
+{};
+
+struct TransCycleWrongSeed
+{
+    peg::ResultOnlyReducer<long long> reducer(PureTransCycleG::cyc_b_tag) { return {}; }
+};
+
+static_assert(
+    peg::TypedRuleFor<PureTransCycleG, PureTransCycleG::cyc_a_tag, TransCycleSeedA, DiagCtx>);
+static_assert(
+    peg::TypedRuleFor<PureTransCycleG, PureTransCycleG::cyc_b_tag, TransCycleSeedA, DiagCtx>);
+static_assert(std::is_same_v<peg::rule_semantic_value_t<PureTransCycleG,
+                                                        PureTransCycleG::cyc_a_tag,
+                                                        TransCycleSeedA,
+                                                        DiagCtx>,
+                             long long>);
+static_assert(std::is_same_v<peg::rule_semantic_value_t<PureTransCycleG,
+                                                        PureTransCycleG::cyc_b_tag,
+                                                        TransCycleSeedA,
+                                                        DiagCtx>,
+                             long long>);
+static_assert(
+    !peg::TypedRuleFor<PureTransCycleG, PureTransCycleG::cyc_a_tag, TransCycleNoSeed, DiagCtx>);
+static_assert(
+    !peg::TypedRuleFor<PureTransCycleG, PureTransCycleG::cyc_b_tag, TransCycleNoSeed, DiagCtx>);
+static_assert(
+    peg::TypedRuleFor<PureTransCycleG, PureTransCycleG::cyc_a_tag, TransCycleWrongSeed, DiagCtx>);
+
+struct MixedTransG : peg::recognition_grammar<MixedTransG>
+{
+    RULE(base) { return +tok(digit); };
+    RULE(node) { return (node >> ch('x')) | base; };
+    PEG_START(node);
+};
+
+struct MixedTransWrongSeed
+{
+    peg::ResultOnlyReducer<long long> reducer(MixedTransG::node_tag) { return {}; }
+};
+
+static_assert(peg::TypedRuleFor<MixedTransG, MixedTransG::base_tag, MixedTransWrongSeed, DiagCtx>);
+static_assert(!peg::TypedRuleFor<MixedTransG, MixedTransG::node_tag, MixedTransWrongSeed, DiagCtx>);
+
+struct VoidCycleG : peg::recognition_grammar<VoidCycleG>
+{
+    RULE(v_a) { return v_b; };
+    RULE(v_b) { return v_a; };
+    PEG_START(v_a);
+};
+
+struct VoidCycleSeed
+{
+    peg::ResultOnlyReducer<void> reducer(VoidCycleG::v_a_tag) { return {}; }
+};
+
+static_assert(peg::TypedRuleFor<VoidCycleG, VoidCycleG::v_a_tag, VoidCycleSeed, DiagCtx>);
+static_assert(peg::TypedRuleFor<VoidCycleG, VoidCycleG::v_b_tag, VoidCycleSeed, DiagCtx>);
+static_assert(std::is_void_v<
+              peg::rule_semantic_value_t<VoidCycleG, VoidCycleG::v_a_tag, VoidCycleSeed, DiagCtx>>);
+static_assert(
+    std::is_same_v<decltype(peg::detail::reducer_seed_box<VoidCycleSeed, VoidCycleG::v_a_tag>()),
+                   peg::detail::box<void>>);
+
+// All VoidG rules on `both` carry static seeds (including void seed on `side`),
+// so relaxation produces an empty Map and still verifies.
+static_assert(peg::detail::InferenceData<VoidG, VoidG::both_tag, DiagCtx, VoidActions>::ok);
+static_assert(
+    std::is_same_v<
+        typename peg::detail::InferenceData<VoidG, VoidG::both_tag, DiagCtx, VoidActions>::map,
+        peg::detail::typelist<>>);
+
+struct RoRunG : peg::recognition_grammar<RoRunG>
+{
+    RULE(child) { return +tok(digit); };
+    RULE(wrap) { return child; };
+    PEG_START(wrap);
+};
+
+struct RoRunActions
+{
+    struct ChildReducer
+    {
+        long long operator()(peg::Span, const std::vector<char>& d)
+        {
+            long long n = 0;
+            for (char c : d) {
+                n = n * 10 + (c - '0');
+            }
+            return n;
+        }
+    };
+
+    int wrap_selector_calls = 0;
+
+    ChildReducer reducer(RoRunG::child_tag) { return {}; }
+    peg::ResultOnlyReducer<long long> reducer(RoRunG::wrap_tag)
+    {
+        ++wrap_selector_calls;
+        return {};
+    }
+};
+
+static_assert(peg::TypedRuleFor<RoRunG, RoRunG::wrap_tag, RoRunActions, DiagCtx>);
+
+TEST_CASE("recognition R2: ResultOnlyReducer seeds without being called at runtime")
+{
+    std::string src = "123";
+    DiagCtx ctx{src};
+    RoRunActions act;
+    auto v = RoRunG::parse(ctx, act);
+    REQUIRE(v.has_value());
+    CHECK(*v == 123);
+    CHECK(act.wrap_selector_calls == 0); // wrap branch is transparent_one
+
+    ctx.reset(0);
+    auto p = RoRunG::parse(ctx);
+    REQUIRE(static_cast<bool>(p));
+    CHECK(p.reduce(act) == 123);
+    CHECK(act.wrap_selector_calls == 0);
+}
+
+// 4. Selected-mode verification precision and selector/call value categories.
+struct FlexG : peg::recognition_grammar<FlexG>
+{
+    RULE(num) { return +tok(digit); };
+    RULE(flex) { return (num >> ch(',') >> num) | num; };
+    PEG_START(flex);
+};
+
+struct FlexActions
+{
+    struct NumReducer
+    {
+        long long operator()(peg::Span, const std::vector<char>& d)
+        {
+            long long n = 0;
+            for (char c : d) {
+                n = n * 10 + (c - '0');
+            }
+            return n;
+        }
+    };
+    struct FlexReducer
+    {
+        using result_type = long long;
+        int* calls;
+
+        long long operator()(peg::Span, long long a, long long b) const
+        {
+            ++*calls;
+            return a + b;
+        }
+        // Never selected by any flex branch: returns double != seed, must NOT
+        // be checked against seed and never called at runtime.
+        double operator()(peg::Span, std::string) const { return 0.5; }
+    };
+
+    int local_calls = 0;
+    int flex_selector_calls = 0;
+
+    NumReducer reducer(FlexG::num_tag) { return {}; }
+    FlexReducer reducer(FlexG::flex_tag)
+    {
+        ++flex_selector_calls;
+        return FlexReducer{&local_calls};
+    }
+};
+
+static_assert(
+    peg::detail::RuleReducerInvocable<FlexActions, FlexG::flex_tag, long long, long long>);
+static_assert(!peg::detail::RuleReducerInvocable<FlexActions, FlexG::flex_tag, long long>);
+static_assert(peg::TypedRuleFor<FlexG, FlexG::flex_tag, FlexActions, DiagCtx>);
+
+TEST_CASE("recognition R2: verification checks selected call mode, not unselected operator()")
+{
+    FlexActions act;
+    {
+        std::string src = "7";
+        DiagCtx ctx{src};
+        auto v = FlexG::parse(ctx, act);
+        REQUIRE(v.has_value());
+        CHECK(*v == 7); // transparent_one passes through long long matching seed
+        CHECK(act.local_calls == 0);
+        CHECK(act.flex_selector_calls == 0);
+    }
+    {
+        std::string src = "7,8";
+        DiagCtx ctx{src};
+        auto v = FlexG::parse(ctx, act);
+        REQUIRE(v.has_value());
+        CHECK(*v == 15);
+        CHECK(act.local_calls == 1);
+        CHECK(act.flex_selector_calls == 1);
+    }
+}
+
+struct StrictBadSeedG : peg::recognition_grammar<StrictBadSeedG>
+{
+    RULE(num) { return +tok(digit); };
+    RULE(rec) { return (rec >> ch('+') >> num) | num; };
+    PEG_START(rec);
+};
+
+struct StrictBadSeedActions
+{
+    struct NumReducer
+    {
+        long long operator()(peg::Span, const std::vector<char>&) { return 1; }
+    };
+    struct RecReducer
+    {
+        using result_type = long long;
+        long long operator()(peg::Span, long long n) { return n; }
+        int operator()(peg::Span, long long a, long long b) { return static_cast<int>(a + b); }
+    };
+
+    NumReducer reducer(StrictBadSeedG::num_tag) { return {}; }
+    RecReducer reducer(StrictBadSeedG::rec_tag) { return {}; }
+};
+
+// Binary overload is invocable for (long long, long long): branch enters reduce
+// mode (not transparent fallback), so its int return mismatches long long seed.
+static_assert(
+    peg::detail::
+        RuleReducerInvocable<StrictBadSeedActions, StrictBadSeedG::rec_tag, long long, long long>);
+static_assert(std::is_same_v<peg::detail::reducer_call_result_t<StrictBadSeedActions,
+                                                                StrictBadSeedG::rec_tag,
+                                                                long long,
+                                                                long long>,
+                             int>);
+static_assert(
+    !peg::TypedRuleFor<StrictBadSeedG, StrictBadSeedG::rec_tag, StrictBadSeedActions, DiagCtx>);
+
+// Selector result cvref vs Reducer operator() cvref/ref-qualifier probes.
+struct VcCatG : peg::recognition_grammar<VcCatG>
+{
+    RULE(num) { return +tok(digit); };
+    RULE(pair_v) { return num >> ch(',') >> num; };
+    PEG_START(pair_v);
+};
+
+struct VcNumReducer
+{
+    long long operator()(peg::Span, const std::vector<char>& d)
+    {
+        long long n = 0;
+        for (char c : d) {
+            n = n * 10 + (c - '0');
+        }
+        return n;
+    }
+};
+
+struct NonConstPairReducer
+{
+    int hits = 0;
+    long long operator()(peg::Span, long long, long long)
+    {
+        ++hits;
+        return 11;
+    }
+};
+
+struct ConstRefSelActions
+{
+    NonConstPairReducer red;
+    const NonConstPairReducer& reducer(VcCatG::pair_v_tag) { return red; }
+    VcNumReducer reducer(VcCatG::num_tag) { return {}; }
+};
+
+struct MutRefSelActions
+{
+    NonConstPairReducer red;
+    NonConstPairReducer& reducer(VcCatG::pair_v_tag) { return red; }
+    VcNumReducer reducer(VcCatG::num_tag) { return {}; }
+};
+
+struct AmpLvalueReducer
+{
+    long long operator()(peg::Span, long long, long long) & { return 1; }
+};
+
+struct ByValAmpSelActions
+{
+    AmpLvalueReducer reducer(VcCatG::pair_v_tag) { return {}; }
+    VcNumReducer reducer(VcCatG::num_tag) { return {}; }
+};
+
+struct ConstNoexReducer
+{
+    long long operator()(peg::Span, long long, long long) const noexcept { return 42; }
+};
+
+struct ByValConstSelActions
+{
+    ConstNoexReducer reducer(VcCatG::pair_v_tag) { return {}; }
+    VcNumReducer reducer(VcCatG::num_tag) { return {}; }
+};
+
+struct RvArgReducer
+{
+    long long operator()(peg::Span, long long&& a, const long long& b) const { return a * 10 + b; }
+};
+
+struct RvArgSelActions
+{
+    RvArgReducer reducer(VcCatG::pair_v_tag) { return {}; }
+    VcNumReducer reducer(VcCatG::num_tag) { return {}; }
+};
+
+// All probes below use 2-arg rules (or direct concept checks), so a failed
+// invocable probe can never be masked by transparent_one fallback.
+static_assert(
+    !peg::detail::
+        RuleReducerInvocable<ConstRefSelActions, VcCatG::pair_v_tag, long long, long long>);
+static_assert(!peg::TypedRuleFor<VcCatG, VcCatG::pair_v_tag, ConstRefSelActions, DiagCtx>);
+static_assert(!peg::TypedRuleFor<VcCatG, VcCatG::pair_v_tag, const ConstRefSelActions&, DiagCtx>);
+
+static_assert(
+    peg::detail::RuleReducerInvocable<MutRefSelActions, VcCatG::pair_v_tag, long long, long long>);
+static_assert(peg::TypedRuleFor<VcCatG, VcCatG::pair_v_tag, MutRefSelActions, DiagCtx>);
+static_assert(peg::TypedRuleFor<VcCatG, VcCatG::pair_v_tag, const MutRefSelActions&, DiagCtx>);
+
+static_assert(
+    !peg::detail::
+        RuleReducerInvocable<ByValAmpSelActions, VcCatG::pair_v_tag, long long, long long>);
+static_assert(!peg::TypedRuleFor<VcCatG, VcCatG::pair_v_tag, ByValAmpSelActions, DiagCtx>);
+
+static_assert(std::is_same_v<
+              decltype(peg::detail::reducer_seed_box<ByValConstSelActions, VcCatG::pair_v_tag>()),
+              peg::detail::box<long long>>);
+static_assert(peg::TypedRuleFor<VcCatG, VcCatG::pair_v_tag, ByValConstSelActions, DiagCtx>);
+
+static_assert(std::is_same_v<
+              peg::detail::
+                  reducer_call_result_t<RvArgSelActions, VcCatG::pair_v_tag, long long, long long>,
+              long long>);
+static_assert(peg::TypedRuleFor<VcCatG, VcCatG::pair_v_tag, RvArgSelActions, DiagCtx>);
+
+TEST_CASE("recognition R2: selector cvref and Reducer operator() value categories match runtime")
+{
+    {
+        std::string src = "2,3";
+        DiagCtx ctx{src};
+        MutRefSelActions act;
+        auto p = VcCatG::parse(ctx);
+        REQUIRE(static_cast<bool>(p));
+        CHECK(p.reduce(act) == 11);
+        CHECK(act.red.hits == 1); // mutations land on Actions member Reducer
+        ctx.reset(0);
+        auto v = VcCatG::parse(ctx, act);
+        REQUIRE(v.has_value());
+        CHECK(*v == 11);
+        CHECK(act.red.hits == 2); // persistent state across separate reductions
+    }
+    {
+        std::string src = "2,3";
+        DiagCtx ctx{src};
+        ByValConstSelActions act;
+        auto v = VcCatG::parse(ctx, act);
+        REQUIRE(v.has_value());
+        CHECK(*v == 42); // prvalue temporary Reducer with const noexcept operator()
+    }
+    {
+        std::string src = "2,3";
+        DiagCtx ctx{src};
+        RvArgSelActions act;
+        auto v = VcCatG::parse(ctx, act);
+        REQUIRE(v.has_value());
+        CHECK(*v == 23); // long long&& first arg, const long long& second arg
+    }
+}
+
+// 5. Root anchor/seed no longer short-circuits reachable graph verification.
+struct ShortCircG : peg::recognition_grammar<ShortCircG>
+{
+    RULE(num) { return +tok(digit); };
+    RULE(bad_child) { return num >> ch(',') >> num; };
+    RULE(root_anchor, long long) { return bad_child; };
+    RULE(seeded_root) { return bad_child; };
+    PEG_START(root_anchor);
+};
+
+struct BadChildSeedActions
+{
+    struct NumReducer
+    {
+        long long operator()(peg::Span, const std::vector<char>&) { return 1; }
+    };
+    struct BadChildReducer
+    {
+        using result_type = long long;
+        int operator()(peg::Span, long long a, long long b) { return static_cast<int>(a + b); }
+    };
+    struct SeededRootReducer
+    {
+        long long operator()(peg::Span, long long n) { return n; }
+    };
+
+    NumReducer reducer(ShortCircG::num_tag) { return {}; }
+    BadChildReducer reducer(ShortCircG::bad_child_tag) { return {}; }
+    SeededRootReducer reducer(ShortCircG::seeded_root_tag) { return {}; }
+};
+
+struct GoodChildActions
+{
+    struct NumReducer
+    {
+        long long operator()(peg::Span, const std::vector<char>& d)
+        {
+            long long n = 0;
+            for (char c : d) {
+                n = n * 10 + (c - '0');
+            }
+            return n;
+        }
+    };
+    struct GoodChildReducer
+    {
+        long long operator()(peg::Span, long long a, long long b) { return a + b; }
+    };
+    struct SeededRootReducer
+    {
+        long long operator()(peg::Span, long long n) { return n; }
+    };
+
+    NumReducer reducer(ShortCircG::num_tag) { return {}; }
+    GoodChildReducer reducer(ShortCircG::bad_child_tag) { return {}; }
+    SeededRootReducer reducer(ShortCircG::seeded_root_tag) { return {}; }
+};
+
+template<class R, class A>
+concept CanTableReduceCall = requires(R& r, A& a) { r.reduce(a); };
+
+template<class G, class Tag, class A>
+concept CanRuleShortcutParse =
+    requires(peg::rule_ref<Tag> r, DiagCtx& c, A& a) { G::parse(r, c, a); };
+
+template<class G, class Tag, class A>
+concept CanFreeShortcutParse = requires(DiagCtx& c, A& a) { peg::parse_recognition<G, Tag>(c, a); };
+
+static_assert(peg::TypedRuleFor<ShortCircG, ShortCircG::bad_child_tag, GoodChildActions, DiagCtx>);
+static_assert(
+    !peg::TypedRuleFor<ShortCircG, ShortCircG::bad_child_tag, BadChildSeedActions, DiagCtx>);
+static_assert(
+    !peg::TypedRuleFor<ShortCircG, ShortCircG::root_anchor_tag, BadChildSeedActions, DiagCtx>);
+static_assert(
+    !peg::TypedRuleFor<ShortCircG, ShortCircG::seeded_root_tag, BadChildSeedActions, DiagCtx>);
+static_assert(
+    peg::TypedRuleFor<ShortCircG, ShortCircG::root_anchor_tag, GoodChildActions, DiagCtx>);
+static_assert(
+    peg::TypedRuleFor<ShortCircG, ShortCircG::seeded_root_tag, GoodChildActions, DiagCtx>);
+
+using ShortCircTable = peg::ParseResult<ShortCircG, ShortCircG::root_anchor_tag, DiagCtx>;
+static_assert(!CanTableReduceCall<ShortCircTable, BadChildSeedActions>);
+static_assert(CanTableReduceCall<ShortCircTable, GoodChildActions>);
+static_assert(!CanRuleShortcutParse<ShortCircG, ShortCircG::root_anchor_tag, BadChildSeedActions>);
+static_assert(CanRuleShortcutParse<ShortCircG, ShortCircG::root_anchor_tag, GoodChildActions>);
+static_assert(!CanFreeShortcutParse<ShortCircG, ShortCircG::root_anchor_tag, BadChildSeedActions>);
+static_assert(CanFreeShortcutParse<ShortCircG, ShortCircG::root_anchor_tag, GoodChildActions>);
+
+TEST_CASE("recognition R2: bad reachable seeded child rejected cleanly even for anchored root")
+{
+    std::string src = "1,2";
+    DiagCtx ctx{src};
+    GoodChildActions good;
+    auto v = ShortCircG::parse(ShortCircG::root_anchor, ctx, good);
+    REQUIRE(v.has_value());
+    CHECK(*v == 3);
+}
+
+// 6. Template / overload Reducers late deduction; result_type + auto operator().
+struct LateG : peg::recognition_grammar<LateG>
+{
+    RULE(base) { return +tok(digit); };
+    RULE(add) { return base >> ch('+') >> base; };
+    PEG_START(add);
+};
+
+struct GenLambdaLateActions
+{
+    struct BaseReducer
+    {
+        long long operator()(peg::Span, const std::vector<char>& d)
+        {
+            long long n = 0;
+            for (char c : d) {
+                n = n * 10 + (c - '0');
+            }
+            return n;
+        }
+    };
+
+    BaseReducer reducer(LateG::base_tag) { return {}; }
+    auto reducer(LateG::add_tag)
+    {
+        return [](peg::Span, auto a, auto b) -> long long {
+            return a + b;
+        };
+    }
+};
+
+struct AutoWithResultTypeReducer
+{
+    using result_type = long long;
+    template<class A, class B>
+    auto operator()(peg::Span, A a, B b) const
+    {
+        return a + b;
+    }
+};
+
+struct AutoWithSeedActions
+{
+    GenLambdaLateActions::BaseReducer reducer(LateG::base_tag) { return {}; }
+    AutoWithResultTypeReducer reducer(LateG::add_tag) { return {}; }
+};
+
+static_assert(
+    std::is_same_v<decltype(peg::detail::reducer_seed_box<GenLambdaLateActions, LateG::add_tag>()),
+                   peg::detail::no_value>);
+static_assert(
+    std::is_same_v<decltype(peg::detail::reducer_seed_box<AutoWithSeedActions, LateG::add_tag>()),
+                   peg::detail::box<long long>>);
+static_assert(peg::TypedRuleFor<LateG, LateG::add_tag, GenLambdaLateActions, DiagCtx>);
+static_assert(peg::TypedRuleFor<LateG, LateG::add_tag, AutoWithSeedActions, DiagCtx>);
+
+TEST_CASE("recognition R2: generic lambda late relaxation and result_type with auto operator()")
+{
+    std::string src = "20+22";
+    DiagCtx ctx{src};
+    GenLambdaLateActions gen;
+    auto v1 = LateG::parse(ctx, gen);
+    REQUIRE(v1.has_value());
+    CHECK(*v1 == 42);
+
+    ctx.reset(0);
+    AutoWithSeedActions auto_seed;
+    auto v2 = LateG::parse(ctx, auto_seed);
+    REQUIRE(v2.has_value());
+    CHECK(*v2 == 42);
+}
+
+// 7. Runtime selector execution order, frequency and side effects.
+struct SelOrderG : peg::recognition_grammar<SelOrderG>
+{
+    RULE(leaf_n) { return +tok(digit); };
+    RULE(trans) { return leaf_n; };
+    RULE(top) { return leaf_n >> ch(',') >> trans; };
+    PEG_START(top);
+};
+
+struct SelOrderActions
+{
+    struct LeafReducer
+    {
+        std::vector<char>* events;
+        long long operator()(peg::Span, const std::vector<char>& d)
+        {
+            events->push_back('l'); // operator() runs after selector
+            long long n = 0;
+            for (char c : d) {
+                n = n * 10 + (c - '0');
+            }
+            return n;
+        }
+    };
+    struct TopReducer
+    {
+        std::vector<char>* events;
+        long long operator()(peg::Span, long long a, long long b)
+        {
+            events->push_back('t');
+            return a + b;
+        }
+    };
+
+    std::vector<char> selector_events;
+    int trans_selector_calls = 0;
+
+    LeafReducer reducer(SelOrderG::leaf_n_tag)
+    {
+        selector_events.push_back('L');
+        return LeafReducer{&selector_events};
+    }
+    peg::ResultOnlyReducer<long long> reducer(SelOrderG::trans_tag)
+    {
+        ++trans_selector_calls;
+        return {};
+    }
+    TopReducer reducer(SelOrderG::top_tag)
+    {
+        selector_events.push_back('T');
+        return TopReducer{&selector_events};
+    }
+};
+
+static_assert(peg::TypedRuleFor<SelOrderG, SelOrderG::top_tag, SelOrderActions, DiagCtx>);
+
+TEST_CASE("recognition R2: selector executes once per invoked Reducer branch in post-order")
+{
+    std::string src = "2,3";
+    DiagCtx ctx{src};
+    SelOrderActions act;
+    (void)peg::rule_semantic_value_t<SelOrderG, SelOrderG::top_tag, SelOrderActions, DiagCtx>{};
+    CHECK(act.selector_events.empty()); // static queries never execute selector
+
+    auto v = SelOrderG::parse(ctx, act);
+    REQUIRE(v.has_value());
+    CHECK(*v == 5);
+    // Two leaf_n reductions (selectors L, l, then L, l), transparent trans runs
+    // no selector and no Reducer, then top terminal runs selector T then t.
+    CHECK(act.selector_events == std::vector<char>{'L', 'l', 'L', 'l', 'T', 't'});
+    CHECK(act.trans_selector_calls == 0);
+
+    ctx.reset(0);
+    auto p = SelOrderG::parse(ctx);
+    REQUIRE(static_cast<bool>(p));
+    act.selector_events.clear();
+    CHECK(p.reduce(act) == 5);
+    CHECK(
+        act.selector_events ==
+        std::vector<char>{'L', 'l', 'L', 'l', 'T', 't'}); // selector runs per reduction, not cached
+    CHECK(act.trans_selector_calls == 0);
 }
 
 } // namespace

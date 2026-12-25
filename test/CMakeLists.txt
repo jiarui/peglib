@@ -140,7 +140,9 @@ foreach(_mode IN ITEMS 1 2 3)
 endforeach()
 
 # RecognitionTable R2 reduction / seal compile-scale and clang-tidy probes.
-foreach(_mode IN ITEMS 1 2 3)
+# Modes 5 and 6 compare an anchored root vs an unanchored root over the same
+# 80-rule 8-tier DAG subgraph (unified full-graph verification baseline).
+foreach(_mode IN ITEMS 1 2 3 5 6)
     add_library(peglib_recognition_r2_probe_${_mode} OBJECT
         perf/recognition_r2_probe.cpp)
     target_link_libraries(peglib_recognition_r2_probe_${_mode}

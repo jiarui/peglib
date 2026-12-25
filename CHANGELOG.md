@@ -22,19 +22,35 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `invariants_hold()` table. `parse(ctx, actions)` reduces directly from the working root without
   sealing or copying the table; failed recognition runs zero Actions and returns `nullopt`/`false`.
   `ParseResult` adds read-only `table()` and throws `logic_error` on `reduce` of an empty result.
-- Typed Actions runtime reduction (`semantic_reduce_typed.h`) traverses unbound AST types and
-  `BodyItem`s, looks up every child rule's result type by pure lookup in one shared
-  `InferenceData::map` per top-level query, evaluates children strictly left to right and forwards
-  arguments as xvalues without boxing or per-rule temporary vectors (move-only and `void` results
-  supported). Branch call classification (`BranchCallMode`) is shared between compile-time
-  `branch_outcome` and runtime reduction, including a separated-list single `vector<Item>` fallback
-  (after normal positional `reduce`, before transparent 1/0-argument branches). Optional typed
-  `Actions::template result_type<Tag>` rule result hints (`peg::detail::action_result_hint_t`)
-  resolve after `RULE(name, T)` anchors and before `Map`, never enter `Map`, and are branch-verified
-  in `rule_verified`, enabling full `LuaParser` typed deduction without editing its rules.
-  Type deduction splits into `semantic_node_types.h` and `semantic_type_deduce.h` (all names still
-  reachable via `semantic_reduce_typed.h`); `node_value`/`branch_args_of` gained unbound `rule_ref`
-  and `lexeme` support so `bound_rule` class bodies are never instantiated during reduction.
+- Typed Actions use a single reduction entry point `actions.reducer(Tag{})(peg::Span, args...)`:
+  `actions.reducer` selects a per-tag Reducer object by `Tag` alone, and that Reducer is then called
+  with `(Span, args...)` (positionally, or with one flat `vector<Item>` in the separated-list mode).
+  Static rule result seeds come from `Reducer::result_type` (supports templated/overloaded/`auto`
+  `operator()`) or, when there is no `result_type`, from a single non-template `operator()` with an
+  explicit (non-`auto`) return type (including lambdas with `-> R`). `peg::ResultOnlyReducer<R>` (with
+  `void` supported) supplies only a seed for transparent rules/cycles whose branches stay on
+  `transparent_one`/`transparent_zero` and never call a Reducer. Seeds resolve after `RULE(name, T)`
+  anchors and before `Map` (`box<R>`/`no_value` representation also supports `void` seeds), never
+  enter `Map`, and keep lookup monotone. Shared `peg::detail::reducer_call_result_t` and
+  `RuleReducerInvocable` (`semantic_actions.h`, which also hosts `box`/`no_value`/`boxed`) keep
+  selector cvref and xvalue argument probing identical to runtime invocation. For non-fixed
+  `value_type` Actions, `rule_box` always runs shared `InferenceData` verification (`lookup_rule` for
+  the root type plus `AllRulesVerified` over all reachable rules) instead of short-circuiting on
+  anchored/seeded roots; verification checks the outcome of each branch's actually selected call
+  mode (`AllBranchesMatch` strict type equality for Reducer calls, transparent value/`void` for
+  transparent branches), not unselected `operator()` overloads. A selector `reducer(Tag{})` is
+  executed once per `reduce`/`separated_list` branch invocation after that branch's child values
+  are computed (never for transparent branches and never for compile-time seed lookup).
+  Runtime reduction (`semantic_reduce_typed.h`) traverses unbound AST types and `BodyItem`s,
+  looks up every child rule's result type by pure lookup in one shared `InferenceData::map` per
+  top-level query, evaluates children strictly left to right and forwards arguments as xvalues
+  without boxing or per-rule temporary vectors (move-only and `void` results supported). Branch
+  call classification (`BranchCallMode`) is shared between compile-time `branch_outcome` and
+  runtime reduction, including a separated-list single `vector<Item>` fallback (after normal
+  positional Reducer call, before transparent 1/0-argument branches). Type deduction lives in
+  `semantic_node_types.h` and `semantic_type_deduce.h` (all names still reachable via
+  `semantic_reduce_typed.h`); `node_value`/`branch_args_of` support unbound `rule_ref` and
+  `lexeme` so `bound_rule` class bodies are never instantiated during reduction.
 - Fixed `value_type` Actions reduction adds `ReductionArena<V>` (in `semantic_actions.h`) with RAII
   reverse-order rollback, `FixedValueReducer` and helpers (`semantic_value_items.h`,
   `semantic_reduce_value.h`), and static dispatch `enter` → `reduce_custom` (with cursor
@@ -55,25 +71,37 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   default-step `maximum step limit` notes drop to 0, and the yueshi AST probe peak working set drops
   from ~2.10 GB to ~1.07 GB.
 - yueshi bridge `yueshi/include/lua/recognition_actions.h` (header-only, no changes to existing
-  yueshi sources): `LuaAstActions` (typed, wraps existing AST `ACT` lambdas with exact `requires`
-  constraints plus one-line `result_type = AstNode` hint) and `LuaBytecodeActions` (fixed
+  yueshi sources): `LuaAstActions` (typed, returns per-tag `ActReducer<Tag>` functors via
+  `reducer(Tag)` that wrap existing AST `ACT` lambdas with exact `requires` constraints and
+  `using result_type = AstNode`, while `RULE(name, T)` anchors on non-`AstNode` rules still win)
+  and `LuaBytecodeActions` (fixed
   `value_type`, wraps `BytecodeBackend` hooks and re-implements its 10 `custom_rule` folds over
   `EntryCursor`), plus `parse_ast_recognition_*` and `compile_bytecode_recognition` helpers
   (the compiler wrapper catches lowering errors into `result.errors` like `compile_bytecode`;
   underlying parse/reduce APIs propagate exceptions unchanged).
-- Tests, probes and scale baseline: new `peglib_recognition_reduce_test` (20 cases / 14,298
-  assertions, including 3,600 random groups differential against legacy `parse_ast`, seal/memo
-  sharing, multi-consumer, exceptions with reverse destruction) and `yueshi_lua_recognition_test`
-  (7 cases / 1,220 assertions: curated + all 33 official Lua 5.4.8 corpus `.lua` files AST
-  S-expression differential; recursive `Prototype` fingerprint equality over code, lines,
-  constants, upvalues, locals and children plus `verify`; VM execution differential; shared sealed
-  table AST+bytecode consumers; zero Actions on failed recognition or non-full chunk). Added three
-  `peglib_recognition_r2_probe_1/2/3` OBJECT targets (in default `ALL`, also clang-tidy TUs) and
-  `test/perf/recognition_r2_scale.ps1` (modes 1–3 plus yueshi AST mode 4). On MSVC 19.51 Release
-  (6/6 targeted CTest), Debug (3/3 core CTest) and ASan (4/4 recognition and yueshi CTest, 0 ASan
-  reports), R0 (16/279) and R1 (31 / 2,460,924) regressions, clang-tidy 22.1.3 (0 diagnostics on
-  new/modified headers), single-header `/W4 /WX` without `/bigobj`, clang-format/ASCII and
-  old-target touch zero-rebuild checks pass; details and numbers in `docs/plan/RECOGNITION_TABLE.md` §14.
+- Tests, probes and scale baseline: `peglib_recognition_reduce_test` (27 cases / 14,352 doctest
+  assertions plus extensive compile-time `static_assert` matrices, including 3,600 random groups
+  differential against legacy `parse_ast`, seal/memo sharing, multi-consumer, exceptions with
+  reverse destruction, pure type-cycle and pure transparent-cycle seed bootstrapping,
+  result-only/`void` seeds, selector/Reducer value categories, selected-mode verification bounds
+  and root short-circuit regressions) and `yueshi_lua_recognition_test` (7 cases / 1,220
+  assertions: curated + all 33 official Lua 5.4.8 corpus `.lua` files AST S-expression
+  differential; recursive `Prototype` fingerprint equality over code, lines, constants,
+  upvalues, locals and children plus `verify`; VM execution differential; shared sealed table
+  AST+bytecode consumers; zero Actions on failed recognition or non-full chunk).
+  `peglib_recognition_r2_probe_1/2/3/5/6` OBJECT targets are in default `ALL` and double as
+  clang-tidy TUs; modes 5 (`anchored_dag`) and 6 (`unanchored_dag`) compare an anchored
+  `RULE(name, T)` root against an unanchored root over the same 80-rule 8-tier DAG subgraph, and
+  `test/perf/recognition_r2_scale.ps1` measures modes 1/2/3/5/6 plus yueshi AST mode 4. On MSVC
+  19.51 Release (17 targets built with 0 warnings, 6/6 targeted CTest), Debug `/W4 /WX` (14 peglib
+  test/probe targets with 0 warnings and C4702/C4717, 3/3 peglib recognition CTest; yueshi Debug
+  target excluded because unchanged legacy `bytecode_backend.h` has Debug-only C4702) and ASan
+  (4/4 recognition and yueshi CTest, 0 ASan reports, all 4 executables verified importing the
+  ASan runtime DLL), R0 (16/279) and R1 (31 / 2,460,924) regressions, clang-tidy 22.1.3 (0
+  diagnostics and 0 step-limit notes on modes 1/2/3/5/6 and the yueshi bridge), single-header
+  `/W4 /WX` without `/bigobj` (19/19), clang-format/ASCII/header-size and old-target touch
+  zero-rebuild checks pass; details and numbers in `docs/plan/RECOGNITION_TABLE.md` §15 (first-round
+  R2 records retained as historical snapshots in §14).
 
 ### Added — RecognitionTable R1 default packrat recognition core (experimental, opt-in)
 

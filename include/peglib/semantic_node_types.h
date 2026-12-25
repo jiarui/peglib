@@ -1,5 +1,6 @@
 // Static type algebra for typed SemanticActions over expression nodes:
-// box/no_value type lists, rule result lookup, node_value and branch_args_of
+// type lists (box/no_value come from semantic_actions.h), rule result lookup,
+// node_value and branch_args_of
 // (for both bound bind_t ASTs and unbound rule_ref/lexeme ASTs), shared branch
 // call classification (normal reduce, separated-list vector, transparent
 // identity/void) and rule-tag reachability collection. Depends only on
@@ -128,15 +129,6 @@ struct UnwrapOuterLexeme<lexeme<A>>
 template<class E>
 using unwrap_outer_lexeme_t = typename UnwrapOuterLexeme<std::remove_cvref_t<E>>::type;
 
-template<class T>
-using box = std::type_identity<T>;
-
-struct no_value
-{};
-
-template<class B>
-concept boxed = requires { typename B::type; };
-
 template<class Tag, class R>
 struct RuleBinding
 {
@@ -194,8 +186,9 @@ using default_rule_context_t = SemanticInputContext<grammar_element_t<G>>;
 
 // Pure table lookup used inside relaxation and at reduction time: never
 // expands other rule bodies. Priority: fixed Actions::value_type, then
-// RULE(name, T) declared anchor, then current map binding. Checking declared
-// before Map guarantees an anchor is never shadowed by an inferred candidate.
+// RULE(name, T) declared anchor, then static Reducer seed (box<R>, R may be
+// void), then current map binding. Checking anchors and seeds before Map
+// guarantees neither is shadowed by an inferred candidate.
 template<class Tag, class Actions, class Map>
 consteval auto lookup_rule()
 {
@@ -203,8 +196,8 @@ consteval auto lookup_rule()
         return box<typename std::remove_cvref_t<Actions>::value_type>{};
     } else if constexpr (!std::is_void_v<tag_declared_t<Tag>>) {
         return box<tag_declared_t<Tag>>{};
-    } else if constexpr (!std::is_void_v<action_result_hint_t<Actions, Tag>>) {
-        return box<action_result_hint_t<Actions, Tag>>{};
+    } else if constexpr (boxed<decltype(reducer_seed_box<Actions, Tag>())>) {
+        return decltype(reducer_seed_box<Actions, Tag>()){};
     } else {
         return find_binding<Tag>(Map{});
     }
@@ -465,15 +458,10 @@ template<class A>
 struct branch_args_of<lexeme<A>> : branch_args_of<A>
 {};
 
-template<class Actions, class Tag, class... Args>
-concept RuleReduceInvocable = requires(std::remove_cvref_t<Actions>& a) {
-    a.reduce(std::declval<Tag>(), std::declval<Span>(), std::declval<Args>()...);
-};
-
 enum class BranchCallMode : unsigned char
 {
-    reduce,           // call actions.reduce with positional branch arguments
-    separated_list,   // call actions.reduce with one flat vector<Item> argument
+    reduce,           // call Tag's Reducer with positional branch arguments
+    separated_list,   // call Tag's Reducer with one flat vector<Item> argument
     transparent_one,  // return the single branch argument unchanged
     transparent_zero, // no reduce: void outcome (R{} for an anchored rule)
     invalid           // branch arguments do not fit any rule outcome
@@ -516,12 +504,12 @@ struct BranchModeForArgs<G, Tag, B, Ctx, Actions, Map, typelist<Args...>>
 {
     static consteval BranchCallMode run()
     {
-        if constexpr (RuleReduceInvocable<Actions, Tag, Args...>) {
+        if constexpr (RuleReducerInvocable<Actions, Tag, Args...>) {
             return BranchCallMode::reduce;
         } else {
             using ListBox = decltype(separated_list_arg_box<G, B, Ctx, Actions, Map>());
             if constexpr (boxed<ListBox>) {
-                if constexpr (RuleReduceInvocable<Actions, Tag, typename ListBox::type>) {
+                if constexpr (RuleReducerInvocable<Actions, Tag, typename ListBox::type>) {
                     return BranchCallMode::separated_list;
                 } else if constexpr (sizeof...(Args) == 1) {
                     return BranchCallMode::transparent_one;
@@ -558,8 +546,7 @@ consteval BranchCallMode branch_call_mode()
 template<class Actions, class Tag, class... Args>
 consteval auto normal_branch_reduce_box(typelist<Args...>)
 {
-    using R = std::remove_cvref_t<decltype(std::declval<std::remove_cvref_t<Actions>&>().reduce(
-        std::declval<Tag>(), std::declval<Span>(), std::declval<Args>()...))>;
+    using R = std::remove_cvref_t<reducer_call_result_t<Actions, Tag, Args...>>;
     return box<R>{};
 }
 
@@ -574,7 +561,7 @@ consteval auto outcome_from_branch_args(no_value)
 template<class Actions, class Tag, class... Args>
 consteval auto outcome_from_branch_args(typelist<Args...>)
 {
-    if constexpr (RuleReduceInvocable<Actions, Tag, Args...>) {
+    if constexpr (RuleReducerInvocable<Actions, Tag, Args...>) {
         return normal_branch_reduce_box<Actions, Tag>(typelist<Args...>{});
     } else if constexpr (sizeof...(Args) == 1) {
         return box<std::remove_cvref_t<typename head<Args...>::type>>{};
@@ -596,8 +583,7 @@ consteval auto branch_outcome()
     } else if constexpr (mode == BranchCallMode::separated_list) {
         using ListBox = decltype(separated_list_arg_box<G, B, Ctx, Actions, Map>());
         using ListArg = typename ListBox::type;
-        using R = std::remove_cvref_t<decltype(std::declval<std::remove_cvref_t<Actions>&>().reduce(
-            std::declval<Tag>(), std::declval<Span>(), std::declval<ListArg>()))>;
+        using R = std::remove_cvref_t<reducer_call_result_t<Actions, Tag, ListArg>>;
         return box<R>{};
     } else if constexpr (mode == BranchCallMode::transparent_one) {
         using B0 = unwrap_outer_lexeme_t<B>;

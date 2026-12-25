@@ -1,7 +1,8 @@
 // SemanticActions contracts independent of grammar ACT members:
-//   - typed Actions: actions.reduce(Tag{}, Span, body values...) with optional
-//     Actions::template result_type<Tag> result hints (deduced in
-//     semantic_type_deduce.h via semantic_node_types.h).
+//   - typed Actions: actions.reducer(Tag{})(Span, body values...), with optional
+//     per-tag Reducer result seeds from Reducer::result_type or a single
+//     non-template explicit-return operator() (deduced in semantic_type_deduce.h
+//     via semantic_node_types.h). ResultOnlyReducer<R> supplies a seed only.
 //   - fixed value_type Actions: enter<Tag>, reduce<Tag>(ActionContext&, EntryView,
 //     ArgRange<V>) and optional reduce_custom/leaf/list/optional/chain hooks.
 // Also provides ActionContext, ArgRange, ReductionArena<V> and the shared checked
@@ -198,6 +199,15 @@ template<class Actions>
 concept FixedValueActions = requires { typename detail::fixed_value_type_t<Actions>; } &&
                             !std::is_void_v<detail::fixed_value_type_t<Actions>>;
 
+// Seed-only Reducer for transparent rules / pure transparent cycles that need a
+// rule result type seed without an operator(). Branches fall back to
+// transparent_one / transparent_zero and must match R under AllBranchesMatch.
+template<class R>
+struct ResultOnlyReducer
+{
+    using result_type = R;
+};
+
 namespace detail
 {
 
@@ -312,29 +322,170 @@ concept ValueChainStepRhsTokHook =
 template<class Tag>
 using tag_declared_t = typename TagDeclared<Tag>::type;
 
-// Optional typed Actions-side per-rule result type hint:
-//   template<class Tag> using result_type = R;   // non-void R
-// Priority in typed lookup is RULE(name, T) declared anchor, then this hint,
-// then the fixed-point relaxation Map. Hints never enter Map, so they resolve
-// immediately during relaxation; rule_verified also checks hint-typed rules'
-// branches via AllBranchesMatch whenever an InferenceData map is verified.
-// Useful when adapting existing grammars without RULE(name, T) anchors.
+template<class T>
+using box = std::type_identity<T>;
+
+struct no_value
+{};
+
+template<class B>
+concept boxed = requires { typename B::type; };
+
+// Reducer object type returned by actions.reducer(Tag{}). type = void means
+// this Tag has no Reducer (selector missing, or selector returns void, e.g. an
+// if constexpr selector without a final else). A Reducer object itself can
+// never have void type, so void is an unambiguous sentinel here.
 template<class Actions, class Tag, class = void>
-struct ActionResultHint
+struct TagReducer
 {
     using type = void;
 };
 
 template<class Actions, class Tag>
-    requires requires { typename std::remove_cvref_t<Actions>::template result_type<Tag>; }
-struct ActionResultHint<Actions, Tag, void>
+struct TagReducer<Actions,
+                  Tag,
+                  std::void_t<decltype(std::declval<std::remove_cvref_t<Actions>&>().reducer(
+                      std::declval<Tag>()))>>
 {
-    using type =
-        std::remove_cvref_t<typename std::remove_cvref_t<Actions>::template result_type<Tag>>;
+    using raw_type =
+        decltype(std::declval<std::remove_cvref_t<Actions>&>().reducer(std::declval<Tag>()));
+    using type = std::conditional_t<std::is_void_v<std::remove_cvref_t<raw_type>>,
+                                    void,
+                                    std::remove_cvref_t<raw_type>>;
 };
 
 template<class Actions, class Tag>
-using action_result_hint_t = typename ActionResultHint<Actions, Tag>::type;
+using tag_reducer_t = typename TagReducer<Actions, Tag>::type;
+
+// Single shared expression for probing and extracting Reducer call results.
+// Runtime reduction evaluates the exact counterpart
+//   actions->reducer(Tag{})(span, std::forward<Vals>(vals)...)
+// on a non-cv Actions lvalue with xvalue arguments (std::declval<Args>() below).
+// Selector result cvref is preserved on the object expression (Red prvalue,
+// Red& or const Red&), so ref-qualified / non-const operator() mismatches are
+// classified identically in static probing and runtime invocation.
+template<class Actions, class Tag, class... Args>
+using reducer_call_result_t = decltype(std::declval<std::remove_cvref_t<Actions>&>().reducer(
+    std::declval<Tag>())(std::declval<Span>(), std::declval<Args>()...));
+
+template<class Actions, class Tag, class... Args>
+concept RuleReducerInvocable =
+    requires { std::declval<reducer_call_result_t<Actions, Tag, Args...>>(); };
+
+// Member function pointer return types for all non-volatile cv/ref/noexcept
+// combinations. Primary template is intentionally undefined: an unsupported
+// qualifier form fails substitution inside std::void_t below.
+template<class M>
+struct MemberFnResult;
+
+template<class R, class C, class... A>
+struct MemberFnResult<R (C::*)(A...)>
+{
+    using type = R;
+};
+template<class R, class C, class... A>
+struct MemberFnResult<R (C::*)(A...) const>
+{
+    using type = R;
+};
+template<class R, class C, class... A>
+struct MemberFnResult<R (C::*)(A...) &>
+{
+    using type = R;
+};
+template<class R, class C, class... A>
+struct MemberFnResult<R (C::*)(A...) const&>
+{
+    using type = R;
+};
+template<class R, class C, class... A>
+struct MemberFnResult<R (C::*)(A...) &&>
+{
+    using type = R;
+};
+template<class R, class C, class... A>
+struct MemberFnResult<R (C::*)(A...) const&&>
+{
+    using type = R;
+};
+template<class R, class C, class... A>
+struct MemberFnResult<R (C::*)(A...) noexcept>
+{
+    using type = R;
+};
+template<class R, class C, class... A>
+struct MemberFnResult<R (C::*)(A...) const noexcept>
+{
+    using type = R;
+};
+template<class R, class C, class... A>
+struct MemberFnResult<R (C::*)(A...) & noexcept>
+{
+    using type = R;
+};
+template<class R, class C, class... A>
+struct MemberFnResult<R (C::*)(A...) const & noexcept>
+{
+    using type = R;
+};
+template<class R, class C, class... A>
+struct MemberFnResult<R (C::*)(A...) && noexcept>
+{
+    using type = R;
+};
+template<class R, class C, class... A>
+struct MemberFnResult<R (C::*)(A...) const && noexcept>
+{
+    using type = R;
+};
+
+template<class Red, class = void>
+struct ReducerResultType
+{
+    static constexpr bool found = false;
+};
+
+template<class Red>
+struct ReducerResultType<Red, std::void_t<typename Red::result_type>>
+{
+    static constexpr bool found = true;
+    using type = std::remove_cvref_t<typename Red::result_type>;
+};
+
+// Extracts box<R> from &Red::operator() only for a single non-template
+// operator() whose member function pointer type matches MemberFnResult.
+// Overloaded / template operator() (and non-class Red) cleanly yield no_value.
+// Contract: this path is ONLY valid for an explicit non-auto return type;
+// taking the address of an auto-return operator() instantiates its body.
+template<class Red, class = void>
+struct ReducerOperatorSeed
+{
+    using box_type = no_value;
+};
+
+template<class Red>
+struct ReducerOperatorSeed<Red,
+                           std::void_t<typename MemberFnResult<decltype(&Red::operator())>::type>>
+{
+    using box_type =
+        box<std::remove_cvref_t<typename MemberFnResult<decltype(&Red::operator())>::type>>;
+};
+
+// Compile-time static seed box for (Actions, Tag): box<R> (R may be void) or
+// no_value. Pure type computation: never executes the selector body at run
+// time and never touches operator() when Red::result_type is present.
+template<class Actions, class Tag>
+consteval auto reducer_seed_box()
+{
+    using Red = tag_reducer_t<Actions, Tag>;
+    if constexpr (std::is_same_v<Red, void>) {
+        return no_value{};
+    } else if constexpr (ReducerResultType<Red>::found) {
+        return box<typename ReducerResultType<Red>::type>{};
+    } else {
+        return typename ReducerOperatorSeed<Red>::box_type{};
+    }
+}
 
 // Shared checked cursor over one entry's BodyItems for typed and fixed-value
 // reduction. Item range indices in BodyItem are relative to body.begin().

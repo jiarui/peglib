@@ -4,8 +4,9 @@
 #   ... -Samples 3 -OutDir build-recognition-r2-scale
 #
 # Same method as recognition_r1_scale.ps1: vcvars64.bat once, then cl.exe
-# directly for RECOGNITION_R2_PROBE_MODE = 1 (typed), 2 (value_type) and
-# 3 (reuse), plus a yueshi AST typed probe (mode 4) measuring full LuaParser
+# directly for RECOGNITION_R2_PROBE_MODE = 1 (typed), 2 (value_type),
+# 3 (reuse), 5 (anchored root + 80-rule DAG) and 6 (unanchored root + same
+# DAG), plus a yueshi AST typed probe (mode 4) measuring full LuaParser
 # typed deduction + reduction instantiation. Flags: /W4 /WX, no /bigobj.
 [CmdletBinding()]
 param(
@@ -69,7 +70,9 @@ $commonFlags = '/nologo /std:c++20 /EHsc /O2 /DNDEBUG /W4 /WX /utf-8'
 $probeModes = @(
     @{ mode = 1; name = 'typed' },
     @{ mode = 2; name = 'value_type' },
-    @{ mode = 3; name = 'reuse' }
+    @{ mode = 3; name = 'reuse' },
+    @{ mode = 5; name = 'anchored_dag' },
+    @{ mode = 6; name = 'unanchored_dag' }
 )
 if (-not $SkipYueshiAst) {
     $probeModes += @{ mode = 4; name = 'yueshi_ast' }

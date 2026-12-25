@@ -64,44 +64,78 @@ struct Calc : peg::recognition_grammar<Calc>
 // all infer AstNode from non-recursive seed branches + branch verification.
 struct AstActions
 {
-    AstNode reduce(Calc::number_tag, peg::Span, const std::vector<char>& digits)
+    struct NumberReducer
     {
-        int n = 0;
-        for (char c : digits) {
-            n = n * 10 + (c - '0');
+        AstNode operator()(peg::Span, const std::vector<char>& digits)
+        {
+            int n = 0;
+            for (char c : digits) {
+                n = n * 10 + (c - '0');
+            }
+            return AstNode{n};
         }
-        return AstNode{n};
-    }
+    };
 
-    AstNode reduce(Calc::term_tag, peg::Span, AstNode first, const std::vector<AstNode>& rest)
+    struct TermReducer
     {
-        for (const AstNode& item : rest) {
-            *first.node += *item.node;
+        AstNode operator()(peg::Span, AstNode first, const std::vector<AstNode>& rest)
+        {
+            for (const AstNode& item : rest) {
+                *first.node += *item.node;
+            }
+            return first;
         }
-        return first;
-    }
+    };
 
-    AstNode reduce(Calc::list_tag, peg::Span, AstNode first, const std::vector<AstNode>& rest)
+    struct ListReducer
     {
-        for (const AstNode& item : rest) {
-            *first.node += *item.node;
+        AstNode operator()(peg::Span, AstNode first, const std::vector<AstNode>& rest)
+        {
+            for (const AstNode& item : rest) {
+                *first.node += *item.node;
+            }
+            return first;
         }
-        return first;
-    }
+    };
 
-    AstNode reduce(Calc::expr_tag, peg::Span, AstNode lhs, AstNode rhs)
+    struct ExprReducer
     {
-        *lhs.node += *rhs.node;
-        return lhs;
-    }
+        AstNode operator()(peg::Span, AstNode lhs, AstNode rhs)
+        {
+            *lhs.node += *rhs.node;
+            return lhs;
+        }
+    };
+
+    NumberReducer reducer(Calc::number_tag) { return {}; }
+    TermReducer reducer(Calc::term_tag) { return {}; }
+    ListReducer reducer(Calc::list_tag) { return {}; }
+    ExprReducer reducer(Calc::expr_tag) { return {}; }
 };
 
 struct IrActions
 {
-    IrNode reduce(Calc::number_tag, peg::Span, const std::vector<char>&) { return {1}; }
-    IrNode reduce(Calc::term_tag, peg::Span, IrNode, const std::vector<IrNode>&) { return {2}; }
-    IrNode reduce(Calc::list_tag, peg::Span, IrNode, const std::vector<IrNode>&) { return {3}; }
-    IrNode reduce(Calc::expr_tag, peg::Span, IrNode, IrNode) { return {4}; }
+    template<class Tag>
+    auto reducer(Tag)
+    {
+        if constexpr (std::is_same_v<Tag, Calc::number_tag>) {
+            return [](peg::Span, const std::vector<char>&) -> IrNode {
+                return {1};
+            };
+        } else if constexpr (std::is_same_v<Tag, Calc::term_tag>) {
+            return [](peg::Span, IrNode, const std::vector<IrNode>&) -> IrNode {
+                return {2};
+            };
+        } else if constexpr (std::is_same_v<Tag, Calc::list_tag>) {
+            return [](peg::Span, IrNode, const std::vector<IrNode>&) -> IrNode {
+                return {3};
+            };
+        } else if constexpr (std::is_same_v<Tag, Calc::expr_tag>) {
+            return [](peg::Span, IrNode, IrNode) -> IrNode {
+                return {4};
+            };
+        }
+    }
 };
 
 struct BytecodeLikeActions

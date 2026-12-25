@@ -8,9 +8,10 @@
 // the owning rule entry's BodyItems. Child rule result types come from pure
 // lookup in ONE shared InferenceData::map per top-level (G, RootTag, Ctx,
 // Actions), never instantiating InferenceData per child rule. Arguments are
-// evaluated strictly left to right and forwarded to reduce as xvalues (matching
-// RuleReduceInvocable's std::declval<Args>() probing). bound_rule class bodies
-// are never instantiated.
+// evaluated strictly left to right and forwarded to the Tag's Reducer as
+// xvalues via actions->reducer(Tag{})(span, ...) (matching RuleReducerInvocable
+// / reducer_call_result_t std::declval<Args>() probing). bound_rule class
+// bodies are never instantiated.
 #pragma once
 
 #include "peglib/rule_plan.h"
@@ -39,11 +40,14 @@ struct TypedReduceCall
     template<class... Vals>
     R operator()(Vals&&... vals) const
     {
+        // Invokes actions.reducer(Tag{})(span, vals...) in one full-expression:
+        // a temporary Reducer returned by value lives through the call and the
+        // static_cast<R> materialization. Selector runs once per call.
         if constexpr (std::is_void_v<R>) {
-            actions->reduce(Tag{}, span, std::forward<Vals>(vals)...);
+            actions->reducer(Tag{})(span, std::forward<Vals>(vals)...);
             return;
         } else {
-            return static_cast<R>(actions->reduce(Tag{}, span, std::forward<Vals>(vals)...));
+            return static_cast<R>(actions->reducer(Tag{})(span, std::forward<Vals>(vals)...));
         }
     }
 };
@@ -579,7 +583,7 @@ public:
     {
         constexpr BranchCallMode mode = branch_call_mode<G, Tag, B, Ctx, Act, Map>();
         static_assert(mode != BranchCallMode::invalid,
-                      "peglib: typed rule branch has no matching reduce or transparent form");
+                      "peglib: typed rule branch has no matching Reducer call or transparent form");
         if constexpr (mode == BranchCallMode::separated_list) {
             using BSeq = unwrap_outer_lexeme_t<B>;
             using Shape = SeparatedListShape<BSeq>;

@@ -4,6 +4,8 @@
 //   1: typed Actions shortcuts, sealed parse + .reduce, recognize
 //   2: fixed value_type Actions (enter/reduce/custom/leaf/list/opt) + chain hooks
 //   3: one sealed ParseResult consumed by typed A, typed B and fixed value_type
+//   5: anchored root (RULE(name, T)) over an 80-rule DAG + typed reduction
+//   6: unanchored root over the same 80-rule DAG + typed reduction
 #include "peglib/context.h"
 #include "peglib/parse.h"
 
@@ -66,60 +68,96 @@ struct IrNode
 
 struct AstActions
 {
-    AstNode reduce(Calc::number_tag, peg::Span, const std::vector<char>& digits)
+    struct NumberReducer
     {
-        int n = 0;
-        for (char c : digits) {
-            n = n * 10 + (c - '0');
+        AstNode operator()(peg::Span, const std::vector<char>& digits)
+        {
+            int n = 0;
+            for (char c : digits) {
+                n = n * 10 + (c - '0');
+            }
+            return AstNode{n};
         }
-        return AstNode{n};
-    }
+    };
 
-    AstNode reduce(Calc::term_tag, peg::Span, AstNode first, const std::vector<AstNode>& rest)
+    struct TermReducer
     {
-        for (const AstNode& item : rest) {
-            *first.node += *item.node;
+        AstNode operator()(peg::Span, AstNode first, const std::vector<AstNode>& rest)
+        {
+            for (const AstNode& item : rest) {
+                *first.node += *item.node;
+            }
+            return first;
         }
-        return first;
-    }
+    };
 
-    AstNode reduce(Calc::expr_tag,
-                   peg::Span,
-                   AstNode first,
-                   const std::vector<std::tuple<char, AstNode>>& rest)
+    struct ExprReducer
     {
-        for (const auto& item : rest) {
-            *first.node +=
-                std::get<0>(item) == '+' ? *std::get<1>(item).node : -*std::get<1>(item).node;
+        AstNode
+        operator()(peg::Span, AstNode first, const std::vector<std::tuple<char, AstNode>>& rest)
+        {
+            for (const auto& item : rest) {
+                *first.node +=
+                    std::get<0>(item) == '+' ? *std::get<1>(item).node : -*std::get<1>(item).node;
+            }
+            return first;
         }
-        return first;
-    }
+    };
 
-    AstNode reduce(Calc::list_tag, peg::Span, const std::vector<AstNode>& values)
+    struct ListReducer
     {
-        int sum = 0;
-        for (const auto& v : values) {
-            sum += *v.node;
+        AstNode operator()(peg::Span, const std::vector<AstNode>& values)
+        {
+            int sum = 0;
+            for (const auto& v : values) {
+                sum += *v.node;
+            }
+            return AstNode{sum};
         }
-        return AstNode{sum};
-    }
+    };
 
-    AstNode reduce(Calc::pair_c_tag, peg::Span, AstNode a, AstNode b)
+    struct PairReducer
     {
-        return AstNode{*a.node * 10 + *b.node};
-    }
+        AstNode operator()(peg::Span, AstNode a, AstNode b)
+        {
+            return AstNode{*a.node * 10 + *b.node};
+        }
+    };
+
+    NumberReducer reducer(Calc::number_tag) { return {}; }
+    TermReducer reducer(Calc::term_tag) { return {}; }
+    ExprReducer reducer(Calc::expr_tag) { return {}; }
+    ListReducer reducer(Calc::list_tag) { return {}; }
+    PairReducer reducer(Calc::pair_c_tag) { return {}; }
 };
 
 struct IrActions
 {
-    IrNode reduce(Calc::number_tag, peg::Span, const std::vector<char>&) { return {1}; }
-    IrNode reduce(Calc::term_tag, peg::Span, IrNode, const std::vector<IrNode>&) { return {2}; }
-    IrNode reduce(Calc::expr_tag, peg::Span, IrNode, const std::vector<std::tuple<char, IrNode>>&)
+    template<class Tag>
+    auto reducer(Tag)
     {
-        return {3};
+        if constexpr (std::is_same_v<Tag, Calc::number_tag>) {
+            return [](peg::Span, const std::vector<char>&) -> IrNode {
+                return {1};
+            };
+        } else if constexpr (std::is_same_v<Tag, Calc::term_tag>) {
+            return [](peg::Span, IrNode, const std::vector<IrNode>&) -> IrNode {
+                return {2};
+            };
+        } else if constexpr (std::is_same_v<Tag, Calc::expr_tag>) {
+            return [](peg::Span, IrNode, const std::vector<std::tuple<char, IrNode>>&) -> IrNode {
+                return {3};
+            };
+        } else if constexpr (std::is_same_v<Tag, Calc::list_tag>) {
+            return [](peg::Span, const std::vector<IrNode>&) -> IrNode {
+                return {4};
+            };
+        } else if constexpr (std::is_same_v<Tag, Calc::pair_c_tag>) {
+            return [](peg::Span, IrNode, IrNode) -> IrNode {
+                return {5};
+            };
+        }
     }
-    IrNode reduce(Calc::list_tag, peg::Span, const std::vector<IrNode>&) { return {4}; }
-    IrNode reduce(Calc::pair_c_tag, peg::Span, IrNode, IrNode) { return {5}; }
 };
 
 struct SemValue
@@ -300,6 +338,489 @@ int probe_all_reuse(ProbeContext& ctx,
            (v3 ? 64 : 0) ^ (chain_bit ? 128 : 0);
 }
 
+#if RECOGNITION_R2_PROBE_MODE == 5 || RECOGNITION_R2_PROBE_MODE == 6
+// 80-rule wide 8-tier DAG used by mode 5 (anchored root) and mode 6
+// (unanchored root) to compare unified full-graph verification on the
+// exact same reachable subgraph. Reference depth is only 8 rule hops;
+// each rule has one left-corner rule reference on branch 0 and branch 1
+// starts with `number`, so R1 left-corner/nullable analyses stay cheap.
+struct BigDagG : peg::recognition_grammar<BigDagG>
+{
+    RULE(number) { return +tok(digit); };
+    RULE(g0_0)
+    {
+        return (number >> ch(',') >> number) | (number >> ch(',') >> number >> ch(',') >> number);
+    };
+    RULE(g0_1)
+    {
+        return (number >> ch(',') >> number) | (number >> ch(',') >> number >> ch(',') >> number);
+    };
+    RULE(g0_2)
+    {
+        return (number >> ch(',') >> number) | (number >> ch(',') >> number >> ch(',') >> number);
+    };
+    RULE(g0_3)
+    {
+        return (number >> ch(',') >> number) | (number >> ch(',') >> number >> ch(',') >> number);
+    };
+    RULE(g0_4)
+    {
+        return (number >> ch(',') >> number) | (number >> ch(',') >> number >> ch(',') >> number);
+    };
+    RULE(g0_5)
+    {
+        return (number >> ch(',') >> number) | (number >> ch(',') >> number >> ch(',') >> number);
+    };
+    RULE(g0_6)
+    {
+        return (number >> ch(',') >> number) | (number >> ch(',') >> number >> ch(',') >> number);
+    };
+    RULE(g0_7)
+    {
+        return (number >> ch(',') >> number) | (number >> ch(',') >> number >> ch(',') >> number);
+    };
+    RULE(g0_8)
+    {
+        return (number >> ch(',') >> number) | (number >> ch(',') >> number >> ch(',') >> number);
+    };
+    RULE(g0_9)
+    {
+        return (number >> ch(',') >> number) | (number >> ch(',') >> number >> ch(',') >> number);
+    };
+    RULE(g1_0)
+    {
+        return (g0_0 >> ch(',') >> g0_3) | (number >> ch(',') >> g0_1 >> ch(',') >> number);
+    };
+    RULE(g1_1)
+    {
+        return (g0_1 >> ch(',') >> g0_4) | (number >> ch(',') >> g0_2 >> ch(',') >> number);
+    };
+    RULE(g1_2)
+    {
+        return (g0_2 >> ch(',') >> g0_5) | (number >> ch(',') >> g0_3 >> ch(',') >> number);
+    };
+    RULE(g1_3)
+    {
+        return (g0_3 >> ch(',') >> g0_6) | (number >> ch(',') >> g0_4 >> ch(',') >> number);
+    };
+    RULE(g1_4)
+    {
+        return (g0_4 >> ch(',') >> g0_7) | (number >> ch(',') >> g0_5 >> ch(',') >> number);
+    };
+    RULE(g1_5)
+    {
+        return (g0_5 >> ch(',') >> g0_8) | (number >> ch(',') >> g0_6 >> ch(',') >> number);
+    };
+    RULE(g1_6)
+    {
+        return (g0_6 >> ch(',') >> g0_9) | (number >> ch(',') >> g0_7 >> ch(',') >> number);
+    };
+    RULE(g1_7)
+    {
+        return (g0_7 >> ch(',') >> g0_0) | (number >> ch(',') >> g0_8 >> ch(',') >> number);
+    };
+    RULE(g1_8)
+    {
+        return (g0_8 >> ch(',') >> g0_1) | (number >> ch(',') >> g0_9 >> ch(',') >> number);
+    };
+    RULE(g1_9)
+    {
+        return (g0_9 >> ch(',') >> g0_2) | (number >> ch(',') >> g0_0 >> ch(',') >> number);
+    };
+    RULE(g2_0)
+    {
+        return (g1_0 >> ch(',') >> g1_3) | (number >> ch(',') >> g1_1 >> ch(',') >> number);
+    };
+    RULE(g2_1)
+    {
+        return (g1_1 >> ch(',') >> g1_4) | (number >> ch(',') >> g1_2 >> ch(',') >> number);
+    };
+    RULE(g2_2)
+    {
+        return (g1_2 >> ch(',') >> g1_5) | (number >> ch(',') >> g1_3 >> ch(',') >> number);
+    };
+    RULE(g2_3)
+    {
+        return (g1_3 >> ch(',') >> g1_6) | (number >> ch(',') >> g1_4 >> ch(',') >> number);
+    };
+    RULE(g2_4)
+    {
+        return (g1_4 >> ch(',') >> g1_7) | (number >> ch(',') >> g1_5 >> ch(',') >> number);
+    };
+    RULE(g2_5)
+    {
+        return (g1_5 >> ch(',') >> g1_8) | (number >> ch(',') >> g1_6 >> ch(',') >> number);
+    };
+    RULE(g2_6)
+    {
+        return (g1_6 >> ch(',') >> g1_9) | (number >> ch(',') >> g1_7 >> ch(',') >> number);
+    };
+    RULE(g2_7)
+    {
+        return (g1_7 >> ch(',') >> g1_0) | (number >> ch(',') >> g1_8 >> ch(',') >> number);
+    };
+    RULE(g2_8)
+    {
+        return (g1_8 >> ch(',') >> g1_1) | (number >> ch(',') >> g1_9 >> ch(',') >> number);
+    };
+    RULE(g2_9)
+    {
+        return (g1_9 >> ch(',') >> g1_2) | (number >> ch(',') >> g1_0 >> ch(',') >> number);
+    };
+    RULE(g3_0)
+    {
+        return (g2_0 >> ch(',') >> g2_3) | (number >> ch(',') >> g2_1 >> ch(',') >> number);
+    };
+    RULE(g3_1)
+    {
+        return (g2_1 >> ch(',') >> g2_4) | (number >> ch(',') >> g2_2 >> ch(',') >> number);
+    };
+    RULE(g3_2)
+    {
+        return (g2_2 >> ch(',') >> g2_5) | (number >> ch(',') >> g2_3 >> ch(',') >> number);
+    };
+    RULE(g3_3)
+    {
+        return (g2_3 >> ch(',') >> g2_6) | (number >> ch(',') >> g2_4 >> ch(',') >> number);
+    };
+    RULE(g3_4)
+    {
+        return (g2_4 >> ch(',') >> g2_7) | (number >> ch(',') >> g2_5 >> ch(',') >> number);
+    };
+    RULE(g3_5)
+    {
+        return (g2_5 >> ch(',') >> g2_8) | (number >> ch(',') >> g2_6 >> ch(',') >> number);
+    };
+    RULE(g3_6)
+    {
+        return (g2_6 >> ch(',') >> g2_9) | (number >> ch(',') >> g2_7 >> ch(',') >> number);
+    };
+    RULE(g3_7)
+    {
+        return (g2_7 >> ch(',') >> g2_0) | (number >> ch(',') >> g2_8 >> ch(',') >> number);
+    };
+    RULE(g3_8)
+    {
+        return (g2_8 >> ch(',') >> g2_1) | (number >> ch(',') >> g2_9 >> ch(',') >> number);
+    };
+    RULE(g3_9)
+    {
+        return (g2_9 >> ch(',') >> g2_2) | (number >> ch(',') >> g2_0 >> ch(',') >> number);
+    };
+    RULE(g4_0)
+    {
+        return (g3_0 >> ch(',') >> g3_3) | (number >> ch(',') >> g3_1 >> ch(',') >> number);
+    };
+    RULE(g4_1)
+    {
+        return (g3_1 >> ch(',') >> g3_4) | (number >> ch(',') >> g3_2 >> ch(',') >> number);
+    };
+    RULE(g4_2)
+    {
+        return (g3_2 >> ch(',') >> g3_5) | (number >> ch(',') >> g3_3 >> ch(',') >> number);
+    };
+    RULE(g4_3)
+    {
+        return (g3_3 >> ch(',') >> g3_6) | (number >> ch(',') >> g3_4 >> ch(',') >> number);
+    };
+    RULE(g4_4)
+    {
+        return (g3_4 >> ch(',') >> g3_7) | (number >> ch(',') >> g3_5 >> ch(',') >> number);
+    };
+    RULE(g4_5)
+    {
+        return (g3_5 >> ch(',') >> g3_8) | (number >> ch(',') >> g3_6 >> ch(',') >> number);
+    };
+    RULE(g4_6)
+    {
+        return (g3_6 >> ch(',') >> g3_9) | (number >> ch(',') >> g3_7 >> ch(',') >> number);
+    };
+    RULE(g4_7)
+    {
+        return (g3_7 >> ch(',') >> g3_0) | (number >> ch(',') >> g3_8 >> ch(',') >> number);
+    };
+    RULE(g4_8)
+    {
+        return (g3_8 >> ch(',') >> g3_1) | (number >> ch(',') >> g3_9 >> ch(',') >> number);
+    };
+    RULE(g4_9)
+    {
+        return (g3_9 >> ch(',') >> g3_2) | (number >> ch(',') >> g3_0 >> ch(',') >> number);
+    };
+    RULE(g5_0)
+    {
+        return (g4_0 >> ch(',') >> g4_3) | (number >> ch(',') >> g4_1 >> ch(',') >> number);
+    };
+    RULE(g5_1)
+    {
+        return (g4_1 >> ch(',') >> g4_4) | (number >> ch(',') >> g4_2 >> ch(',') >> number);
+    };
+    RULE(g5_2)
+    {
+        return (g4_2 >> ch(',') >> g4_5) | (number >> ch(',') >> g4_3 >> ch(',') >> number);
+    };
+    RULE(g5_3)
+    {
+        return (g4_3 >> ch(',') >> g4_6) | (number >> ch(',') >> g4_4 >> ch(',') >> number);
+    };
+    RULE(g5_4)
+    {
+        return (g4_4 >> ch(',') >> g4_7) | (number >> ch(',') >> g4_5 >> ch(',') >> number);
+    };
+    RULE(g5_5)
+    {
+        return (g4_5 >> ch(',') >> g4_8) | (number >> ch(',') >> g4_6 >> ch(',') >> number);
+    };
+    RULE(g5_6)
+    {
+        return (g4_6 >> ch(',') >> g4_9) | (number >> ch(',') >> g4_7 >> ch(',') >> number);
+    };
+    RULE(g5_7)
+    {
+        return (g4_7 >> ch(',') >> g4_0) | (number >> ch(',') >> g4_8 >> ch(',') >> number);
+    };
+    RULE(g5_8)
+    {
+        return (g4_8 >> ch(',') >> g4_1) | (number >> ch(',') >> g4_9 >> ch(',') >> number);
+    };
+    RULE(g5_9)
+    {
+        return (g4_9 >> ch(',') >> g4_2) | (number >> ch(',') >> g4_0 >> ch(',') >> number);
+    };
+    RULE(g6_0)
+    {
+        return (g5_0 >> ch(',') >> g5_3) | (number >> ch(',') >> g5_1 >> ch(',') >> number);
+    };
+    RULE(g6_1)
+    {
+        return (g5_1 >> ch(',') >> g5_4) | (number >> ch(',') >> g5_2 >> ch(',') >> number);
+    };
+    RULE(g6_2)
+    {
+        return (g5_2 >> ch(',') >> g5_5) | (number >> ch(',') >> g5_3 >> ch(',') >> number);
+    };
+    RULE(g6_3)
+    {
+        return (g5_3 >> ch(',') >> g5_6) | (number >> ch(',') >> g5_4 >> ch(',') >> number);
+    };
+    RULE(g6_4)
+    {
+        return (g5_4 >> ch(',') >> g5_7) | (number >> ch(',') >> g5_5 >> ch(',') >> number);
+    };
+    RULE(g6_5)
+    {
+        return (g5_5 >> ch(',') >> g5_8) | (number >> ch(',') >> g5_6 >> ch(',') >> number);
+    };
+    RULE(g6_6)
+    {
+        return (g5_6 >> ch(',') >> g5_9) | (number >> ch(',') >> g5_7 >> ch(',') >> number);
+    };
+    RULE(g6_7)
+    {
+        return (g5_7 >> ch(',') >> g5_0) | (number >> ch(',') >> g5_8 >> ch(',') >> number);
+    };
+    RULE(g6_8)
+    {
+        return (g5_8 >> ch(',') >> g5_1) | (number >> ch(',') >> g5_9 >> ch(',') >> number);
+    };
+    RULE(g6_9)
+    {
+        return (g5_9 >> ch(',') >> g5_2) | (number >> ch(',') >> g5_0 >> ch(',') >> number);
+    };
+    RULE(g7_0)
+    {
+        return (g6_0 >> ch(',') >> g6_3) | (number >> ch(',') >> g6_1 >> ch(',') >> number);
+    };
+    RULE(g7_1)
+    {
+        return (g6_1 >> ch(',') >> g6_4) | (number >> ch(',') >> g6_2 >> ch(',') >> number);
+    };
+    RULE(g7_2)
+    {
+        return (g6_2 >> ch(',') >> g6_5) | (number >> ch(',') >> g6_3 >> ch(',') >> number);
+    };
+    RULE(g7_3)
+    {
+        return (g6_3 >> ch(',') >> g6_6) | (number >> ch(',') >> g6_4 >> ch(',') >> number);
+    };
+    RULE(g7_4)
+    {
+        return (g6_4 >> ch(',') >> g6_7) | (number >> ch(',') >> g6_5 >> ch(',') >> number);
+    };
+    RULE(g7_5)
+    {
+        return (g6_5 >> ch(',') >> g6_8) | (number >> ch(',') >> g6_6 >> ch(',') >> number);
+    };
+    RULE(g7_6)
+    {
+        return (g6_6 >> ch(',') >> g6_9) | (number >> ch(',') >> g6_7 >> ch(',') >> number);
+    };
+    RULE(g7_7)
+    {
+        return (g6_7 >> ch(',') >> g6_0) | (number >> ch(',') >> g6_8 >> ch(',') >> number);
+    };
+    RULE(g7_8)
+    {
+        return (g6_8 >> ch(',') >> g6_1) | (number >> ch(',') >> g6_9 >> ch(',') >> number);
+    };
+    RULE(g7_9)
+    {
+        return (g6_9 >> ch(',') >> g6_2) | (number >> ch(',') >> g6_0 >> ch(',') >> number);
+    };
+    RULE(root_anchored, long long) { return g7_0 >> ch(',') >> g7_3 >> ch(',') >> g7_6; };
+    RULE(root_unanchored) { return g7_0 >> ch(',') >> g7_3 >> ch(',') >> g7_6; };
+    PEG_START(root_unanchored);
+};
+
+struct BigDagActions
+{
+    struct NumReducer
+    {
+        long long operator()(peg::Span, const std::vector<char>& d)
+        {
+            long long n = 0;
+            for (char c : d) {
+                n = n * 10 + (c - '0');
+            }
+            return n;
+        }
+    };
+
+    // Two overloads: no operator() seed extraction, so all 80 tier rules
+    // enter Map through monotone relaxation and full branch verification.
+    struct LayerReducer
+    {
+        long long operator()(peg::Span, long long a, long long b) { return a + b; }
+        long long operator()(peg::Span, long long a, long long b, long long c) { return a + b + c; }
+    };
+
+    struct RootReducer
+    {
+        long long operator()(peg::Span, long long a, long long b, long long c) { return a + b + c; }
+    };
+
+    NumReducer reducer(BigDagG::number_tag) { return {}; }
+    LayerReducer reducer(BigDagG::g0_0_tag) { return {}; }
+    LayerReducer reducer(BigDagG::g0_1_tag) { return {}; }
+    LayerReducer reducer(BigDagG::g0_2_tag) { return {}; }
+    LayerReducer reducer(BigDagG::g0_3_tag) { return {}; }
+    LayerReducer reducer(BigDagG::g0_4_tag) { return {}; }
+    LayerReducer reducer(BigDagG::g0_5_tag) { return {}; }
+    LayerReducer reducer(BigDagG::g0_6_tag) { return {}; }
+    LayerReducer reducer(BigDagG::g0_7_tag) { return {}; }
+    LayerReducer reducer(BigDagG::g0_8_tag) { return {}; }
+    LayerReducer reducer(BigDagG::g0_9_tag) { return {}; }
+    LayerReducer reducer(BigDagG::g1_0_tag) { return {}; }
+    LayerReducer reducer(BigDagG::g1_1_tag) { return {}; }
+    LayerReducer reducer(BigDagG::g1_2_tag) { return {}; }
+    LayerReducer reducer(BigDagG::g1_3_tag) { return {}; }
+    LayerReducer reducer(BigDagG::g1_4_tag) { return {}; }
+    LayerReducer reducer(BigDagG::g1_5_tag) { return {}; }
+    LayerReducer reducer(BigDagG::g1_6_tag) { return {}; }
+    LayerReducer reducer(BigDagG::g1_7_tag) { return {}; }
+    LayerReducer reducer(BigDagG::g1_8_tag) { return {}; }
+    LayerReducer reducer(BigDagG::g1_9_tag) { return {}; }
+    LayerReducer reducer(BigDagG::g2_0_tag) { return {}; }
+    LayerReducer reducer(BigDagG::g2_1_tag) { return {}; }
+    LayerReducer reducer(BigDagG::g2_2_tag) { return {}; }
+    LayerReducer reducer(BigDagG::g2_3_tag) { return {}; }
+    LayerReducer reducer(BigDagG::g2_4_tag) { return {}; }
+    LayerReducer reducer(BigDagG::g2_5_tag) { return {}; }
+    LayerReducer reducer(BigDagG::g2_6_tag) { return {}; }
+    LayerReducer reducer(BigDagG::g2_7_tag) { return {}; }
+    LayerReducer reducer(BigDagG::g2_8_tag) { return {}; }
+    LayerReducer reducer(BigDagG::g2_9_tag) { return {}; }
+    LayerReducer reducer(BigDagG::g3_0_tag) { return {}; }
+    LayerReducer reducer(BigDagG::g3_1_tag) { return {}; }
+    LayerReducer reducer(BigDagG::g3_2_tag) { return {}; }
+    LayerReducer reducer(BigDagG::g3_3_tag) { return {}; }
+    LayerReducer reducer(BigDagG::g3_4_tag) { return {}; }
+    LayerReducer reducer(BigDagG::g3_5_tag) { return {}; }
+    LayerReducer reducer(BigDagG::g3_6_tag) { return {}; }
+    LayerReducer reducer(BigDagG::g3_7_tag) { return {}; }
+    LayerReducer reducer(BigDagG::g3_8_tag) { return {}; }
+    LayerReducer reducer(BigDagG::g3_9_tag) { return {}; }
+    LayerReducer reducer(BigDagG::g4_0_tag) { return {}; }
+    LayerReducer reducer(BigDagG::g4_1_tag) { return {}; }
+    LayerReducer reducer(BigDagG::g4_2_tag) { return {}; }
+    LayerReducer reducer(BigDagG::g4_3_tag) { return {}; }
+    LayerReducer reducer(BigDagG::g4_4_tag) { return {}; }
+    LayerReducer reducer(BigDagG::g4_5_tag) { return {}; }
+    LayerReducer reducer(BigDagG::g4_6_tag) { return {}; }
+    LayerReducer reducer(BigDagG::g4_7_tag) { return {}; }
+    LayerReducer reducer(BigDagG::g4_8_tag) { return {}; }
+    LayerReducer reducer(BigDagG::g4_9_tag) { return {}; }
+    LayerReducer reducer(BigDagG::g5_0_tag) { return {}; }
+    LayerReducer reducer(BigDagG::g5_1_tag) { return {}; }
+    LayerReducer reducer(BigDagG::g5_2_tag) { return {}; }
+    LayerReducer reducer(BigDagG::g5_3_tag) { return {}; }
+    LayerReducer reducer(BigDagG::g5_4_tag) { return {}; }
+    LayerReducer reducer(BigDagG::g5_5_tag) { return {}; }
+    LayerReducer reducer(BigDagG::g5_6_tag) { return {}; }
+    LayerReducer reducer(BigDagG::g5_7_tag) { return {}; }
+    LayerReducer reducer(BigDagG::g5_8_tag) { return {}; }
+    LayerReducer reducer(BigDagG::g5_9_tag) { return {}; }
+    LayerReducer reducer(BigDagG::g6_0_tag) { return {}; }
+    LayerReducer reducer(BigDagG::g6_1_tag) { return {}; }
+    LayerReducer reducer(BigDagG::g6_2_tag) { return {}; }
+    LayerReducer reducer(BigDagG::g6_3_tag) { return {}; }
+    LayerReducer reducer(BigDagG::g6_4_tag) { return {}; }
+    LayerReducer reducer(BigDagG::g6_5_tag) { return {}; }
+    LayerReducer reducer(BigDagG::g6_6_tag) { return {}; }
+    LayerReducer reducer(BigDagG::g6_7_tag) { return {}; }
+    LayerReducer reducer(BigDagG::g6_8_tag) { return {}; }
+    LayerReducer reducer(BigDagG::g6_9_tag) { return {}; }
+    LayerReducer reducer(BigDagG::g7_0_tag) { return {}; }
+    LayerReducer reducer(BigDagG::g7_1_tag) { return {}; }
+    LayerReducer reducer(BigDagG::g7_2_tag) { return {}; }
+    LayerReducer reducer(BigDagG::g7_3_tag) { return {}; }
+    LayerReducer reducer(BigDagG::g7_4_tag) { return {}; }
+    LayerReducer reducer(BigDagG::g7_5_tag) { return {}; }
+    LayerReducer reducer(BigDagG::g7_6_tag) { return {}; }
+    LayerReducer reducer(BigDagG::g7_7_tag) { return {}; }
+    LayerReducer reducer(BigDagG::g7_8_tag) { return {}; }
+    LayerReducer reducer(BigDagG::g7_9_tag) { return {}; }
+    RootReducer reducer(BigDagG::root_anchored_tag) { return {}; }
+    RootReducer reducer(BigDagG::root_unanchored_tag) { return {}; }
+};
+
+static_assert(peg::TypedRuleFor<BigDagG, BigDagG::root_anchored_tag, BigDagActions, ProbeContext>);
+static_assert(
+    peg::TypedRuleFor<BigDagG, BigDagG::root_unanchored_tag, BigDagActions, ProbeContext>);
+#endif // RECOGNITION_R2_PROBE_MODE == 5 || RECOGNITION_R2_PROBE_MODE == 6
+
+// External non-inline functions in a TU are always emitted into .obj even when
+// uncalled, so each probe_big_dag_* body must be guarded to its own mode only.
+#if RECOGNITION_R2_PROBE_MODE == 5
+int probe_big_dag_anchored(ProbeContext& ctx)
+{
+    BigDagActions dag;
+    auto v = BigDagG::parse(BigDagG::root_anchored, ctx, dag);
+    ctx.reset(0);
+    auto p = BigDagG::parse(BigDagG::root_anchored, ctx);
+    long long out = v ? *v : 0;
+    if (p) {
+        out += p.reduce(dag);
+    }
+    return static_cast<int>(out & 0x7fffffffLL);
+}
+#endif // RECOGNITION_R2_PROBE_MODE == 5
+
+#if RECOGNITION_R2_PROBE_MODE == 6
+int probe_big_dag_unanchored(ProbeContext& ctx)
+{
+    BigDagActions dag;
+    auto v = BigDagG::parse(BigDagG::root_unanchored, ctx, dag);
+    ctx.reset(0);
+    auto p = BigDagG::parse(BigDagG::root_unanchored, ctx);
+    long long out = v ? *v : 0;
+    if (p) {
+        out += p.reduce(dag);
+    }
+    return static_cast<int>(out & 0x7fffffffLL);
+}
+#endif // RECOGNITION_R2_PROBE_MODE == 6
+
 } // namespace recognition_r2_probe
 
 int recognition_r2_probe_entry(
@@ -319,7 +840,23 @@ int recognition_r2_probe_entry(
     (void)ast;
     (void)ir;
     return recognition_r2_probe::probe_value(ctx, sem, tctx, csem);
-#else
+#elif RECOGNITION_R2_PROBE_MODE == 5
+    (void)ast;
+    (void)ir;
+    (void)sem;
+    (void)csem;
+    (void)tctx;
+    return recognition_r2_probe::probe_big_dag_anchored(ctx);
+#elif RECOGNITION_R2_PROBE_MODE == 6
+    (void)ast;
+    (void)ir;
+    (void)sem;
+    (void)csem;
+    (void)tctx;
+    return recognition_r2_probe::probe_big_dag_unanchored(ctx);
+#elif RECOGNITION_R2_PROBE_MODE == 3
     return recognition_r2_probe::probe_all_reuse(ctx, tctx, ast, ir, sem, csem);
+#else
+#error "RECOGNITION_R2_PROBE_MODE must be one of 1, 2, 3, 5, 6"
 #endif
 }

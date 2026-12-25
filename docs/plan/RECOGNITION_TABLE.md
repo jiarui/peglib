@@ -1,6 +1,6 @@
 # RecognitionTable：统一识别、packrat 与 SemanticActions
 
-状态：分支 `perf/recognition-table`；**R0、R1 与 R2 已实施并通过 MSVC 验收**（R0 见第 12 节，R1 见第 13 节，R2 见第 14 节），R3–R5 未实施。
+状态：分支 `perf/recognition-table`；**R0、R1 与 R2 已实施并通过 MSVC 验收**（R0 见第 12 节，R1 见第 13 节，R2 首轮落地见第 14 节历史快照，typed Actions 单入口 `reducer(Tag{})` 定稿与复测见 §8.2 及第 15 节），R3–R5 未实施。
 评审与实施背景：[wolverine-lightray-big-barda.md](wolverine-lightray-big-barda.md)。
 前置研究：[DIRECT_SEMANTICS.md](DIRECT_SEMANTICS.md)。
 
@@ -96,20 +96,24 @@ RecognitionTable 是后端无关的语义识别 IR：
 
 ```cpp
 struct CalcActions {
-    long long reduce(Calc::number_tag, peg::Span,
-                     std::vector<char> digits);
+    struct NumberReducer {
+        long long operator()(peg::Span, std::vector<char> digits);
+    };
+    struct ExprReducer {
+        long long operator()(peg::Span, long long first, CalcRest rest);
+    };
 
-    long long reduce(Calc::expr_tag, peg::Span,
-                     long long first, CalcRest rest);
+    NumberReducer reducer(Calc::number_tag) { return {}; }
+    ExprReducer reducer(Calc::expr_tag) { return {}; }
 };
 
 CalcActions actions;
 auto value = Calc::parse(ctx, actions);
 ```
 
-规则 Tag 是编译期分派键，不在热路径使用 virtual。Actions 对象可以持有输出文档、诊断或代码生成状态。
+规则 Tag 是 `reducer(Tag{})` 的编译期分派键，不在热路径使用 virtual。Actions 对象可以持有输出文档、诊断或代码生成状态；也可以写单个 `template<class Tag> auto reducer(Tag)` 配 `if constexpr` 返回显式 `-> R` 的 lambda（详见 §8.2 的 selector 与捕获契约）。
 
-RULE 保留识别表达式。可选 rule-local 结果类型只用于异构 typed Actions 的递归类型推导和参数检查，不影响识别或 memo key。`PEG_GRAMMAR` 不再通过 grammar-wide NodeType 给所有规则指定默认 AST 类型。R0 用递归文法验证是否可以进一步删除局部类型标注。
+RULE 保留识别表达式。可选 rule-local `RULE(name, T)` 结果类型锚点与 Reducer 静态种子只用于异构 typed Actions 的递归类型推导和参数检查，不影响识别或 memo key。`PEG_GRAMMAR` 不再通过 grammar-wide NodeType 给所有规则指定默认 AST 类型。R0 用递归文法验证了大部分规则可省略显式局部类型标注，无种子的纯类型循环仍可用局部锚点或 Reducer 种子破环（§12.5.3）。
 
 ### 4.2 固定 value_type 的高级 Actions
 
@@ -391,16 +395,46 @@ typed Actions 按静态 expression type 构造异构参数：
 
 **R2 落地的精确契约**（实现于 `semantic_reduce_typed.h`，推导类型代数与不动点分别拆至 `semantic_node_types.h` 与 `semantic_type_deduce.h`）：
 
-- **共享 `Map` 纯查表**：一次顶层归约只实例化一份 `Map = InferenceData<G, RootTag, Ctx, Act>::map`（`RootTag` 即入口规则 `Tag`）；子规则结果类型一律用 `lookup_rule<ChildTag, Act, Map>()` 纯查表（固定 `value_type` → `RULE(name, T)` 锚点 → `Actions::result_type<Tag>` 提示 → `Map`），**绝不**对子规则再实例化 `rule_semantic_value_t`（避免每个子规则各跑一次可达集与不动点）。`TypedValueReducer` 遍历**未绑定 AST 类型**（`rule_ref`/`lexeme` 直接可见，不实例化 `bound_rule` 类体、不访问其成员）；为此给 `node_value` 补了 `<rule_ref<Tag>>`、`<lexeme<A>>` 两个偏特化，给 `branch_args_of` 补了 `<lexeme<A>>` 转发。可归纳证明：对任意未绑定 `E` 有 `node_value<E>` 等于 `node_value<bind_t<E, true>>`、`branch_args_of<E>` 等于 `branch_args_of<bind_t<E, true>>`，因此运行时按未绑定 AST 消费 BodyItem 与 R0 `bind_t` 推导的 `Map`/参数包严格一致。
-- **可选 `Actions::template result_type<Tag>` 规则结果类型提示**（R2 新增，面向无局部 `RULE(name, T)` 锚点文法的适配层）：非 void 提示的优先级在 `tag_declared_t` 之后、`Map` 之前，且提示规则不入 `Map`（与锚点一样满足格上单调性）；`rule_verified` 对提示规则用 `AllBranchesMatch` 验证其分支产出等于提示类型（`InferenceData` 被实例化校验时），`rule_box` 直接返回提示类型。不提供该提示的 Actions 行为与 R0 完全一致。R2 用它适配 yueshi `LuaParser` 时解决了纯类型参数环问题：`pow_exp = simple_exp >> -(op >> unop_exp)` 的分支参数含 `optional<tuple<Token, R_unop>>`，而 `unop_exp` 又依赖 `pow_exp`，R0 松弛在 `unop_exp` 未知时连首分支参数包都算不出、无法诞生种子；`LuaAstActions` 用一行 `template<class Tag> using result_type = AstNode;` 直接给出提示（非 `AstNode` 的规则在 `LuaParser` 上本就有 `RULE(name, T)` 锚点，`tag_declared_t` 优先命中），`Map` 第 1 轮即收敛为空表且不再做松弛展开。
-- **统一 `BranchCallMode` 分支决策（编译期与运行时同一判定源）**：`branch_outcome` 与运行时分支调用共用 `branch_call_mode<G, Tag, B, Ctx, Actions, Map>()`，优先级为：
-  1. `mode = reduce`：普通位置参数 `actions.reduce(Tag{}, Span, Args...)` 可调用（`Args` 来自 `branch_args_of`）→ 调用并取 `remove_cvref_t` 返回值转 `R`；
-  2. `mode = separated_list`：普通模式不可调用，且 `B` 解外层 `lexeme` 后是 `SeparatedListShape`（`Sep` `node_value` 为 void、`Item` `node_value` 非 void），且 `reduce(Tag{}, Span, std::vector<ItemVal>)` 可调用 → 构造一个 `std::vector<ItemVal>`（首 `Item` 加每轮 `Suffix` 的值，`reserve(count + 1)`，每轮 `group` 头与区间做一致性校验）作为**唯一**参数传入 `reduce`（对应旧 `direct_separated_list_action` 的单向量形式，且放在普通签名之后）；
+typed Actions 的调用契约已定稿为**单入口 `actions.reducer(Tag{})(peg::Span, body args...)`**（第 15 节记录定稿评审与迁移过程）。首轮 R2 曾使用的 `actions.reduce(Tag{}, Span, ...)` 调用形式与 `Actions::template result_type<Tag>` 提示（`ActionResultHint`/`action_result_hint_t`）**已从核心完全删除**，不保留双形态兼容层；固定 `value_type` Actions 的 `reduce<Tag>` 模板 hook 与 `G::parse`/`ParseResult::reduce` 公开入口完全不受影响（`parse.h` 代码零改动）。
+
+- **共享 `Map` 纯查表**：一次顶层归约只实例化一份 `Map = InferenceData<G, RootTag, Ctx, Act>::map`（`RootTag` 即入口规则 `Tag`）；子规则结果类型一律用 `lookup_rule<ChildTag, Act, Map>()` 纯查表，优先级为**固定 `value_type` → `RULE(name, T)` `tag_declared_t` 锚点 → Reducer 静态结果种子（`reducer_seed_box`）→ 当前 `Map`（`find_binding`）**，**绝不**对子规则再实例化 `rule_semantic_value_t` 或展开其它规则 `body()`。`TypedValueReducer` 遍历**未绑定 AST 类型**（`rule_ref`/`lexeme` 直接可见，不实例化 `bound_rule` 类体、不访问其成员）；为此给 `node_value` 补了 `<rule_ref<Tag>>`、`<lexeme<A>>` 两个偏特化，给 `branch_args_of` 补了 `<lexeme<A>>` 转发。可归纳证明：对任意未绑定 `E` 有 `node_value<E>` 等于 `node_value<bind_t<E, true>>`、`branch_args_of<E>` 等于 `branch_args_of<bind_t<E, true>>`，因此运行时按未绑定 AST 消费 BodyItem 与 R0 `bind_t` 推导的 `Map`/参数包严格一致。
+- **selector 检测 `TagReducer` 与共享调用结果 `reducer_call_result_t`**（均定义在 `semantic_actions.h` 的 `peg::detail`）：
+  - `tag_reducer_t<Actions, Tag>` = `std::remove_cvref_t<decltype(std::declval<std::remove_cvref_t<Actions>&>().reducer(std::declval<Tag>()))>`；selector 不存在或返回 `void` 时 `tag_reducer_t` 为 `void`（Reducer 对象本身不可能是 `void`，故 `void` 在此作为“无 Reducer”哨兵无歧义；`template<class Tag> auto reducer(Tag)` 的 `if constexpr` 链不写 `else` 落到末尾时返回 `void`，自然落入无 Reducer 分支）。`Actions` 统一按 `std::remove_cvref_t<Actions>&` 探测，与 `TypedRuleFor` 的 cvref 归一一致（`TypedRuleFor<..., const Act&>` 与非 cv 一致）。
+  - 唯一共享调用结果别名 `reducer_call_result_t<Actions, Tag, Args...>` = `decltype(std::declval<std::remove_cvref_t<Actions>&>().reducer(std::declval<Tag>())(std::declval<Span>(), std::declval<Args>()...))`。**保留 selector 返回表达式的 cvref**（按值 `Red` 在 `declval` 下为右值、返回 `Red&` 为左值、返回 `const Red&` 为 const 左值），因此 `Red` 非 const `operator()` 配 `const Red&` 返回、或 `&` 限定 `operator()` 配按值返回，在静态探测与运行时调用中同样判为不可调用。`RuleReducerInvocable` 定义为 `requires { std::declval<reducer_call_result_t<Actions, Tag, Args...>>(); }`（兼容 `void` 返回与 `NoDef` 非默认构造返回类型）；普通分支 `normal_branch_reduce_box` 与 `separated_list` 的 `branch_outcome` 都用 `std::remove_cvref_t<reducer_call_result_t<...>>` 取 `box<R>`，不再分别手抄 `reduce`/`declval` 表达式。
+- **静态 Reducer 结果种子 `reducer_seed_box<Actions, Tag>`**：返回 `box<R>`（`R` 为 `remove_cvref_t` 后的结果类型，**允许 `void`**）或 `no_value`（`box`/`no_value`/`boxed` 已从 `semantic_node_types.h` 下移到 `semantic_actions.h`，完全限定名不变）。提取顺序：
+  1. `tag_reducer_t` 为 `void`（无 Reducer）→ `no_value`；
+  2. `Red::result_type` 成员别名存在 → `box<std::remove_cvref_t<typename Red::result_type>>`（`result_type = void` 也支持；此分支命中即返回，**绝不实例化 `&Red::operator()` 也不实例化 `operator()` 体**）；
+  3. 否则 `&Red::operator()` 存在、无歧义且类型匹配 `MemberFnResult` 的 12 种非 volatile 成员函数指针组合（`""`/`const`/`&`/`const &`/`&&`/`const &&` × 有无 `noexcept`，主模板故意不定义使不匹配形态在 `std::void_t` 内干净替换失败）→ `box<std::remove_cvref_t<R>>`；
+  4. 否则（重载无 `result_type`、模板 `operator()` 无 `result_type` 等）→ `no_value`，作为晚期推导 Reducer 走松弛。
+  种子与锚点一样**从不进入 `Map`**，`relax_tag` 跳过有非空种子的规则，`lookup_rule` 先查种子再查 `Map`——往 `Map` 添加绑定绝不改变已有锚点或种子的查询结果，格上单调性与最多 `N` 轮收敛证明与 R0 完全一致。用 `box<R>`/`no_value` 而不是 `void` 哨兵表示种子，使 `void` Reducer 可以直接播种 `box<void>`（父 `seq` 经 `value_args` 立即知道它贡献 0 个参数）。种子提取是纯 `consteval` 类型计算，**运行期不会为查类型执行 selector**。
+- **`auto` 返回与晚期推导的硬契约**（标准 C++ 无法在取成员函数指针地址后区分显式返回与 `auto` 推导返回，必须按契约约束）：
+  1. 有 `Reducer::result_type`：允许模板、重载和 `auto` 返回的 `operator()`，种子提取不碰 `operator()`；
+  2. 无 `result_type`、唯一非模板 `operator()`：**必须写显式非 `auto` 返回类型**（lambda 写 `-> R`）。对 `auto` 返回取 `decltype(&Red::operator())` 会强制实例化函数体推导返回类型，可能提前成为种子、因函数体报错形成硬编译错误（不在 `requires` 立即上下文内）或触发递归实例化，**不能**假设它总能干净落入晚期推导；
+  3. 无 `result_type`、模板或重载 `operator()`：不提取种子，走晚期松弛；
+  4. 晚期 `auto` 函数体仍需对实际探测的 `Args...` 可实例化；若希望错误参数通过 SFINAE 得到“不可调用”，应给模板加 `requires` 约束。
+  另外，`result_type` 只避免**种子提取阶段**实例化 `auto` 函数体；后续 `AllBranchesMatch` 和真实归约仍要取调用结果类型，函数体最终仍会被实例化。若 selector `reducer` 自身写成 `auto` 返回，`decltype(a.reducer(Tag{}))` 会实例化 selector 工厂体（不会实例化返回 lambda 的 `operator()` 体），因此 selector 体必须只是轻量构造/返回 Reducer，不得在 selector 体内发起归约。
+- **普通透明规则、`ResultOnlyReducer<R>` 与分隔列表回退**：普通透明规则不需要任何 Reducer（不写对应 `reducer` 重载或让 selector 返回 `void` 即可）。无独立种子的**纯透明递归环**（例如 `cyc_a = cyc_b >> ch('x')`、`cyc_b = cyc_a`，两支都是 1 参透明分支，松弛永远诞生不了第一个类型）用 `RULE(name, T)` 或公开的 `peg::ResultOnlyReducer<R>`（`semantic_actions.h`，仅含 `using result_type = R;`）承接：它只给 `box<R>` 种子，`RuleReducerInvocable` 为 false，分支走 `transparent_one`/`transparent_zero`，由 `AllBranchesMatch` 验证透明结果等于种子（支持 `ResultOnlyReducer<void>` 播 `void`）；因为 `transparent_*` 模式不调用 Reducer，运行时 result-only selector **一次也不会执行**。反之，若某分支参数/cvref 不满足 Reducer `operator()` 但满足 1 参或 0 参透明回退，该分支按透明处理并通过（见下方验证边界）。
+- **统一整图验证 `InferenceData::ok` 与 `rule_box`**（消除首轮的根短路漏洞）：对非固定 `value_type` Actions，`rule_box` 不再因根 `Tag` 自带 `RULE(name, T)` 锚点或种子就提前返回类型，而是统一实例化该顶层查询唯一的一份 `InferenceData<G, Tag, Ctx, Act>`：
+  `ok = boxed<decltype(lookup_rule<Tag, Actions, map>())> && AllRulesVerified<G, tags, Ctx, Actions, map>::value`，`Data::ok` 为真时 `rule_box` 返回 `lookup_rule<Tag, Actions, map>()`，否则返回 `no_value`（`TypedRuleFor` 为 false、`rule_semantic_value_t` 无 `::type`、带 `TypedRuleFor` `requires` 的 `G::parse`/`ParseResult::reduce`/`parse_recognition` 干净 SFINAE 排除，不触发函数体硬错误）。`relax_tag` 跳过 `Map` 已绑定、`declared` 非 void、有 Reducer 种子的规则和固定 `value_type`；`rule_verified` 对 `RULE(name, T)` 锚点规则保持 R0 语义返回 `true`（锚点类型由父分支消费参数检查与运行时归约 `static_cast<R>` 检查），对带 Reducer 种子的规则按 `SeedR` 跑 `AllBranchesMatch`，对无种子规则要求 `find_binding` 命中 `Map` 并跑 `AllBranchesMatch`。`InferenceData` 每个 `(G, RootTag, Ctx, Act)` 由编译器特化缓存只实例化一份，运行时所有子规则共享其 `map` 纯查表（固定 `value_type` 在 `rule_box` 与 `lookup_rule` 顶层直接短路，不实例化 `InferenceData`）。
+- **验证保证限定到“实际选中的调用模式”**：`AllBranchesMatch` 对每个分支用 `branch_call_mode` 判定该分支实际归类，只对选中模式保证类型一致：
+  - 归为 `reduce` 或 `separated_list` 的分支（`RuleReducerInvocable` 为 true）：用 `branch_outcome` 从真实 `reducer_call_result_t` 提取的 `remove_cvref_t` 类型与种子/`Map` 绑定的 `box<R>` 做**严格 `std::is_same_v`** 核对（不玩跨分支 `int`→`long long` 隐式转换漂移）；
+  - 归为透明分支（`transparent_one`/`transparent_zero`）的分支：核对该分支透传参数类型或 `void` 与种子/绑定一致。
+  **不承诺检查一个从未被任何分支选中的 `operator()` 重载的返回类型**：例如 Reducer 写了 `result_type = long long` 与主分支 `operator()`，另有一个参数类型不被任何分支接受的 `operator() -> double` 重载，只要没有任何分支把它选进 `reduce` 模式，该 `double` 返回类型不会被核对、运行时也不会被调用；若某分支因不可调用而落入透明回退，同样不检查该 `operator()`。这与既有“按分支透明回退”语义一致，是刻意保留的便利而非漏洞（代价是漏写单参数专属 `operator()` 时单参分支会退化成恒等透传，需用户按分支语义自查；`Invalid` 模式在非锚点规则上使 `TypedRuleFor` 为 false）。
+- **运行时 selector 执行时机、频率与闭包捕获规则**：运行时只在把某分支归入 `reduce` 或 `separated_list` 并执行到该分支终点调用时，求值一次 `actions.reducer(Tag{})(span, std::forward<Vals>(vals)...)`（`TypedReduceCall` 与 `separated_list` 的 `call_reduce` 共用这一调用点）。此时该分支的所有子规则值已经由 `TypedSeqFold` 从左到右归约完毕（selector 与 Reducer `operator()` 都在子归约之后、按后序发生；固定参数不建 tuple/vector、不装箱、move-only 以 xvalue 传递）；透明分支不执行 selector。要点：
+  - selector 应当轻量；selector 若有副作用，会在**每次**相应分支归约时发生（同一密封表重复 `reduce` 会再次执行 selector，不缓存 selector 结果）；
+  - 有持久状态的 Reducer 通常返回引用（`Red&` 或 `const Red&`，需与 `operator()` 的 cv 限定匹配），修改直接落在 `Actions` 成员上；按值返回适合无状态 functor，或持有 `this`/上下文指针的轻量 lambda；
+  - 按值返回的临时 Reducer 生命周期覆盖 `TypedReduceCall` 内的完整调用表达式（含 `static_cast<R>` 返回值物化）；
+  - Reducer 的 `operator()` 不要写 `&&` 限定（按值 selector 与左值引用 selector 下统一按上述 `declval` 表达式探测，不写 `&&` 即可两边一致）；
+  - 闭包捕获的准确约束是：**返回的闭包不得引用 selector 的局部变量、形参或其他生命周期短于本次归约调用的对象**。`[&]` 捕获生命周期足够长的外部对象仍然安全，捕获 `this` 或按值捕获指针是推荐写法；
+  - 值类别探测与运行时转发一致：静态 `Args...` 用 `std::declval<Args>()`（`Args` 为 `branch_args_of` 的非 cv 值类型，故 `declval<Args>()` 为 xvalue），运行时以 `std::move` 的局部右值参数转发（支持 move-only 按值、`T&&` 优先于 `const T&`；非 const 左值引用参数 `MoveBox&` 不被匹配，2 参以上分支不会退成透明而判 `invalid`）。
+- **统一 `BranchCallMode` 分支决策（编译期与运行时同一判定源）**：`branch_outcome` 与运行时分支调用共用 `branch_call_mode<G, Tag, B, Ctx, Actions, Map>()`（枚举值 `reduce` 名称保留，语义为“调用 Tag 的 Reducer”），优先级为：
+  1. `mode = reduce`：普通位置参数 `RuleReducerInvocable<Actions, Tag, Args...>` 为 true（`Args` 来自 `branch_args_of`）→ 调用 `actions.reducer(Tag{})(span, args...)` 并取 `remove_cvref_t<reducer_call_result_t<...>>` 作为分支产出；
+  2. `mode = separated_list`：普通模式不可调用，且 `B` 解外层 `lexeme` 后是 `SeparatedListShape`（`Sep` `node_value` 为 void、`Item` `node_value` 非 void），且 `RuleReducerInvocable<Actions, Tag, std::vector<ItemVal>>` 为 true → 构造一个 `std::vector<ItemVal>`（首 `Item` 加每轮 `Suffix` 的值，`reserve(count + 1)`，每轮 `group` 头与区间做一致性校验）作为**唯一**参数传给 `actions.reducer(Tag{})(span, std::move(values))`（对应旧 `direct_separated_list_action` 的单向量形式，且放在普通签名之后）；
   3. `transparent_one`：`Args` 恰 1 个 → 返回该参数本身（`static_cast<R>`，对未锚定规则 `R` 即该类型；运行时直接 `reduce_node<B>` 既得到同类型值又完整消费 BodyItem）；
   4. `transparent_zero`：`Args` 为空 → 运行时仍调 `reduce_node<B>` 消费控制头与内部子规则项后，`R` 为 void 直接返回、`R` 非 void（锚点规则）返回 `R{}`；
-  5. `invalid`：`branch_outcome` 返回 `no_value`（`TypedRuleFor` 干净为 false）；运行时若因锚点规则绕过 `rule_verified` 而实例化到 `invalid` 分支，由 `static_assert(mode != invalid)` 给出清晰编译错误。
-  因 `separated_list` 只在 `B` 有 ≥2 个非 void 子值（`Item` 与 `star`）时可能命中，它严格介于普通多参 `reduce` 与 1/0 参数透明分支之间时**只会把原先的 `no_value` 多参分支放宽为合法**，不会改变任何 R0 既有正/负推导（R0 16/279 断言原样通过）。
-- **参数左到右与值类别**：`reduce` 普通位置参数用 `TypedSeqFold` 左到右串行求值（每层先把子值放进局部变量再递归到下一子项，不依赖 C++ 函数实参求值顺序），累积值在栈帧引用中传递，终点回调以 `std::move` 把右值传给 `actions.reduce(Tag{}, span, std::move(vals)...)`——固定参数不建 tuple/vector、不装箱；与 R0 `std::declval<Args>()` 探测的 xvalue 值类别完全一致（支持 move-only 按值、`T&&` 优先于 `const T&`）。
+  5. `invalid`：`branch_outcome` 返回 `no_value`（非锚点规则 `TypedRuleFor` 干净为 false）；运行时若因锚点规则跳过 `rule_verified` 而实例化到 `invalid` 分支，由 `static_assert(mode != invalid)` 给出清晰编译错误。
+  因 `separated_list` 只在 `B` 有 ≥2 个非 void 子值（`Item` 与 `star`）时可能命中，它严格介于普通多参 Reducer 调用与 1/0 参数透明分支之间，**只会把原先的 `no_value` 多参分支放宽为合法**。
+- **参数左到右与值类别**：普通位置参数用 `TypedSeqFold` 左到右串行求值（每层先把子值放进局部变量再递归到下一子项，不依赖 C++ 函数实参求值顺序），累积值在栈帧引用中传递，终点回调以 `std::move` 把右值传给 `actions.reducer(Tag{})(span, std::forward<Vals>(vals)...)`——固定参数不建 tuple/vector、不装箱；与 `std::declval<Args>()` 探测的 xvalue 值类别完全一致。`TypedReduceCall` 对非 void `R` 保留 `static_cast<R>(...)`：非锚定规则已被 `AllBranchesMatch` 严格同类型校验（`static_cast` 为同类型恒等），锚点规则保留 R0 `RULE(anchor_long, long long)` 接受 `int` 返回转 `long long` 的兼容语义；`R` 为 `void` 时直接调用后 `return;`。
 - **节点值与叶子构造**：`rule_ref` 消费 1 个 `child` 项并校验子 entry `rule()` 等于 `grammar_rule_id<G, ChildTag>()`，递归归约该子 entry（子规则返回 `void` 时照常执行归约但不向父序列贡献参数）；值叶（`tok_t`/`tok_lit_t`/`matcher_t`）消费 1 个 `leaf` 项取 `source_span()`，`tok_t` 从真实输入 `Ctx` 取 `fold_at(sp.start)`（有 `fold_at` 成员时，否则 `at(sp.start)`），`tok_lit`/`matcher` 取该 `Span`；void 叶/谓词/`cut` 消费 0 项（谓词内没有父 body 项，故谓词内投机匹配的规则绝不触发 Actions）。嵌套 `seq` 值折叠为 `collapse_t`（0→`void`、1→`T`、多→`tuple`），嵌套 `alt` 读 `choice` 头按 `winner` 二分分派并校验 `branch_end`，`star`/`plus`/`times` 按 `body_item_shape`（`one` 无组头、`variable` 逐轮 `group` 头并核对区间、`zero` 空区间）`reserve(count)` 后逐轮归约，`opt` 读 `optional` 头（`count<=1`）按 present 返回 `std::optional`/`nullopt`（`Kid` void 时返回 `void` 但仍消费并归约存在的内层项）。规则根若是 `alt`（外层 `lexeme` 透明解包后）则规则层自行消费一次根 `choice` 头并按 `BodyBranches` 顺序二分选支，避免重复消费 `choice` 头。每条规则归约末尾断言 `pos == body.size()`（及分支 `branch_end` 校验），不符抛 `std::logic_error`。
 - **`ParseResult` 与 `parse` 族语义**：`G::parse(ctx)`/`G::parse(rule, ctx)` 用 `Build=true` 识别到局部表，失败直接返回默认空 `ParseResult`（Actions 零执行），成功以 `std::move(table).seal(root)` 发布密封表，`m_root` 为 seal 后的 `root_ref()`；`ParseResult` 新增只读 `table()` 访问器与公开的 `(RecognitionTable&&, EntryRef, Ctx&)` 构造函数；`ParseResult::reduce(actions)` 直接返回 `R`（不包 `optional`），对空结果调用抛 `std::logic_error`（不要求 `R` 默认构造）。`G::parse(ctx, actions)`/`G::parse(rule, ctx, actions)` 走 Build 识别后**不 seal、不复制表**，直接从工作表根 `EntryView` 归约后释放工作表；识别失败返回 `std::optional<R>{std::nullopt}`（`R` 非 void）或 `false`（`R` 为 void），成功返回 `std::optional<R>` 或 `true`。新增自由函数 `peg::parse_recognition<G, Tag>(ctx)` 与 `peg::parse_recognition<G, Tag>(ctx, actions)` 提供同样两个入口，`G::parse` 四个成员委托它们；未继承 `recognition_grammar` 的既有文法类型（如 yueshi `LuaParser`）也可直接用。`G::parse` 的 `requires` 与返回类型签名保持 R0/R1 原样（内部 `recognize_into_table` 的 `DiagNoneContext` `static_assert` 作函数体兜底，R1 非求值 `decltype` 断言全部原样通过）。`<peglib/parse.h>` 继续显式 opt-in，不进 `<peglib.h>`。
 
@@ -456,8 +490,8 @@ recognizer_sequence.h     sequence/predicate
 recognizer_choice.h       alternation/prefix
 recognizer_repeat.h       repetition/optional/scalar loop
 recognizer_scan.h         trie/regular scan/chain
-semantic_actions.h        Actions concept、ArgRange、ReductionArena<V>、ActionContext 与 SemBodyCursor
-semantic_node_types.h     typed 表达式/分支类型代数（node_value/branch_args_of/BranchCallMode/branch_outcome）
+semantic_actions.h        Actions concept（FixedValueActions、Reducer 选择器契约）、ResultOnlyReducer<R>、box/no_value/boxed、TagReducer/reducer_call_result_t/种子 traits、ArgRange、ReductionArena<V>、ActionContext 与 SemBodyCursor
+semantic_node_types.h     typed 表达式/分支类型代数（lookup_rule 纯查表、node_value/branch_args_of/BranchCallMode/branch_outcome）
 semantic_type_deduce.h    typed 不动点类型映射 InferenceData、rule_box、rule_semantic_value_t、TypedRuleFor
 semantic_reduce_typed.h   异构 typed 运行时归约（共享 Map 纯查表、未绑定 AST 驱动游标）
 semantic_value_items.h    固定 value_type 表达式值归约（FixedExprOps）与规则参数打包（FixedRuleBodyArgs）
@@ -599,45 +633,45 @@ R0 固定的返回类型约定（R2 实现按此兑现）：
 
 #### 12.5.1 hook 形态与静态能力检测
 
-- typed Actions 采用 `actions.reduce(Tag{}, peg::Span, body args...)`。成员函数 `reduce` 是跨 tag 的普通重载集（也可以写模板重载），不用宏，不用 virtual。
+- typed Actions 采用单入口 `actions.reducer(Tag{})(peg::Span, body args...)`（首轮 R2 的 `actions.reduce(Tag{}, ...)` 已删除，定稿过程见第 15 节）。成员函数 `reducer` 是按 tag 的普通重载集（也可以写模板重载；模板重载对未匹配 tag 返回 `void` 或不在重载集中均视为该 tag 无 Reducer），不用宏，不用 virtual。
 - 固定 `value_type` Actions 采用 `enter<Tag>(ActionContext&, EntryView)`、`reduce<Tag>(ActionContext&, EntryView, ArgRange<V>)`、可选 `reduce_custom<Tag>(ActionContext&, EntryCursor&, EntryView)`。可选 `leaf<E>(ActionContext&, Span)`、`make_list(ActionContext&, ArgRange<V>)`、`make_optional(ActionContext&, V, bool)` 与 chain 三个 hook 都有独立 concept，静态探测能力、热路径无 virtual。
 - chain 的 R0 能力概念写为 `chain_begin<LevelTag>(ActionContext&)`、`chain_step<LevelTag>(ActionContext&, V acc, V op, V rhs) -> V`、`chain_finish<LevelTag>(ActionContext&, V acc) -> V`。对照现有 `BytecodeBackend` 与 `SemanticBackendBase` 后确认 R2 有两项明确适配工作：现有后端还有 `chain_pre_rhs(in, acc, op)` 与 `chain_step(in, rhs_tok, acc, op, rhs)` 的 `rhs_tok` 位置参数，R2 必须通过 BodyItem 的 operator/操作数区间与可选 pre_rhs hook 保留这些行为，不能简单丢掉 `chain_pre_rhs`。（**已于 R2 落地**：新增 `has_chain_pre_rhs_v` 与 `has_chain_step_rhs_tok_v`，归约器传 `rhs_view.source_begin()` 作 `rhs_tok` 并优先调用带 `rhs_tok` 的 `chain_step`，见 §8.3。）
 - `ActionContext` 不绑定 RTTI，也不做规则热路径虚调用：保存输入 `Context*`（以 `const void*` 形式）、编译期类型标签地址和三个无捕获函数指针（读 `mark()`、`input_size()`、`slice(Span)`）。固定 V hook 通过 `input<具体 Ctx 类型>()` 无 RTTI 取回真实 `Context` 再读 `at()`/`current()` 等；`slice()` 对非字符串切片的 token 输入明确抛 `logic_error`。构造函数 `requires` 显式要求 `Ctx` 非 const、提供 `mark()` 与 `input_size()`，`slice` 用复合要求 `{ c.slice(s) } -> std::convertible_to<std::string>` 一次判定（`std::constructible_from<ActionContext, T>` 对外部类型干净返回 false，不会进 lambda 体报深层模板错误）。
-- typed `reduce(Tag{}, peg::Span, Args...)` 的参数静态探测统一用 `std::declval<Args>()`（xvalue/右值；`Span` 同样以右值探测）。右值探测是支持 move-only 按值参数（如 `AstNode lhs`）的必要条件——若改为 `declval<Args&>()` 左值探测，重载决议会尝试拷贝构造而直接漏掉 move-only 参数。值类别后果：`T&&` 与 `const T&` 重载同时存在时选中 `T&&`；只有非 const 左值引用参数（如 `vector<char>&`）的重载不被匹配（单参数分支回退透明、多参数分支推导失败）。**R2 归约调用必须按相同值类别转发参数**（例如对局部归约结果值 `std::move` 或以右值临时对象传给 `reduce`），保证运行时选中的重载与静态推导一致。
-- typed `reduce` 的结果类型取返回值的 `std::remove_cvref_t`：即使 `reduce` 声明返回 `T&` 或 `const T&`，推导出的规则类型仍是按值 `T`（`parse` 捷径非 void 包成 `std::optional<T>`，void 为 `bool`；`parsed.reduce` 直接返回 `R`）。`FixedValueActions` 内部统一经 `remove_cvref_t` 取 `value_type` 并排除 `void`，`TypedRuleFor`、`ShortcutActionsFor`、`G::parse`/`ParseResult::reduce` 的 `requires` 以及所有 `has_value_*_v`/`value_*_fits_v` hook 检测都对 `Actions` 做同样的 cvref 归一，因此 `Actions`、`Actions&`、`const Actions&` 结果一致（固定 V Actions 始终 `FixedValueActions == true`、`TypedRuleFor == false`）。
+- typed Reducer 调用的参数静态探测统一经 `reducer_call_result_t<Actions, Tag, Args...>`（`Actions` 归一为 `std::remove_cvref_t<Actions>&`，selector 返回对象保留原表达式 cvref，`Args` 用 `std::declval<Args>()` 即 xvalue/右值；`Span` 同样以右值探测）。右值探测是支持 move-only 按值参数（如 `AstNode lhs`）的必要条件——若改为 `declval<Args&>()` 左值探测，重载决议会尝试拷贝构造而直接漏掉 move-only 参数。值类别后果：`T&&` 与 `const T&` 重载同时存在时选中 `T&&`；只有非 const 左值引用参数（如 `MoveBox&`）的 `operator()` 不被匹配（单参数分支回退透明、多参数分支推导失败/`invalid`）；selector 返回 `const Red&` 时非 const `operator()` 不可调用，按值返回 `Red` 时 `&` 限定 `operator()` 不可调用（详见 §8.2）。**归约调用必须按相同值类别转发参数**（`TypedReduceCall` 对局部归约结果 `std::move` 后以 `std::forward<Vals>(vals)...` 传给 `reducer(Tag{})(span, ...)`），保证运行时选中的重载与静态推导一致。
+- typed Reducer `operator()` 的结果类型取调用返回值的 `std::remove_cvref_t`：即使 `operator()` 声明返回 `T&` 或 `const T&`，推导出的规则类型仍是按值 `T`（`reducer_call_result_t` 与 `reducer_seed_box` 均做 `remove_cvref_t`；`parse` 捷径非 void 包成 `std::optional<T>`，void 为 `bool`；`parsed.reduce` 直接返回 `R`）。`FixedValueActions` 内部统一经 `remove_cvref_t` 取 `value_type` 并排除 `void`，`TypedRuleFor`、`ShortcutActionsFor`、`G::parse`/`ParseResult::reduce` 的 `requires` 以及所有 `has_value_*_v`/`value_*_fits_v` hook 检测都对 `Actions` 做同样的 cvref 归一，因此 `Actions`、`Actions&`、`const Actions&` 结果一致（固定 V Actions 始终 `FixedValueActions == true`、`TypedRuleFor == false`）。
 
 #### 12.5.2 参数与透明规则的类型规则
 
-1. 子规则引用在父规则 body 里贡献的语义值是**该子规则 Actions 的结果类型 `R_child`**（`declared` 锚点类型、固定 `Actions::value_type` 或不动点推导出的 `R`），不是子规则体参数的拼合。松弛期的纯查表 `lookup_rule<Tag, Actions, Map>` 按固定 `value_type` -> `declared` 锚点 -> `Map` 顺序解析，**绝不展开其它规则的 `body()`**。
+1. 子规则引用在父规则 body 里贡献的语义值是**该子规则 Actions 的结果类型 `R_child`**（`declared` 锚点类型、Reducer 静态种子类型、固定 `Actions::value_type` 或不动点推导出的 `R`，均可含 `void`），不是子规则体参数的拼合。松弛期的纯查表 `lookup_rule<Tag, Actions, Map>` 按固定 `value_type` -> `declared` 锚点 -> Reducer 静态种子 -> `Map` 顺序解析，**绝不展开其它规则的 `body()`**。
 2. 叶子值类型用**真实输入 `Ctx`** 查 `expr_result_t<Ctx, E>`（仅对叶子查 `result_type`，不碰组合子的旧 `result_type`）：`G::parse(ctx, ...)` 把 `ctx` 的模板类型 `Ctx` 传进推导，`ParseResult<G, Tag, Ctx>` 也把 `Ctx` 存在模板参数里供 `reduce` 使用，所以 `tok(...)` 总是得到真实的 `Ctx::value_type`，即使文法没声明 `element_type` 也不会把 token 错猜成 `char`；`tok_lit`/`matcher` 为 `Span`，void 叶（`ch`、谓词等）不产生参数。`using element_type = Token` 只用于**不显式给 `Ctx` 的无上下文查询回退默认值**：即 3 参数 `rule_semantic_value_t<G, Tag, Actions>`、`TypedRuleFor<G, Tag, Actions>` 或手写 `ParseResult<G, Tag>` 时的默认 `Ctx = SemanticInputContext<G::element_type>`（无 `element_type` 时为 `char`）。谓词 `not_`/`and_` 与 `cut` 值为 `void`（不实例化被包裹子表达式的值类型），`*`/`+`/`n*` 为 `vector<T>`、`-` 为 `optional<T>`（子值为 void 时整个为 void），`commit`/`attempt` 透明转发子值。`node_value` 在 `bind_t` 绑定后的 AST 上求值，`lexeme(e)` 已被 `bind_t` 展开为 `Skip=false` 的 `e`，因此推导里无需也不再有 `lexeme` 分支。
-3. 分支传给 `reduce` 的**位置参数列表 `Args...`** 直接从各子节点的值盒子（`box<V>`/`no_value`）构造：分支为 `seq`（或 `commit`/`attempt` 包裹的 `seq`——二者对参数列表透明转发子节点）时，每个非 void 子值各贡献**一个**位置参数，经 `ConcatLists` 拼接 `conditional_t<is_void_v<V>, typelist<>, typelist<V>>` 滤掉 void（避免旧 `filter_void` 逐元素 `append_t` 重建的 O(k²) 链）；非 `seq` 分支的单个非 void 值贡献一个参数、`void` 值贡献零个参数。这里**不再先 `collapse_t` 折成 tuple 再 `flat_args_t` 拆回**：`collapse_t` 只留给 `seq` 嵌套在 `star`/`opt`/`alt` 等需要单个值的位置时折叠用（0 -> `void`、1 -> `T`、多值 -> `tuple`），因此子规则若返回 `std::tuple<...>`，在父分支里作为**一个** tuple 参数传给 `reduce`，不会被误拆成多个位置参数。
-4. 对分支的位置参数包 `Args...` 计算该规则分支的产出类型（`outcome_from_branch_args` 返回 `box<R>` 或 `no_value`）：
-   - 若 `actions.reduce(Tag{}, Span, Args...)` 可调用，则取该重载返回值的 `remove_cvref_t`；
+3. 分支传给 Tag Reducer `operator()` 的**位置参数列表 `Args...`** 直接从各子节点的值盒子（`box<V>`/`no_value`）构造：分支为 `seq`（或 `commit`/`attempt` 包裹的 `seq`——二者对参数列表透明转发子节点）时，每个非 void 子值各贡献**一个**位置参数，经 `ConcatLists` 拼接 `conditional_t<is_void_v<V>, typelist<>, typelist<V>>` 滤掉 void（避免旧 `filter_void` 逐元素 `append_t` 重建的 O(k²) 链）；非 `seq` 分支的单个非 void 值贡献一个参数、`void` 值贡献零个参数。这里**不再先 `collapse_t` 折成 tuple 再 `flat_args_t` 拆回**：`collapse_t` 只留给 `seq` 嵌套在 `star`/`opt`/`alt` 等需要单个值的位置时折叠用（0 -> `void`、1 -> `T`、多值 -> `tuple`），因此子规则若返回 `std::tuple<...>`，在父分支里作为**一个** tuple 参数传给 Reducer，不会被误拆成多个位置参数。
+4. 对分支的位置参数包 `Args...` 计算该规则分支的产出类型（`branch_outcome`/`outcome_from_branch_args` 返回 `box<R>` 或 `no_value`）：
+   - 若 `RuleReducerInvocable<Actions, Tag, Args...>` 为 true（`a.reducer(Tag{})(Span, Args...)` 可调用），则取 `std::remove_cvref_t<reducer_call_result_t<Actions, Tag, Args...>>`；
    - 否则若 `Args` 恰有一个元素，该分支按**透明单参数分支**返回该参数类型本身（同样取 `remove_cvref_t`）；
    - 否则若 `Args` 为空，透明产 `void`；
-   - 多参数且无匹配 `reduce` 的分支不可推导（返回 `no_value`）——不能把多个子值静默当成合法结果（例如 `term = factor >> *('*' >> factor)` 有两个非 void 子值，必须写 `term` 的 `reduce`）。
+   - 多参数且无匹配 Reducer `operator()` 的分支不可推导（返回 `no_value`）——不能把多个子值静默当成合法结果（例如 `term = factor >> *('*' >> factor)` 有两个非 void 子值，必须给 `term` 的 Reducer 写可匹配的二元 `operator()`）。
 
-**透明粒度说明（留 R2 复审确认）**：R0 采用“按分支”透明回退，因此一个定义了二元归约的递归规则可以省略基例一元 `reduce`，由基例分支透明透传 `long long`；代价是用户漏写某个单参数分支专属重载时会退化成恒等透传。若 R2 接 yueshi 时发现这容易掩盖拼写错误，可在静态归约计划里加“规则已定义同名 tag 重载集合则要求所有分支显式命中”的检查选项，不影响识别表结构。
+**透明粒度说明（R2 复审结论：保留按分支透明回退并明确边界）**：采用“按分支”透明回退，因此一个定义了二元归约的递归规则可以省略基例一元 Reducer 分支，由基例分支透明透传 `long long`；代价是用户漏写某个单参数分支专属重载（或参数/cvref 写岔导致不可调用）时会退化成恒等透传（若该规则还有 Reducer 种子或 `Map` 绑定，则只要透传类型恰好等于种子/绑定类型，验证与运行都按透明分支放行，见 §8.2“验证保证限定到实际选中的调用模式”）。无 `operator()` 的 `ResultOnlyReducer<R>` 正是利用这一路径给透明规则显式播种。后续 R4 如需“规则已定义同名 tag Reducer 则要求所有分支显式命中”的严格模式选项，可在静态归约计划层叠加，不影响识别表结构。
 
 #### 12.5.3 局部类型标注实验结论：可以删一部分，但不能全部删除
 
 **实现方法演进（重要）**：最初写成“每求一个子规则的最终值就立即对它的所有分支做验证”，在链式互递归 `expr -> term -> factor -> expr` 上会卡死：为了算 `expr` 的种子分支 `term`，必须完整验证 `factor`，而 `factor` 的另一分支又需要尚未定型的 `expr` 参数类型，导致 `factor` 验证提前失败、`term` 种子拿不到。R0 最终采用两阶段**类型映射不动点**（`semantic_reduce_typed.h`）：
 
 1. 纯类型遍历表达式 AST 收集从查询 Tag 出发的所有可达规则 Tag（遇到 `rule_ref` 即记录并停止，不展开 `body()`，因此递归规则在 AST 类型遍历里天然终止），去重得到有限集合 `U`，大小 `N = |U|`。
-2. 做至多 `N` 轮单调松弛 `Known`（代码中的 `Map`，类型为 `typelist<RuleBinding<Tag, R>...>`，只新增绑定、不改写已有绑定）：`relax_tag` 只处理**尚未在 `Map` 中绑定、且没有非 void `declared` 锚点**的规则（有锚点的规则根本不进入 `Map`，固定 `value_type` 也由查表直接短路）。求候选时只用**当前 `Map` + 局部 `declared` 锚点 + 固定 `value_type`** 的纯查表 `lookup_rule`（未知子规则查表得到 `no_value`、绝不递归展开对方 `body()`），取第一个可计算分支产出作为候选 `R` 加入 `Map`。由于锚点从不入表且 `lookup_rule` 先查 `declared` 再查 `Map`，**往 `Map` 添加任何绑定都不会改变已有锚点或已绑定规则的查询结果**——每个 Tag 的查询结果严格单调地从“未绑定”变为唯一绑定后保持不变（真正的格上单调，而非仅映射集合不减；早期版本允许锚点入 `Map` 且先查 `Map` 后查 `declared`，曾导致透明候选 `long long` 遮蔽 `std::string` 锚点并破坏单调性，已修复并有顺序无关回归测试）。`fixed_point_map` 是零值参 `consteval` 函数模板，用 `if constexpr (std::is_same_v<NextMap, Map>)` 在本轮 `Map` 未变化时立即提前退出（不用 `std::conditional_t` 包递归，因为 `conditional_t` 不做惰性实例化），递归外壳深度是实际收敛轮数 `d` 而非固定 `N`。因为每轮若有变化至少新增一个 `U` 中元素且永不删除，最多 `N` 轮必达不动点，且跨越了“求值顺序在 `Tags` 列表里逆拓扑排列”的最坏链长。
-3. 收敛后在完整 `Map` 环境下统一验证（`AllRulesVerified`/`AllBranchesMatch`）：`U` 中每个无 `declared` 锚点的规则（非固定 V）都必须已绑定到 `R`，并且它**所有分支**的参数列表在该环境下可计算、分支产出与绑定 `R` 严格同类型（`box<R>` 匹配，不玩跨分支隐式转换漂移）。`declared` 锚点规则本身类型已知（其 `reduce` 签名由 R2 实例化归约调用时精确检查），其父分支参数检查负责验证父规则能否消费这个锚点类型。任何一步不满足都干净地得到 `no_value`（公开别名 `rule_semantic_value_t` 无 `::type`，公开概念 `TypedRuleFor<G, Tag, Actions, Ctx>` 为 false）。顶层 `rule_box`（固定 V -> `declared` -> 不动点推导）与松弛期 `lookup_rule`（固定 V -> `declared` -> `Map`）拆成两个零值参 `consteval` 函数，函数体内用顺序 `if constexpr` 表达优先级，原先 4 条 `rule_value` 偏特化的手工否定阶梯、`TypeState`/`lookup_only` 状态位（旧代码所有非空 `Map` 恰好都是 `lookup_only=true`，布尔位完全冗余）、`FirstCandidate`/`RelaxBoxResult`/`BranchOutcome`/`BranchCandidate`/`EmptyBox` 多次打包拆包与 `inferred_rule` 未使用的 `State` 参数均已删除；`find_binding` 也改为对 `RuleBinding` 列表线性递归的 `consteval` 函数（不再用逐层继承链）。
+2. 做至多 `N` 轮单调松弛 `Map`（类型为 `typelist<RuleBinding<Tag, R>...>`，只新增绑定、不改写已有绑定）：`relax_tag` 只处理**尚未在 `Map` 中绑定、且没有非 void `declared` 锚点、且没有非 `no_value` Reducer 静态种子**的规则（锚点与种子规则根本不进入 `Map`，固定 `value_type` 也由查表直接短路）。求候选时只用**当前 `Map` + 局部 `declared` 锚点 + Reducer 静态种子 + 固定 `value_type`** 的纯查表 `lookup_rule`（未知子规则查表得到 `no_value`、绝不递归展开对方 `body()`），取第一个可计算分支产出作为候选 `R` 加入 `Map`（候选为 `void` 时以 `box<void>` 入 `Map`）。由于锚点与种子从不入表且 `lookup_rule` 先查 `declared` 再查种子再查 `Map`，**往 `Map` 添加任何绑定都不会改变已有锚点、种子或已绑定规则的查询结果**——每个 Tag 的查询结果严格单调地从“未绑定”变为唯一绑定后保持不变（真正的格上单调，而非仅映射集合不减；早期 R0 版本允许锚点入 `Map` 且先查 `Map` 后查 `declared`，曾导致透明候选 `long long` 遮蔽 `std::string` 锚点并破坏单调性，已修复并有顺序无关回归测试）。`fixed_point_map` 是零值参 `consteval` 函数模板，用 `if constexpr (std::is_same_v<NextMap, Map>)` 在本轮 `Map` 未变化时立即提前退出（不用 `std::conditional_t` 包递归，因为 `conditional_t` 不做惰性实例化），递归外壳深度是实际收敛轮数 `d` 而非固定 `N`。因为每轮若有变化至少新增一个 `U` 中元素且永不删除，最多 `N` 轮必达不动点，且跨越了“求值顺序在 `Tags` 列表里逆拓扑排列”的最坏链长。
+3. 收敛后在完整 `Map` 环境下统一验证（`AllRulesVerified`/`AllBranchesMatch`，经 `InferenceData::ok`）：`U` 中每个无 `declared` 锚点的规则（非固定 `value_type`）都必须类型可解析——有 Reducer 种子的规则期望类型为种子 `SeedR`（可为 `void`），无种子规则必须已绑定到 `Map` 中的 `R`；两者都要求它**所有分支**的参数列表在该环境下可计算、且按各分支**实际选中的 `BranchCallMode`** 产出的 `box<Outcome>` 与期望的 `box` 严格同类型（`std::is_same_v` 匹配，不玩跨分支隐式转换漂移；验证边界的精确限定见 §8.2）。`declared` 锚点规则本身类型已知（`rule_verified` 对其返回 `true`，锚点 Reducer 返回值由运行时 `static_cast<R>` 与分支实例化检查），其父分支参数检查负责验证父规则能否消费这个锚点类型。任何一步不满足都干净地得到 `no_value`（公开别名 `rule_semantic_value_t` 无 `::type`，公开概念 `TypedRuleFor<G, Tag, Actions, Ctx>` 为 false）。**顶层 `rule_box` 统一走整图验证**：固定 `value_type` 直接返回 `box<value_type>`；其余情况实例化一次共享 `InferenceData<G, Tag, Ctx, Actions>`，仅在 `Data::ok` 为真时返回 `lookup_rule<Tag, Actions, map>()`（锚点/种子根查 `declared`/种子、松弛根查 `Map`，统一经 `boxed<...>` 检查），不再因根是锚点/种子而绕过 `AllRulesVerified`（首轮 R2 的 `rule_box` 根提前返回短路和 `inferred_rule_box` 辅助已合并删除；`InferenceData::ok` 的根类型条件由 `HasListBinding<Tag, map>` 改为 `boxed<lookup_rule<Tag,...>>`，使不进入 `Map` 的锚点/种子根同样能被验证通过后正确取出）。`lookup_rule` 与 `rule_box` 均为零值参 `consteval` 函数模板，优先级用顺序 `if constexpr` 表达，`find_binding` 是对 `RuleBinding` 列表线性递归的 `consteval` 函数（不再用逐层继承链）。
 
 **实验结论**：
 
-- **非递归规则通常可以完全省略 `RULE(name, T)`**：只要各分支按上述参数规则可调用到匹配的 `reduce`（或单参数/零参数透明）。`number`（`reduce(number_tag, Span, vector<char>) -> long long`）、`factor`（两个分支都是单参数透明）均已实测省略成功。
-- **有非递归种子分支的直接递归、多级间接递归与互递归，也能省略局部类型标注**：
-  - 直接自递归 `expr = (expr >> '+' >> number) | number`，只写二元 `reduce(expr_tag, Span, long long, long long)` 和 `number` 的 `reduce`、不写一元 `reduce`，从基例分支 seed 出 `long long` 并验证递归分支通过（`SelfGrammar`/`ChainCalc` 单测断言）。
-  - 多级循环 `expr -> term -> factor -> expr` 在 `term`/`number` 有明确归约、`factor` 透明时无需任何局部类型标注即可推出完整链（`ChainCalc` + `ChainTypedA`）。
-  - 互递归 `a = b | number`、`b = a >> ch('x')` 没有任何局部类型标注时，`a` 的非递归分支先 seed 出类型，下一轮 `b` 借用 `a` 的类型入表，最后两规则所有分支在完整映射下验证一致（`MutualBase` 单测断言）。
+- **非递归规则通常可以完全省略 `RULE(name, T)` 和显式种子别名**：只要各分支按上述参数规则可调用到匹配的 Reducer `operator()`（或单参数/零参数透明）。`number`（`number` Reducer 的 `operator()(Span, vector<char>) -> long long` 自动提取 `long long` 作种子，或经松弛推导）、`factor`（两个分支都是单参数透明）均已实测省略 `RULE` 锚点成功。
+- **有非递归种子分支的直接递归、多级间接递归与互递归，也能省略局部类型标注**（以下测试 Actions 均已迁移为 `reducer` 且全部通过）：
+  - 直接自递归 `expr = (expr >> '+' >> number) | number`，`expr` Reducer 只写二元 `operator()(Span, long long, long long)`（另给 `number` Reducer，不写一元 `operator()`），从基例分支 seed 出 `long long` 并验证递归分支通过（`SelfGrammar`/`ChainCalc` 单测断言）。
+  - 多级循环 `expr -> term -> factor -> expr` 在 `term`/`number` 有明确 Reducer、`factor` 透明时无需 `RULE` 局部锚点即可推出完整链（`ChainCalc` + `ChainTypedA`）。
+  - 互递归 `a = b | number`、`b = a >> ch('x')` 没有任何 `RULE` 局部锚点时，`a` 的非递归分支先 seed 出类型，下一轮 `b` 借用 `a` 的类型入表，最后两规则所有分支在完整映射下验证一致（`MutualBase` 单测断言）。
 - **不能无条件删除所有局部类型标注**，纯 C++20 元编程也无法改变信息论上的锚点需求：
-  1. **无种子的纯类型循环**：如 `cycle = cycle >> 'x'`、互相只有引用的 `m1 -> m2 -> m1`（没有非递归叶/已锚定规则分支能给出第一个参数类型），映射表无法自然诞生第一个类型，`TypedRuleFor` 干净地为 false。此时必须给一个环节点写 `RULE(name, T)` 局部锚点，或使用固定 `Actions::value_type`（固定 V 对所有规则直接给出 `V`，无需任何局部类型）。这正是“局部类型只服务于异构 typed Actions 递归类型推导，不影响识别与 memo key”的具体边界。
+  1. **无种子的纯类型循环**：如 `cycle = cycle >> 'x'`、互相只有引用的 `m1 -> m2 -> m1`（没有非递归叶/已锚定/已种子分支能给出第一个参数类型），映射表无法自然诞生第一个类型，`TypedRuleFor` 干净地为 false。此时给一个环节点提供类型种子即可破环：`RULE(name, T)` 局部锚点、Reducer 的 `result_type`、单显式返回 `operator()` 自动提取的结果类型；纯透明规则环还可用 `peg::ResultOnlyReducer<R>`；`void` 返回 Reducer 经 `box<void>` 也可直接播种 `void`；或使用固定 `Actions::value_type`（对所有规则直接给出 `V`，无需任何局部类型）。同理，像 `pow_exp`/`unop_exp` 那样分支参数包依赖对方 `R` 才能算出 `optional<tuple<Token, R>>` 的纯类型参数环，单个环节点的静态 Reducer 种子即可让 `Args...` 立即可算、松弛后全图验证（有测试实证）。这正是“局部类型只服务于异构 typed Actions 递归类型推导，不影响识别与 memo key”的具体边界。
   2. **分支返回类型不一致**不会被隐式强转掩盖：测试中 `expr` 基例 seed 为 `long long` 而二元重载返回 `int` 时，`TypedRuleFor` 为 false；多分支确实需要统一返回类型。
-  3. **不能沿用旧 `expr_result_t` / `bound_rule::result_type` 给新识别做约束**：旧 `alt_result` 用 `all_same_v` 强制要求两个分支的**识别体表达式结果类型**相同（例如左递归分支 seq 为 `tuple<...>`、基例分支为 `T` 时直接 static_assert），但新语义里这两支只需要各自的位置参数包分别命中返回同一 `R` 的 `reduce` 重载，不必让识别 AST 的 `result_type` 相等。因此新推导完全绕过旧 `E::result_type`/`produces_node` 对组合子的计算（仅对最终非组合子叶子查叶 `result_type`），使 `RULE(expr) { return (expr >> '+' >> term) | term; }` 这种剥离 `ACT` 的表达式类型本身可以存在。R1 识别器也绝不能为了节点/body 控制项去实例化旧 `produces_node`/`result_type`。
+  3. **不能沿用旧 `expr_result_t` / `bound_rule::result_type` 给新识别做约束**：旧 `alt_result` 用 `all_same_v` 强制要求两个分支的**识别体表达式结果类型**相同（例如左递归分支 seq 为 `tuple<...>`、基例分支为 `T` 时直接 static_assert），但新语义里这两支只需要各自的位置参数包分别命中返回同一 `R` 的 Reducer `operator()` 重载（或合法透明分支），不必让识别 AST 的 `result_type` 相等。因此新推导完全绕过旧 `E::result_type`/`produces_node` 对组合子的计算（仅对最终非组合子叶子查叶 `result_type`），使 `RULE(expr) { return (expr >> '+' >> term) | term; }` 这种剥离 `ACT` 的表达式类型本身可以存在。R1 识别器也绝不能为了节点/body 控制项去实例化旧 `produces_node`/`result_type`。
 
 **C++20 模板实现结构与 MSVC 实例化边界**：节点值推导用 `node_value<E>` 类偏特化只做 AST 形状模式分派、成员函数模板 `template<class G, class Ctx, class Actions, class Map> static consteval auto run()` 内写普通 `if constexpr` 控制流并返回 `box<T>`（`std::type_identity<T>`）或 `no_value`，公共基类（`VoidNodeValue`/`RepValueOf`/`OptValueOf`）复用重复形状逻辑，`commit`/`attempt` 一行转发。`node_value<E>` 只依赖 `E`（不随 `Map` 变化重复实例化外壳类），`Map`/`Ctx` 等变化环境放在 `run()` 模板参数上。主模板 `run()` 只对真正的叶子实例化，因此不需要旧 `IsSemanticCombinator`、`HasSemanticValue`、`Enable = void` 占位，也不需要把 4 个分支 14 个 `requires` 特化手工取反。
 这里有一条实测确认的 **MSVC 19.51 硬约束**（已写入 `semantic_reduce_typed.h` 顶部注释，后续维护不得违反）：`G` 继承 `recognition_grammar<G>`（无 `G::node_type`）时，`bound_rule<G, Tag, Skip>` 类体一旦被完整实例化就报错——MSVC 会提前检查成员别名模板 `result_type` 里的 `G::node_type`。触发源包括：`seq`/`alt` 类体实例化（`slot<T, I>` 按值持有 `T` 从而连带实例化 `bound_rule`）、对绑定 AST 调 `is_container_v`/`map_children`/`expr_result`，以及**把含 `bound_rule` 的 `typelist` 或 `type_identity<bound_rule>` 作为函数实参按值传入**。安全的做法（当前实现严格遵守）是：类模板偏特化匹配（`node_value<seq<...>>`、`AllBranchesMatch<..., typelist<B...>, ...>`）与零值参 `consteval` 函数/静态 `run()`（AST 类型只放模板实参，按值函数实参只传 `box<V>`/`no_value` 或仅含 `RuleBinding`/规则 Tag 的 `typelist`）。`ExprRefs` 仍只在未绑定 AST（子节点是 `rule_ref` 而非 `bound_rule`，无 `result_type`）上用 `is_container_v` 收集引用，保持安全分工；`ListSize`/`list_size_v` 已删（直接用 `typelist::size`）。
@@ -906,7 +940,7 @@ CTest 可执行测试共两个 R0/R1 目标（`test/recognition_table_test.cpp` 
 
 ### 13.8 留给 R2 / R3 的边界与已知限制
 
-- **R2（Actions 与表发布）**：**已完成（见第 14 节）**。`seal(EntryRef)&&`、`ParseResult::reduce` 与 `G::parse` 四个重载已定义；按 §6.3/§13.4 契约消费全部 BodyItem；seal 丢弃不可达投机 entry 与孤儿 body 且不保留 memo 工作区；yueshi AST（typed）与 bytecode（固定 value_type）已接入并差分通过；typed 类型映射按顶层查询共享并支持 `Actions::result_type<Tag>` 提示解决 `pow_exp`/`unop_exp` 参数类型环。另为跨编译器兼容把 R1 `static_effects.h` 的 `RecReachesCut` 从路径级简单路径枚举改为入队去重 BFS 的线性图可达（签名与语义不变，消除 Clang 在 `LuaParser` 上的常量求值步数超限，见 §14.3）。
+- **R2（Actions 与表发布）**：**已完成（首轮记录见第 14 节，`reducer` 单入口定稿与复测见第 15 节）**。`seal(EntryRef)&&`、`ParseResult::reduce` 与 `G::parse` 四个重载已定义；按 §6.3/§13.4 契约消费全部 BodyItem；seal 丢弃不可达投机 entry 与孤儿 body 且不保留 memo 工作区；yueshi AST（typed）与 bytecode（固定 value_type）已接入并差分通过；typed 类型映射按顶层查询共享，typed Actions 契约最终定稿为单入口 `actions.reducer(Tag{})(Span, args...)`，用 Reducer 静态种子（`result_type` / 单显式返回 `operator()` / `ResultOnlyReducer<R>`）解决 `pow_exp`/`unop_exp` 参数类型环，并统一 `InferenceData::ok`/`rule_box` 整图验证。另为跨编译器兼容把 R1 `static_effects.h` 的 `RecReachesCut` 从路径级简单路径枚举改为入队去重 BFS 的线性图可达（签名与语义不变，消除 Clang 在 `LuaParser` 上的常量求值步数超限，见 §14.3）。
 - **R3（能力与迁移）**：接入 `PEG_SKIPPER`（集中挂点 `run_joint_skipper` 与各关节 `Skip` 参数已就位，识别时需同时更新 `m_position`/位置一致性并明确 skipper 的 memo 策略与 `SkipMode` 键语义）、`PEG_RECOVER`（解除可达规则 `static_assert` 并写回 recovery 答案）、左递归能力边界决策（R1 目前对 `evaluating` 重入统一按种子失败，**对 `G::recognize` 调用方意味着左递归文法不会自动获得 legacy LR 匹配结果**——R3 决定迁移或显式拒绝 LR 入口，调用方迁移前不得把 LR 文法的 R1 `recognize` 结果当作 legacy LR 结果）；`diag_full`/`diag_single` 诊断摘要与失败摘要 memo 重放、分页输入 `release_before`（`InputContext` 非 const 释放接口）；R3 再决定把新入口合入 `PEG_GRAMMAR`/`<peglib.h>` 并同步 `test/tidy_check.cpp` 与全量 CI 编译矩阵。
 - **本轮按用户约束未做的验证**：未运行 GCC 或 Clang 编译器的构建/测试矩阵；`direct.h:273` 在 Clang 下的既有解析错误与旧头 2 条 `bugprone-branch-clone` 基线未在本轮顺手修改（`tidy_check.cpp` 未动）。提交 CI 前如需全编译器矩阵结果，应在 CI 上跑现有 `ci.yml` 与 `quality.yml`。
 
@@ -927,9 +961,9 @@ R1 初版提交 `a5b783d` 后做了一轮独立代码评审（通读新头并对
    - **建议 B（非表模式 `RecChoicePlan` 重复扫描与静态 AST 拷贝）：采纳**。`RecChoicePlan` 类本身及其 `choose`/`entry`/`classify` 行为完全保留（直接构造它的测试与调用方不受影响）。识别入口 `recognize_alt_expr` 改为只在 `if constexpr (Plan::table_mode)`（8 位字符且 key 为字符）下实例化 `static const Plan plan` 并走表查询；其余键类型（`token_id`、宽字符、混合/未知 kind）直接执行单趟 `alt_branches(..., 0, E::arity, use_first_skip=true, ...)`。原路径在非表模式下先 `classify` 全分支算候选数、再由 `alt_branches` 重扫一遍并重复 `matches` 探针，新路径一遍完成且无额外静态 AST 拷贝，复测 `build`/`both` 模式 `.obj` 各减小约 0.49 MB。已由 token_id 随机差分与全部既有 legacy 差分验证等价。
    - **建议 C（`sweep_memo_below_floor` 临时 vector 预留过大）：采纳**。`protected_refs.reserve` 由 `m_scratch.size() + open_rule_count() + 1`（把 `leaf`/`group`/`choice` 头都算进预留）改为 `m_scratch.open_rule_count() + 1`（只覆盖 `m_root` 与开放帧数）。其余 `child` 引用经 `push_back` 摊销增长，所有收集、`sort`、`unique` 与可能的重分配仍发生在调用无分配 `noexcept` 的 `unlink_below` 修改任何桶链之前，强异常保证不变；显式与摊销 sweep 测试全部通过。
 
-## 14. R2 实施记录与基线（2026-12-24）
+## 14. R2 首轮实施记录与基线（2026-12-24，历史快照）
 
-> 本节记录 R2 的落地范围、契约细则、跨编译器修复、测试差分/指纹方法与 MSVC 编译规模基线。第 12、13 节中的 R0/R1 行数与测量数字保留为当时阶段快照；§9 文件清单与本节行数为 R2 最终 clang-format 后的实测值。
+> **历史快照说明**：本节（§14.1–§14.6）保留 R2 **首轮**落地的实施记录与实测数字——当时 typed Actions 调用形式为 `actions.reduce(Tag{}, Span, ...)`，规则结果类型提示为 `Actions::template result_type<Tag>`，且 `rule_box` 对锚点/提示根有提前返回短路。上述三项随后经评审定稿替换为 **`actions.reducer(Tag{})(Span, ...)` 单入口、Reducer 静态种子（`ResultOnlyReducer<R>` 承接透明环）、`rule_box` 统一整图验证**，现行规范契约以 **§8.2、§12.5** 为准，定稿后的数据结构、迁移、门禁结果与 6 模式编译规模基线见 **第 15 节**。本节中的旧行数、`result_type<Tag>` 提示、旧用例/断言数与旧编译数字均为当时真实测量值，保留作前后对照，不再作为现行接口说明。
 
 ### 14.1 范围与能力边界
 
@@ -1060,3 +1094,142 @@ R2 新增两个可执行 CTest 测试目标（R0/R1 既有测试目标与断言�
 1. **跨消费者共享识别实例化已兑现且效果直观**：模式 1、2、3 的 `.obj` 分别为 4,154,755 / 4,150,906 / 4,150,893 B——三者差异在 **0.1%** 以内（模式 3 比模式 1 仅少 3,862 B，差异来自函数折叠与调用胶水布局），峰值工作集几乎完全一致（约 210.6–210.7 MiB）。模式 3 相比模式 1 额外增加了一个异构 typed 消费者 `IrActions`、在同一密封表上的 `ValueActions`（固定 value_type）归约、`std::move` 后的重复归约以及额外捷径调用，却**没有按消费者倍数重编识别器函数体**：识别模板仍只按 `(G, Tag, Skip, Build, Ctx)` 实例化一次（`parse` 表入口与 `parse` 捷径共享同一 `recognize_into_table<..., Build=true>` 函数模板实例，seal 为非模板 `inline` 函数在 TU 内合并），新增消费者只实例化各自的归约函数模板。与 R0 仅声明口径的三消费者 `.obj` 增长（+39%）相比，在真实识别+seal+归约代码体下三消费者增量已压缩到接近零。
 2. **与 R1 规模口径的差异**：R1 的 mode 2 `build` `.obj` 为 7.05 MB（15 个 `Build=true` 入口模板，覆盖约 20 规则的 `ProbeGrammar` 与两套 5 层 token chain 文法），R2 探针入口数量与文法构成不同（`Calc` 6 规则多入口 + 3 层 `ChainG` + `seal` + 归约器），故 R2 mode 1–3 的 4.15 MB 不能与 R1 的 7.05 MB 直接相减当回归；两组数字各自记录为本阶段基线供 R4 benchmark/编译规模分解使用。四种模式均无需 `/bigobj`、无模板深度报错（无 C1202/C1128）。
 3. **yueshi 大文法单 TU 实例化体量（留给 R4/R5 与后续编译规模优化的真实起点）**：模式 4 `yueshi_ast` 在单个 TU 内实例化了 65 条规则文法的 Build 识别器、seal 和 typed 归约，最终复测耗时约 19.62–19.99 s、峰值 WS 约 1,066.6 MiB（1066.6–1066.7 MiB，约 1.04 GiB）、`.obj` 约 19.28 MB。其中包含了 `recognition_actions.h` 经 `bytecode_backend.h` 拉入的完整 yueshi 后端头解析成本，以及大文法 `RuleEntity` 自由识别器大量 `RecChoicePlan`/规则体模板实例化与 typed 参数包探测（65 规则 × 多分支 `RuleReduceInvocable`）。`InferenceData` 共享与提示机制保证了 typed 类型不动点本身**没有**成为瓶颈（`Map` 第 1 轮即空表收敛，未触发模板深度或常量步数问题）；后续若要降低单 TU 大文法编译体量/内存，可在 R4/R5 评估把 `parse`/`seal`/归约冷路径与重模板分 TU 编译、非模板公共运行骨架、减少单 TU 重复入口实例化等方向，届时独立配对验收。实测同时表明线性化 `RecReachesCut` 不仅修了 Clang 正确性，还把该 TU 的常量求值内存峰值从约 2.05 GiB（约 2,103.5 MiB）压到了约 1.04 GiB（约 1,066.6 MiB）。
+
+## 15. typed Actions 单入口 `reducer(Tag{})` 定稿与复测（2026-12-25）
+
+> 本节是 typed Actions 调用与类型种子契约的**最终定稿记录**。首轮 R2（第 14 节）落地后，评审发现 `actions.reduce(Tag{}, Span, Args...)` 的结果类型探测必须先知道完整分支参数包 `Args...`，无局部 `RULE(name, T)` 锚点时纯类型参数环（如 Lua `pow_exp = simple_exp >> -(op >> unop_exp)` 的 `optional<tuple<Token, R_unop>>` 与 `unop_exp = *unop_op() >> pow_exp` 互赖）无法靠松弛诞生第一个类型绑定；而临时补丁 `Actions::result_type<Tag>` 需要把“Tag → 类型”映射与 `reduce` 返回类型分开写两遍，又存在根规则带锚点/提示时 `rule_box` 提前返回导致其它规则 `AllBranchesMatch` 被绕过的短路漏洞。因此定稿把“按 Tag 选归约器”和“按 `Args...` 选分支重载”拆成两步：**typed Actions 只保留 `actions.reducer(Tag{})(Span, args...)` 一个调用入口**，结果类型种子直接来自同一个 Reducer 对象；同时从核心删除 `Actions::result_type<Tag>`、`ActionResultHint` 与 `action_result_hint_t`，不保留旧 `reduce(Tag{}, ...)` 兼容层。公开 `parsed.reduce(actions)`、`G::parse` 四重载与 `peg::parse_recognition<G, Tag>` 两个入口签名与 `requires` 完全不变（`parse.h` 代码零改动），固定 `value_type` Actions 契约完全不变。
+
+### 15.1 定稿契约要点与 7 项评审修正的落实
+
+1. **`auto` 返回分类收窄（修正 1）**：不把 `auto` Reducer 笼统归为“自动落入晚期推导”。契约明确四条（§8.2 已原文写入）：① 有 `Reducer::result_type` 时允许模板/重载/`auto` 返回 `operator()`，种子提取只看类型别名，不碰 `operator()`；② 无 `result_type`、唯一非模板 `operator()` 必须写显式非 `auto` 返回类型（硬约束：`decltype(&Red::operator())` 对 `auto` 会触发函数体实例化，可能提前取到种子、硬报错或递归实例化）；③ 无 `result_type`、模板或重载 `operator()` 不取种子，走晚期松弛；④ 晚期 `auto` 函数体仍需对实际 `Args...` 可实例化，要靠 SFINAE 排除错误参数就给模板加 `requires`。文档同时写明：`result_type` 只保证种子提取阶段不实例化 `auto` 体，后续 `AllBranchesMatch` 与归约仍会实例化它。测试矩阵中泛型 lambda（模板 `operator()`）验证晚期松弛、`result_type` + 模板 `auto operator()` 验证提前种子且两者均运行通过。
+2. **仅提供类型的 result-only Reducer（修正 2）**：核心公开 `peg::ResultOnlyReducer<R>`（`semantic_actions.h`），承接纯透明环与显式类型透明规则。既有分类天然正确处理：`reducer_seed_box` 从 `result_type` 得到 `box<R>` 种子，`RuleReducerInvocable` 为 false，分支落入 `transparent_one`/`transparent_zero`，`AllBranchesMatch` 核对透明结果等于 `R`（含 `R = void`），运行时透明分支不执行 selector。普通透明规则不写 `reducer`（或 selector 返回 `void`）即可；无独立种子的纯透明环用 `RULE(name, T)` 或 `ResultOnlyReducer<R>`。新测试直接以 `cyc_a_tag` 和 `cyc_b_tag` **各自作为查询根**断言 `TypedRuleFor`/`rule_semantic_value_t`（补上首轮 `HintGrammar` 把 `cyc_a`/`cyc_b` 放在不可达位置从未直接查询的盲区），并测试无种子负例、含具体类型透明基例的错误类型种子负例、运行时 result-only selector 计数恒为 0，以及 `ResultOnlyReducer<void>` 纯透明环（仅编译期查询，不在无基例左递归文法上运行识别）。
+3. **`box`/`no_value`/`boxed` 下移解决头依赖（修正 3）**：`semantic_node_types.h` 包含 `semantic_actions.h`（反向不成立），而 `reducer_seed_box` 要返回 `box<R>`/`no_value`。按推荐方案把三者原样下移到 `semantic_actions.h` 的 `peg::detail`（它们不依赖任何表达式 AST 类型），完全限定名 `peg::detail::box` 等不变，所有下游代码零限定名改动；`TagReducer`、`reducer_call_result_t`、`RuleReducerInvocable`、`MemberFnResult`/`ReducerResultType`/`ReducerOperatorSeed`/`reducer_seed_box` 全部集中在 `semantic_actions.h`，避免继续推高 `semantic_node_types.h`（该行数从 707 降到 **693** 行，`semantic_actions.h` 为 **598** 行，均远低于 800 行上限）。
+4. **验证保证限定到实际选中的调用模式（修正 4）**：`rule_verified` 对种子规则用 `AllBranchesMatch`，而 `branch_outcome` 内部走统一 `branch_call_mode`。文档与测试只承诺：归类为 `reduce`/`separated_list` 的分支按真实 `reducer_call_result_t` 的 `remove_cvref_t` 与种子/绑定严格 `is_same_v` 核对；归为透明分支的核对透传参数类型或 `void`；**不承诺检查从未被任何分支选中的 `operator()` 重载**（专门测试了一个返回 `double` 的无关 `operator()` 重载配 `long long` 种子：两分支都不选它时验证通过且运行时从不调用）。所有值类别负例测试都用 **2 个以上非 void 参数**的分支（不会退成 `transparent_one`）或直接 `static_assert` `RuleReducerInvocable`/`reducer_call_result_t`/`reducer_seed_box`，防止被透明回退“放绿灯”。
+5. **唯一调用结果表达式 `reducer_call_result_t`（修正 5）**：`RuleReducerInvocable`、`normal_branch_reduce_box`、`branch_outcome` 的 `separated_list` 分支全部复用同一个 `reducer_call_result_t<Actions, Tag, Args...>`（`std::declval<std::remove_cvref_t<Actions>&>().reducer(std::declval<Tag>())(std::declval<Span>(), std::declval<Args>()...)`，保留 selector 返回 cvref）；运行时 `TypedReduceCall` 执行字面同构的 `actions->reducer(Tag{})(span, std::forward<Vals>(vals)...)`。专门测试了 `const Red&` selector 配非 const `operator()`（不可调用、2 参分支 `TypedRuleFor` false）、`Red&` selector 配非 const `operator()`（可调用且状态落在 `Actions` 成员上）、按值 `Red` 配 `&` 限定 `operator()`（不可调用）与按值 `Red` 配 `const noexcept operator()`（可调用且 `&` 成员指针限定符 traits 覆盖 `const`/`&`/`noexcept` 组合）。
+6. **运行时 selector 语义写清（修正 6）**：selector 在每次归入 `reduce`/`separated_list` 的分支归约到终点时真实执行一次（晚于该分支子值归约，呈后序 `L,l,L,l,T,t` 事件序列已被测试精确断言）；透明分支不执行 selector；selector 副作用在重复 `reduce` 时会重复发生，不缓存。有状态 Reducer 返回引用（测试验证跨两次归约累计成员计数），按值返回适合无状态 functor 或持 `this`/上下文指针的轻量 lambda（测试验证 lambda `[this]` 捕获修改原 `Actions` 计数器）。捕获规则准确写为“返回的闭包不得引用 selector 的局部变量、形参或其他生命周期短于本次归约调用的对象”（不笼统禁 `[&]`，寿命足够长的外部对象可 `[&]`，推荐 `[this]` 或按值捕获指针）。按值临时 Reducer 生命周期覆盖完整调用全表达式。
+7. **表述收敛与锚点根规模对照基线（修正 7）**：文档统一表述为“统一了类型声明入口并消除单签名 Reducer 的类型重复”，如实说明多重载 `operator()` 用 `result_type` 播种时局部别名与各 `operator()` 返回类型仍分别声明。`rule_box` 统一整图验证确实会让原先廉价的锚点根类型查询也实例化整图 `InferenceData` 与 `AllRulesVerified`：为此在 `recognition_r2_probe.cpp` 增加同一 80 规则宽 DAG 子图上的**锚点根（模式 5 `anchored_dag`）vs 非锚点根（模式 6 `unanchored_dag`）对照基线**（§15.4）。
+
+**“不写两遍类型”的准确范围**：对单签名 Reducer（写法 A）与显式 `-> R` lambda（写法 B）和带 `result_type` 的泛型桥接，种子类型只声明一次或与 `operator()` 签名同源自动提取；多重载 `operator()` 若希望提前播种（打破环）需要写局部 `using result_type = R;`，此时与各 `operator()` 显式返回类型并存，但入口仍统一在 Reducer 对象上，不再另写跨 tag 的 `Actions::result_type<Tag>` 映射表。**`with_result<R>(lambda)` 包装器**本轮不实现（泛型 lambda 可先靠 `if constexpr` 包一层显式 `operator()` 小 struct 或局部 `result_type` 解决），记录为后续可选便利工具，不是契约必要部分。
+
+### 15.2 核心数据结构与最终实现
+
+全部 Reducer 协议 trait 在 `include/peglib/semantic_actions.h` 的 `peg::detail`（公开类型在 `peg`），ASCII-only，零 `capture.h`/`direct.h`/`semantic_fold.h` 依赖，不实例化 `bound_rule` 类体：
+
+| 符号（除注明外均在 `peg::detail`） | 定义与作用 |
+|---|---|
+| `box<T>` / `no_value` / `boxed<B>` | `box<T> = std::type_identity<T>`；`no_value` 空结构体；`boxed` 检查 `B::type` 存在。从 `semantic_node_types.h` 下移，`box<void>` 合法 |
+| `peg::ResultOnlyReducer<R>`（公开） | 只含 `using result_type = R;` 的空结构体，给透明规则/透明环提供种子 |
+| `TagReducer<Actions, Tag, Enable>` / `tag_reducer_t` | 偏特化用 `std::void_t` 匹配 `std::declval<std::remove_cvref_t<Actions>&>().reducer(std::declval<Tag>())`；`raw_type` 保留 selector 返回 cvref，`type` 为剥离 cvref 的 `Red`，selector 缺失或返回 `void` 时 `type = void`（无 Reducer 哨兵） |
+| `reducer_call_result_t<Actions, Tag, Args...>` | 唯一共享 `decltype` 调用表达式别名（见 §8.2），保留 selector 结果 cvref 与 `Args` xvalue 值类别 |
+| `RuleReducerInvocable` | `requires { std::declval<reducer_call_result_t<Actions, Tag, Args...>>(); }`，支持 `void` 与非默认构造返回类型 |
+| `MemberFnResult<M>` | 主模板仅前向声明；12 个显式偏特化覆盖非 volatile 的 cv/`&`/`&&`/`noexcept` 组合，给出原始 `type = R`（不设宏） |
+| `ReducerResultType<Red, Enable>` | `std::void_t<typename Red::result_type>` 偏特化置 `found = true`、`type = remove_cvref_t<result_type>`；否则 `found = false`（不用 `type = void` 哨兵，故 `result_type = void` 可识别） |
+| `ReducerOperatorSeed<Red, Enable>` | 单个偏特化参数 `std::void_t<typename MemberFnResult<decltype(&Red::operator())>::type>` 给出 `box_type = box<remove_cvref_t<R>>`，其余情况主模板 `box_type = no_value`。把 `&Red::operator()` 与 `MemberFnResult` 放进同一个 `void_t` 内，使重载歧义、模板 `operator()`、非类类型或缺失限定符特化全部在替换期失败并干净回退 `no_value` |
+| `reducer_seed_box<Actions, Tag>()` | `consteval`：依次判 `tag_reducer_t` 为 `void` → `no_value`；`ReducerResultType<Red>::found` → `box<...>`（不再实例化 `ReducerOperatorSeed`）；否则返回 `ReducerOperatorSeed<Red>::box_type{}` |
+
+其余各头改动：
+
+- `semantic_node_types.h`：`lookup_rule<Tag, Actions, Map>` 纯查表顺序改为固定 `value_type` → 非 void `tag_declared_t` → `boxed<decltype(reducer_seed_box<Actions, Tag>())>` 时直接返回该种子 `box`（含 `box<void>`）→ `find_binding<Tag>(Map{})`；删除本地 `RuleReduceInvocable` 与 `box`/`no_value`/`boxed` 定义；`BranchModeForArgs`、`outcome_from_branch_args` 改用 `RuleReducerInvocable`；`BranchCallMode` 枚举值名称不变（注释改为调用 Tag 的 Reducer）。
+- `semantic_type_deduce.h`：`relax_tag` 跳过条件改为 `HasListBinding<T, Map> || !is_void_v<tag_declared_t<T>> || boxed<decltype(reducer_seed_box<Actions, T>())> || FixedValueActions<Actions>`；`rule_verified` 对种子规则取 `SeedR`（可为 `void`）跑 `AllBranchesMatch`；`InferenceData::ok = boxed<decltype(lookup_rule<Tag, Actions, map>())> && AllRulesVerified<G, tags, Ctx, Actions, map>::value`；`rule_box` 非固定 `value_type` 分支只在 `Data::ok` 时返回 `lookup_rule<Tag, Actions, typename Data::map>()`，删除首轮的 `inferred_rule_box` 与根提前返回分支。
+- `semantic_reduce_typed.h`：`TypedReduceCall::operator()` 改调 `actions->reducer(Tag{})(span, std::forward<Vals>(vals)...)`（`void` 与非 void 分支，非 void 保留 `static_cast<R>` 供锚点转换兼容与恒等返回）；`separated_list` 已汇入 `call_reduce` → `TypedReduceCall`，自动走同一 Reducer 调用点；`static_assert` 消息与注释同步。`parse.h` 零代码改动。
+
+最终改动头文件行数（clang-format 22.1.3 后实测，全部 <800、ASCII-only、LF）：
+
+| 文件 | 定稿行数 | 相对首轮 R2 变化 |
+|---|---:|---|
+| `include/peglib/semantic_actions.h` | **598** | 447 → 598（加入 `box`/`no_value`/`boxed`、`ResultOnlyReducer`、`TagReducer`、调用与种子 traits；删除 `ActionResultHint`/`action_result_hint_t`） |
+| `include/peglib/semantic_node_types.h` | **693** | 707 → 693（下移盒子类型与 `RuleReduceInvocable`，`lookup_rule` 改用 `reducer_seed_box`） |
+| `include/peglib/semantic_type_deduce.h` | **197** | 201 → 197（种子跳过/验证、`InferenceData::ok` 与 `rule_box` 统一整图验证，删 `inferred_rule_box`） |
+| `include/peglib/semantic_reduce_typed.h` | **641** | 637 → 641（`TypedReduceCall` 改调 `reducer(Tag{})(...)` 与注释） |
+| `include/peglib/parse.h` | **337** | 未改（337） |
+
+### 15.3 `LuaAstActions` 桥接迁移与测试迁移覆盖
+
+- **yueshi `LuaAstActions`**（`yueshi/include/lua/recognition_actions.h`，桥接 `LuaBytecodeActions` 与其余 yueshi 源码零改动）：删除一行 `template<class Tag> using result_type = AstNode;` 与外层模板 `reduce`，改为嵌套模板 `LuaAstActions::ActReducer<Tag>`（含 `using result_type = AstNode;` 与 `LuaAstActions* owner`，`operator()` 为带原样 `requires` 的模板函数、返回类型 `auto`）和外层显式返回类型的 `template<class Tag> ActReducer<Tag> reducer(Tag) noexcept`（返回 `{this}`）。`result_type` 优先级第一使种子提取绝不触碰 `ActReducer::operator()`；`pow_exp`/`unop_exp` 等非锚点规则首轮即拿到 `AstNode` 种子，`LuaParser` 上 `RULE(name, T)` 锚点规则继续由 `tag_declared_t` 覆盖种子。`input`/`reduce_calls` 公开字段与 `parse_ast_recognition_sealed`/`parse_ast_recognition_direct` 不变，`yueshi/test/recognition_test.cpp` **一行未改**即通过全部编译期 `static_assert` 与运行时语料差分。
+- **既有测试与探针迁移**：`test/recognition_table_test.cpp`（全部 R0 `TypedRuleFor`/`rule_semantic_value_t` 正负断言预期不变，含 `EmptyTypedActions` 锚点根、`ValueCatGrammar::lvalue_only` 负例、`const ChainTypedA&` cvref、锚点顺序无关与 `RULE(anchor_long, long long)` 的 `int`→`long long` 转换）、`test/recognition_reduce_test.cpp`（含 `BothSepActions` 普通优先与 `SepOnlyActions` 单向量 `separated_list`、`ShapeActions` 锚点覆盖、`VoidActions` `void` 种子与 `void` 归约、异常回滚、多消费者）、`test/perf/recognition_r0_probe.cpp`（`AstActions` 用具名 Reducer、`IrActions` 用 `if constexpr` lambda）与 `test/perf/recognition_r2_probe.cpp`（同样迁移，保留 `list_tag` 单向量参数签名以锁定 `separated_list` 模式）全部迁移到 `reducer`，固定 `value_type` 测试与 `recognition_value_test.cpp` 未动。原 `HintActions` 测试改写为 `SeedPrioActions`：`Reducer::result_type = short` 种子被 `RULE(anchored, int)` 锚点覆盖（静态与运行时均为 `int`），并且带种子的 `num`/`unanchored` 规则使 `InferenceData::map` **严格等于空 `typelist<>`**（直接证明种子不进 `Map` 且跳过松弛）；`VoidG` 全可达规则带种子（含 `void` 种子）同样断言 `map` 为空 `typelist<>` 且 `InferenceData::ok` 为 true。
+- **新增 8 组定向测试**（加入 `test/recognition_reduce_test.cpp`）：
+  1. `PowUnopG`（`pow_exp = simple >> -(tok('^') >> unop)`、`unop = *tok('-') >> pow`，分支参数 `optional<tuple<char, PNode>>` 与 `(vector<char>, PNode)` 同构复刻 Lua 纯类型环）：写法 A（`PowReducer` 单 `operator()` 自动提取 + `UnopReducer` 局部 `result_type`）与写法 B（单模板 `auto reducer` + `-> PNode` lambda、未匹配 `wrap` 落到 `void` 走透明）均破环且运行值正确；负对照把两环规则换成无 `result_type` 的模板 `operator()` 后 `TypedRuleFor` 干净为 false（同文法 `wrap` 仍为 true）。
+  2. `PureTransCycleG` 直接查询 `cyc_a_tag`/`cyc_b_tag` 双根（分别测试种子只放在 `cyc_a` 上或只放在 `cyc_b` 上，两个方向的两个根 `TypedRuleFor` 与结果类型都为真）、无种子负例、含透明 `vector<char>` 基例的错误类型种子负例、`ResultOnlyReducer<void>` 纯 `void` 环（`box<void>` 静态断言），以及 `RoRunG` 运行时 `ResultOnlyReducer` 透明归约正确且 selector 调用计数为 0。
+  3. `void` Reducer 种子（`VoidActions` 的 `SideReducer::operator() -> void` 提取为 `box<void>`、全种子 `Map` 空表、父 `seq` 0 参数贡献与副作用顺序保持、捷径返回 `bool`、表 `reduce` 返回 `void`）。
+  4. 按选中模式验证与值类别：二元 `reduce` 模式 `int` vs `long long` 种子严格拒绝；未选中 `double` 返回 `operator()` 不检查不调用而 1 参透明分支通过（selector 与 `operator()` 计数都为 0）；2 参分支上 `const Red&`/非 const `operator()`、`Red&`/非 const、`Red` 值/`&` 限定、`const noexcept`、右值+const 引用参数与 `const Actions&` cvref 一致性全部经 `RuleReducerInvocable`/`reducer_call_result_t`/`reducer_seed_box`/`TypedRuleFor` 与运行时数值共同断言。
+  5. 根短路回归 `ShortCircG`：根分别带 `RULE(root_anchor, long long)` 锚点与 Reducer 种子、可达子规则 `bad_child` 带 `result_type = long long` 种子但二元 `operator()` 返回 `int` 时，`root_anchor` 与 `seeded_root` 的 `TypedRuleFor` 都为 false，且 `ParseResult::reduce`、`G::parse(rule_ref, ctx, act)`、自由 `parse_recognition(ctx, act)` 在 `requires` 内全部干净不可调用（`CanTableReduceCall` 等 concept 断言，不触发函数体 `static_assert` 硬错误）；换成正常 `GoodChildActions` 后全部恢复 true 且运行通过。
+  6. 晚期推导与 `auto`：泛型 lambda `[](Span, auto a, auto b) -> long long`（无种子，断言 `reducer_seed_box` 为 `no_value` 后靠基例松弛）与带 `result_type` 的模板 `auto operator()` Reducer（断言种子为 `box<long long>`）均推导和运行正确。
+  7. selector 运行时次数与后序：`SelOrderActions` 同时记录 selector 事件 `'L'/'T'` 与 Reducer 事件 `'l'/'t'`，一次归约精确断言事件序列为 `{'L','l','L','l','T','t'}`、透明 `trans` 的副作用 selector 计数为 0，密封表再次 `reduce` 重新完整执行一遍；`MutRefSelActions` 断言 `Red&` 返回的成员 Reducer 跨两次归约累计 `hits`。
+  8. 既有 R0/R1/yueshi 回归断言全部保留并通过（详见 §15.4 用例/断言计数）。
+
+### 15.4 定稿后的测试规模与本地门禁结果（全部在最终格式化源码上实测）
+
+验证环境与平台约束同 §14.5：Windows x64，Visual Studio 18 Community，MSVC **19.51.36260**（toolset `14.51.36231`），VS 自带 `clang-tidy`/`clang-format` **22.1.3**，CMake 生成器 `Visual Studio 18 2026`；本地只跑 MSVC 构建/测试/ASan（不跑 GCC/Clang **编译器**构建矩阵，Clang 22.1.3 仅作 clang-tidy 前端与格式工具）；所有 CMake 构建均显式 `--target` 定向构建，从不跑无 `--target` 的 `ALL_BUILD`；CMake 列表变更由 `--target` 构建自动触发对应目录的增量 configure。
+
+定稿后的测试目标用例与断言（MSVC Release 实测，Debug/ASan 跑同样断言集）：
+
+| CTest 目标 | 源文件 | test case | 断言数 | 相对首轮 R2 变化与说明 |
+|---|---|---:|---:|---|
+| `peglib_recognition_table_test` | `recognition_table_test.cpp`（typed Actions 已迁移为 `reducer`） | 16 | 279 | 用例与 doctest 断言数不变（迁移后全部正负 `TypedRuleFor` 等 `static_assert` 原预期通过；`static_assert` 本身不计入 doctest 断言数） |
+| `peglib_recognition_core_test` | `recognition_plan_test.cpp`、`recognition_core_test.cpp` | 31 | 2,460,924 | 不变（识别核心零改动） |
+| `peglib_recognition_reduce_test` | `recognition_reduce_test.cpp`、`recognition_value_test.cpp` | **27** | **14,352** | 首轮 20/14,298 → 新增 **7 个运行时 TEST_CASE**（+54 运行时 CHECK/REQUIRE），并新增大量编译期 `static_assert`（`pow_exp`/`unop_exp` 纯类型环破环与负对照、纯透明环双根 `ResultOnlyReducer`、结果类型种子 `map` 空表、`void` 种子 `box<void>` 与全种子空 `Map`、选中模式 `RuleReducerInvocable`/`reducer_call_result_t`、值类别概念、`ShortCircG` 根短路 concept 门控等） |
+| `yueshi_lua_recognition_test` | `yueshi/test/recognition_test.cpp`（未修改） | **7** | **1,220** | 用例与断言数不变；在 `LuaAstActions` 改为 `ActReducer<Tag>` 后全部编译期断言、33 个官方语料与 curated 差分、字节码原型指纹与 VM 差分原样通过 |
+
+| 门禁 | 命令/方法要点 | 定稿后实测结果 |
+|---|---|---|
+| MSVC Release 定向构建 | `build-r0-msvc`（`CMAKE_CONFIGURATION_TYPES=Release`）单条 `cmake --build ... --config Release --target` 构建 **17** 个目标：6 个测试目标（`peglib_recognition_table_test`、`peglib_recognition_core_test`、`peglib_recognition_reduce_test`、`yueshi_lua_recognition_test`、`peglib_commit_test`、`peglib_direct_test`）+ R0 probe 1–3、R1 probe 1–3、R2 probe **1/2/3/5/6** 共 11 个 OBJECT 目标（继承 `/W4 /WX /utf-8`，R2 probe 含完整归约函数体实例化） | **exit 0，0 告警，0 错误**（PowerShell `Select-String` 统计日志 `: warning ` 与 `: error ` 均为 0） |
+| MSVC Release CTest 与 doctest 汇总 | `ctest --test-dir build-r0-msvc -C Release -R '^(peglib_recognition_table_test\|peglib_recognition_core_test\|peglib_recognition_reduce_test\|yueshi_lua_recognition_test\|peglib_commit_test\|peglib_direct_test)$' --output-on-failure`，并直接运行 4 个识别测试 exe 读取 doctest 汇总 | **6/6 全部通过**（CTest 总耗时 **4.47 s**：0.02/0.05/0.07/1.59/0.11/2.50 s），doctest 用例/断言数与上表完全一致（16/279、31/2,460,924、27/14,352、7/1,220） |
+| 旧执行器零耦合/零重编实证 | `build-review/r2_zero_rebuild.ps1`：先确保 `peglib_commit_test`/`peglib_direct_test` 最新并记录两个 `.obj`、两个 `.exe` 的 `LastWriteTimeUtc.Ticks` 与 .NET `SHA256`；touch 10 个 R2 头（含本次全部改动的 4 个核心头与 `parse.h`）后 `--target` 构建两个旧目标；再以 `peglib_recognition_reduce_test` 作阳性对照 | **通过**：旧目标构建日志不含 `commit_test.cpp`/`direct_test.cpp` 编译项，`old artifacts mtime+sha unchanged: True`；阳性对照 `R2 test recompiled on touch (positive control): True`。touch 只改 mtime 不改字节，随后 Debug/ASan 构建在最终字节上全部重新编译并通过 |
+| MSVC Debug `/W4 /WX` 定向构建与 CTest | `build-r1-msvc`（多配置 VS 生成器，`--config Debug`）单独构建 **14 个 peglib 目标**：3 个 peglib 识别测试（`table`/`core`/`reduce`）+ 11 个 R0/R1/R2 probe OBJECT（含 `r2_probe_5`/`_6`）；日志核对 3 个 `.exe` 与 **11 个 `.lib`** 产物行全部出现；随后 `ctest -C Debug -R '^(peglib_recognition_table_test\|peglib_recognition_core_test\|peglib_recognition_reduce_test)$' --output-on-failure` | **14 目标全部 exit 0、0 告警、0 错误，C4702/C4717 计数为 0**；**CTest 3/3 通过**（总耗时 **12.27 s**：0.07/11.70/0.45 s），doctest 汇总同为 16/279、31/2,460,924、27/14,352。注：实测验证 yueshi Debug 目标未纳入——本轮曾尝试额外把 `yueshi_lua_recognition_test` 加入 Debug，结果在未改动的既有 `yueshi/include/lua/bytecode_backend.h:907` 处触发 Debug `/Od` 特有的 `C4702: unreachable code`（被 `peglib_test_warnings` 的 `/WX` 升为 `C2220`，Release `/O2` 不报），且既有 `third_party/doctest.h:539` 在 `yueshi_test_main` 触发 `C5285`（`std::tuple` 特化告警）。`git status` 确认该旧头零改动，按“不改既有 yueshi 源码/第三方头、不加旧代码告警抑制”约束不强行适配；yueshi R2 桥接（含新 `ActReducer` 全图 typed 推导与全语料差分）已在 Release 与 ASan 下完整验证 |
+| MSVC ASan（Release） | `build-r1-asan-msvc`（`CMAKE_CXX_FLAGS="/EHsc /Zi /fsanitize=address"`、`CMAKE_EXE_LINKER_FLAGS=/DEBUG`，`--config Release`）构建 `table`/`core`/`reduce`/`yueshi` 4 个测试目标，复制 MSVC `bin/Hostx64/x64/clang_rt.asan_dynamic-x86_64.dll` 到 `test/Release/` 与 `yueshi/test/Release/`，跑 CTest | 4 目标构建 **exit 0、0 告警**；`dumpbin /dependents` 确认 **4/4 个测试 exe 全部导入 `clang_rt.asan_dynamic-x86_64.dll`**（逐一检查，不只是抽查 2 个）；**CTest 4/4 全部通过、0 ASan 报告**（总耗时 **95.40 s**：0.20/37.31/1.08/56.70 s；yueshi 用例在 ASan 下完整执行全部 33 个官方语料的 AST、字节码原型指纹与 VM 差分） |
+| VS 自带 clang-tidy 22.1.3 | `build-review/r2_tidy.ps1`：按仓库 `.clang-tidy`（`WarningsAsErrors: '*'`）运行 `VC/Tools/Llvm/x64/bin/clang-tidy.exe`，参数 `-- -std=c++20 -I...`；`--header-filter` 限定 `include/peglib` 的识别/semantic/`parse.h` 核心头；统计 `error:`/`warning:`（排除 Suppressed）以及 `step limit`/`constexpr` 步数消息；额外对 `mode 3` 跑一次**不加** `--header-filter` 的全量审计 | `recognition_r2_probe.cpp` 的 **`RECOGNITION_R2_PROBE_MODE` = 1、2、3、5、6 五个模式全部 `exit=0`、`diagnostics=0`、`step_limit_msgs=0`**（默认 constexpr 步数上限，零 `NOLINT`）；yueshi 桥接探针 `recognition_r2_yueshi_probe.cpp`（过滤核心头 + `recognition_actions.h`）同样 **`exit=0`、`diagnostics=0`、`step_limit_msgs=0`**；不加过滤的 mode 3 总诊断数为 **2**，仅为既有基线 `context.h:1039` 与 `expr.h:1585` 的 `bugprone-branch-clone`（与首轮/R1 基线完全相同），`tidy failures=0` |
+| 单头自包含 + `<peglib.h>` 共存（无 `/bigobj`） | `build-review/r2_single_header.ps1`：9 个头（`semantic_actions.h`、`recognition_entry.h`、`recognition_table.h`、`semantic_node_types.h`、`semantic_type_deduce.h`、`semantic_value_items.h`、`semantic_reduce_value.h`、`semantic_reduce_typed.h`、`parse.h`）各写“只含该头”与“先含 `<peglib.h>` 再含该头”两种 TU，加 `test/tidy_check.cpp` 共 **19** 个 TU，用 `cl /std:c++20 /EHsc /O2 /DNDEBUG /W4 /WX /utf-8 /c`（**不加 `/bigobj`**）编译；同时验证 9 个头单独编译（含 `<peglib/semantic_actions.h>` 独立编译新 trait）与 `<peglib.h>` 无环共存 | **19/19 全部通过（0 失败、0 告警）**；规模探针 1/2/3/5/6 本身也以无 `/bigobj` 的 `/O2 /W4 /WX` 直编通过 |
+| 格式、ASCII、行数、依赖与公开签名边界 | `clang-format` 22.1.3 `--dry-run -Werror` 检查全部改动的 `.h`/`.cpp`（含 `yueshi/include/lua/recognition_actions.h`）；逐字节检查 `include/` 头无非 ASCII；统计行数；`git diff --check`；`git diff include/peglib/parse.h`；grep 核心头无 `capture.h`/`direct.h`/`semantic_fold.h`；核对独立简称 `FixedV` | 全部通过：clang-format dry-run **0 违规**，`include/` **0 非 ASCII 字节**，改动头最大 693 行（全部头最大仍为 `recognition_table.h` 的 711 行，均 <800），源码 LF，`git diff --check` 0 问题，`parse.h` 零 diff（代码与 `requires` 完全未动），`<peglib/parse.h>` 不进 `<peglib.h>`，核心头不含旧执行器头、不实例化 `bound_rule` 类体，新写文档与代码注释无独立 `FixedV` 简称 |
+
+### 15.5 定稿后 MSVC 编译规模基线（6 模式，3 样本，无 `/bigobj`）
+
+测量脚本 `test/perf/recognition_r2_scale.ps1` 方法不变：`vcvars64.bat` 导出一次环境后直接启动 `cl.exe` 子进程计时与轮询峰值工作集（不含 vcvars/MSBuild/链接），flags `/nologo /std:c++20 /EHsc /O2 /DNDEBUG /W4 /WX /utf-8` **不加 `/bigobj`**，默认每模式 3 样本。模式 1–4 的含义与首轮一致（模式 1/2/3 的 `AstActions`/`IrActions` 已迁移为 `reducer`，其余实例化入口不变），新增两个同子图对照模式：
+
+- **模式 5 `anchored_dag` / 模式 6 `unanchored_dag` 的共用子图**：`BigDagG` 含基例 `number`（`+tok(digit)`，配 `NumReducer` 单 `operator()` 自动种子 `long long`）和 8 层 × 10 个共 80 个 `g{层}_{列}` 规则（无 `RULE` 类型锚点），每个 `g` 规则两个分支（分支 0 为 `(g_{t-1}_a >> ',' >> g_{t-1}_b)` 2 参，分支 1 为 `(number >> ',' >> g_{t-1}_c >> ',' >> number)` 3 参），配 `LayerReducer` 的两个重载 `operator()`（2 参返回 `a+b`、3 参返回 `a+b+c`，无 `result_type`，故 80 个层规则**全部不带静态种子**，必须经单调松弛进入 `Map` 并由 `AllBranchesMatch` 逐分支验证）。两个根 `root_anchored`（`RULE(root_anchored, long long)`，带局部锚点）与 `root_unanchored`（无锚点）的识别体**逐字相同**（均为 `g7_0 >> ch(',') >> g7_3 >> ch(',') >> g7_6`，配 `RootReducer` 3 参 `operator()`），二者以不同 `rule_ref` 入口各自做 `G::parse(rule, ctx, act)` 捷径与 `G::parse(rule, ctx)` 密封表 `.reduce`。
+- **为什么文法形状必须是“宽而浅 DAG”而不是深链/左角扇出树**（构建合成探针时实测踩到的两个 R1 识别静态分析约束，与 typed 推导本身无关，记录下来供 R4/R5 构造大文法探针参考）：
+  1. 若 80 层每层两个以规则引用开头的分支形成左角扇出链，`RecLeftReentry`（`static_effects.h` 左递归重入检查）按路径递归枚举，左角可达路径数指数膨胀，MSVC 默认 `/constexpr:steps`（1,048,576 步）直接报 C2131 步数超限；
+  2. 若改成 80 层线性单链 `layer_k -> layer_{k-1}`，R1 `RecNullable`（`static_info.h`）递归时携带线性增长的 `Seen` 列表并逐层扫描，函数模板实例化栈深随链长平方增长，80 跳即超过 MSVC 默认模板实例化深度 1024 上限。
+  改为 8 层 × 10 规则的浅引用深度 DAG（最长规则引用路径仅约 8 跳）并让每层只有分支 0 含一个左角规则引用、分支 1 以 `number`（其体为 `+tok(digit)`，左角检查立即终止）开头后，R1 的左角/可空分析开销极小，识别与 `InferenceData` 正常编译通过。实测模式 5/6 在 `InferenceData` 上对同一棵约 80+ 规则的松弛 `Map` 做不动点与全分支验证，`clang-tidy` 在 Clang 默认常量求值步数下也是 0 `step limit`。
+- **探针函数必须按模式 `#if` 隔离（本轮实测发现并修正的测量污染）**：初版把 `probe_big_dag_anchored` 与 `probe_big_dag_unanchored` 两个**外部链接非 `inline` 函数**无条件定义在 `recognition_r2_probe.cpp` 末尾（仅在 `recognition_r2_probe_entry` 里用 `#if` 选择调用谁）。但 C++ 外部链接的非 `inline` 函数即使在本 TU 未被调用，MSVC 也会把其函数体完整代码生成进 `.obj`。首轮试测因此出现反常现象：模式 1（`Calc` typed）、模式 2（`Calc` 固定 `value_type`，根本不走 typed 归约）和模式 5 的 `.obj` 全都变成 **36,181,195 / 36,177,346 / 36,180,063 B**（首轮模式 1 只有 4,154,755 B）、单次 `cl` 墙钟都变成约 **76 s**（首轮约 3.3 s）——因为每个模式都被塞进了**两个** 80 规则根的全套识别+归约实例化，既污染了模式 1–3 与首轮基线的对照，又让模式 5 与 6 同时含两个根而失去对照意义。那次受污染的试测结果**作废不计入基线**。
+  修正方式：把 `BigDagG`/`BigDagActions` 整体放在 `#if RECOGNITION_R2_PROBE_MODE == 5 || RECOGNITION_R2_PROBE_MODE == 6` 中，把 `probe_big_dag_anchored` 和 `probe_big_dag_unanchored` 分别只放在 `#if ... == 5` 与 `#if ... == 6` 中（两个共享的小型 `static_assert` 也只在 5/6 下实例化；`probe_typed`/`probe_value`/`probe_all_reuse` 保持首轮原样不加守卫，使模式 1–3 与首轮基线严格同口径）。修正后：模式 1/2/3 完全不包含 `BigDag`；模式 5 只实例化锚点根探针函数体，模式 6 只实例化非锚点根探针函数体；5 与 6 在代码层面的唯一差异就是根规则有无 `RULE(name, T)` 锚点（其余函数完全相同，对比差值干净）。修正后的探针已重新通过 CMake Release 与 Debug 的 `/W4 /WX` 定向构建（`peglib_recognition_r2_probe_1/2/3/5/6`）及 clang-tidy 全模式复验。
+
+#### 15.5.1 脚本块序 6 模式基线（`recognition_r2_scale.ps1 -Samples 3`）
+
+测量在 `cl.exe` FileVersion `19.51.36260.0` 上完成（2026-12-25 上午，输出与 JSON 存于 `build-recognition-r2-scale/`）。修正探针 `#if` 隔离后的干净块序数据（模式按 1、2、3、5、6、4 顺序各连跑 3 样本）：
+
+| 模式 | 3 次编译耗时（ms，样本顺序） | min–max（ms） | 峰值 WS 3 样本字节 | 峰值 WS（MiB） | `.obj` 字节 | 首轮 R2（§14.6）ms / `.obj` B |
+|---|---|---|---|---|---:|---|
+| 1 `typed` | 5477 / 5321 / 5325 | 5321–5477 | 219,881,472 / 219,815,936 / 219,934,720 | 209.6–209.7 | **3,950,903** | 3238–3377 / 4,154,755 |
+| 2 `value_type` | 5367 / 5350 / 5756 | 5350–5756 | 219,963,392 / 219,971,584 / 220,016,640 | 209.8 | **3,947,054** | 3316–3352 / 4,150,906 |
+| 3 `reuse`（3 消费者同表） | 6619 / 6689 / 6477 | 6477–6689 | 219,942,912 / 219,942,912 / 219,889,664 | 209.7–209.8 | **3,947,041** | 3313–3394 / 4,150,893 |
+| 5 `anchored_dag`（80 规则子图锚点根） | 87592 / 101125 / 78956 | 78956–101125 | 1,739,038,720 / 1,739,124,736 / 1,739,001,856 | 1658.4–1658.6 | **36,137,736** | 新增 |
+| 6 `unanchored_dag`（同子图非锚点根） | 59778 / 66248 / 81942 | 59778–81942 | 1,739,071,488 / 1,739,157,504 / 1,739,116,544 | 1658.5–1658.6 | **36,137,996** | 新增 |
+| 4 `yueshi_ast`（65 规则 Build 识别 + seal + typed 归约） | 27130 / 37818 / 33179 | 27130–37818 | 1,117,876,224 / 1,118,007,296 / 1,117,868,032 | 1066.1–1066.2 | **19,406,122** | 19622–19993 / 19,277,380 |
+
+**为什么不能直接拿这张表跟首轮的 ms 比（跨时段环境漂移）**：这台验证机是移动处理器 `i5-1340P`，桌面常驻应用（钉钉、微信等）在无编译负载时系统负载就有约 36%。块序表里模式 5 三个样本落在 78.9–101.1 s、紧跟着跑的模式 6 落在 59.8–81.9 s，看似非锚点根快很多，但这只是“前 3 个样本时段”与“后 3 个样本时段”的背景负载差；同样地，首轮在 12 月 24 日晚安静机器上测得模式 1 为 3.24–3.38 s，而今天上午机器状态下基线 `0e0dd18` 的同一模式 1 实测也是 **4.58–4.72 s**。因此编译墙钟结论必须以**同一时段交错配对的 A/B 差值**为准，跨时段的确定性指标（峰值 WS、`.obj` 大小）则可直接比较（字节数逐样本完全一致，不受负载影响）。
+
+#### 15.5.2 同时间窗交错配对 A/B 实测（消除背景漂移，判定真实代价）
+
+用临时脚本 `build-review/paired_ab.ps1`（gitignored，原始数据 `build-review/ab_base/paired_ab.json`）在**同一连续时段**内按固定交错顺序编译 16 次 `cl.exe`（flags 与上表完全相同，`/O2 /W4 /WX` 无 `/bigobj`）：先从 `0e0dd18` 用 `git archive`/`git cat-file` 导出基线 `include/`、基线探针与基线 `recognition_actions.h` 到隔离目录（不改工作树），然后按 `B、C、B、C…` 紧挨交替：
+
+- **模式 1（`m1_base` vs `m1_cur`）**：交替 `base, cur` 共 3 对；
+- **模式 4（`m4_base` vs `m4_cur`）**：交替 `base, cur` 共 2 对（`m4_base` 为 `0e0dd18` 的 `result_type<Tag>` 提示且 `rule_box` 对提示根短路、未跑 `AllRulesVerified`；`m4_cur` 为 `ActReducer` 且 `rule_box` 统一整图验证）；
+- **模式 5/6（`m5_cur` vs `m6_cur`）**：按 `5, 6, 5, 6, 5, 6` 紧挨交替共 3 对（专为用户第 7 点“锚点根 + 大子图”对照，避免块序把背景漂移压到单一模式上）。
+
+| 对比项 | 样本（ms，按交错顺序） | 均值 ms | 相邻对差值 `第二个 − 第一个`（ms） | 差值均值 | 峰值 WS（MiB） | `.obj` 字节 |
+|---|---|---:|---|---:|---|---:|
+| 模式 1 旧（`0e0dd18`） | 4723 / 4583 / 4618 | 4641.3 | — | — | 210.6 | 4,154,751* |
+| 模式 1 新（`reducer`） | 4639 / 4682 / 4444 | **4588.3** | -84 / +99 / -174 | **-53.0 ms（-1.1%）** | **209.7** | **3,950,899（-4.9%）** |
+| 模式 4 旧（提示短路） | 28201 / 30239 | 29220.0 | — | — | 1066.7–1066.8 | 19,277,376* |
+| 模式 4 新（`ActReducer` + 全图验证） | 28608 / 31612 | **30110.0** | +407 / +1373 | **+890.0 ms（+3.0%）** | **1066.1（略降）** | **19,406,118（+0.67%）** |
+| 模式 5 锚点根 + 80 规则子图 | 84746 / 87663 / 67113 | **79840.7** | — | — | 1658.5–1658.6 | **36,137,732** |
+| 模式 6 非锚点根 + 同子图 | 98234 / 61404 / 81776 | **80471.3** | m6−m5：+13488 / -26259 / +14663 | **+630.7 ms（+0.8%，反在噪声内偏慢）** | 1658.4–1658.6（相同） | **36,137,992（+260 B，+0.0007%）** |
+
+\* `*.obj` 与块序表相差约 4 B 是 `.obj` 中源文件路径记录（`S_OBJNAME`）长度随临时目录路径变化的字节对齐差异，代码内容一致。
+
+#### 15.5.3 规模结论
+
+1. **`reducer` 单入口 + 静态种子没有增加编译时间，代码体积更小**：模式 1 在同一时段交错配对下，新旧墙钟均值只差 -1.1%（-53 ms，相邻对差值 -174～+99 ms，完全在噪声内，不宣称墙钟显著提速），但 `.obj` 稳定小了 **4.9%**（每次样本都相同地少约 20.4 万字节）、峰值 WS 略降 0.9 MiB。`.obj` 缩小的结构性原因清晰：迁移后 `AstActions` 的 4 条带 Reducer 规则直接以静态种子定类型（连 `result_type` 都不用写，靠 `operator()` 签名提取），松弛 `Map` 里只剩透明 `factor` 一条绑定而不是像首轮那样给多条规则建 `RuleBinding` 入 `Map` 再走多轮松弛候选，减少了相关类型查表与分支类型特化的组合实例化；同时 `AstActions` 原本挤在一个名字下的多规则 `reduce` 重载集拆成各自的小 Reducer `operator()`，单点重载决议集合也更小。
+2. **`rule_box` 统一整图验证（修正根短路）在 65 规则真实文法上的代价约 3%，可接受**：在 `LuaParser` 上旧提示根短路完全不跑 `AllRulesVerified`，定稿后必须对 65 个可达规则跑全分支 `AllBranchesMatch`（含 ACT lambda `requires`/`is_invocable` 探测）。交错配对实测平均只增加 **+0.89 s（+3.0%）**，峰值内存 1066.1 MiB 比旧版 1066.7 MiB 还略低（未发生内存回退），`.obj` 仅 +0.67%。这是一次性换来“锚点/种子根不再让坏子规则漏过 `TypedRuleFor`”的正确性保证，成本值得。
+3. **“锚点根 + 80 规则大子图”与非锚点根同子图的编译代价一致**：交错配对下模式 5 均值 **79.84 s**、模式 6 均值 **80.47 s**（差 0.63 s，即 0.8%，远小于单对之间 ±13～26 s 的桌面环境墙钟噪声），三对差值有正有负；峰值工作集完全相同（约 1658.5 MiB），`.obj` 仅差 260 B（0.0007%，非锚点根把根绑定多放一条 `RuleBinding` 进 `Map` 的微小差异）。两者相对旧版锚点根（首轮 `rule_box` 直接返回锚点类型）多出的工作只是为共享 `InferenceData` 计算一次 `map` 并做一次 `AllRulesVerified`——`map` 反正运行时 `reduce_typed_entry` 也必须实例化，因此**统一 `rule_box` 后锚点根在大子图上没有产生可观的额外编译负担**。
+4. **绝对体量留给 R4/R5 优化参考**：80 规则 2 分支宽 DAG 的单根完整识别+松弛+归约单 TU 约 36.1 MB `.obj`、峰值 WS 约 1.66 GiB、单核安静条件下约 60～85 s（受背景负载影响可漂到 100 s）；模式 4 `LuaParser` 完整 typed 编译在上午环境中约 27–32 s、WS 约 1.06 GiB、`.obj` 19.41 MB。三消费者同表复用（模式 3 vs 模式 1）的 `.obj` 仍几乎不增长（3,950,903 / 3,947,054 / 3,947,041 B，差异 <0.1%），识别实例化跨 Actions 共享的结论在定稿 API 下继续成立。模式 1–6 全部以无 `/bigobj` 的 `/O2 /W4 /WX` 编译通过，无 C1128/C1202。

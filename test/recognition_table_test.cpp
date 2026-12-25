@@ -697,29 +697,66 @@ struct ChainCalc : peg::recognition_grammar<ChainCalc>
 
 struct ChainTypedA
 {
-    long long reduce(ChainCalc::number_tag, peg::Span, std::vector<char>) { return 1; }
-    long long reduce(ChainCalc::term_tag, peg::Span, long long, std::vector<long long>)
+    struct NumberReducer
     {
-        return 2;
-    }
-    long long reduce(ChainCalc::expr_tag, peg::Span, long long, long long) { return 3; }
+        long long operator()(peg::Span, std::vector<char>) { return 1; }
+    };
+    struct TermReducer
+    {
+        long long operator()(peg::Span, long long, std::vector<long long>) { return 2; }
+    };
+    struct ExprReducer
+    {
+        long long operator()(peg::Span, long long, long long) { return 3; }
+    };
+
+    NumberReducer reducer(ChainCalc::number_tag) { return {}; }
+    TermReducer reducer(ChainCalc::term_tag) { return {}; }
+    ExprReducer reducer(ChainCalc::expr_tag) { return {}; }
 };
 
 struct ChainTypedB
 {
     struct Result
     {};
-    Result reduce(ChainCalc::number_tag, peg::Span, std::vector<char>) { return {}; }
-    Result reduce(ChainCalc::term_tag, peg::Span, Result, std::vector<Result>) { return {}; }
-    Result reduce(ChainCalc::expr_tag, peg::Span, Result, Result) { return {}; }
-    Result reduce(ChainCalc::expr_tag, peg::Span, Result r) { return r; }
-    Result reduce(ChainCalc::factor_tag, peg::Span, Result r) { return r; }
+
+    struct NumberReducer
+    {
+        Result operator()(peg::Span, std::vector<char>) { return {}; }
+    };
+    struct TermReducer
+    {
+        Result operator()(peg::Span, Result, std::vector<Result>) { return {}; }
+    };
+    struct ExprReducer
+    {
+        Result operator()(peg::Span, Result, Result) { return {}; }
+        Result operator()(peg::Span, Result r) { return r; }
+    };
+    struct FactorReducer
+    {
+        Result operator()(peg::Span, Result r) { return r; }
+    };
+
+    NumberReducer reducer(ChainCalc::number_tag) { return {}; }
+    TermReducer reducer(ChainCalc::term_tag) { return {}; }
+    ExprReducer reducer(ChainCalc::expr_tag) { return {}; }
+    FactorReducer reducer(ChainCalc::factor_tag) { return {}; }
 };
 
 struct SelfTyped
 {
-    long long reduce(ChainCalc::number_tag, peg::Span, std::vector<char>) { return 0; }
-    long long reduce(ChainCalc::expr_tag, peg::Span, long long, long long) { return 1; }
+    struct NumberReducer
+    {
+        long long operator()(peg::Span, std::vector<char>) { return 0; }
+    };
+    struct ExprReducer
+    {
+        long long operator()(peg::Span, long long, long long) { return 1; }
+    };
+
+    NumberReducer reducer(ChainCalc::number_tag) { return {}; }
+    ExprReducer reducer(ChainCalc::expr_tag) { return {}; }
 };
 
 struct SelfGrammar : peg::recognition_grammar<SelfGrammar>
@@ -734,13 +771,26 @@ struct SelfGrammar : peg::recognition_grammar<SelfGrammar>
 
 struct NumberOnlyTyped
 {
-    long long reduce(SelfGrammar::number_tag, peg::Span, std::vector<char>) { return 0; }
+    struct NumberReducer
+    {
+        long long operator()(peg::Span, std::vector<char>) { return 0; }
+    };
+    NumberReducer reducer(SelfGrammar::number_tag) { return {}; }
 };
 
 struct MixedOutcomeTyped
 {
-    long long reduce(SelfGrammar::number_tag, peg::Span, std::vector<char>) { return 0; }
-    int reduce(SelfGrammar::expr_tag, peg::Span, long long, long long) { return 1; }
+    struct NumberReducer
+    {
+        long long operator()(peg::Span, std::vector<char>) { return 0; }
+    };
+    struct ExprReducer
+    {
+        int operator()(peg::Span, long long, long long) { return 1; }
+    };
+
+    NumberReducer reducer(SelfGrammar::number_tag) { return {}; }
+    ExprReducer reducer(SelfGrammar::expr_tag) { return {}; }
 };
 
 struct MutualBase : peg::recognition_grammar<MutualBase>
@@ -753,7 +803,11 @@ struct MutualBase : peg::recognition_grammar<MutualBase>
 
 struct MutualTyped
 {
-    int reduce(MutualBase::number_tag, peg::Span, std::vector<char>) { return 1; }
+    struct NumberReducer
+    {
+        int operator()(peg::Span, std::vector<char>) { return 1; }
+    };
+    NumberReducer reducer(MutualBase::number_tag) { return {}; }
 };
 
 struct TokenElement
@@ -771,11 +825,20 @@ struct TokenCalc : peg::recognition_grammar<TokenCalc>
 
 struct TokenTyped
 {
-    int reduce(TokenCalc::one_tag, peg::Span, TokenElement t) { return t.id; }
-    int reduce(TokenCalc::many_tag, peg::Span, std::vector<TokenElement> v)
+    struct OneReducer
     {
-        return static_cast<int>(v.size());
-    }
+        int operator()(peg::Span, TokenElement t) { return t.id; }
+    };
+    struct ManyReducer
+    {
+        int operator()(peg::Span, std::vector<TokenElement> v)
+        {
+            return static_cast<int>(v.size());
+        }
+    };
+
+    OneReducer reducer(TokenCalc::one_tag) { return {}; }
+    ManyReducer reducer(TokenCalc::many_tag) { return {}; }
 };
 
 struct FixedMoveActions
@@ -1038,9 +1101,22 @@ struct AnchorShadowOrderB : peg::recognition_grammar<AnchorShadowOrderB>
 template<class G>
 struct AnchorShadowActions
 {
-    long long reduce(typename G::num_tag, peg::Span, std::vector<char>);
-    int reduce(typename G::parent_tag, peg::Span, std::string);
-    double reduce(typename G::pair_rule_tag, peg::Span, std::string, int);
+    struct NumReducer
+    {
+        long long operator()(peg::Span, std::vector<char>);
+    };
+    struct ParentReducer
+    {
+        int operator()(peg::Span, std::string);
+    };
+    struct PairReducer
+    {
+        double operator()(peg::Span, std::string, int);
+    };
+
+    NumReducer reducer(typename G::num_tag) { return {}; }
+    ParentReducer reducer(typename G::parent_tag) { return {}; }
+    PairReducer reducer(typename G::pair_rule_tag) { return {}; }
 };
 
 struct TokenNoAlias : peg::recognition_grammar<TokenNoAlias>
@@ -1052,8 +1128,17 @@ struct TokenNoAlias : peg::recognition_grammar<TokenNoAlias>
 
 struct TokenNoAliasTyped
 {
-    int reduce(TokenNoAlias::one_tag, peg::Span, TokenElement t);
-    int reduce(TokenNoAlias::many_tag, peg::Span, std::vector<TokenElement> v);
+    struct OneReducer
+    {
+        int operator()(peg::Span, TokenElement);
+    };
+    struct ManyReducer
+    {
+        int operator()(peg::Span, std::vector<TokenElement>);
+    };
+
+    OneReducer reducer(TokenNoAlias::one_tag) { return {}; }
+    ManyReducer reducer(TokenNoAlias::many_tag) { return {}; }
 };
 
 struct MinimalTokenContext
@@ -1072,10 +1157,27 @@ struct ValueCatGrammar : peg::recognition_grammar<ValueCatGrammar>
 
 struct ValueCatActions
 {
-    MoveBox reduce(ValueCatGrammar::base_tag, peg::Span, std::vector<char>);
-    MoveBox reduce(ValueCatGrammar::moved_pair_tag, peg::Span, MoveBox, MoveBox);
-    int reduce(ValueCatGrammar::rvalue_ref_tag, peg::Span, MoveBox&&, const MoveBox&);
-    long long reduce(ValueCatGrammar::lvalue_only_tag, peg::Span, MoveBox&, MoveBox&);
+    struct BaseReducer
+    {
+        MoveBox operator()(peg::Span, std::vector<char>);
+    };
+    struct MovedPairReducer
+    {
+        MoveBox operator()(peg::Span, MoveBox, MoveBox);
+    };
+    struct RvalueRefReducer
+    {
+        int operator()(peg::Span, MoveBox&&, const MoveBox&);
+    };
+    struct LvalueOnlyReducer
+    {
+        long long operator()(peg::Span, MoveBox&, MoveBox&);
+    };
+
+    BaseReducer reducer(ValueCatGrammar::base_tag) { return {}; }
+    MovedPairReducer reducer(ValueCatGrammar::moved_pair_tag) { return {}; }
+    RvalueRefReducer reducer(ValueCatGrammar::rvalue_ref_tag) { return {}; }
+    LvalueOnlyReducer reducer(ValueCatGrammar::lvalue_only_tag) { return {}; }
 };
 
 struct OverloadGrammar : peg::recognition_grammar<OverloadGrammar>
@@ -1087,18 +1189,33 @@ struct OverloadGrammar : peg::recognition_grammar<OverloadGrammar>
 
 struct RvalueFirstActions
 {
-    int reduce(OverloadGrammar::pick_tag, peg::Span, std::string&&);
-    long long reduce(OverloadGrammar::pick_tag, peg::Span, const std::string&);
+    struct PickReducer
+    {
+        int operator()(peg::Span, std::string&&);
+        long long operator()(peg::Span, const std::string&);
+    };
+
+    PickReducer reducer(OverloadGrammar::pick_tag) { return {}; }
 };
 
 struct ConstRefActions
 {
-    long long reduce(OverloadGrammar::pick_tag, peg::Span, const std::string&);
+    struct PickReducer
+    {
+        long long operator()(peg::Span, const std::string&);
+    };
+
+    PickReducer reducer(OverloadGrammar::pick_tag) { return {}; }
 };
 
 struct RefResultActions
 {
-    const int& reduce(OverloadGrammar::pick_tag, peg::Span, std::string);
+    struct PickReducer
+    {
+        const int& operator()(peg::Span, std::string);
+    };
+
+    PickReducer reducer(OverloadGrammar::pick_tag) { return {}; }
 };
 
 struct TupleCommitGrammar : peg::recognition_grammar<TupleCommitGrammar>
@@ -1113,11 +1230,32 @@ struct TupleCommitGrammar : peg::recognition_grammar<TupleCommitGrammar>
 
 struct TupleCommitActions
 {
-    int reduce(TupleCommitGrammar::num_tag, peg::Span, std::vector<char>);
-    long long reduce(TupleCommitGrammar::committed_tag, peg::Span, int, int);
-    double reduce(TupleCommitGrammar::attempted_tag, peg::Span, int, int);
-    std::tuple<int, int> reduce(TupleCommitGrammar::tuple_child_tag, peg::Span, int);
-    short reduce(TupleCommitGrammar::tuple_parent_tag, peg::Span, std::tuple<int, int>, int);
+    struct NumReducer
+    {
+        int operator()(peg::Span, std::vector<char>);
+    };
+    struct CommittedReducer
+    {
+        long long operator()(peg::Span, int, int);
+    };
+    struct AttemptedReducer
+    {
+        double operator()(peg::Span, int, int);
+    };
+    struct TupleChildReducer
+    {
+        std::tuple<int, int> operator()(peg::Span, int);
+    };
+    struct TupleParentReducer
+    {
+        short operator()(peg::Span, std::tuple<int, int>, int);
+    };
+
+    NumReducer reducer(TupleCommitGrammar::num_tag) { return {}; }
+    CommittedReducer reducer(TupleCommitGrammar::committed_tag) { return {}; }
+    AttemptedReducer reducer(TupleCommitGrammar::attempted_tag) { return {}; }
+    TupleChildReducer reducer(TupleCommitGrammar::tuple_child_tag) { return {}; }
+    TupleParentReducer reducer(TupleCommitGrammar::tuple_parent_tag) { return {}; }
 };
 
 struct VoidValueActions

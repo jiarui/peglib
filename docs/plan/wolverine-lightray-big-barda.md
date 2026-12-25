@@ -50,21 +50,30 @@ bool ok = G::recognize(ctx);
 
 ### 3. SemanticActions：脱离 grammar 类，取消 `ACT(name)`
 
-目标写法：
+目标写法（typed Actions 单入口 `reducer(Tag{})` 定稿，替代早期草稿的 `actions.reduce(Tag{}, ...)`）：
 
 ```cpp
 struct CalcActions {
-    long long reduce(Calc::number_tag, peg::Span,
-                     std::vector<char> digits);
-    long long reduce(Calc::expr_tag, peg::Span,
-                     long long first, CalcRest rest);
+    struct NumberReducer {
+        long long operator()(peg::Span, std::vector<char> digits);
+    };
+    struct ExprReducer {
+        long long operator()(peg::Span, long long first, CalcRest rest);
+    };
+
+    NumberReducer reducer(Calc::number_tag) { return {}; }
+    ExprReducer reducer(Calc::expr_tag) { return {}; }
+    // 也可写单个 template<class Tag> auto reducer(Tag) + if constexpr
+    // 返回显式 -> R 的 lambda；未匹配 Tag 返回 void 即表示该规则无 Reducer。
 };
 
 CalcActions actions;
 auto value = Calc::parse(ctx, actions);
 ```
 
-RULE 保留识别表达式；可选 rule-local 结果类型只用于异构 typed Actions 的递归类型推导与参数检查，不影响识别或 memo key。`PEG_GRAMMAR` 不再用 grammar-wide NodeType 给所有规则指定默认 AST 类型。R0 用递归文法验证是否可进一步删除局部类型标注，但不恢复 ACT 宏。
+typed Actions 的唯一归约调用形式是 `actions.reducer(Tag{})(peg::Span, body args...)`；公开入口 `G::parse(ctx, actions)` 与 `parsed.reduce(actions)` 不变。这样把“按 Tag 选择归约器”和“按 `Args...` 选择分支重载”拆成两步，使结果类型查询只依赖 `Tag`、不再依赖完整 `Args...`：规则结果类型种子优先取 `Reducer::result_type`（允许模板、重载和 `auto` 返回的 `operator()`），否则取唯一非模板**显式返回类型** `operator()` 的返回类型。这统一了类型声明入口并消除了单签名 Reducer 的类型重复（多重载 `operator()` 若需提前播种仍写局部 `using result_type = R;`，未播种的规则照常走单调松弛）。不提供 `reducer`（或 selector 对该 Tag 返回 `void`）的规则走按分支单参/零参透明回退；无独立种子的纯透明递归环可用 `peg::ResultOnlyReducer<R>`（只提供类型种子、不调用 `operator()`）或 `RULE(name, T)` 承接。
+
+RULE 保留识别表达式；可选 `RULE(name, T)` 局部结果类型锚点只用于异构 typed Actions 的递归类型推导与参数检查（优先级高于 Reducer 静态种子），不影响识别或 memo key。`PEG_GRAMMAR` 不再用 grammar-wide NodeType 给所有规则指定默认 AST 类型。不恢复 `ACT` 宏，核心也不再提供 `Actions::result_type<Tag>` 提示（首轮 R2 的临时提示已移除）。种子提取的 `auto` 硬约束、整图验证边界与运行时 selector 语义详见 `RECOGNITION_TABLE.md` §8.2 与第 15 节。
 
 高级固定 value_type Actions 使用同一入口：
 
@@ -205,7 +214,7 @@ cut/commit 是 RecognitionTable 操作：
 识别成功后：
 
 - `G::parse(ctx, actions)`：直接从根 EntryRef 归约，然后析构整个 RecognitionTable；不做表复制。
-- `G::parse(ctx)`：`seal(root)` 从根沿 BodyItem 做可达性遍历，生成只含最终接受路径的不可变 RecognitionTable，释放 memo buckets、scratch、scopes 和不可达投机 entry。使用 visiting/done 检查异常环并处理共享子树。
+- `G::parse(ctx)`：`seal(root)` 从根沿 BodyItem 做可达性遍历，生成只含最终接受路径的不可变 RecognitionTable，释放 memo buckets、scratch、scopes 和不可达投机 entry。由于 body 只由 `succeed` 在子规则完成后追加且终态不可变，引用图天然是 DAG（无环）；实现采用线性三段非递归算法（标记可达 → 按老下标顺序分配密集新下标并精确 `reserve` → 顺序拷贝并重映射 child 下标），共享子树只拷一份，无需 GC 式 `visiting/done` 状态机。
 - `G::recognize(ctx)`：Drop 输出；memo 只保存识别状态和终点，成功规则无需发布 BodyItem/语义 entry，失败答案仍可轻量缓存。
 
 seal 后 ParseResult 不保留 MemoBuckets，因此调用方长期持有的是紧凑 RecognitionTable，不是 packrat 工作区。显式 `parse(ctx)` 始终保留一个根 entry，即使该规则在普通静态计划中本可透明省略。
