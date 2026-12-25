@@ -33,18 +33,6 @@ auto reduce_rule_root(EntryView root_view, Ctx& input, Actions& actions)
     }
 }
 
-template<class R>
-struct ShortcutResult
-{
-    using type = std::optional<std::remove_cvref_t<R>>;
-};
-
-template<>
-struct ShortcutResult<void>
-{
-    using type = bool;
-};
-
 template<class G, class Tag>
 concept GrammarRuleTag = tag_in_grammar_v<G, Tag>;
 
@@ -111,7 +99,9 @@ bool recognize_table_entry(Ctx& ctx)
 
 // Owns a sealed RecognitionTable and its root EntryRef. Move-only; a default
 // constructed result represents recognition failure. The input Context must
-// outlive reduce() calls.
+// outlive reduce() calls. Default Ctx (SemanticInputContext) is only for
+// default-constructed empty results and type queries; G::parse always returns
+// ParseResult<G, Tag, RealCtx> (bind with auto or write the real Ctx explicitly).
 template<class G, class Tag, class Ctx = detail::default_rule_context_t<G>>
 class ParseResult
 {

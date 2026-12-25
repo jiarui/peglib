@@ -308,7 +308,31 @@ namespace
             RULE(s) { return a | (ch('x') >> ch('z')); };
             PEG_START(s);
         };
+
+        struct ReportBitsG : peg::grammar<ReportBitsG>
+        {
+            RULE(s) { return ch('x') >> ch('y'); };
+            PEG_START(s);
+        };
 } // namespace
+
+TEST_CASE("I5: rec_reset_summaries also clears furthest-failure report fields")
+{
+        std::string in{"xq"};
+        peg::Context<char, void, peg::diag_full> ctx{in};
+        peg::RecognitionTable t;
+        CHECK_FALSE(
+            (peg::detail::rec::
+                 recognize_into_table<ReportBitsG, ReportBitsG::s_tag, peg::Context<char>, true>(
+                     ctx, t)));
+        REQUIRE(ctx.has_error());
+        CHECK(ctx.furthest_failure_pos() == 1u);
+        ctx.rec_reset_summaries();
+        CHECK_FALSE(ctx.has_error());
+        CHECK(ctx.furthest_failure_pos() == 0u);
+        CHECK(ctx.expected().empty());
+        CHECK_FALSE(ctx.take_error().has_value());
+}
 
 TEST_CASE("I5: an aborted failure leaves a reusable Context and table")
 {
@@ -327,8 +351,8 @@ TEST_CASE("I5: an aborted failure leaves a reusable Context and table")
             peg::detail::rec::recognize_into_table<AbortG, AbortG::s_tag, peg::Context<char>, true>(
                 ctx, t)));
         CHECK(t.invariants_hold());
-        // After clear_memo, the same Context/table parse modified input cleanly.
-        t.clear_memo();
+        // After clear(), the same Context/table parse modified input cleanly.
+        t.clear();
         CHECK(t.entry_count() == 0u);
         in[1] = 'y';
         ctx.reset(0);

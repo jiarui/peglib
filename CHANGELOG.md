@@ -81,12 +81,53 @@ source-incompatible with every pre-R3 grammar and parser call.
   `parser_executor.h`, `parser_tree_*.cpp`, `parser_capture_*.cpp`, `recognition_actions.h` and the
   legacy `fold_*_custom` bytecode hooks.
 - **Tests, compile-fail suite and benchmarks**: migrated all unit tests to `peg::grammar` and the six
-  entry points, adding `test/recognition_lr_test.cpp` (11 test cases covering Warth LR semantics,
-  invalidation/re-stamping, Build/Drop parity, exceptions, long chains and paged `FileSource` LR).
+  entry points, adding `test/recognition_lr_test.cpp` (13 test cases covering Warth LR semantics,
+  invalidation/re-stamping, Build/Drop parity, exceptions including local-catch table invariants,
+  non-growing candidate handling, long chains and paged `FileSource` LR).
   `compile_fail` now has 14 cases checking fixed `static_assert` messages. Removed nine legacy test
   files and all pre-R3 benchmark drivers and PowerShell benchmark scripts; `PEGLIB_BUILD_BENCHMARKS`
   remains an option placeholder with no targets until R4 rebuilds benchmarks on the new API. CI
   step matrices are unchanged.
+
+### Fixed — R3 review hardening
+
+- **LR exception unwinding preserves table invariants**: `RuleFrameGuard::~RuleFrameGuard` now also
+  clears `lr_seed`/`lr_reentered` on the failed/unlinked frame entry, and a head-level `LrBestFlagGuard`
+  in `recognize_lr_rule` clears those flags on the current `best` on scope exit **without**
+  `refresh_entry_round`. Unfinished partial `best` entries keep their older round (below the current
+  grow round's invalidation threshold) and are lazily evicted by `stale_memo_entry` on the next lookup
+  instead of being permanently pinned by `lr_seed` or served as a finished answer. Previously a local
+  catch outside `recognize_into_table` left an unlinked `fail` anchor with `lr_seed` (breaking
+  `invariants_hold()` even immediately after seed/grow throws) and/or a memo-linked `best` with
+  `lr_seed` exempt from invalidation and sweeps. Public `G::parse`/`G::recognize` remained protected by
+  `recognize_into_table`'s outer full-table reset; `docs/plan/RECOGNITION_TABLE.md` §16.2 now matches code.
+- **Non-growing LR candidates skip body publication**: grow candidates matching `end_pos <= last_pos`
+  no longer call `succeed` (which appended their entire scratch body into `m_body` before discarding
+  them); they `rewind(cand_mark)` + `fail(cand, fail)` into unlinked, `body_count == 0` orphan entries
+  that `seal` never copies and `m_body` never stores. Bucket best, `last_pos` and recognition results
+  are unchanged (`m_body` still equals the concatenation of all `match` entries' body slices).
+- **Fixed-`value_type` `reduce_custom` reuses one cursor frame vector**: `FixedValueReducer` owns one
+  `EntryCursor` member (like `m_arena`) and scopes each custom hook with `EntryCursor::Scope` over a
+  private logical base `m_base`. Nested custom child reductions reuse the shared `std::vector<Frame>`
+  capacity (no per-custom-node temporary vector / heap allocation) while every active hook still
+  observes `depth() == 1`, `enter()` -> `depth() == 2`, and `leave()` bounded to its own root frame;
+  normal/exception scope exit restores vector size, `m_base` and `m_view_source`. Standalone
+  `EntryCursor(EntryView)` semantics are unchanged, and `EntryCursor::advance_to` no longer performs
+  `nullptr + target` arithmetic on empty bodies.
+- **Table reset naming and dead state**: `RecognitionTable::clear_memo()` renamed to `clear()` (it
+  always cleared entries/body/memo/scratch/scopes/LR state and `m_root`, not just memo); removed unused
+  `ShortcutResult` and write-only/unused `quiet_call` members (`RuleDiagGuard::quiet_call`,
+  `DiagnosticFrame::quiet_call`); `Context::rec_reset_summaries()` now also clears `m_has_error`,
+  `m_furthest_failure_pos` and `m_expected` so callers catching an exception do not read an interrupted
+  parse's partial report.
+- **`ParseResult` default `Ctx` contract clarified**: the default
+  `Ctx = detail::default_rule_context_t<G>` (`SemanticInputContext`) is only for default-constructed
+  empty results and type queries; `G::parse` always returns `ParseResult<G, Tag, RealCtx>` (use `auto`
+  or write the real `Ctx` to hold/reduce a result). No cross-`Ctx` conversion constructor added.
+- **yueshi `BasicParser::parse()` exit hygiene**: resets `m_consumed = 0` on entry and on exception,
+  uses an RAII guard to reset `ParserUser::doc` to `nullptr` on every exit (previously left dangling to
+  the stack-local `AstDocument`), and on exception calls `m_context.rec_reset_summaries()` to clear
+  residual report state from either recognition or reduction before rethrowing.
 
 ### Added — RecognitionTable R2 SemanticActions reduction, seal and yueshi bridge (historical entry from R2; superseded by R3 above)
 

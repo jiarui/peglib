@@ -650,6 +650,39 @@ TEST_CASE("recognition: views, EntryCursor and ParseResult contracts")
     cursor.leave();
     CHECK(cursor.at_end());
     CHECK_THROWS_AS(cursor.leave(), std::logic_error);
+
+    EntryCursor shared{rv};
+    shared.next();
+    CHECK(shared.index() == 1u);
+    {
+        EntryCursor::Scope scope{shared, rv};
+        CHECK(shared.depth() == 1u);
+        CHECK(shared.index() == 0u);
+        shared.next();
+        CHECK(shared.index() == 1u);
+        CHECK(shared.depth() == 1u);
+    }
+    CHECK(shared.depth() == 1u);
+    CHECK(shared.index() == 1u);
+
+    {
+        EntryCursor::Scope scope{shared, rv};
+        CHECK(shared.depth() == 1u);
+        shared.leave();
+        CHECK(shared.depth() == 0u);
+        CHECK_THROWS_AS(shared.leave(), std::logic_error);
+        CHECK(shared.depth() == 0u);
+    }
+    CHECK(shared.depth() == 1u);
+    CHECK(shared.index() == 1u);
+
+    {
+        EntryCursor::Scope scope{shared, rv};
+        shared.enter(rv);
+        CHECK(shared.depth() == 2u);
+    }
+    CHECK(shared.depth() == 1u);
+    CHECK(shared.index() == 1u);
 }
 
 // ---- Actions API and type deduction fixtures ------------------------------
@@ -1597,13 +1630,13 @@ TEST_CASE("recognition: RecognitionTable replace_memo/open_lr_candidate LR seed 
     CHECK_FALSE(has_flag(t.entry(cand2).flags, Flags::lr_seed));
     CHECK(t.invariants_hold());
 
-    // set_root_ref validates status and clear_memo resets all LR/diagnostic work state.
+    // set_root_ref validates status and clear() resets all LR/diagnostic work state.
     Ref m1 = t.open_lr_candidate(rule, 0);
     t.succeed(m1, 1);
     t.set_root_ref(m1);
     CHECK(t.root_ref() == m1);
     t.set_root_ref(Ref::nil());
-    t.clear_memo();
+    t.clear();
     CHECK(t.entry_count() == 0u);
     CHECK(t.memo_buckets().size() == 0u);
     CHECK(t.root_ref().is_nil());

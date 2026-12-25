@@ -523,7 +523,7 @@ public:
         }
     }
 
-    void clear_memo() noexcept
+    void clear() noexcept
     {
         m_memo.clear(m_entries);
         m_entries.clear();

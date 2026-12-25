@@ -560,15 +560,50 @@ public:
     EntryCursor() = default;
     explicit EntryCursor(EntryView root) : m_view_source{root} { enter(root); }
 
-    [[nodiscard]] std::size_t depth() const noexcept { return m_frames.size(); }
+    // Scoped root frame sharing this cursor's frame vector with nested custom
+    // reductions. Each active hook still sees logical depth 1 (enter() makes 2),
+    // cannot leave() below its own root, and restores outer base on destruction.
+    class Scope
+    {
+    public:
+        Scope(EntryCursor& cursor, EntryView root)
+            : m_cursor{cursor}, m_saved_size{cursor.m_frames.size()}, m_saved_base{cursor.m_base},
+              m_saved_source{cursor.m_view_source}
+        {
+            m_cursor.push_frame(root);
+            m_cursor.m_base = m_saved_size;
+            m_cursor.m_view_source = root;
+        }
+        Scope(const Scope&) = delete;
+        Scope& operator=(const Scope&) = delete;
+        Scope(Scope&&) = delete;
+        Scope& operator=(Scope&&) = delete;
+
+        ~Scope() noexcept
+        {
+            while (m_cursor.m_frames.size() > m_saved_size) {
+                m_cursor.m_frames.pop_back();
+            }
+            m_cursor.m_base = m_saved_base;
+            m_cursor.m_view_source = m_saved_source;
+        }
+
+    private:
+        EntryCursor& m_cursor;
+        std::size_t m_saved_size;
+        std::size_t m_saved_base;
+        EntryView m_saved_source;
+    };
+
+    [[nodiscard]] std::size_t depth() const noexcept { return m_frames.size() - m_base; }
     [[nodiscard]] bool at_end() const noexcept
     {
-        return m_frames.empty() || m_frames.back().current == m_frames.back().end;
+        return depth() == 0 || m_frames.back().current == m_frames.back().end;
     }
 
     [[nodiscard]] std::size_t index() const noexcept
     {
-        if (m_frames.empty() || m_frames.back().begin == nullptr) {
+        if (depth() == 0 || m_frames.back().begin == nullptr) {
             return 0;
         }
         return static_cast<std::size_t>(m_frames.back().current - m_frames.back().begin);
@@ -582,14 +617,13 @@ public:
         if (!view) {
             throw std::invalid_argument{"peglib: EntryCursor::enter on empty EntryView"};
         }
-        const EntryRange range = view.body();
-        const BodyItem* first = range.data();
-        m_frames.push_back(Frame{first, first, first ? first + range.size() : nullptr});
+        push_frame(view);
+        m_view_source = view;
     }
 
     void leave()
     {
-        if (m_frames.empty()) {
+        if (depth() == 0) {
             throw std::logic_error{"peglib: EntryCursor::leave on empty cursor stack"};
         }
         m_frames.pop_back();
@@ -607,7 +641,7 @@ public:
     // innermost frame. Target must lie in [index(), frame_body_size].
     void advance_to(std::size_t target)
     {
-        if (m_frames.empty()) {
+        if (depth() == 0) {
             throw std::out_of_range{"peglib: EntryCursor::advance_to on empty stack"};
         }
         const Frame& f = m_frames.back();
@@ -615,7 +649,7 @@ public:
         if (target > size || target < index()) {
             throw std::out_of_range{"peglib: EntryCursor::advance_to out of range"};
         }
-        m_frames.back().current = f.begin + target;
+        m_frames.back().current = f.begin != nullptr ? f.begin + target : nullptr;
     }
 
     [[nodiscard]] const BodyItem& item() const
@@ -642,9 +676,17 @@ private:
         const BodyItem* end;
     };
 
+    void push_frame(EntryView view)
+    {
+        const EntryRange range = view.body();
+        const BodyItem* first = range.data();
+        m_frames.push_back(Frame{first, first, first ? first + range.size() : nullptr});
+    }
+
     EntryView m_view_source;
     std::vector<Frame> m_frames;
     void* m_reducer = nullptr;
+    std::size_t m_base = 0;
 };
 
 } // namespace peg

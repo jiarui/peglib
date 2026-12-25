@@ -44,7 +44,6 @@ struct RuleDiagGuard
     Ctx* input;
     frame_type dframe{};
     std::uint32_t saved_quiet = 0;
-    bool quiet_call = false;
     bool finished = false;
 
     static constexpr bool supported = requires(Ctx& c, bool& b, frame_type* f) {
@@ -57,6 +56,7 @@ struct RuleDiagGuard
     explicit RuleDiagGuard(Ctx* in) : input{in}
     {
         if constexpr (supported) {
+            bool quiet_call = false;
             saved_quiet = input->open_rule(quiet_call);
             input->diagnostic_push(&dframe);
         }
@@ -104,6 +104,8 @@ struct RuleFrameGuard
         try {
             rctx->rewind(body_mark);
             rctx->table->fail(ref, MatchStatus::fail);
+            rctx->table->set_lr_flag(ref, EntryFlags::lr_seed, false);
+            rctx->table->set_lr_flag(ref, EntryFlags::lr_reentered, false);
             rctx->table->unlink_from_memo(ref);
         } catch (...) {
             std::terminate();
@@ -123,6 +125,25 @@ struct LrHeadStackGuard
     LrHeadStackGuard& operator=(const LrHeadStackGuard&) = delete;
 
     ~LrHeadStackGuard() { table->pop_lr_head_start(); }
+};
+
+// Clears lr flags on current best at scope exit (idempotent after normal end_lr_head).
+// Never refreshes entry_round: an unfinished best from an unwound grow round keeps its
+// older round (< this round's invalidation threshold) so stale_memo_entry evicts it.
+struct LrBestFlagGuard
+{
+    RecognitionTable* table;
+    const EntryRef* best;
+
+    LrBestFlagGuard(RecognitionTable* t, const EntryRef* b) noexcept : table{t}, best{b} {}
+    LrBestFlagGuard(const LrBestFlagGuard&) = delete;
+    LrBestFlagGuard& operator=(const LrBestFlagGuard&) = delete;
+
+    ~LrBestFlagGuard() noexcept
+    {
+        table->set_lr_flag(*best, EntryFlags::lr_seed, false);
+        table->set_lr_flag(*best, EntryFlags::lr_reentered, false);
+    }
 };
 
 template<class Ctx>
@@ -296,6 +317,7 @@ MatchStatus recognize_lr_rule(peg::RecognizerContext<Ctx>& rctx,
     Summary history{};
 
     EntryRef best = anchor;
+    LrBestFlagGuard best_flag_guard{table, &best};
     std::size_t last_pos = pos;
     std::size_t first_end = pos;
     bool reentered = false;
@@ -366,11 +388,15 @@ MatchStatus recognize_lr_rule(peg::RecognizerContext<Ctx>& rctx,
 
                 if (st == MatchStatus::match) {
                     const std::size_t end_pos = rctx.position();
-                    table->succeed(cand, end_pos);
-                    guard.release();
                     if (end_pos <= last_pos) {
+                        rctx.rewind(cand_mark);
+                        table->fail(cand, MatchStatus::fail);
+                        guard.release();
+                        rctx.set_position(pos);
                         action = RoundAction::stop;
                     } else {
+                        table->succeed(cand, end_pos);
+                        guard.release();
                         table->replace_memo(best, cand);
                         best = cand;
                         last_pos = end_pos;
@@ -506,7 +532,7 @@ bool recognize_into_table(Ctx& input, RecognitionTable& table)
         table.set_position(start_pos);
         return false;
     } catch (...) {
-        table.clear_memo();
+        table.clear();
         if constexpr (requires { input.rec_reset_summaries(); }) {
             input.rec_reset_summaries();
         }

@@ -982,4 +982,145 @@ TEST_CASE("recognition R2: move-only value_type arena reallocation and exception
     CHECK(*v2.p == 36808);
 }
 
+struct NestCustomG : peg::grammar<NestCustomG>
+{
+    RULE(num) { return +tok(digit); };
+    RULE(pair) { return num >> -(ch(',') >> pair); };
+    RULE(nop) { return ch('x'); };
+    PEG_START(pair);
+};
+
+struct NestCustomActions
+{
+    using value_type = int;
+    int num_calls = 0;
+    int pair_calls = 0;
+
+    template<class E>
+    int leaf(peg::ActionContext&, peg::Span)
+    {
+        return 1;
+    }
+
+    int make_list(peg::ActionContext&, peg::ArgRange<int> r)
+    {
+        int s = 0;
+        for (int v : r) {
+            s += v;
+        }
+        return s;
+    }
+
+    template<class Tag>
+    int reduce(peg::ActionContext&, peg::EntryView, peg::ArgRange<int> r)
+    {
+        int s = 0;
+        for (int v : r) {
+            s += v;
+        }
+        return s;
+    }
+
+    template<class Tag>
+        requires std::is_same_v<Tag, NestCustomG::num_tag> ||
+                 std::is_same_v<Tag, NestCustomG::pair_tag>
+    int reduce_custom(peg::ActionContext&, peg::EntryCursor& cur, peg::EntryView)
+    {
+        if constexpr (std::is_same_v<Tag, NestCustomG::num_tag>) {
+            ++num_calls;
+            int n = 0;
+            while (!cur.at_end()) {
+                cur.next();
+                ++n;
+            }
+            return n > 0 ? 10 : 0;
+        } else {
+            ++pair_calls;
+            CHECK(cur.depth() == 1u);
+            if (!cur.at_end() && cur.item().kind() == BodyItemKind::child) {
+                EntryView child_view = cur.child();
+                cur.enter(child_view);
+                CHECK(cur.depth() == 2u);
+                cur.leave();
+                CHECK(cur.depth() == 1u);
+            }
+            int acc = 0;
+            while (!cur.at_end()) {
+                const BodyItem it = cur.item();
+                if (it.kind() == BodyItemKind::child) {
+                    CHECK(cur.child().rule() ==
+                          peg::grammar_rule_id<NestCustomG, NestCustomG::num_tag>());
+                    acc += peg::reduce_cursor_child<NestCustomG,
+                                                    NestCustomG::num_tag,
+                                                    CharCtx,
+                                                    NestCustomActions>(cur);
+                    CHECK(cur.depth() == 1u);
+                } else if (it.kind() == BodyItemKind::optional) {
+                    const std::size_t end = it.range_end();
+                    cur.next();
+                    if (it.count() != 0) {
+                        acc += peg::reduce_cursor_child<NestCustomG,
+                                                        NestCustomG::pair_tag,
+                                                        CharCtx,
+                                                        NestCustomActions>(cur);
+                        CHECK(cur.depth() == 1u);
+                    }
+                    cur.advance_to(end);
+                } else {
+                    cur.next();
+                }
+            }
+            return acc + 1;
+        }
+    }
+};
+
+TEST_CASE("recognition: nested reduce_custom reuses cursor stack and preserves outer frames")
+{
+    {
+        std::string src = "1,2,3,4";
+        CharCtx ctx{src};
+        NestCustomActions act;
+        auto v = NestCustomG::parse(ctx, act);
+        REQUIRE(v.has_value());
+        CHECK(*v == 44);
+        CHECK(act.num_calls == 4);
+        CHECK(act.pair_calls == 4);
+    }
+    {
+        // Multiple reduce() calls on one sealed ParseResult plus repeated shortcut runs.
+        std::string src = "1,2,3";
+        CharCtx ctx{src};
+        auto parsed = NestCustomG::parse(ctx);
+        REQUIRE(static_cast<bool>(parsed));
+        NestCustomActions a1;
+        NestCustomActions a2;
+        CHECK(parsed.reduce(a1) == 33);
+        CHECK(parsed.reduce(a2) == 33);
+        CHECK(a1.num_calls == 3);
+        CHECK(a1.pair_calls == 3);
+        CHECK(a2.num_calls == 3);
+        CHECK(a2.pair_calls == 3);
+
+        ctx.reset(0);
+        NestCustomActions a3;
+        auto v3 = NestCustomG::parse(ctx, a3);
+        REQUIRE(v3.has_value());
+        CHECK(*v3 == 33);
+    }
+    {
+        // advance_to(0) on a matched rule with empty body (nullptr data) is valid.
+        std::string src = "x";
+        CharCtx ctx{src};
+        auto parsed = NestCustomG::parse(NestCustomG::nop, ctx);
+        REQUIRE(static_cast<bool>(parsed));
+        CHECK(parsed.root().body().data() == nullptr);
+        peg::EntryCursor cur{parsed.root()};
+        cur.advance_to(0);
+        CHECK(cur.at_end());
+        CHECK(cur.index() == 0u);
+        CHECK_THROWS_AS(cur.advance_to(1), std::out_of_range);
+    }
+}
+
 } // namespace

@@ -97,7 +97,6 @@ public:
     {
         FailureSummary working;
         DiagnosticFrame* diagnostic_next = nullptr;
-        bool quiet_call = false;
     };
 
     [[nodiscard]] std::size_t input_size() const noexcept { return m_input_size; }
@@ -377,6 +376,9 @@ public:
     {
         if constexpr (diagnostics_enabled) {
             m_rec_summaries.clear();
+            m_has_error = false;
+            m_furthest_failure_pos = 0;
+            m_expected.clear();
             clear_expectation_storage();
         }
     }

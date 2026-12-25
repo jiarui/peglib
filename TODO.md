@@ -80,6 +80,22 @@ peglib.
    differences rely on CI. A future cleanup may evaluate running clang-tidy on
    additional dedicated TUs (currently one TU is used to avoid doctest macro
    false positives under `bugprone-unchecked-optional-access`).
+6. **Lazy LR invalidation lookup cost on memo hits (R4/R5).** Once an LR head
+   calls `note_invalidation`, `m_entry_round` (`vector<uint32_t>`, 4 B per entry)
+   and `m_invalidated_from` (`unordered_map<uint32_t, uint32_t>`) materialize and
+   `m_min_invalidated_pos` only decreases. All three `note_invalidation` call sites
+   pass the LR head start `pos`, so the map's keys are exclusively LR head start
+   positions (usually few distinct keys), yet `stale_memo_entry` runs
+   `m_invalidated_from->find(e.source_begin)` on every memo hit at
+   `position >= m_min_invalidated_pos` (in a mixed LR-head + non-LR-tail grammar, a
+   head growing at position 0 disables the min-position early-out for the whole
+   rest of the input, adding an `unordered_map` hash lookup per memo hit).
+   Pre-filter positions before touching the map (e.g. an allocation-free `uint64_t`
+   Bloom mask member with no false negatives, falling back to map `find` only on
+   positive, or a tiny sorted key cache for small key sets) and measure on paired
+   mixed-LR benchmarks in R4/R5. `m_entry_round` materialization itself is inherent
+   to the current round-tag design. yueshi's Lua grammar currently has no LR rules,
+   so this only affects user grammars that combine LR with non-LR backtracking.
 
 ## Ruled out
 

@@ -751,7 +751,7 @@ void check_throw_reuse(int throw_on)
     REQUIRE(v.has_value());
     CHECK(*v == 3);
 
-    table.clear_memo();
+    table.clear();
     CHECK(table.invariants_hold());
     ctx.reset(0);
     CHECK((peg::detail::rec::recognize_into_table<LrThrow, LrThrow::root_tag, Ctx, false>(ctx,
@@ -766,6 +766,198 @@ TEST_CASE("LR R3: exception during growth rounds cleans table/context and allows
         check_throw_reuse<peg::diag_single>(throw_on);
         check_throw_reuse<peg::diag_none>(throw_on);
     }
+}
+
+struct LrSeedThrowG : peg::grammar<LrSeedThrowG>
+{
+    RULE(term)
+    {
+        return matcher([](auto& ctx, peg::Span sp) -> std::optional<peg::Span> {
+            if (sp.start < ctx.input_size() && ctx.at(sp.start) == 'a') {
+                ++ctx.user().calls;
+                if (ctx.user().calls == ctx.user().throw_on) {
+                    throw std::runtime_error{"lr-seed-throw"};
+                }
+                return peg::Span{sp.start, sp.start + 1};
+            }
+            return std::nullopt;
+        });
+    };
+    RULE(more) { return root >> ch('+') >> term; };
+    RULE(root) { return more | term; };
+    PEG_START(root);
+};
+
+template<bool Build, class Diag>
+void check_lr_local_catch_seed()
+{
+    using Ctx = peg::Context<char, BombUser, Diag>;
+    std::string s = "a";
+    Ctx ctx{s, BombUser{0, 1}};
+    ctx.begin_parse();
+    peg::RecognitionTable table;
+    table.set_position(ctx.mark());
+    peg::RecognizerContext<Ctx> rctx{&ctx, &table};
+    bool threw = false;
+    try {
+        (void)peg::detail::rec::recognize_rule<LrSeedThrowG, LrSeedThrowG::root_tag, Build>(rctx);
+    } catch (const std::runtime_error&) {
+        threw = true;
+    }
+    CHECK(threw);
+    CHECK(ctx.mark() == 0u);
+    CHECK(table.open_rule_count() == 0u);
+    CHECK(table.lr_head_count() == 0u);
+    CHECK(table.invariants_hold());
+    CHECK(table.memo_buckets().invariants_hold(table.entries()));
+    for (const auto& e : table.entries()) {
+        CHECK_FALSE(peg::has_flag(e.flags, EntryFlags::lr_seed));
+        CHECK(peg::status_of(e.flags) != MatchStatus::evaluating);
+    }
+
+    ctx.user().throw_on = 999;
+    ctx.reset(0);
+    REQUIRE(
+        (peg::detail::rec::recognize_into_table<LrSeedThrowG, LrSeedThrowG::root_tag, Ctx, true>(
+            ctx, table)));
+    CHECK(ctx.ended());
+    CHECK(table.invariants_hold());
+}
+
+template<bool Build, class Diag>
+void check_lr_local_catch_grow(int throw_on)
+{
+    using Ctx = peg::Context<char, BombUser, Diag>;
+    std::string s = "a+b+b";
+    Ctx ctx{s, BombUser{0, throw_on}};
+    ctx.begin_parse();
+    peg::RecognitionTable table;
+    table.set_position(ctx.mark());
+    peg::RecognizerContext<Ctx> rctx{&ctx, &table};
+    bool threw = false;
+    try {
+        (void)peg::detail::rec::recognize_rule<LrThrow, LrThrow::root_tag, Build>(rctx);
+    } catch (const std::runtime_error&) {
+        threw = true;
+    }
+    REQUIRE(threw);
+    CHECK(ctx.mark() == 0u);
+    CHECK(table.open_rule_count() == 0u);
+    CHECK(table.lr_head_count() == 0u);
+    CHECK(table.invariants_hold());
+    CHECK(table.memo_buckets().invariants_hold(table.entries()));
+    for (const auto& e : table.entries()) {
+        CHECK_FALSE(peg::has_flag(e.flags, EntryFlags::lr_seed));
+        CHECK_FALSE(peg::has_flag(e.flags, EntryFlags::lr_reentered));
+        CHECK(peg::status_of(e.flags) != MatchStatus::evaluating);
+    }
+
+    // Unwound best is not re-stamped by LrBestFlagGuard: its older round loses to
+    // this grow round's invalidation threshold, so next lookup evicts it as stale.
+    const RuleId root_id = peg::grammar_rule_id<LrThrow, LrThrow::root_tag>();
+    table.set_position(0);
+    ctx.reset(0);
+    const peg::RuleLookup lk = table.lookup_or_open(root_id, 0);
+    REQUIRE(lk.owns_evaluation());
+    table.fail(lk.entry, MatchStatus::fail);
+    table.unlink_from_memo(lk.entry);
+    CHECK(table.invariants_hold());
+
+    ctx.user().throw_on = 999;
+    ctx.reset(0);
+    REQUIRE((
+        peg::detail::rec::recognize_into_table<LrThrow, LrThrow::root_tag, Ctx, true>(ctx, table)));
+    CHECK(ctx.ended());
+    CHECK(table.invariants_hold());
+
+    // Fresh local catch followed by immediate reuse of the non-empty table with
+    // no manual memo cleanup: stale partial best must evict lazily on lookup.
+    table.clear();
+    ctx.user() = BombUser{0, throw_on};
+    ctx.reset(0);
+    ctx.begin_parse();
+    table.set_position(ctx.mark());
+    peg::RecognizerContext<Ctx> rctx2{&ctx, &table};
+    bool threw_again = false;
+    try {
+        (void)peg::detail::rec::recognize_rule<LrThrow, LrThrow::root_tag, Build>(rctx2);
+    } catch (const std::runtime_error&) {
+        threw_again = true;
+    }
+    REQUIRE(threw_again);
+    CHECK(table.invariants_hold());
+    CHECK(table.entry_count() > 0u);
+    ctx.user().throw_on = 999;
+    ctx.reset(0);
+    REQUIRE((
+        peg::detail::rec::recognize_into_table<LrThrow, LrThrow::root_tag, Ctx, true>(ctx, table)));
+    CHECK(ctx.ended());
+    CHECK(table.invariants_hold());
+}
+
+TEST_CASE(
+    "LR R3: local catch without recognize_into_table keeps invariants and evicts partial best")
+{
+    check_lr_local_catch_seed<true, peg::diag_full>();
+    check_lr_local_catch_seed<false, peg::diag_full>();
+    check_lr_local_catch_seed<true, peg::diag_none>();
+    check_lr_local_catch_seed<false, peg::diag_none>();
+    for (const int throw_on : {1, 2}) {
+        check_lr_local_catch_grow<true, peg::diag_full>(throw_on);
+        check_lr_local_catch_grow<false, peg::diag_full>(throw_on);
+        check_lr_local_catch_grow<true, peg::diag_none>(throw_on);
+        check_lr_local_catch_grow<false, peg::diag_none>(throw_on);
+    }
+}
+
+TEST_CASE("LR R3: non-growing candidate stays an unlinked body-less orphan")
+{
+    std::string s = "1+2+3+4";
+    peg::Context<char> ctx{s};
+    peg::RecognitionTable table;
+    REQUIRE((peg::detail::rec::
+                 recognize_into_table<LrIndirect, LrIndirect::root_tag, peg::Context<char>, true>(
+                     ctx, table)));
+    CHECK(table.invariants_hold());
+
+    const RuleId root_id = peg::grammar_rule_id<LrIndirect, LrIndirect::root_tag>();
+    const EntryRef best_root = table.find_memo(root_id, 0);
+    REQUIRE(!best_root.is_nil());
+    std::vector<bool> child_referenced(table.entry_count(), false);
+    for (std::size_t i = 0; i < table.entry_count(); ++i) {
+        for (const auto& bi : table.view(EntryRef{i}).body()) {
+            if (bi.kind() == BodyItemKind::child) {
+                child_referenced[bi.child_ref().value()] = true;
+            }
+        }
+    }
+    std::size_t match_versions = 0;
+    std::size_t discarded_fail = 0;
+    std::size_t sum_match_body = 0;
+    for (std::size_t i = 0; i < table.entry_count(); ++i) {
+        const auto& e = table.entries()[i];
+        if (peg::status_of(e.flags) == MatchStatus::match) {
+            sum_match_body += e.body_count;
+        }
+        if (e.rule == root_id && e.source_begin == 0) {
+            if (peg::status_of(e.flags) == MatchStatus::match) {
+                ++match_versions;
+            } else {
+                CHECK(peg::status_of(e.flags) == MatchStatus::fail);
+                ++discarded_fail;
+                CHECK(EntryRef{i} != best_root);
+                CHECK_FALSE(child_referenced[i]);
+                CHECK(e.body_count == 0u);
+                CHECK(e.source_end == e.source_begin);
+                CHECK_FALSE(peg::has_flag(e.flags, EntryFlags::memo_linked));
+                CHECK_FALSE(peg::has_flag(e.flags, EntryFlags::lr_seed));
+                CHECK(e.memo_next.is_nil());
+            }
+        }
+    }
+    CHECK(match_versions == 4u);
+    CHECK(discarded_fail == 1u);
+    CHECK(table.body_storage_size() == sum_match_body);
 }
 
 TEST_CASE("LR R3: unique live memo version per key and old versions referenced by child")
@@ -806,17 +998,27 @@ TEST_CASE("LR R3: unique live memo version per key and old versions referenced b
             }
         }
         if (e.rule == root_id && e.source_begin == 0) {
-            ++root_versions;
-            if (ref != best_root) {
+            if (peg::status_of(e.flags) == MatchStatus::fail) {
+                // Discarded non-growing/failed candidates are never swapped into
+                // memo or referenced by a parent body; they stay empty fail entries.
+                CHECK(ref != best_root);
                 CHECK_FALSE(peg::has_flag(e.flags, EntryFlags::memo_linked));
                 CHECK_FALSE(peg::has_flag(e.flags, EntryFlags::lr_seed));
                 CHECK(e.memo_next.is_nil());
-                CHECK(peg::status_of(e.flags) == MatchStatus::match);
-                CHECK(e.source_end < best_end);
-                CHECK(e.body_count > 0u);
-                // Old version body remains intact and viewable/reduces via child cursor.
-                EntryView old_view = table.view(ref);
-                CHECK(old_view.body().size() > 0u);
+                CHECK(e.body_count == 0u);
+            } else {
+                ++root_versions;
+                if (ref != best_root) {
+                    CHECK_FALSE(peg::has_flag(e.flags, EntryFlags::memo_linked));
+                    CHECK_FALSE(peg::has_flag(e.flags, EntryFlags::lr_seed));
+                    CHECK(e.memo_next.is_nil());
+                    CHECK(peg::status_of(e.flags) == MatchStatus::match);
+                    CHECK(e.source_end < best_end);
+                    CHECK(e.body_count > 0u);
+                    // Old version body remains intact and viewable/reduces via child cursor.
+                    EntryView old_view = table.view(ref);
+                    CHECK(old_view.body().size() > 0u);
+                }
             }
         }
     }
@@ -977,7 +1179,7 @@ TEST_CASE("LR R3: lazy invalidation threshold and survivor re-stamping on table"
     CHECK(reach_with_head <= 0u);
     t.pop_lr_head_start();
     CHECK(t.lr_head_count() == 0u);
-    t.clear_memo();
+    t.clear();
     CHECK(t.invariants_hold());
 }
 

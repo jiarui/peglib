@@ -89,6 +89,7 @@ private:
 
     ActionContext m_actx;
     ReductionArena<value_type> m_arena;
+    EntryCursor m_cursor;
     Act* m_actions;
 };
 
@@ -206,10 +207,10 @@ FixedValueReducer<G, Ctx, Act>::reduce_rule(EntryView view)
         m_actions->template enter<Tag>(m_actx, view);
     }
     if constexpr (has_value_reduce_custom_v<Act, Tag>) {
-        EntryCursor cursor{view};
-        cursor.set_reducer_context(this);
-        value_type out = m_actions->template reduce_custom<Tag>(m_actx, cursor, view);
-        if (cursor.depth() != 1 || !cursor.at_end()) {
+        EntryCursor::Scope cursor_scope{m_cursor, view};
+        m_cursor.set_reducer_context(this);
+        value_type out = m_actions->template reduce_custom<Tag>(m_actx, m_cursor, view);
+        if (m_cursor.depth() != 1 || !m_cursor.at_end()) {
             throw std::logic_error{"peglib: reduce_custom cursor did not consume rule body"};
         }
         return out;

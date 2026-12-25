@@ -102,18 +102,30 @@ TokenStream BasicParser<Diag>::make_compat_stream(std::vector<Token> tokens)
 template<class Diag>
 std::optional<AstDocument> BasicParser<Diag>::parse()
 {
+    m_consumed = 0;
     m_context.reset(0);
     AstDocument document{m_stream.shared_store()};
     m_context.user().doc = &document;
-    BasicLuaAstActions actions{m_context};
-    auto ast = parserconv::LuaParser::parse(m_context, actions);
-    m_consumed = m_context.mark();
-    if (!ast || m_consumed + 1 < m_stream.size()) {
-        // Did not reach the EOS sentinel: the block did not cover the input.
-        return std::nullopt;
+    struct DocGuard
+    {
+        ParserUser& user;
+        ~DocGuard() { user.doc = nullptr; }
+    } doc_guard{m_context.user()};
+    try {
+        BasicLuaAstActions actions{m_context};
+        auto ast = parserconv::LuaParser::parse(m_context, actions);
+        m_consumed = m_context.mark();
+        if (!ast || m_consumed + 1 < m_stream.size()) {
+            // Did not reach the EOS sentinel: the block did not cover the input.
+            return std::nullopt;
+        }
+        document.set_root(*ast);
+        return std::move(document);
+    } catch (...) {
+        m_consumed = 0;
+        m_context.rec_reset_summaries();
+        throw;
     }
-    document.set_root(*ast);
-    return std::move(document);
 }
 
 template<class Diag>

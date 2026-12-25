@@ -495,9 +495,13 @@ matching `CharT`: `std::string`, `std::string_view`, `std::vector<char>`,
 
 `peg::grammar` grammars can also be entered at a non-zero `ctx.mark()`; on
 recognition failure `ctx` rewinds to the starting position of the call, and on
-exception `recognize_into_table` clears the table's memo/LR work state and summary
-slots, resets position to `start_pos`, and rethrows so the same `Context` and
-`RecognitionTable` can be reused.
+exception `recognize_into_table` resets the whole working table (`table.clear()`),
+clears per-entry summaries and furthest-failure report fields, resets position
+to `start_pos`, and rethrows so the same `Context` and `RecognitionTable` can be
+reused. Exception-unwinding rule frames and LR heads also clear their `lr_seed`/
+`lr_reentered` flags (without re-stamping an unfinished best's round), so
+`invariants_hold()` also holds when callers catch locally around
+`detail::rec::recognize_rule` and reuse the non-empty table.
 
 ## Capability support table
 
