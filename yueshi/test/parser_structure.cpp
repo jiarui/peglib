@@ -28,7 +28,7 @@ namespace {
 // Lex + parse a snippet; REQUIRE a clean parse and return the owning document.
 AstDocument parse_ok(std::string_view src)
 {
-    auto toks = Tokenizer{std::string{src}}.tokenize();
+    auto toks = Tokenizer{std::string{src}}.tokenize_stream();
     for (std::size_t i = 0; i + 1 < toks.size(); ++i)
         REQUIRE(toks[i].id != -1);
     Parser p{std::move(toks)};

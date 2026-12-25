@@ -1,11 +1,14 @@
 # 性能路线：保留 PEG 文法，重构通用执行模型
 
-> **历史档案注记（R3 后）**：本文记录 R3 之前围绕 tree/capture/`ACT`/`parse_direct`、skipper 与错误恢复旧执行模型的性能分析、实验与历史测量口径；这些旧执行器、`ACT`/`parse_direct` 入口、skipper/recovery 及旧 benchmark 驱动均已在 R3 删除（benchmark 在 R4 于新 API 上重建）。现行公开 API 与架构契约见 [DESIGN.md](DESIGN.md) 与 [plan/RECOGNITION_TABLE.md](plan/RECOGNITION_TABLE.md) 第 16 节；下文原文保留作历史数据与优化思路参照。
+> **禁止直接执行正文中的旧构建命令**：下文所有 `Build and reproduce` / `How to reproduce` / CMake target 和脚本命令都对应已在 R3 删除的旧 benchmark 二进制与脚本，仅作历史数据与协议档案保留。旧 `DESIGN.md` 章节号引用均指 `main`（`a155efd`）版本。
+
+
+> **历史档案注记（R3 后）**：本文记录 R3 之前围绕 tree/capture/`ACT`/`parse_direct`、skipper 与错误恢复旧执行模型的性能分析、实验与历史测量口径；这些旧执行器、`ACT`/`parse_direct` 入口、skipper/recovery 及旧 benchmark 驱动均已在 R3 删除（benchmark 在 R4 于新 API 上重建）。现行公开 API 与架构契约见 DESIGN.md 与 [plan/RECOGNITION_TABLE.md](recognition-table-r0-r3-log.md) 第 16 节；下文原文保留作历史数据与优化思路参照。
 
 本文说明 peglib 与 yueshi Lua 前端的性能目标、当前执行模型的成本结构、已落地的通用优化原理、
-测量验收口径和后续候选方向。语义契约与计划形状条件以 [DESIGN.md](DESIGN.md)（尤其 4.3 节）为准；
-即时语义值设计见 [EAGER_SEMANTICS.md](EAGER_SEMANTICS.md)。可复现命令、完整基线表和历史逐文件数据见
-[前端 baseline](../test/perf/FRONTEND_BASELINE.md) 与 [通用 PEG baseline](../test/perf/BASELINE.md)。
+测量验收口径和后续候选方向。语义契约与计划形状条件以 DESIGN.md（尤其 4.3 节）为准；
+即时语义值设计见 EAGER_SEMANTICS.md（`eb2dade` 历史稿）。可复现命令、完整基线表和历史逐文件数据见
+[前端 baseline](FRONTEND_BASELINE-pre-R3.md) 与 [通用 PEG baseline](BASELINE-pre-R3.md)。
 
 ## 1. 目标、约束与参照体系
 
@@ -403,7 +406,7 @@ AstText / TextRef                                       // 16 B 视图 (offset, 
 
 ### 3.7 直接语义归约实验入口（direct S0–S4 实施与门槛结论）
 
-执行计划和逐阶段数据见 [DIRECT_SEMANTICS.md](plan/DIRECT_SEMANTICS.md) 第 17 节。直接路径不建 `TreeNode`、
+执行计划和逐阶段数据见 [DIRECT_SEMANTICS.md](DIRECT_SEMANTICS.md) 第 17 节。直接路径不建 `TreeNode`、
 `CaptureRecord` 或 `SemanticEvent`：识别过程中子规则局部成功即执行 ACT，把类型化值沿 C++ 调用栈交给父 ACT，
 根成功时产物已生成。公开入口为 `grammar::parse_direct`（`optional<R>`）和 `grammar::recognize_direct`（`bool`，
 全图 `Drop`，从不调用 ACT），文法仍写原有 `RULE`/`ACT`/`PEG_START`。
@@ -442,8 +445,8 @@ AstText / TextRef                                       // 16 B 视图 (offset, 
 
 ## 4. Benchmark、内存与正确性验收
 
-详细命令、参数和 TSV 列定义分别维护在 [FRONTEND_BASELINE.md](../test/perf/FRONTEND_BASELINE.md) 与
-[BASELINE.md](../test/perf/BASELINE.md)，本节只规定不可违背的协议原则，避免三份文档重复维护同一细节。
+详细命令、参数和 TSV 列定义分别维护在 [FRONTEND_BASELINE.md](FRONTEND_BASELINE-pre-R3.md) 与
+[BASELINE.md](BASELINE-pre-R3.md)，本节只规定不可违背的协议原则，避免三份文档重复维护同一细节。
 
 ### 4.1 测量协议摘要
 

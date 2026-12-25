@@ -1,11 +1,8 @@
 // SourceMap: element offset <-> (line, column) mapping.
 // Construction is O(n) prescan; locate() / offset_of() are O(log L).
 // Line endings: \n terminates a line; a preceding \r is part of the
-// terminator. Lone \r is not a line ending.
-//
-// Ported from v1 with one fix: offset_of(line, 0) used to underflow
-// (column - 1 on a 0-based column) and return a wrapped offset; it now
-// returns npos, like an out-of-range line.
+// terminator. Lone \r is not a line ending. offset_of takes 1-based line and
+// column and returns npos for line 0, out-of-range line, or column 0.
 #pragma once
 #include "peglib/input_core.h"
 
@@ -24,12 +21,6 @@ struct SourceLocation
     std::size_t offset = 0;
     std::size_t line = 1;   // 1-based
     std::size_t column = 1; // 1-based, counts bytes
-};
-
-struct SourceRange
-{
-    SourceLocation start;
-    SourceLocation end;
 };
 
 class SourceMap

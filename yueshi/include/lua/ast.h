@@ -322,21 +322,6 @@ namespace ys
             std::size_t start{0}, end{0};
         };
 
-        struct AstMemoryUsage {
-            std::size_t source_bytes{0};
-            std::size_t decoded_bytes{0};
-            std::size_t synthetic_bytes{0};
-            std::size_t payload_bytes{0};
-            std::size_t list_bytes{0}; // retained capacity, kept for the existing report
-            std::size_t list_size_bytes{0};
-            std::size_t list_capacity_bytes{0};
-            std::size_t list_waste_bytes{0};
-            std::size_t list_count{0};
-            std::size_t list_blocks{0};
-            std::size_t overhead_bytes{0};
-            std::size_t nodes{0};
-        };
-
         namespace detail
         {
             // Stable-address slab store. Unlike std::deque (which allocates a
@@ -409,23 +394,6 @@ namespace ys
                     return m_blocks[i / block_capacity][i % block_capacity];
                 }
                 [[nodiscard]] std::size_t size() const noexcept { return m_size; }
-                [[nodiscard]] std::size_t payload_bytes() const noexcept
-                {
-                    std::size_t bytes = 0;
-                    for (const auto& block : m_blocks)
-                        bytes += block.capacity() * sizeof(T);
-                    return bytes;
-                }
-                [[nodiscard]] std::size_t overhead_bytes() const noexcept
-                {
-                    return m_blocks.capacity() * sizeof(std::vector<T>);
-                }
-                template<class F>
-                void for_each(F&& fn) const
-                {
-                    for (const auto& block : m_blocks)
-                        for (const auto& value : block) fn(value);
-                }
 
             private:
                 std::vector<std::vector<T>> m_blocks;
@@ -464,111 +432,6 @@ namespace ys
                 }
             };
 
-            struct AstListUsage {
-                std::size_t size{0};
-                std::size_t capacity{0};
-                std::size_t count{0};
-                std::size_t blocks{0};
-            };
-
-            inline AstListUsage operator+(AstListUsage a, const AstListUsage& b) noexcept
-            {
-                a.size += b.size;
-                a.capacity += b.capacity;
-                a.count += b.count;
-                a.blocks += b.blocks;
-                return a;
-            }
-
-            template<class T>
-            AstListUsage vector_usage(const std::vector<T>& values) noexcept
-            {
-                return {values.size() * sizeof(T),
-                        values.capacity() * sizeof(T),
-                        1,
-                        values.capacity() != 0 ? std::size_t{1} : std::size_t{0}};
-            }
-
-            template<class T>
-            AstListUsage ast_list_bytes(const T&) noexcept { return {}; }
-            inline AstListUsage ast_list_bytes(const Call& x) noexcept
-            {
-                return vector_usage(x.args);
-            }
-            inline AstListUsage ast_list_bytes(const MethodCall& x) noexcept
-            {
-                return vector_usage(x.args);
-            }
-            inline AstListUsage ast_list_bytes(const TableCtor& x) noexcept
-            {
-                return vector_usage(x.fields);
-            }
-            inline AstListUsage ast_list_bytes(const FuncBody& x) noexcept
-            {
-                return vector_usage(x.params);
-            }
-            inline AstListUsage ast_list_bytes(const FuncDef& x) noexcept
-            {
-                return ast_list_bytes(x.body);
-            }
-            inline AstListUsage ast_list_bytes(const Block& x) noexcept
-            {
-                return vector_usage(x.stmts);
-            }
-            inline AstListUsage ast_list_bytes(const Chunk& x) noexcept
-            {
-                return vector_usage(x.body.stmts);
-            }
-            inline AstListUsage ast_list_bytes(const Assign& x) noexcept
-            {
-                return vector_usage(x.targets) + vector_usage(x.values);
-            }
-            inline AstListUsage ast_list_bytes(const If& x) noexcept
-            {
-                return vector_usage(x.branches);
-            }
-            inline AstListUsage ast_list_bytes(const GenericFor& x) noexcept
-            {
-                return vector_usage(x.names) + vector_usage(x.exprs);
-            }
-            inline AstListUsage ast_list_bytes(const LocalDecl& x) noexcept
-            {
-                return vector_usage(x.names) + vector_usage(x.attribs) +
-                       (x.values ? vector_usage(*x.values) : AstListUsage{}) +
-                       vector_usage(x.invalid_attr_names);
-            }
-            inline AstListUsage ast_list_bytes(const LocalFunction& x) noexcept
-            {
-                return ast_list_bytes(x.body);
-            }
-            inline AstListUsage ast_list_bytes(const FuncStat& x) noexcept
-            {
-                return vector_usage(x.name.fields) + ast_list_bytes(x.body);
-            }
-            inline AstListUsage ast_list_bytes(const FuncName& x) noexcept
-            {
-                return vector_usage(x.fields);
-            }
-            inline AstListUsage ast_list_bytes(const Return& x) noexcept
-            {
-                return x.values ? vector_usage(*x.values) : AstListUsage{};
-            }
-
-            template<class T>
-            void measure_ast_store(const ChunkedStore<T>& store, AstMemoryUsage& usage)
-            {
-                usage.payload_bytes += store.payload_bytes();
-                usage.overhead_bytes += store.overhead_bytes();
-                store.for_each([&](const T& value) {
-                    const auto lists = ast_list_bytes(value);
-                    usage.list_bytes += lists.capacity;
-                    usage.list_size_bytes += lists.size;
-                    usage.list_capacity_bytes += lists.capacity;
-                    usage.list_waste_bytes += lists.capacity - lists.size;
-                    usage.list_count += lists.count;
-                    usage.list_blocks += lists.blocks;
-                });
-            }
         } // namespace detail
 
         class AstDocument
@@ -613,28 +476,6 @@ namespace ys
             [[nodiscard]] std::shared_ptr<TextStore> shared_text_store() const noexcept
             {
                 return m_text;
-            }
-
-            // On-demand capacity accounting for benchmarks; no hot-path state.
-            [[nodiscard]] AstMemoryUsage memory_usage() const noexcept
-            {
-                AstMemoryUsage usage;
-                if (m_text) {
-                    usage.source_bytes = m_text->source.capacity();
-                    usage.decoded_bytes = m_text->decoded.capacity();
-                }
-                if (m_synthetic) {
-                    usage.synthetic_bytes = sizeof(TextStore) +
-                        m_synthetic->source.capacity() + m_synthetic->decoded.capacity();
-                }
-                if (m_arena) {
-                    usage.nodes = m_arena->size;
-                    usage.overhead_bytes = sizeof(detail::AstArena);
-                    std::apply([&](const auto&... store) {
-                        (detail::measure_ast_store(store, usage), ...);
-                    }, m_arena->stores);
-                }
-                return usage;
             }
 
         private:

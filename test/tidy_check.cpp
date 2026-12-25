@@ -1,5 +1,6 @@
 // Dedicated translation unit for clang-tidy analysis (see root CMakeLists.txt
-// PEGLIB_ENABLE_CLANG_TIDY). Not registered with ctest. Instantiates the new
+// PEGLIB_ENABLE_CLANG_TIDY). Not in ctest; EXCLUDE_FROM_ALL target built via
+// --target peglib_tidy_check. Instantiates the
 // RecognitionTable public surface: Context, grammar macros, six entry points,
 // ParseResult, typed and fixed SemanticActions, chain hooks, diagnostics,
 // SourceMap/Diagnostic::format, to_dot and FileSource/from_file.

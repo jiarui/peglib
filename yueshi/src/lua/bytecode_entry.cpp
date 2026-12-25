@@ -101,14 +101,14 @@ BytecodeCompileResult compile_bytecode(Heap& heap, std::string source, std::stri
     const bool full_ok = parsed && !lex_failed && !(fast.mark() + 1 < stream.size());
     if (!full_ok) {
         result.errors = std::move(lex_errors);
-        peg::Context<StreamToken, ParserUser, Diag> dctx{stream.tokens(),
-                                                         ParserUser{&stream.store(), nullptr}};
-        (void)parserconv::LuaParser::recognize(dctx);
-        const std::size_t consumed = dctx.mark();
-        if (auto d = dctx.take_error()) {
-            if (d->position() > consumed) {
-                result.errors.push_back(format_chunk_error(
-                    stream, source, chunkname, d->position(), parser_diagnostic_text(*d)));
+        if (!lex_failed) {
+            peg::Context<StreamToken, ParserUser, Diag> dctx{stream.tokens(),
+                                                             ParserUser{&stream.store(), nullptr}};
+            (void)parserconv::LuaParser::recognize(dctx);
+            const std::size_t consumed = dctx.mark();
+            for (auto& e :
+                 collect_parser_syntax_errors(dctx, stream, chunkname, consumed)) {
+                result.errors.push_back(std::move(e));
             }
         }
         return result;

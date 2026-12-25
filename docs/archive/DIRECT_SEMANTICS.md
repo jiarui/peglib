@@ -2,7 +2,7 @@
 
 状态：S0–S4 已实施并完成 MSVC 门槛验收；S5–S7 按门槛结论未做默认替换或旧组件删除（见第 17 节）。
 基线：`7f31b7d` 及其已提交的 benchmark 体系。
-相关文档：[EAGER_SEMANTICS.md](../EAGER_SEMANTICS.md) 是保持旧 ACT 语义的研究；本文研究允许替换 ACT、Tree 和公开入口后的简化模型。
+相关文档：`EAGER_SEMANTICS.md`（commit `eb2dade`） 是保持旧 ACT 语义的研究；本文研究允许替换 ACT、Tree 和公开入口后的简化模型。
 
 ## 1. 核心决策
 

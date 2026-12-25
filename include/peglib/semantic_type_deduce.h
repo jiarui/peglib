@@ -1,10 +1,11 @@
-// Fixed-point rule result map inference and full branch verification for
-// typed SemanticActions (R0 deduction model, separated into its own header
-// in R2 so semantic_reduce_typed.h holds runtime reduction). RULE(name, T)
-// anchors and static Reducer result seeds seed relaxation; neither enters Map,
-// and relaxation only adds bindings to Map and never overrides anchors or
-// seeds, so lookup results are monotone. Top-level rule_box always runs full
-// graph verification over InferenceData for non-fixed value_type Actions.
+// Fixed-point rule result map inference and whole-graph branch verification for
+// typed SemanticActions; runtime reduction lives in semantic_reduce_typed.h.
+// RULE(name, T) anchors and static Reducer result seeds guide type lookup; neither
+// enters Map, and relaxation only adds bindings to Map and never overrides
+// anchors or seeds, so lookup results are monotone. Top-level rule_box always
+// verifies every reachable rule against its resolved result type (anchors and
+// void seeds use branch_reduces_to_r; non-void seeds and Map bindings also require
+// exact AllBranchesMatch).
 #pragma once
 
 #include "peglib/semantic_node_types.h"
@@ -118,22 +119,31 @@ struct AllBranchesMatch<G, Tag, typelist<B...>, Ctx, Actions, Map, R>
 template<class G, class Tag, class Ctx, class Actions, class Map>
 consteval bool rule_verified()
 {
-    if constexpr (FixedValueActions<Actions> || !std::is_void_v<tag_declared_t<Tag>>) {
+    if constexpr (FixedValueActions<Actions>) {
         return true;
-    } else if constexpr (boxed<decltype(reducer_seed_box<Actions, Tag>())>) {
-        using SeedR = typename decltype(reducer_seed_box<Actions, Tag>())::type;
+    } else {
         using Body = rec::rec_rule_body_t<G, Tag>;
         using Branches = typename BodyBranches<Body>::type;
-        return AllBranchesMatch<G, Tag, Branches, Ctx, Actions, Map, SeedR>::value;
-    } else {
-        using Found = decltype(find_binding<Tag>(Map{}));
-        if constexpr (!boxed<Found>) {
-            return false;
+        if constexpr (!std::is_void_v<tag_declared_t<Tag>>) {
+            using R = tag_declared_t<Tag>;
+            return AllBranchesReducibleToR<G, Tag, Branches, Ctx, Actions, Map, R>::value;
+        } else if constexpr (boxed<decltype(reducer_seed_box<Actions, Tag>())>) {
+            using SeedR = typename decltype(reducer_seed_box<Actions, Tag>())::type;
+            if constexpr (std::is_void_v<SeedR>) {
+                return AllBranchesReducibleToR<G, Tag, Branches, Ctx, Actions, Map, SeedR>::value;
+            } else {
+                return AllBranchesMatch<G, Tag, Branches, Ctx, Actions, Map, SeedR>::value &&
+                       AllBranchesReducibleToR<G, Tag, Branches, Ctx, Actions, Map, SeedR>::value;
+            }
         } else {
-            using Body = rec::rec_rule_body_t<G, Tag>;
-            using Branches = typename BodyBranches<Body>::type;
-            return AllBranchesMatch<G, Tag, Branches, Ctx, Actions, Map, typename Found::type>::
-                value;
+            using Found = decltype(find_binding<Tag>(Map{}));
+            if constexpr (!boxed<Found>) {
+                return false;
+            } else {
+                using R = typename Found::type;
+                return AllBranchesMatch<G, Tag, Branches, Ctx, Actions, Map, R>::value &&
+                       AllBranchesReducibleToR<G, Tag, Branches, Ctx, Actions, Map, R>::value;
+            }
         }
     }
 }

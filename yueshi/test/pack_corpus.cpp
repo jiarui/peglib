@@ -46,7 +46,7 @@ TEST_CASE("corpus: tpack.lua runs clean end-to-end")
 
     // Lex
     Tokenizer tok{src};
-    auto tokens = tok.tokenize();
+    auto tokens = tok.tokenize_stream();
     for (std::size_t i = 0; i + 1 < tokens.size(); ++i)
         REQUIRE_MESSAGE(tokens[i].id != -1,
                         "lex stall in tpack.lua at token " << i);

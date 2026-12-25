@@ -1,11 +1,13 @@
-// R2 compile-scale and clang-tidy probe: includes only <peglib/parse.h> and
-// <peglib/context.h>. Instantiates real G::parse / seal / reduction function
-// bodies for typed and fixed value_type SemanticActions.
+// Compile-scale probe compiled directly with cl.exe /c by compile_scale.ps1
+// (no /bigobj, no linking). Includes only <peglib/parse.h> and
+// <peglib/context.h> and instantiates real G::parse / seal / reduction bodies
+// for typed and fixed value_type SemanticActions. Modes
+// (COMPILE_SCALE_PROBE_MODE):
 //   1: typed Actions shortcuts, sealed parse + .reduce, recognize
 //   2: fixed value_type Actions (enter/reduce/custom/leaf/list/opt) + chain hooks
 //   3: one sealed ParseResult consumed by typed A, typed B and fixed value_type
-//   5: anchored root (RULE(name, T)) over an 80-rule DAG + typed reduction
-//   6: unanchored root over the same 80-rule DAG + typed reduction
+//   4: anchored root (RULE(name, T)) over an 80-rule DAG + typed reduction
+//   5: unanchored root over the same 80-rule DAG + typed reduction
 #include "peglib/context.h"
 #include "peglib/parse.h"
 
@@ -16,11 +18,11 @@
 #include <utility>
 #include <vector>
 
-#ifndef RECOGNITION_R2_PROBE_MODE
-#define RECOGNITION_R2_PROBE_MODE 3
+#ifndef COMPILE_SCALE_PROBE_MODE
+#define COMPILE_SCALE_PROBE_MODE 3
 #endif
 
-namespace recognition_r2_probe
+namespace compile_scale_probe
 {
 
 struct Calc : peg::grammar<Calc>
@@ -338,12 +340,12 @@ int probe_all_reuse(ProbeContext& ctx,
            (v3 ? 64 : 0) ^ (chain_bit ? 128 : 0);
 }
 
-#if RECOGNITION_R2_PROBE_MODE == 5 || RECOGNITION_R2_PROBE_MODE == 6
-// 80-rule wide 8-tier DAG used by mode 5 (anchored root) and mode 6
+#if COMPILE_SCALE_PROBE_MODE == 4 || COMPILE_SCALE_PROBE_MODE == 5
+// 80-rule wide 8-tier DAG used by mode 4 (anchored root) and mode 5
 // (unanchored root) to compare unified full-graph verification on the
 // exact same reachable subgraph. Reference depth is only 8 rule hops;
 // each rule has one left-corner rule reference on branch 0 and branch 1
-// starts with `number`, so R1 left-corner/nullable analyses stay cheap.
+// starts with `number`, so left-corner/nullable analyses stay cheap.
 struct BigDagG : peg::grammar<BigDagG>
 {
     RULE(number) { return +tok(digit); };
@@ -787,11 +789,11 @@ struct BigDagActions
 static_assert(peg::TypedRuleFor<BigDagG, BigDagG::root_anchored_tag, BigDagActions, ProbeContext>);
 static_assert(
     peg::TypedRuleFor<BigDagG, BigDagG::root_unanchored_tag, BigDagActions, ProbeContext>);
-#endif // RECOGNITION_R2_PROBE_MODE == 5 || RECOGNITION_R2_PROBE_MODE == 6
+#endif // COMPILE_SCALE_PROBE_MODE == 4 || COMPILE_SCALE_PROBE_MODE == 5
 
 // External non-inline functions in a TU are always emitted into .obj even when
 // uncalled, so each probe_big_dag_* body must be guarded to its own mode only.
-#if RECOGNITION_R2_PROBE_MODE == 5
+#if COMPILE_SCALE_PROBE_MODE == 4
 int probe_big_dag_anchored(ProbeContext& ctx)
 {
     BigDagActions dag;
@@ -804,9 +806,9 @@ int probe_big_dag_anchored(ProbeContext& ctx)
     }
     return static_cast<int>(out & 0x7fffffffLL);
 }
-#endif // RECOGNITION_R2_PROBE_MODE == 5
+#endif // COMPILE_SCALE_PROBE_MODE == 4
 
-#if RECOGNITION_R2_PROBE_MODE == 6
+#if COMPILE_SCALE_PROBE_MODE == 5
 int probe_big_dag_unanchored(ProbeContext& ctx)
 {
     BigDagActions dag;
@@ -819,44 +821,43 @@ int probe_big_dag_unanchored(ProbeContext& ctx)
     }
     return static_cast<int>(out & 0x7fffffffLL);
 }
-#endif // RECOGNITION_R2_PROBE_MODE == 6
+#endif // COMPILE_SCALE_PROBE_MODE == 5
 
-} // namespace recognition_r2_probe
+} // namespace compile_scale_probe
 
-int recognition_r2_probe_entry(
-    peg::Context<char, void, peg::diag_none>& ctx,
-    peg::Context<recognition_r2_probe::CToken, void, peg::diag_none>& tctx,
-    recognition_r2_probe::AstActions& ast,
-    recognition_r2_probe::IrActions& ir,
-    recognition_r2_probe::ValueActions& sem,
-    recognition_r2_probe::ChainActions& csem)
+int compile_scale_probe_entry(peg::Context<char, void, peg::diag_none>& ctx,
+                              peg::Context<compile_scale_probe::CToken, void, peg::diag_none>& tctx,
+                              compile_scale_probe::AstActions& ast,
+                              compile_scale_probe::IrActions& ir,
+                              compile_scale_probe::ValueActions& sem,
+                              compile_scale_probe::ChainActions& csem)
 {
-#if RECOGNITION_R2_PROBE_MODE == 1
+#if COMPILE_SCALE_PROBE_MODE == 1
     (void)sem;
     (void)csem;
     (void)tctx;
-    return recognition_r2_probe::probe_typed(ctx, ast, ir);
-#elif RECOGNITION_R2_PROBE_MODE == 2
+    return compile_scale_probe::probe_typed(ctx, ast, ir);
+#elif COMPILE_SCALE_PROBE_MODE == 2
     (void)ast;
     (void)ir;
-    return recognition_r2_probe::probe_value(ctx, sem, tctx, csem);
-#elif RECOGNITION_R2_PROBE_MODE == 5
-    (void)ast;
-    (void)ir;
-    (void)sem;
-    (void)csem;
-    (void)tctx;
-    return recognition_r2_probe::probe_big_dag_anchored(ctx);
-#elif RECOGNITION_R2_PROBE_MODE == 6
+    return compile_scale_probe::probe_value(ctx, sem, tctx, csem);
+#elif COMPILE_SCALE_PROBE_MODE == 3
+    return compile_scale_probe::probe_all_reuse(ctx, tctx, ast, ir, sem, csem);
+#elif COMPILE_SCALE_PROBE_MODE == 4
     (void)ast;
     (void)ir;
     (void)sem;
     (void)csem;
     (void)tctx;
-    return recognition_r2_probe::probe_big_dag_unanchored(ctx);
-#elif RECOGNITION_R2_PROBE_MODE == 3
-    return recognition_r2_probe::probe_all_reuse(ctx, tctx, ast, ir, sem, csem);
+    return compile_scale_probe::probe_big_dag_anchored(ctx);
+#elif COMPILE_SCALE_PROBE_MODE == 5
+    (void)ast;
+    (void)ir;
+    (void)sem;
+    (void)csem;
+    (void)tctx;
+    return compile_scale_probe::probe_big_dag_unanchored(ctx);
 #else
-#error "RECOGNITION_R2_PROBE_MODE must be one of 1, 2, 3, 5, 6"
+#error "COMPILE_SCALE_PROBE_MODE must be one of 1, 2, 3, 4, 5"
 #endif
 }

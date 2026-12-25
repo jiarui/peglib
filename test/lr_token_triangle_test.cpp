@@ -133,13 +133,14 @@ std::string row()
 
 TEST_CASE("lr-token-triangle: the branch order of var decides whether it grows")
 {
-    // Data (as in the v1 run): base-first grows the field and index forms
-    // only; suffix-first grows every form.
+    // Branch order decides seed-grow: base-first grows only call forms
+    // (a(), a()()) where call branches precede var branches in functioncall;
+    // suffix-first grows every suffix form.
     const std::string base = row<BaseFirst>();
     const std::string suffix = row<SuffixFirst>();
     MESSAGE("base-first   : " << base);
     MESSAGE("suffix-first : " << suffix);
-    CHECK(base == "Y N N N Y Y "); // the same data as the v1 run
+    CHECK(base == "Y N N N Y Y ");
     CHECK(suffix == "Y Y Y Y Y Y ");
 }
 

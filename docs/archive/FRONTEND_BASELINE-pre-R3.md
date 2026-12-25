@@ -6,9 +6,9 @@
 `compile_source`; `yueshi_official_bench` measures unmodified official Lua 5.4.8
 `luaL_loadbuffer` as a handwritten-frontend engineering reference. The optimization
 plan and reference-layer rules are in
-[docs/PERFORMANCE.md](../../docs/PERFORMANCE.md); generic PEG grammar benchmarks
-are in [BASELINE.md](BASELINE.md) and design semantics in
-[DESIGN.md](../../docs/DESIGN.md).
+[docs/PERFORMANCE.md](PERFORMANCE-pre-R3.md); generic PEG grammar benchmarks
+are in [BASELINE.md](BASELINE-pre-R3.md) and design semantics in
+DESIGN.md.
 
 Both targets are controlled by `PEGLIB_BUILD_BENCHMARKS` (off by default) and are
 not registered with CTest. `yueshi_frontend_bench` compiles only `lex.cpp`,
@@ -629,4 +629,4 @@ with their own comparison and are **not** chained into a compound speedup.
   Folding into containers and moving values after recognition is safe today;
   constructing AST/semantic values *during* recognition requires the explicit
   pure-action contract, output transactions and deferred branch exceptions designed
-  in [docs/EAGER_SEMANTICS.md](../../docs/EAGER_SEMANTICS.md).
+  in docs/EAGER_SEMANTICS.md（`eb2dade` 历史稿）.

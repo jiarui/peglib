@@ -9,13 +9,7 @@ CMakeCache.txt
 CMakeFiles/
 cmake_install.cmake
 compile_commands.json
-*.cmake
 !CMakeLists.txt
-# Scripts that are part of the tree (tracked regardless of the rule above).
-!test/compile_fail/check.cmake
-!test/configure_check.cmake
-!test/perf/compile_time.cmake
-!test/subproject/check.cmake
 
 # Test / coverage artifacts
 Testing/Temporary/
@@ -30,7 +24,9 @@ coverage/
 .vscode/
 .idea/
 .workbuddy/
+.zcode/
 .cache/
 *.swp
+*.kate-swp
 *~
 .DS_Store

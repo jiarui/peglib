@@ -1,19 +1,10 @@
-// Lua 5.4, as v2 grammars: the lexer of v1's lua_lex.cpp rewritten the way
-// docs/DESIGN.md 3.8 describes it, and the grammar subset of v1's lua.cpp.
+// Toy Lua 5.4 examples on RecognitionTable: a character-level lexer with an
+// explicit whitespace rule and Token anchors on trivia, plus a Lua expression
+// and statement subset with typed external Actions.
 //
-// The lexer is a grammar whose result type is Token and which parses the
-// whole input at once. Whitespace, line breaks and comments are rules with a
-// the numeral conversions live in actions. A bad escape throws from its
-// action, where v1 noted it down for later.
-//
-// Two things in the lexer are patterns to copy: the parts of a token that
-// are no token of their own are member functions of the grammar, not rules
-// (a rule has the grammar's result type, DESIGN.md 3.5); and the operator
-// table is one alternation of 32 branches - the chain a lexer writes, and
-// the one that hit MSVC's C1202 while children still lived in std::tuple
-// (DESIGN.md 4.5).
-//
-// its statements can be written with spaces in them.
+// The lexer parses the whole input in one call and yields a vector of Tokens
+// through external typed Actions. Non-token sub-parts of lexical rules are
+// ordinary C++ helper functions on the grammar rather than RULE entries.
 #include "doctest.h"
 
 #include <algorithm>
@@ -556,7 +547,7 @@ TEST_CASE("lua-lex-string")
     {
         const std::string in{"x '\\256' y"};
         peg::Context ctx{in};
-        CHECK(v2test::throws<std::runtime_error>([&] {
+        CHECK(peglib_test::throws<std::runtime_error>([&] {
             LuaLexActions actions{&ctx};
             (void)LuaLex::parse(ctx, actions);
         }));
@@ -608,8 +599,8 @@ TEST_CASE("lua-lex-tokens")
 }
 
 // ---------------------------------------------------------------------------
-// A subset of the Lua grammar over characters, as v1's lua.cpp had it: names
-// is replaced by explicit space rules.
+// A subset of the Lua grammar over characters: implicit whitespace is
+// replaced by explicit `space` rules.
 // ---------------------------------------------------------------------------
 struct PEG_GRAMMAR(LuaToy)
 {

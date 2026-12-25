@@ -11,11 +11,11 @@
 // tokens with id == -1.
 //
 // Parts of a token that are no token of their own (the pieces of a numeral,
-// the escape codes) are member functions of the grammar, not rules: a rule
-// has the grammar's result type (DESIGN.md 3.5).
+// the escape codes) are member functions of the grammar, not RULE entries,
+// so they do not each need to produce a StreamToken value.
 //
-// The old anonymous branch cuts are unnecessary here: these rules return
-// directly to a token branch that then succeeds, with no later failure point.
+// No extra branch cuts are needed here: these rules return directly to a
+// token branch that then succeeds, with no later failure point.
 
 #include "peglib/parse.h"
 
@@ -30,7 +30,7 @@ namespace ys
 {
 namespace lua
 {
-// Token building, in lex.cpp; the lexer grammar's actions call these.
+// StreamToken building, in lex.cpp; the lexer grammar's actions call these.
 // Each takes the token's text and its byte range in the source.
 namespace lexconv
 {
@@ -78,7 +78,7 @@ StreamToken long_string_token(const Ctx& c, peg::Span sp)
     // The closing bracket is ']' + level x '=' + ']'.
     const std::size_t body_end = sp.end - level - 2;
     StreamToken t;
-    t.id = static_cast<Token::TokenIDType>(TokenID::TK_STRING);
+    t.id = static_cast<StreamToken::TokenIDType>(TokenID::TK_STRING);
     t.info.text = TextRef::source(body_start, body_end - body_start);
     t.start = static_cast<std::uint32_t>(sp.start);
     t.end = static_cast<std::uint32_t>(sp.end);
@@ -252,7 +252,7 @@ struct PEG_GRAMMAR(LuaLexer)
     static constexpr long_bracket_fn long_bracket{};
     // The matcher's span is the rule's: the whole bracket.
     RULE(string_long) { return matcher(long_bracket); };
-    // Both forms yield a Token: the rule is transparent.
+    // Both forms yield a StreamToken value: the rule is transparent.
     RULE(string_literal) { return string_short | string_long; };
 
     // A comment is -- and then either a long bracket, which the

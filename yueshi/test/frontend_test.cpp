@@ -1,6 +1,5 @@
 // Cross-platform frontend tests for the owning TokenStream, compact
-// StreamToken text references, the AstDocument node arena and TextRef AST,
-// and the legacy token-vector compatibility adapters.
+// StreamToken text references, the AstDocument node arena and TextRef AST.
 
 #include "doctest.h"
 
@@ -26,13 +25,6 @@ constexpr StreamToken::TokenIDType id_of(TokenID id)
     return static_cast<StreamToken::TokenIDType>(id);
 }
 
-std::string parse_sexp(std::string_view src)
-{
-    auto result = compile_source(std::string{src}, "test");
-    REQUIRE_MESSAGE(result.ast.has_value(), "expected parse to succeed");
-    REQUIRE_MESSAGE(result.errors.empty(), "expected no diagnostics");
-    return ASTPrinter::to_sexp(*result.ast);
-}
 } // namespace
 
 TEST_CASE("TokenStream owns source and resolved text after Tokenizer dies")
@@ -85,65 +77,35 @@ TEST_CASE("compact stream tokens are trivially copyable")
 {
     static_assert(std::is_trivially_copyable_v<StreamToken>);
     CHECK(sizeof(StreamToken) <= 24);
-    CHECK(sizeof(Token) >= sizeof(StreamToken));
 }
 
-TEST_CASE("legacy tokenize adapter remains self-contained")
+TEST_CASE("AstDocument::add_text uses a document-owned store without mutating shared TextStore")
 {
-    std::vector<Token> tokens;
+    AstDocument doc;
     {
-        Tokenizer tokenizer{std::string{"print \"Hello\""}};
-        tokens = tokenizer.tokenize();
+        Tokenizer tokenizer{std::string{"local x = 1\nreturn x"}};
+        Parser parser{tokenizer.tokenize_stream()};
+        auto ast = parser.parse();
+        REQUIRE(ast.has_value());
+        REQUIRE(parser.take_errors().empty());
+        doc = std::move(*ast);
     }
-    REQUIRE(tokens.size() == 3);
-    CHECK(tokens[0].text() == "print");
-    CHECK(tokens[1].text() == "Hello");
-}
+    const TextStore& shared = doc.text_store();
+    const std::size_t decoded_before = shared.decoded.size();
+    const std::size_t source_before = shared.source.size();
 
-TEST_CASE("Parser compatibility ctor and TokenStream path agree")
-{
-    const std::string source = "local function f(a, b)\n"
-                               "  local t = {a = a, [b] = b}\n"
-                               "  return t.a\n"
-                               "end\n"
-                               "goto done\n"
-                               "::done::\n"
-                               "return f(1, 'x\\ny')";
+    const AstText syn1 = doc.add_text("self_synthetic");
+    CHECK(syn1.view() == "self_synthetic");
+    CHECK(syn1.store != &shared);
+    CHECK(shared.decoded.size() == decoded_before);
+    CHECK(shared.source.size() == source_before);
 
-    auto legacy = Tokenizer{source}.tokenize();
-    Parser legacy_parser{std::move(legacy)};
-    auto legacy_ast = legacy_parser.parse();
-    REQUIRE(legacy_ast);
-    const std::string legacy_sexp = ASTPrinter::to_sexp(*legacy_ast);
-
-    auto stream = Tokenizer{source}.tokenize_stream();
-    Parser stream_parser{std::move(stream)};
-    auto stream_ast = stream_parser.parse();
-    REQUIRE(stream_ast);
-    const std::string stream_sexp = ASTPrinter::to_sexp(*stream_ast);
-
-    CHECK(legacy_sexp == stream_sexp);
-    CHECK(stream_sexp.find("(LocalFunction f") != std::string::npos);
-    CHECK(stream_sexp.find("(field-named a") != std::string::npos);
-    CHECK(stream_sexp.find("(Goto done)") != std::string::npos);
-    CHECK(stream_sexp.find("(Label done)") != std::string::npos);
-}
-
-TEST_CASE("tree and capture compile_source agree with moved Name payloads")
-{
-    const std::string source = "local x, y = 1, 2\n"
-                               "for i = 1, 3 do x = x + i end\n"
-                               "function M.f:m(p) return p end\n"
-                               "return x, \"s\\tq\"";
-    auto tree = compile_source(source, "t");
-    auto capture = compile_source(source, "c");
-    REQUIRE(tree.ast);
-    REQUIRE(capture.ast);
-    CHECK(tree.errors.empty());
-    CHECK(capture.errors.empty());
-    CHECK(capture.ast->memory_usage().synthetic_bytes > 0);
-    CHECK(ASTPrinter::to_sexp(*tree.ast) == ASTPrinter::to_sexp(*capture.ast));
-    CHECK(parse_sexp("return 1").find("(IntLit 1)") != std::string::npos);
+    AstDocument moved = std::move(doc);
+    CHECK(syn1.view() == "self_synthetic");
+    const AstText syn2 = moved.add_text("second_name");
+    CHECK(syn2.view() == "second_name");
+    CHECK(syn2.store == syn1.store);
+    CHECK(moved.text_store().decoded.size() == decoded_before);
 }
 
 TEST_CASE("AstDocument owns the arena and TextRef AST after Parser dies")
@@ -179,18 +141,8 @@ TEST_CASE("AST text fields are source slices or decoded-arena TextRefs")
     REQUIRE(result.errors.empty());
     AstDocument& doc = *result.ast;
     const TextStore& store = doc.text_store();
-    const auto usage = doc.memory_usage();
-    CHECK(usage.nodes == doc.node_count());
-    CHECK(usage.source_bytes >= source.size());
-    CHECK(usage.payload_bytes > 0);
-    CHECK(usage.list_bytes > 0);
-    CHECK(usage.list_bytes == usage.list_capacity_bytes);
-    CHECK(usage.list_size_bytes > 0);
-    CHECK(usage.list_size_bytes <= usage.list_capacity_bytes);
-    CHECK(usage.list_waste_bytes == usage.list_capacity_bytes - usage.list_size_bytes);
-    CHECK(usage.list_count >= usage.list_blocks);
-    CHECK(usage.list_blocks > 0);
     CHECK(doc.node_count() > 0);
+    CHECK(store.source.size() >= source.size());
 
     const AstNode root = doc.root();
     REQUIRE(holds<Chunk>(root));
@@ -236,7 +188,7 @@ TEST_CASE("the single diagnostic policy lexes, parses and fails where the defaul
     const std::string source = "local x, y = 1, 'a\\nb'\n"
                                "return x + y, [[raw]]";
 
-    // Where an error is reported and which Token it names. The words between
+    // Where an error is reported and which token it names. The words between
     // are the policy's own.
     const auto place = [](const std::string& error) {
         return std::pair{error.substr(0, error.find("expected ")),
@@ -277,25 +229,4 @@ TEST_CASE("the single diagnostic policy lexes, parses and fails where the defaul
             CHECK(place(single.errors[i]) == place(full.errors[i]));
         }
     }
-}
-
-TEST_CASE("capture diagnostic retry matches one-pass diagnostics")
-{
-    const std::string broken[] = {
-        "local = 1\n",
-        "return 1 2",
-        "local text = \"unterminated",
-        "return \"\\999\"",
-        "return @",
-    };
-    const auto check = [&broken]<class Diag> {
-        for (const auto& source : broken) {
-            auto reference = compile_source<Diag>(source, "retry");
-            auto actual = compile_source<Diag>(source, "retry");
-            CHECK(actual.ast.has_value() == reference.ast.has_value());
-            CHECK(actual.errors == reference.errors);
-        }
-    };
-    check.operator()<peg::diag_full>();
-    check.operator()<peg::diag_single>();
 }

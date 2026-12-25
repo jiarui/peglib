@@ -157,7 +157,7 @@ struct PEG_GRAMMAR(LuaParser)
     // Terminal helpers.
     //   tok_id/tok_char   -> a token the action never inspects (void):
     //                        keywords, () [] {} , ; EOS.
-    //   op_tok_id/char    -> the matched Token survives into the action:
+    //   op_tok_id/char    -> the matched StreamToken survives into the action:
     //                        operators the action discriminates.
     // -----------------------------------------------------------------
     static constexpr auto tok_id(TokenID id)

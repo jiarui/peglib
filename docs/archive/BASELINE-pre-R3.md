@@ -3,10 +3,10 @@
 # peglib performance baseline
 
 Benchmark tools and reference numbers for generic PEG grammars. The performance
-criterion is in [docs/DESIGN.md](../../docs/DESIGN.md) section 8 (a regression over
+criterion is in docs/DESIGN.md section 8 (a regression over
 5% must be explained or removed); the architecture plan is in
-[docs/PERFORMANCE.md](../../docs/PERFORMANCE.md). The Lua frontend and official
-Lua 5.4.8 reference have their own [frontend baseline](FRONTEND_BASELINE.md).
+[docs/PERFORMANCE.md](PERFORMANCE-pre-R3.md). The Lua frontend and official
+Lua 5.4.8 reference have their own [frontend baseline](FRONTEND_BASELINE-pre-R3.md).
 
 Nothing here is a test: benchmark targets are gated by
 `PEGLIB_BUILD_BENCHMARKS=ON` (off by default) and are not registered with CTest.

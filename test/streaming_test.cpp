@@ -96,7 +96,7 @@ TEST_CASE("streaming: inner commits over FileSource match the span reference")
         CHECK(ref.ok);
         CHECK(ref.pos == input.size());
 
-        v2test::TmpFile tmp{"streaming_case1.tmp", input};
+        peglib_test::TmpFile tmp{"streaming_case1.tmp", input};
         auto ctx = peg::from_file<char, 4>(tmp.path);
         const ParseSummary got = summarize(Stream::line, ctx);
         CHECK(got.ok == ref.ok);
@@ -116,7 +116,7 @@ TEST_CASE("streaming: small-page stress across inner commits stays equivalent")
     const ParseSummary ref = summarize(Stream::line, ref_ctx);
     CHECK(ref.ok);
 
-    v2test::TmpFile tmp{"streaming_case2.tmp", input};
+    peglib_test::TmpFile tmp{"streaming_case2.tmp", input};
     auto ctx = peg::from_file<char, 8>(tmp.path);
     const ParseSummary got = summarize(Stream::line, ctx);
     CHECK(got.ok == ref.ok);
@@ -128,7 +128,7 @@ TEST_CASE("streaming: small-page stress across inner commits stays equivalent")
 TEST_CASE("streaming: tok capture remains readable after an inner commit")
 {
     const std::string input = "appppxxxxx";
-    v2test::TmpFile tmp{"streaming_case3.tmp", input};
+    peglib_test::TmpFile tmp{"streaming_case3.tmp", input};
     auto ctx = peg::from_file<char, 4>(tmp.path);
     CHECK(Stream::recognize(Stream::line, ctx));
     CHECK(ctx.mark() == input.size());
@@ -144,7 +144,7 @@ TEST_CASE("streaming: no-cut control is equivalent to the span reference")
         const ParseSummary ref = summarize_rule(Stream::line_nocut, ref_ctx);
         CHECK(ref.ok);
 
-        v2test::TmpFile tmp{"streaming_case4.tmp", input};
+        peglib_test::TmpFile tmp{"streaming_case4.tmp", input};
         auto ctx = peg::from_file<char, 4>(tmp.path);
         const ParseSummary got = summarize_rule(Stream::line_nocut, ctx);
         CHECK(got.ok == ref.ok);
@@ -161,7 +161,7 @@ TEST_CASE("streaming: inner commit and re-parse are equivalent on FileSource")
     const ParseSummary ref = summarize_g(Stream::g, ref_ctx);
     CHECK(ref.ok);
 
-    v2test::TmpFile tmp{"streaming_case5.tmp", input};
+    peglib_test::TmpFile tmp{"streaming_case5.tmp", input};
     auto ctx = peg::from_file<char, 4>(tmp.path);
     const ParseSummary got = summarize_g(Stream::g, ctx);
     CHECK(got.ok == ref.ok);
@@ -183,7 +183,7 @@ TEST_CASE("streaming: backtracking over a FileSource re-reads consistently")
     const ParseSummary ref = summarize_gn(Stream::g_nocut, ref_ctx);
     CHECK(ref.ok);
 
-    v2test::TmpFile tmp{"streaming_case6.tmp", input};
+    peglib_test::TmpFile tmp{"streaming_case6.tmp", input};
     auto ctx = peg::from_file<char, 4>(tmp.path);
     const ParseSummary got = summarize_gn(Stream::g_nocut, ctx);
     CHECK(got.ok == ref.ok);
@@ -222,7 +222,7 @@ TEST_CASE("streaming: values are read back from evicted pages by typed Reducers"
     peg::Context span_ctx{owned};
     auto want = StreamVals::parse(span_ctx, actions);
 
-    v2test::TmpFile tmp{"streaming_case7.tmp", input};
+    peglib_test::TmpFile tmp{"streaming_case7.tmp", input};
     auto ctx = peg::from_file<char, 8>(tmp.path);
     auto got = StreamVals::parse(ctx, actions);
     REQUIRE(got.has_value());

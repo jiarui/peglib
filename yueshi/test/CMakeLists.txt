@@ -18,7 +18,7 @@ function(yueshi_eval_test name main_src)
         ${ARGN})
     add_executable(${name} ${main_src})
     target_link_libraries(${name} PRIVATE
-        peglib peglib_yueshi_frontend yueshi_runtime_base yueshi_test_main)
+        peglib yueshi_frontend yueshi_runtime_base yueshi_test_main)
     if(NOT ARG_WITHOUT_STATE)
         target_link_libraries(${name} PRIVATE yueshi_state)
     endif()
@@ -38,41 +38,42 @@ function(yueshi_eval_test name main_src)
     endif()
 endfunction()
 
+# Helper for frontend-only tests (lexer/parser/frontend TUs over TokenStream
+# and AstDocument, no runtime/evaluator objects). Inherits peglib_test_warnings
+# (/W4 /WX /utf-8 /bigobj on MSVC, -Wall -Wextra -Wpedantic -Werror elsewhere),
+# matching the strict flags these TUs already received before consolidation.
+function(yueshi_add_frontend_test name)
+    add_executable(${name} ${ARGN})
+    target_link_libraries(${name} PRIVATE peglib peglib_test_warnings
+        yueshi_frontend yueshi_test_main)
+    target_include_directories(${name} SYSTEM PRIVATE ${doctest_include_dir})
+    target_include_directories(${name} PRIVATE ${PROJECT_SOURCE_DIR}/include)
+    if(MSVC)
+        target_link_options(${name} PRIVATE /STACK:8388608)
+    endif()
+    add_test(NAME ${name} COMMAND ${name})
+endfunction()
+
 # Lexer unit tests: existing cases + the correctness/regression suite.
-add_executable(yueshi_lua_lex_test
+yueshi_add_frontend_test(yueshi_lua_lex_test
     test.cpp
     lex_correctness.cpp)
-target_link_libraries(yueshi_lua_lex_test PRIVATE peglib peglib_yueshi_frontend yueshi_test_main)
-target_include_directories(yueshi_lua_lex_test SYSTEM PRIVATE ${doctest_include_dir})
-target_include_directories(yueshi_lua_lex_test PRIVATE ${PROJECT_SOURCE_DIR}/include)
-target_compile_options(yueshi_lua_lex_test PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/utf-8 /bigobj>)
-add_test(NAME yueshi_lua_lex_test COMMAND yueshi_lua_lex_test)
 
-# Parser unit tests: lex → Parser::parse → ASTPrinter assertions on precedence,
-# left-recursion (var/functioncall/prefixexp), statements. The grammar/AST
-# code lives in headers; the shared frontend object supplies lexer and parser.
-add_executable(yueshi_lua_parser_test
+# Parser unit tests: TokenStream → Parser::parse → AST structural/sexp checks
+# on precedence, left recursion (var/functioncall/prefixexp) and statements.
+yueshi_add_frontend_test(yueshi_lua_parser_test
     parser_test.cpp
     parser_structure.cpp)
-target_link_libraries(yueshi_lua_parser_test PRIVATE peglib peglib_yueshi_frontend yueshi_test_main)
-target_include_directories(yueshi_lua_parser_test SYSTEM PRIVATE ${doctest_include_dir})
-target_include_directories(yueshi_lua_parser_test PRIVATE ${PROJECT_SOURCE_DIR}/include)
-target_compile_options(yueshi_lua_parser_test PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/utf-8 /bigobj>)
-add_test(NAME yueshi_lua_parser_test COMMAND yueshi_lua_parser_test)
 
-# Parser corpus acceptance: run the parser over the official Lua 5.4.8 test
-# suite and assert clean parses (with an explicit known-failure allowlist).
-# The corpus is checked in under test/corpus/lua-5.4.8-tests/; the path is
-# baked in via YUESHI_CORPUS_DIR so the test does not depend on CWD.
-add_executable(yueshi_lua_parser_corpus
+# Parser corpus acceptance over official Lua 5.4.8 tests (known-failure set).
+yueshi_add_frontend_test(yueshi_lua_parser_corpus
     parser_corpus.cpp)
-target_link_libraries(yueshi_lua_parser_corpus PRIVATE peglib peglib_yueshi_frontend yueshi_test_main)
-target_include_directories(yueshi_lua_parser_corpus SYSTEM PRIVATE ${doctest_include_dir})
-target_include_directories(yueshi_lua_parser_corpus PRIVATE ${PROJECT_SOURCE_DIR}/include)
 target_compile_definitions(yueshi_lua_parser_corpus PRIVATE
     YUESHI_CORPUS_DIR="${PROJECT_SOURCE_DIR}/test/corpus/lua-5.4.8-tests")
-target_compile_options(yueshi_lua_parser_corpus PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/utf-8 /bigobj>)
-add_test(NAME yueshi_lua_parser_corpus COMMAND yueshi_lua_parser_corpus)
+
+# Frontend ownership / TokenStream / TextRef / diagnostic policy tests.
+yueshi_add_frontend_test(yueshi_lua_frontend_test
+    frontend_test.cpp)
 
 # Heap/GC unit tests: verify the runtime memory layer (value.h + heap.cpp) in
 # isolation, before the evaluator is stacked on top. heap.cpp is the only TU
@@ -216,7 +217,7 @@ yueshi_eval_test(yueshi_lua_platform_test platform_test.cpp)
 # (no parser invocation).
 yueshi_eval_test(yueshi_lua_vm_test vm_test.cpp WITHOUT_STATE)
 
-# M5 bytecode lowering tests: compile_bytecode + semantic fold vs tree-walker.
+# Bytecode lowering tests: compile_bytecode results vs tree-walker evaluation.
 yueshi_eval_test(yueshi_lua_bytecode_compiler_test bytecode_compiler_test.cpp WITHOUT_STATE)
 yueshi_eval_test(yueshi_lua_bytecode_stmt_test bytecode_stmt_test.cpp WITHOUT_STATE TIMEOUT 120)
 yueshi_eval_test(yueshi_lua_bytecode_corpus_test bytecode_corpus_test.cpp WITHOUT_STATE
@@ -237,6 +238,4 @@ yueshi_eval_test(yueshi_lua_bytecode_runtime_test bytecode_runtime_test.cpp
 yueshi_eval_test(yueshi_lua_recognition_test recognition_test.cpp WITHOUT_STATE
     CORPUS_DIR "${PROJECT_SOURCE_DIR}/test/corpus/lua-5.4.8-tests"
     TIMEOUT 120)
-if(TARGET peglib_test_warnings)
-    target_link_libraries(yueshi_lua_recognition_test PRIVATE peglib_test_warnings)
-endif()
+target_link_libraries(yueshi_lua_recognition_test PRIVATE peglib_test_warnings)

@@ -33,9 +33,6 @@ auto reduce_rule_root(EntryView root_view, Ctx& input, Actions& actions)
     }
 }
 
-template<class G, class Tag>
-concept GrammarRuleTag = tag_in_grammar_v<G, Tag>;
-
 template<class G, class Tag, class Actions, class Ctx>
 concept ShortcutActionsFor = FixedValueActions<Actions> || TypedRuleFor<G, Tag, Actions, Ctx>;
 

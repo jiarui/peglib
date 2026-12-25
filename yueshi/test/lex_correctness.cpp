@@ -3,19 +3,18 @@
 // symptom. Cases use the audit's exact exposure inputs.
 #include "doctest.h"
 #include "lua/lex.h"
-#include <sstream>
 #include <string>
 
 using namespace ys::lua;
 
 namespace {
-constexpr Token::TokenIDType id_of(TokenID t) {
-    return static_cast<Token::TokenIDType>(t);
+constexpr StreamToken::TokenIDType id_of(TokenID t) {
+    return static_cast<StreamToken::TokenIDType>(t);
 }
 // Lex `input` and require that it produced no error sentinel (id == -1) before
-// the trailing EOS. Returns the full token vector.
-std::vector<Token> lex_ok(const std::string& input) {
-    auto toks = Tokenizer{input}.tokenize();
+// the trailing EOS. Returns the owning TokenStream.
+TokenStream lex_ok(const std::string& input) {
+    auto toks = Tokenizer{input}.tokenize_stream();
     // No token before EOS may be the error sentinel.
     for (std::size_t i = 0; i + 1 < toks.size(); ++i) {
         CHECK(toks[i].id != -1);
@@ -124,33 +123,33 @@ TEST_CASE("H4a escape_decode") {
     SUBCASE("backslash-n") {
         auto toks = lex_ok("\"a\\nb\"");
         REQUIRE(toks.size() == 2);
-        const auto& s = toks[0].text();
+        const auto& s = toks.text_at(0);
         CHECK(s.size() == 3);
         CHECK(s == std::string{"a\nb"});
     }
     SUBCASE("control escapes") {
         auto toks = lex_ok("\"\\a\\b\\f\\n\\r\\t\\v\"");
         REQUIRE(toks.size() == 2);
-        const auto& s = toks[0].text();
+        const auto& s = toks.text_at(0);
         CHECK(s == std::string{"\a\b\f\n\r\t\v", 7});
     }
     SUBCASE("decimal escape \\65 == 'A'") {
         auto toks = lex_ok("\"\\65\"");
         REQUIRE(toks.size() == 2);
-        const auto& s = toks[0].text();
+        const auto& s = toks.text_at(0);
         CHECK(s == "A");
     }
     SUBCASE("hex escape \\xAB") {
         auto toks = lex_ok("\"\\xAB\"");
         REQUIRE(toks.size() == 2);
-        const auto& s = toks[0].text();
+        const auto& s = toks.text_at(0);
         CHECK(s.size() == 1);
         CHECK(static_cast<unsigned char>(s[0]) == 0xAB);
     }
     SUBCASE("unicode escape \\u{3B1} == α (UTF-8 CE B1)") {
         auto toks = lex_ok("\"\\u{3B1}\"");
         REQUIRE(toks.size() == 2);
-        const auto& s = toks[0].text();
+        const auto& s = toks.text_at(0);
         CHECK(s.size() == 2);
         CHECK(static_cast<unsigned char>(s[0]) == 0xCE);
         CHECK(static_cast<unsigned char>(s[1]) == 0xB1);
@@ -158,7 +157,7 @@ TEST_CASE("H4a escape_decode") {
     SUBCASE("\\z skips following whitespace") {
         auto toks = lex_ok("\"a\\z   b\"");
         REQUIRE(toks.size() == 2);
-        const auto& s = toks[0].text();
+        const auto& s = toks.text_at(0);
         CHECK(s == "ab");
     }
 }
@@ -170,12 +169,12 @@ TEST_CASE("H4a escape_decode") {
 TEST_CASE("H4b escaped_double_quote") {
     auto toks = lex_ok("\"a\\\"b\"");
     REQUIRE(toks.size() == 2);
-    CHECK(toks[0].text() == "a\"b");
+    CHECK(toks.text_at(0) == "a\"b");
 }
 
 // ---------------------------------------------------------------------------
-// H5a: "do" is a keyword. It used to be missing from str2tkid and lexed as a
-// name, breaking every do...end block.
+// H5a: "do" is a keyword. It used to be missing from the keyword table and lexed
+// as a name, breaking every do...end block.
 // ---------------------------------------------------------------------------
 TEST_CASE("H5a do_keyword") {
     auto toks = lex_ok("do end");
@@ -183,72 +182,40 @@ TEST_CASE("H5a do_keyword") {
     CHECK(toks[0].id == id_of(TokenID::TK_DO));
     CHECK(toks[1].id == id_of(TokenID::TK_END));
     CHECK(toks[2].id == id_of(TokenID::TK_EOS));
-    // Sanity: every Lua keyword round-trips through str2tkid.
+    CHECK(keyword_id("do") == TokenID::TK_DO);
+    // Sanity: every Lua keyword resolves to a non-name keyword id.
     for (auto kw : {"and", "break", "do", "else", "elseif", "end", "false",
                     "for", "function", "goto", "if", "in", "local", "nil",
                     "not", "or", "repeat", "return", "then", "true", "until",
                     "while"}) {
-        CHECK(str2tkid.count(kw) == 1);
+        CHECK(keyword_id(kw) != TokenID::TK_NAME);
     }
 }
 
 // ---------------------------------------------------------------------------
 // H5c: the static lexicon. The lexer's actions look a spelling up through
-// keyword_id and operator_id; str2tkid is filled from the same two lists.
-// They must say the same for every keyword and long operator, a name that
-// only resembles a keyword is a name, and one character is its own id.
+// keyword_id and operator_id over the constexpr tables. Check every keyword
+// and long operator round-trips, a name that only resembles a keyword is a
+// name, and one character is its own id.
 // ---------------------------------------------------------------------------
-TEST_CASE("H5c lexicon_agrees_with_the_map") {
-    CHECK(str2tkid.size() == sizeof(keywords) / sizeof(keywords[0]) +
-                                sizeof(long_operators) / sizeof(long_operators[0]));
+TEST_CASE("H5c keyword_and_operator_tables") {
     for (const auto& keyword : keywords) {
         CHECK(keyword_id(keyword.text) == keyword.id);
-        CHECK(str2tkid.at(keyword.text) == keyword.id);
     }
     for (const auto& op : long_operators) {
         CHECK(operator_id(op.text) == id_of(op.id));
-        CHECK(str2tkid.at(op.text) == op.id);
-    }
-    for (auto name : {"a", "i", "e", "en", "endx", "xend", "End", "ENDIF", "and_", "_and",
-                      "anda", "functions", "functionx", "or", "o", "orr"}) {
-        const bool is_keyword = keyword_id(name) != TokenID::TK_NAME;
-        CHECK(is_keyword == (str2tkid.count(name) != 0));
     }
     for (auto name : {"a", "i", "e", "en", "endx", "xend", "End", "ENDIF", "and_", "_and",
                       "anda", "functions", "functionx", "o", "orr", ""}) {
         CHECK(keyword_id(name) == TokenID::TK_NAME);
     }
-    CHECK(operator_id("+") == static_cast<Token::TokenIDType>('+'));
-    CHECK(operator_id("<") == static_cast<Token::TokenIDType>('<'));
-    CHECK(operator_id(".") == static_cast<Token::TokenIDType>('.'));
+    CHECK(operator_id("+") == static_cast<StreamToken::TokenIDType>('+'));
+    CHECK(operator_id("<") == static_cast<StreamToken::TokenIDType>('<'));
+    CHECK(operator_id(".") == static_cast<StreamToken::TokenIDType>('.'));
     CHECK(operator_id("++") == -1);
     CHECK(operator_id("....") == -1);
     CHECK(operator_id("<>") == -1);
     CHECK(operator_id("") == -1);
-}
-
-// ---------------------------------------------------------------------------
-// H5b: operator<< index math. It used to be off-by-one AND tk_type_str was
-// missing entries, so streaming TK_NAME/TK_EOS/TK_FLT read out of bounds (UB).
-// ---------------------------------------------------------------------------
-TEST_CASE("H5b token_debug_print_no_oob") {
-    auto check = [](TokenID tid) {
-        Token t;
-        t.id = id_of(tid);
-        std::ostringstream os;
-        os << t; // must not crash / OOB
-        CHECK(os.str().find("Token Type") != std::string::npos);
-    };
-    check(TokenID::TK_AND);    // first enum entry
-    check(TokenID::TK_DO);     // previously missing from tk_type_str
-    check(TokenID::TK_GOTO);   // previously missing
-    check(TokenID::TK_IF);     // previously missing
-    check(TokenID::TK_CONCAT); // multi-char operator
-    check(TokenID::TK_FLT);    // used to OOB
-    check(TokenID::TK_INT);    // used to OOB
-    check(TokenID::TK_NAME);   // used to OOB
-    check(TokenID::TK_STRING); // last enum entry, used to OOB
-    check(TokenID::TK_EOS);    // used to OOB
 }
 
 // ---------------------------------------------------------------------------
@@ -265,7 +232,7 @@ TEST_CASE("H8.1 eof_comment") {
         auto toks = lex_ok("-- c\nx");
         REQUIRE(toks.size() == 2);
         CHECK(toks[0].id == id_of(TokenID::TK_NAME));
-        CHECK(toks[0].text() == "x");
+        CHECK(toks.text_at(0) == "x");
         CHECK(toks[1].id == id_of(TokenID::TK_EOS));
     }
 }
@@ -278,7 +245,7 @@ TEST_CASE("H8.1 eof_comment") {
 TEST_CASE("diagnostics unterminated_string") {
     // Unterminated short string: the closing quote never comes.
     Tokenizer t{"\"abc"};
-    auto toks = t.tokenize();
+    auto toks = t.tokenize_stream();
     // The scan should have hit an error sentinel (id == -1) before EOS.
     bool found_err = false;
     for (const auto& tk : toks) {
@@ -315,18 +282,18 @@ TEST_CASE("decimal_escape ddd 1-to-3 digits") {
         auto toks = lex_ok("\"\\0\"");
         REQUIRE(toks.size() == 2);
         CHECK(toks[0].id == id_of(TokenID::TK_STRING));
-        CHECK(toks[0].text() == std::string{'\0'});
+        CHECK(toks.text_at(0) == std::string{'\0'});
     }
     SUBCASE("two digit \\65") {
         auto toks = lex_ok("\"\\65\"");
         REQUIRE(toks.size() == 2);
-        CHECK(toks[0].text() == std::string{'A'}); // ASCII 65
+        CHECK(toks.text_at(0) == std::string{'A'}); // ASCII 65
     }
     SUBCASE("three digit \\065 stops at three") {
         // \065 is 'A'; the following "1" is a separate token (numeral).
         auto toks = lex_ok("\"\\065\"1");
         REQUIRE(toks.size() == 3);
-        CHECK(toks[0].text() == std::string{'A'});
+        CHECK(toks.text_at(0) == std::string{'A'});
         CHECK(toks[1].id == id_of(TokenID::TK_INT));
     }
     SUBCASE("corpus case alo\\0\\0a") {
@@ -335,7 +302,7 @@ TEST_CASE("decimal_escape ddd 1-to-3 digits") {
         REQUIRE(toks.size() == 2);
         CHECK(toks[0].id == id_of(TokenID::TK_STRING));
         std::string expected{'a','l','o','\0','\0','a'};
-        CHECK(toks[0].text() == expected);
+        CHECK(toks.text_at(0) == expected);
     }
 }
 
@@ -347,7 +314,7 @@ TEST_CASE("decimal_escape ddd 1-to-3 digits") {
 // ---------------------------------------------------------------------------
 TEST_CASE("short_string rejects raw newline") {
     // "abc<newline>def" is a lex error, not a two-line string.
-    auto toks = Tokenizer{"\"abc\ndef\""}.tokenize();
+    auto toks = Tokenizer{"\"abc\ndef\""}.tokenize_stream();
     bool found_err = false;
     for (const auto& tk : toks) if (tk.id == -1) { found_err = true; break; }
     CHECK(found_err);
@@ -367,13 +334,13 @@ TEST_CASE("backslash and z escapes") {
         // Lua source "a\\b" -> decoded "a\b".
         auto toks = lex_ok("\"a\\\\b\"");
         REQUIRE(toks.size() == 2);
-        CHECK(toks[0].text() == std::string{'a', '\\', 'b'});
+        CHECK(toks.text_at(0) == std::string{'a', '\\', 'b'});
     }
     SUBCASE("z span skips a newline") {
         // \z eats whitespace across lines; "a\z\nb" decodes to "ab".
         auto toks = lex_ok("\"a\\z\nb\"");
         REQUIRE(toks.size() == 2);
-        CHECK(toks[0].text() == std::string{'a', 'b'});
+        CHECK(toks.text_at(0) == std::string{'a', 'b'});
     }
 }
 
@@ -416,7 +383,7 @@ TEST_CASE("H8.2 bare carriage returns") {
         auto toks = lex_ok("-- c\rx");
         REQUIRE(toks.size() == 2);
         CHECK(toks[0].id == id_of(TokenID::TK_NAME));
-        CHECK(toks[0].text() == "x");
+        CHECK(toks.text_at(0) == "x");
     }
     SUBCASE("mixed CRLF, LF, and CR") {
         // All three line endings in one chunk must lex cleanly.

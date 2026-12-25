@@ -1,7 +1,7 @@
 #pragma once
 
 // GC-owned Prototype and compile-time ProtoBuilder for yueshi's register ISA.
-// Spec: docs/BYTECODE_ISA.md. Prototype objects are immutable once published to
+// Spec: yueshi/docs/BYTECODE_ISA.md. Prototype objects are immutable once published to
 // a Closure; ProtoBuilder owns mutable C++ buffers until build() moves them into
 // a Heap-managed Prototype.
 

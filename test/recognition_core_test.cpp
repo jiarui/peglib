@@ -30,8 +30,8 @@ using peg::Span;
 using Ctx = peg::Context<char, void, peg::diag_none>;
 
 // ---------------------------------------------------------------------------
-// Test helpers: table invariants, entry lookup, and the static-type BodyItem
-// contract consumer simulating how R2 reduction will walk EntryRange.
+// Test helpers: table invariants, entry lookup, and a static-type BodyItem
+// contract checker that walks EntryRange against the unbound expression types.
 // ---------------------------------------------------------------------------
 
 void check_clean_table(const RecognitionTable& t)
@@ -578,7 +578,7 @@ void check_commit_rule(peg::rule_ref<Tag> rec_handle, const std::string& s, std:
     CHECK(dt.body_storage_size() == 0u);
 }
 
-TEST_CASE("recognition core: CommitCore 12 rules match legacy fail/abort/cut/attempt positions")
+TEST_CASE("recognition core: CommitCore positions agree across public Drop and internal Build/Drop")
 {
     const std::vector<std::string> curated = {
         "",  "xy", "x!",  "xy!", "xz", "xqy", "aaab", "aab",  "aa",   "abab", "xyxy",  "xyxx",
@@ -2175,7 +2175,7 @@ TEST_CASE("recognition core: token_id non-table alt path cross-checks Build/Drop
 }
 
 // ===========================================================================
-// 19 non-LR rule entries x (curated + 5000 random strings) differential vs legacy
+// 19 non-LR rule entries x (curated + 5000 random strings): public Drop vs internal Build/Drop
 // ===========================================================================
 
 #define DIFF_BODIES(M)                                                                             \

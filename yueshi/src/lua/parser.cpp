@@ -8,16 +8,8 @@
 using namespace peg;
 using namespace ys::lua;
 
-// ADL hook so peglib diagnostics can render an owned Token's type name.
 namespace ys::lua
 {
-std::string to_display(const Token& t)
-{
-    std::ostringstream os;
-    os << t;
-    return os.str();
-}
-
 std::string parser_diagnostic_text(const peg::Diagnostic& d)
 {
     std::ostringstream os;
@@ -73,36 +65,29 @@ std::string format_chunk_error(const TokenStream& stream,
     out += "'";
     return out;
 }
-} // namespace ys::lua
 
 template<class Diag>
-TokenStream BasicParser<Diag>::make_compat_stream(std::vector<Token> tokens)
+std::vector<std::string> collect_parser_syntax_errors(
+    peg::Context<StreamToken, ParserUser, Diag>& ctx, const TokenStream& stream,
+    std::string_view chunkname, std::size_t consumed)
 {
-    auto store = std::make_shared<TextStore>();
-    std::vector<StreamToken> out;
-    out.reserve(tokens.size());
-    for (const Token& token : tokens) {
-        StreamToken t;
-        t.id = token.id;
-        t.start = static_cast<std::uint32_t>(token.start);
-        t.end = static_cast<std::uint32_t>(token.end);
-        if (token.id == static_cast<StreamToken::TokenIDType>(TokenID::TK_INT)) {
-            t.info.integer = token.integer();
-        } else if (token.id == static_cast<StreamToken::TokenIDType>(TokenID::TK_FLT)) {
-            t.info.floating = token.floating();
-        } else if (token.id == static_cast<StreamToken::TokenIDType>(TokenID::TK_NAME) ||
-                   token.id == static_cast<StreamToken::TokenIDType>(TokenID::TK_STRING)) {
-            t.info.text = store->add_decoded(token.text());
-        }
-        out.push_back(t);
+    std::vector<std::string> out;
+    if (auto d = ctx.take_error()) {
+        out.push_back(format_chunk_error(
+            stream, stream.store().source, chunkname, d->position(), parser_diagnostic_text(*d)));
+    } else {
+        out.push_back(format_chunk_error(
+            stream, stream.store().source, chunkname, consumed, "syntax error"));
     }
-    return TokenStream{std::move(store), std::move(out)};
+    return out;
 }
+} // namespace ys::lua
 
 template<class Diag>
 std::optional<AstDocument> BasicParser<Diag>::parse()
 {
     m_consumed = 0;
+    m_last_failed = false;
     m_context.reset(0);
     AstDocument document{m_stream.shared_store()};
     m_context.user().doc = &document;
@@ -115,14 +100,16 @@ std::optional<AstDocument> BasicParser<Diag>::parse()
         BasicLuaAstActions actions{m_context};
         auto ast = parserconv::LuaParser::parse(m_context, actions);
         m_consumed = m_context.mark();
-        if (!ast || m_consumed + 1 < m_stream.size()) {
-            // Did not reach the EOS sentinel: the block did not cover the input.
+        m_last_failed = !ast || (m_consumed + 1 < m_stream.size());
+        if (m_last_failed) {
+            // Rule failed, or did not reach the EOS sentinel.
             return std::nullopt;
         }
         document.set_root(*ast);
         return std::move(document);
     } catch (...) {
         m_consumed = 0;
+        m_last_failed = false;
         m_context.rec_reset_summaries();
         throw;
     }
@@ -131,17 +118,17 @@ std::optional<AstDocument> BasicParser<Diag>::parse()
 template<class Diag>
 std::vector<std::string> BasicParser<Diag>::take_errors()
 {
-    std::vector<std::string> out;
-    if (auto d = m_context.take_error()) {
-        // Suppress failures that did not reach beyond what the successful parse
-        // consumed — normal PEG backtracking at a block/statement boundary.
-        if (d->position() > m_consumed) {
-            out.push_back(format_chunk_error(
-                m_stream, m_source, m_chunkname, d->position(), parser_diagnostic_text(*d)));
-        }
+    if (!m_last_failed) {
+        return {};
     }
-    return out;
+    return collect_parser_syntax_errors(m_context, m_stream, m_chunkname, m_consumed);
 }
 
 template class ys::lua::BasicParser<peg::diag_full>;
 template class ys::lua::BasicParser<peg::diag_single>;
+template std::vector<std::string>
+ys::lua::collect_parser_syntax_errors<peg::diag_full>(peg::Context<StreamToken, ParserUser, peg::diag_full>&,
+                                                      const TokenStream&, std::string_view, std::size_t);
+template std::vector<std::string>
+ys::lua::collect_parser_syntax_errors<peg::diag_single>(peg::Context<StreamToken, ParserUser, peg::diag_single>&,
+                                                        const TokenStream&, std::string_view, std::size_t);

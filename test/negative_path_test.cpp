@@ -54,7 +54,7 @@ TEST_CASE("[negative] filesource-non-char-value-type")
 {
     // FileSource is general over value_type; only char is exercised by the
     // other tests.
-    const v2test::TmpFile tmp{"u16blob.tmp"};
+    const peglib_test::TmpFile tmp{"u16blob.tmp"};
     const std::uint16_t data[] = {1000, 2000, 3000, 4000};
     tmp.write(std::string_view{reinterpret_cast<const char*>(data), sizeof(data)});
     CHECK(std::filesystem::exists(tmp.path));
@@ -75,7 +75,7 @@ TEST_CASE("[negative] tmpfile-removes-its-file")
 {
     std::string path;
     {
-        const v2test::TmpFile tmp{"lifecycle.tmp", "payload"};
+        const peglib_test::TmpFile tmp{"lifecycle.tmp", "payload"};
         path = tmp.path;
         CHECK(std::filesystem::exists(path));
     }
@@ -98,7 +98,7 @@ TEST_CASE("[negative] sourcemap-locate-past-eof")
 
 TEST_CASE("[negative] sourcemap-from-empty-file")
 {
-    const v2test::TmpFile tmp{"empty.tmp"};
+    const peglib_test::TmpFile tmp{"empty.tmp"};
     tmp.write("");
     peg::FileSource<char, 64> fs{tmp.path};
     peg::SourceMap map{fs};

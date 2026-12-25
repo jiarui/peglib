@@ -14,51 +14,8 @@ add_library(peglib_test_main OBJECT doctest_main.cpp)
 # warnings per TU and triggered the "too many errors" cutoff.
 target_include_directories(peglib_test_main SYSTEM PRIVATE ${doctest_include_dir})
 
-# ---------------------------------------------------------------------------
-# Warning flags for the TEST targets only (not the INTERFACE peglib library,
-# so consumers of peglib are not forced into -Werror). GCC/Clang get the full
-# -Wall -Wextra -Wpedantic -Werror treatment; MSVC uses /W4 /WX. This catches
-# issues in both the tests and the header-only library as compiled here.
-# ---------------------------------------------------------------------------
-add_library(peglib_test_warnings INTERFACE)
-# -Wno-#warnings has a #, which only a quoted argument can hold; and a
-# closing quote right before the > that ends an expression is what CMake 4
-# warns the author about. The flag comes from a variable instead.
-set(peglib_no_warning_directive "-Wno-#warnings")
-target_compile_options(peglib_test_warnings INTERFACE
-    $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:
-        -Wall -Wextra -Wpedantic -Werror ${peglib_no_warning_directive}>
-    $<$<CXX_COMPILER_ID:MSVC>:/W4 /WX /utf-8 /bigobj>)
-# /utf-8 (MSVC): the source and execution charsets are UTF-8 whatever the
-# machine's code page is, so the UTF-8 literals in the tests are the same
-# bytes on a zh-CN desktop (code page 936) as on the en-US CI runner. Without
-# it MSVC reads the files in the active code page: C4819 (an error under
-# /WX) on 936, and silently re-encoded bytes on 1252. It lives here, not on
-# the peglib INTERFACE target, on purpose: consumers decide for their own
-# targets (the library headers themselves are ASCII-only).
-# -Wno-#warnings: libstdc++ 16's <ciso646> (removed in C++20) emits a #warning
-# that -Werror escalates; doctest.h pulls it in transitively. Only libstdc++
-# 16 fires it, but the flag is harmless elsewhere — GCC silently ignores
-# unknown -Wno-* options, and clang has long recognized -W#warnings — so it's
-# applied unconditionally rather than probed.
-#
-# No _CRT_SECURE_NO_WARNINGS with /W4 /WX: the tests compile the headers the
-# way a consumer that copies include/ does, and they are clean there by
-# themselves (std::fopen in file_source.h is scoped with a pragma). The peglib
-# target does not define it either.
-#
-# -Wno-c2y-extensions: clang 22+ (under -Wpedantic) flags __COUNTER__ — used by
-# doctest's DOCTEST_ANONYMOUS macro at every TEST_CASE / SUBCASE site — as a C2y
-# extension, landing in test code despite doctest.h being a SYSTEM header. The
-# flag exists only in clang 22+; older Clang rejects it (and -Werror
-# escalates the rejection), so it's version-gated rather than probed. Library
-# headers never use __COUNTER__, so this only affects doctest macro expansions.
-if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang"
-   AND CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL "22")
-    target_compile_options(peglib_test_warnings INTERFACE -Wno-c2y-extensions)
-endif()
-
-target_link_libraries(peglib_yueshi_frontend PRIVATE peglib_test_warnings)
+# Strict warning flags come from the root-defined peglib_test_warnings target
+# (tests and headers are compiled cleanly without consumer CRT macros).
 
 # Every test executable: peglib, the shared doctest main, the strict flags,
 # the vendored doctest header as a SYSTEM include path, and two paths. The
@@ -102,20 +59,6 @@ peglib_add_test(peglib_test
 peglib_add_test(peglib_commit_test commit_test.cpp)
 peglib_add_test(peglib_recognition_table_test recognition_table_test.cpp)
 
-# RecognitionTable R0 compile-only probes. They instantiate parse/reduce
-# declarations without linking (R1/R2 provide the bodies). Kept in ALL so
-# every compiler/warning configuration checks the no-ACT API examples.
-foreach(_mode IN ITEMS 1 2 3)
-    add_library(peglib_recognition_r0_probe_${_mode} OBJECT
-        perf/recognition_r0_probe.cpp)
-    target_link_libraries(peglib_recognition_r0_probe_${_mode}
-        PRIVATE peglib peglib_test_warnings)
-    target_compile_definitions(peglib_recognition_r0_probe_${_mode}
-        PRIVATE RECOGNITION_PROBE_MODE=${_mode})
-endforeach()
-
-# RecognitionTable R1 recognition core tests and compile-scale / clang-tidy
-# probes. R1 probe includes only <peglib/parse.h> and <peglib/context.h>.
 peglib_add_test(peglib_recognition_core_test
     recognition_plan_test.cpp
     recognition_core_test.cpp
@@ -123,66 +66,11 @@ peglib_add_test(peglib_recognition_core_test
 peglib_add_test(peglib_recognition_reduce_test
     recognition_reduce_test.cpp
     recognition_value_test.cpp)
-foreach(_mode IN ITEMS 1 2 3)
-    add_library(peglib_recognition_r1_probe_${_mode} OBJECT
-        perf/recognition_r1_probe.cpp)
-    target_link_libraries(peglib_recognition_r1_probe_${_mode}
-        PRIVATE peglib peglib_test_warnings)
-    target_compile_definitions(peglib_recognition_r1_probe_${_mode}
-        PRIVATE RECOGNITION_R1_PROBE_MODE=${_mode})
-endforeach()
-
-# RecognitionTable R2 reduction / seal compile-scale and clang-tidy probes.
-# Modes 5 and 6 compare an anchored root vs an unanchored root over the same
-# 80-rule 8-tier DAG subgraph (unified full-graph verification baseline).
-foreach(_mode IN ITEMS 1 2 3 5 6)
-    add_library(peglib_recognition_r2_probe_${_mode} OBJECT
-        perf/recognition_r2_probe.cpp)
-    target_link_libraries(peglib_recognition_r2_probe_${_mode}
-        PRIVATE peglib peglib_test_warnings)
-    target_compile_definitions(peglib_recognition_r2_probe_${_mode}
-        PRIVATE RECOGNITION_R2_PROBE_MODE=${_mode})
-endforeach()
-
-# Full LuaParser typed AST + fixed bytecode Actions compile-scale probe.
-add_library(peglib_recognition_r2_yueshi_probe OBJECT
-    perf/recognition_r2_yueshi_probe.cpp)
-target_link_libraries(peglib_recognition_r2_yueshi_probe
-    PRIVATE peglib peglib_test_warnings)
-target_include_directories(peglib_recognition_r2_yueshi_probe
-    PRIVATE ${PROJECT_SOURCE_DIR}/yueshi/include)
-
-# Cross-platform frontend tests for the owning TokenStream, compact
-# StreamToken text references, AST fold/move semantics, and compatibility
-# adapters. Only lexer/parser/compile TUs are needed (no POSIX evaluator).
-peglib_add_test(peglib_yueshi_frontend_test
-    yueshi_frontend_test.cpp)
-target_link_libraries(peglib_yueshi_frontend_test PRIVATE peglib_yueshi_frontend)
-target_include_directories(peglib_yueshi_frontend_test PRIVATE
-    ${PROJECT_SOURCE_DIR}/yueshi/include)
-
-
-# Existing yueshi lexer/parser unit tests also build as peglib tests,
-# exercising the legacy tokenize()/Parser
-# compatibility adapters over the new TokenStream implementation.
-peglib_add_test(peglib_yueshi_compat_test
-    ../yueshi/test/test.cpp
-    ../yueshi/test/lex_correctness.cpp
-    ../yueshi/test/parser_test.cpp
-    ../yueshi/test/parser_structure.cpp
-    ../yueshi/test/parser_corpus.cpp)
-target_link_libraries(peglib_yueshi_compat_test PRIVATE peglib_yueshi_frontend)
-target_include_directories(peglib_yueshi_compat_test PRIVATE
-    ${PROJECT_SOURCE_DIR}/yueshi/include
-    ${PROJECT_SOURCE_DIR}/yueshi/test)
-target_compile_definitions(peglib_yueshi_compat_test PRIVATE
-    YUESHI_CORPUS_DIR="${PROJECT_SOURCE_DIR}/yueshi/test/corpus/lua-5.4.8-tests")
 
 # ---------------------------------------------------------------------------
 # The examples, each in an executable of its own: a JSON DOM through typed
-# actions (with a skipper), and a Lua lexer plus a subset of Lua's grammar.
-# The Lua one is gated on PEGLIB_BUILD_LUA_EXAMPLES so it can be disabled
-# independently of the core test suite.
+# actions (with an explicit ws rule), and a Lua lexer plus a subset of Lua's
+# grammar. The Lua one is gated on PEGLIB_BUILD_LUA_EXAMPLES.
 # ---------------------------------------------------------------------------
 peglib_add_test(peglib_json_test json_test.cpp)
 if(PEGLIB_BUILD_LUA_EXAMPLES)
@@ -190,9 +78,9 @@ if(PEGLIB_BUILD_LUA_EXAMPLES)
 endif()
 
 # ---------------------------------------------------------------------------
-# "Must not compile" (docs/DESIGN.md I1, section 8.3 and appendix A). Every
-# file in compile_fail/ is a grammar the compiler has to reject, for the
-# reason its first line names (`// expect: <a piece of the diagnostic>`).
+# "Must not compile" (docs/DESIGN.md section 6). Every file in compile_fail/
+# is a grammar the compiler has to reject, for the reason its first line names
+# (`// expect: <a piece of the diagnostic>`).
 #
 # Each case is a target outside the build, so a broken case cannot break the
 # build; a ctest test builds it and wants the failure - with that diagnostic
@@ -221,9 +109,11 @@ foreach(_src IN LISTS _peglib_compile_fail_sources)
             "-DTARGET=${_target}" "-DEXPECT=${_expect}"
             "-DBINARY_DIR=${CMAKE_BINARY_DIR}" "-DCONFIG=$<CONFIG>"
             -P "${CMAKE_CURRENT_SOURCE_DIR}/compile_fail/check.cmake")
-    # Each test runs the build tool on this build tree; two at once collide
-    # (the VS generator's ZERO_CHECK reads its logs while another writes).
-    set_tests_properties(${_target} PROPERTIES RUN_SERIAL TRUE)
+    # Resource-locked with warnings_are_errors on this build tree: they never
+    # build concurrently with each other (avoiding MSBuild ZERO_CHECK collisions),
+    # but unlike RUN_SERIAL they do not block other tests under ctest -j.
+    set_tests_properties(${_target} PROPERTIES
+        RESOURCE_LOCK peglib_build_tree)
 endforeach()
 
 # ---------------------------------------------------------------------------
@@ -255,8 +145,9 @@ add_test(NAME peglib_warnings_are_errors
         "-DTARGET=peglib_warnings_check" "-DEXPECT='unused'"
         "-DBINARY_DIR=${CMAKE_BINARY_DIR}" "-DCONFIG=$<CONFIG>"
         -P "${CMAKE_CURRENT_SOURCE_DIR}/compile_fail/check.cmake")
-# It builds in this tree, like the cases above.
-set_tests_properties(peglib_warnings_are_errors PROPERTIES RUN_SERIAL TRUE)
+# Builds in this tree, so shares the same build resource lock.
+set_tests_properties(peglib_warnings_are_errors PROPERTIES
+    RESOURCE_LOCK peglib_build_tree)
 
 # The two below configure other trees; they build nothing in this one.
 set(_peglib_build_args
@@ -285,8 +176,4 @@ add_test(NAME peglib_as_subproject
         ${_peglib_build_args}
         -P "${CMAKE_CURRENT_SOURCE_DIR}/subproject/check.cmake")
 
-# ---------------------------------------------------------------------------
-# Benchmarks: legacy benchmark executables were removed in R3. R4 rebuilds
-# benchmark harnesses on the new RecognitionTable public API. Keep the
-# PEGLIB_BUILD_BENCHMARKS option accepted so existing CMake invocations work.
-# ---------------------------------------------------------------------------
+# PEGLIB_BUILD_BENCHMARKS is an R4 placeholder and defines no targets here.

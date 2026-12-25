@@ -20,7 +20,7 @@ namespace {
 // or asserts failure when expect_ok is false.
 AstDocument parse_ok(std::string_view src)
 {
-    auto toks = Tokenizer{std::string{src}}.tokenize();
+    auto toks = Tokenizer{std::string{src}}.tokenize_stream();
     // No lex error sentinel may precede EOS.
     for (std::size_t i = 0; i + 1 < toks.size(); ++i)
         REQUIRE(toks[i].id != -1);
@@ -32,15 +32,15 @@ AstDocument parse_ok(std::string_view src)
     return std::move(*ast);
 }
 
-// Assert the snippet fails to parse (parse() nullopt OR non-empty diagnostics).
+// Assert the snippet fails to parse and reports at least one diagnostic.
 void parse_fails(std::string_view src)
 {
-    auto toks = Tokenizer{std::string{src}}.tokenize();
+    auto toks = Tokenizer{std::string{src}}.tokenize_stream();
     Parser p{std::move(toks)};
     auto ast = p.parse();
     auto errs = p.take_errors();
-    bool failed = !ast || !errs.empty();
-    CHECK_MESSAGE(failed, "expected parse to FAIL, but it succeeded");
+    CHECK_FALSE(ast);
+    CHECK_MESSAGE(!errs.empty(), "expected parse failure to produce a diagnostic");
 }
 
 std::string sexp(const AstDocument& doc) { return ASTPrinter::to_sexp(doc); }

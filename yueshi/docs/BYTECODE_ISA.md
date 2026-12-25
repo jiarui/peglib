@@ -620,6 +620,8 @@ tail-call 标记等位掩码，`uint32_t`）。
 
 ## 8. Benchmark 命名与边界（M5 统一口径）
 
+> 当前状态注记（R3 后）：下表中的 `stage`/`measure` **命名规范仍然有效**，供 R4 在新公开 API 上重建基准时沿用。但本段下文提到的 `yueshi_frontend_bench`（含 `--full-only`）、`yueshi_frontend_memory`、`yueshi_official_bench` 二进制及其配套脚本已在 R3 随全部旧 benchmark 驱动一并删除，**当前仓库没有这些可执行文件**，相关 CLI 兼容段落仅为历史约定存档（历史基线表见 [docs/archive/FRONTEND_BASELINE-pre-R3.md](../../docs/archive/FRONTEND_BASELINE-pre-R3.md)）。
+
 TSV 输出的 `stage` 列和 `measure` 名称使用下列规范名字，禁止再把 `source -> AstDocument` 和
 `source -> Proto/Prototype` 都叫 `full`：
 

@@ -4,7 +4,7 @@
 #   cmake -DBUILD_DIR=<dir> -DBUILD_TYPE=Debug -DSAMPLES=5 -P test/perf/compile_time.cmake
 #
 # A grammar is C++: its cost at compile time is part of what a grammar costs,
-# so it is measured like parse time (perf/BASELINE.md). BUILD_DIR may be any
+# so it is measured with wall-clock samples. BUILD_DIR may be any
 # directory; a scratch project is written under it and configured there with
 # the machine's default generator, the given build type (Release by default)
 # and the strict warning flags of the tests. Each translation unit below is a
@@ -20,9 +20,9 @@
 #   yueshi_lex      yueshi/src/lua/lex.cpp: yueshi's lexer grammar
 #   yueshi_parser   yueshi/src/lua/parser.cpp: yueshi's token grammar parser
 #
-# Nothing runs here, so MSVC's small default stack does not matter. The other
-# figure to watch on MSVC is C1202 (docs/DESIGN.md 4.5): a limit on how much
-# grammar fits in ONE translation unit, not on time.
+# Nothing runs here, so MSVC's small default stack does not matter. Another
+# limit to watch on MSVC is C1202 (compiler heap/template instantiation limit):
+# a limit on how much grammar fits in ONE translation unit, not on time.
 #
 # Every sample is appended to ${BUILD_DIR}/compile_time_samples.txt as it is
 # measured, and the table goes there too at the end.
@@ -213,7 +213,7 @@ foreach(target IN LISTS targets)
     pad(clean_out "${clean} ms" 12)
     list(APPEND lines "  ${name} ${m_out}  ${clean_out}")
 endforeach()
-list(APPEND lines "" "records of these numbers: perf/BASELINE.md")
+list(APPEND lines "" "records of these numbers: ${records}")
 foreach(line IN LISTS lines)
     message(STATUS "${line}")
     string(APPEND report "${line}\n")

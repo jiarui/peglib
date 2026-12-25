@@ -10,7 +10,7 @@
 #include <string_view>
 #include <utility>
 
-namespace v2test
+namespace peglib_test
 {
 
 // RAII temp file: created under PEGLIB_TEST_DATA_DIR and removed on
@@ -56,4 +56,4 @@ bool throws(F&& f)
     return false;
 }
 
-} // namespace v2test
+} // namespace peglib_test

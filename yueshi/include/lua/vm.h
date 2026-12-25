@@ -1,7 +1,7 @@
 #pragma once
 
 // Iterative register VM state and dual-mode UpValCell helpers for yueshi.
-// Spec: docs/BYTECODE_ISA.md section 6. Each Thread (main and coroutines) owns
+// Spec: yueshi/docs/BYTECODE_ISA.md section 6. Each Thread (main and coroutines) owns
 // a lazily-created VMState; Lua->Lua calls push VMFrames inside the same loop
 // without consuming native C stack frames.
 

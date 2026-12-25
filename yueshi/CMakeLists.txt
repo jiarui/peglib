@@ -7,6 +7,18 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 # with add_subdirectory(yueshi)): the header-only INTERFACE target `peglib`,
 # C++20 propagation included, already exists when this file runs.
 
+# Frontend translation units (lexer, parser, compile_source) shared by the
+# runtime and yueshi tests. Lives under yueshi ownership so it is only built
+# when PEGLIB_BUILD_YUESHI=ON and always carries its own warning/charset flags
+# via peglib_test_warnings (independent of PEGLIB_BUILD_TESTS).
+add_library(yueshi_frontend OBJECT
+    src/lua/compile.cpp
+    src/lua/compile_single.cpp
+    src/lua/lex.cpp
+    src/lua/parser.cpp)
+target_link_libraries(yueshi_frontend PUBLIC peglib PRIVATE peglib_test_warnings)
+target_include_directories(yueshi_frontend PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+
 # Runtime translation units shared by yueshi, yueshic and every evaluator
 # test, compiled once per build tree into OBJECT libraries. state.cpp is kept
 # separate because a few evaluator unit tests intentionally run WITHOUT_STATE.
@@ -40,23 +52,23 @@ add_library(yueshi_state OBJECT src/lua/state.cpp)
 
 # OBJECT library object files only propagate to targets that link them
 # directly (transitive OBJECT links pass usage requirements, not objects), so
-# every executable below names peglib_yueshi_frontend explicitly.
+# every executable below names yueshi_frontend explicitly.
 foreach(runtime_target IN ITEMS yueshi_runtime_base yueshi_state)
     target_include_directories(${runtime_target} PUBLIC
         ${CMAKE_CURRENT_SOURCE_DIR}/include)
-    target_link_libraries(${runtime_target} PRIVATE peglib peglib_yueshi_frontend)
+    target_link_libraries(${runtime_target} PRIVATE peglib yueshi_frontend)
     target_compile_options(${runtime_target} PRIVATE
         $<$<CXX_COMPILER_ID:MSVC>:/utf-8 /bigobj>)
 endforeach()
 
 add_executable(yueshi src/yueshi.cpp)
 target_link_libraries(yueshi PRIVATE
-    peglib peglib_yueshi_frontend yueshi_runtime_base yueshi_state)
+    peglib yueshi_frontend yueshi_runtime_base yueshi_state)
 target_compile_options(yueshi PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/utf-8 /bigobj>)
 
 add_executable(yueshic src/yueshic.cpp)
 target_link_libraries(yueshic PRIVATE
-    peglib peglib_yueshi_frontend yueshi_runtime_base yueshi_state)
+    peglib yueshi_frontend yueshi_runtime_base yueshi_state)
 target_compile_options(yueshic PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/utf-8 /bigobj>)
 
 if(MSVC)
@@ -69,10 +81,8 @@ endif()
 # in this directory and below (it runs before add_subdirectory(yueshi)), so
 # yueshi's programs and its test translation units are all covered.
 
-# The tests are registered with the ctest of the build: the repository root
-# enables testing when peglib is the top-level project, and a project that
-# adds this directory has done so itself, or not.
-option(YUESHI_BUILD_TESTS "Build unit tests (doctest, bundled with peglib)" ON)
+# YUESHI_BUILD_TESTS is defined by the parent (default ${PEGLIB_BUILD_TESTS}).
+# This file is only added when PEGLIB_BUILD_YUESHI is ON.
 if(YUESHI_BUILD_TESTS)
     add_subdirectory(test)
 endif()

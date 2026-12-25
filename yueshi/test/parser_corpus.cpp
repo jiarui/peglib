@@ -83,7 +83,7 @@ ParseOutcome parse_file(const std::string& path)
     ParseOutcome r;
     std::string src = slurp(path);
     Tokenizer tok{src};
-    auto tokens = tok.tokenize();
+    auto tokens = tok.tokenize_stream();
 
     // Lex error sentinel: id == -1 sitting just before the EOS token. Its
     // start offset is where the lexer actually stalled (not peglib's furthest

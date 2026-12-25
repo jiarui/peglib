@@ -1,4 +1,4 @@
-// expect: entry
+// expect: label_handle_missing
 // PEG_LABEL before its rule, the same way.
 #include "peglib.h"
 
@@ -6,9 +6,9 @@
 
 struct PEG_GRAMMAR(G)
 {
-    PEG_LABEL(entry, "an entry");
-    RULE(entry) { return +digit; };
-    PEG_START(entry);
+    PEG_LABEL(label_handle_missing, "a label");
+    RULE(label_handle_missing) { return +digit; };
+    PEG_START(label_handle_missing);
 };
 
 void use()

@@ -3,7 +3,7 @@
 // Pure bytecode encoding for yueshi's 32-bit register ISA (version 1).
 // No GC or AST dependency: this header is shared by the compiler, verifier,
 // disassembler, binary-chunk codec and VM. The normative specification is
-// docs/BYTECODE_ISA.md.
+// yueshi/docs/BYTECODE_ISA.md.
 
 #include <cstdint>
 #include <limits>

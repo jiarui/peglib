@@ -2,7 +2,7 @@
 // cursor helpers over a RecognitionTable, built on ReductionArena<V> and the
 // expression/body item packing in semantic_value_items.h. Static capability
 // dispatch only (no virtual calls, no per-rule temporary vectors); unbound AST
-// types drive BodyItem consumption so bound_rule is never instantiated.
+// types drive BodyItem consumption over unbound expression types directly.
 #pragma once
 
 #include "peglib/semantic_value_items.h"

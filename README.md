@@ -64,8 +64,8 @@ std::optional<long long> evaluate(const std::string& input) // "10-2-3" -> 5
 There is no name list and no registration: every `RULE` line is a rule, in any
 order, and a rule body is ordinary C++ over `>>`, `|`, `*`, `+`, `-`, `!`, `&`,
 `n * e`, `commit`, `attempt`, and leaves. Semantic values are computed by an
-external `Actions` object after recognition succeeds — never by grammar
-`ACT` members, and never during recognition itself.
+external `Actions` object after recognition succeeds — never during
+recognition itself.
 
 [yueshi](yueshi/) is a complete Lua 5.4 frontend and runtime in this
 repository whose lexer, parser and bytecode compiler all run on this API
@@ -187,9 +187,8 @@ bool ok2 = G::recognize(G::other, ctx);
   These are function-body `static_assert`s rather than `requires` overload
   removal, so write negative tests with actual instantiations, not SFINAE probes.
 
-`peg::grammar<Derived>` has no `NodeType` and no `G::node_type`. `Context` is not
-part of grammar types; leaf `tok(...)` values come from the actual `Ctx::value_type`
-of the `Context` passed to `parse`/`recognize`.
+`Context` is not part of grammar types; leaf `tok(...)` values come from the actual
+`Ctx::value_type` of the `Context` passed to `parse`/`recognize`.
 
 ## Typed SemanticActions
 
@@ -229,33 +228,64 @@ struct StartReducer
 
 **Branch call modes** (shared by compile-time deduction and runtime reduction):
 
-1. `reduce`: positional `(Span, args...)` call to the rule's Reducer.
+1. `reduce`: positional `RuleReducerInvocable` `(Span, args...)` call to the rule's
+   Reducer (when invocable, this mode wins; it does not silently fall through to
+   a transparent mode if its result type fails later checks).
 2. `separated_list`: for a `item >> *(sep >> item)` body (`sep` valueless, item
-   value `Item`) when the positional overload does not fit but a single
-   `std::vector<Item>` Reducer call does, the reducer is called **once** with all
-   items in one flat `vector<Item>`.
-3. `transparent_one`: when there is no matching Reducer and exactly 1 non-void
-   argument, that value passes through unchanged (`static_cast<R>`).
-4. `transparent_zero`: when there is no matching Reducer and 0 non-void arguments,
-   child BodyItems are still consumed and child rules reduced; returns `void`
-   if `R` is `void`, or `R{}` if `R` is non-void.
-5. Otherwise the branch is non-reducible and `TypedRuleFor` is false.
+   value `Item`) when the positional overload is not invocable but a single
+   `std::vector<Item>` Reducer call is, the reducer is called **once** with all
+   items in one flat `vector<Item>` (again, wins over transparent fallbacks).
+3. `transparent_one`: when neither Reducer call is invocable and there is exactly
+   1 non-void argument, the value is passed through `static_cast<R>` (or discarded
+   when `R` is `void`).
+4. `transparent_zero`: when there are 0 non-void arguments, child BodyItems and
+   inner rules are still consumed and reduced; returns `void` if `R` is `void`,
+   or `R{}` if `R` is non-void.
+5. `invalid`: none of the above.
 
-**Result type seeds and `InferenceData`**: a rule's result type resolves in order:
-`RULE(name, T)` `declared` anchor → Reducer static seed (`Reducer::result_type`, or
-a single non-template `operator()` with an explicit non-`auto` return type) →
-inferred fixed-point map `InferenceData::map` (`lookup_rule`).
+**Result type seeds and `InferenceData`**: a rule's result type `R` resolves in
+order: `RULE(name, T)` non-void `declared` anchor → Reducer static seed
+(`Reducer::result_type`, or a single non-template `operator()` with an explicit
+non-`auto` return type; `R` may be `void`) → inferred fixed-point map
+`InferenceData::map` (`lookup_rule`). Anchors and seeds never enter `Map`.
 
-- Use `result_type` on Reducers with overloaded or templated `operator()`.
+- Use `result_type` on Reducers with overloaded or templated or `auto`-returning
+  `operator()`. Without `result_type`, a single non-template `operator()` must
+  declare an explicit non-`auto` return type (lambdas write `-> R`), because
+  taking `&Red::operator()` on an `auto` return instantiates its body early.
 - `peg::ResultOnlyReducer<R>` supplies only a seed (`R`, including `void`) without
-  a Reducer call — useful for pure transparent cycles or `transparent_zero`.
-- For non-`void` seeds on `transparent_zero`, deduction and runtime both produce
-  `R{}`.
-- Deduction always runs whole-graph verification (`AllRulesVerified`) over all
-  reachable rules from the root, not just the root: a broken or non-reducible
-  reachable child makes `TypedRuleFor` false. `TypedRuleFor<G, Tag, Actions, Ctx>`
-  and `rule_semantic_value_t<G, Tag, Actions, Ctx>` are public compile-time queries.
-  `TypedRuleFor` is strictly false for fixed-`value_type` Actions.
+  an `operator()` call — useful for pure transparent cycles or `transparent_zero`.
+  Its selector is not executed at runtime on transparent branches.
+- Verification of a chosen branch mode against resolved `R` is mode-specific:
+  - **Anchored rules** (`RULE(name, T)` with non-`void` `T`): every branch of the
+    rule must be runtime-compatible with `R` (`branch_reduces_to_r`) — `reduce`
+    and `separated_list` check `static_cast<R>` on the Reducer call result,
+    `transparent_one` checks `static_cast<R>(arg)` (or discard for `void` `R`),
+    and `transparent_zero` checks `R{}` well-formedness. Thus anchors accept
+    conversions such as an `int`-returning Reducer for `RULE(n, long long)` via
+    `static_cast`, and reject non-convertible bodies cleanly.
+  - **Non-anchor seeded rules with non-`void` `SeedR` and Map-inferred rules**:
+    branches are first checked with exact `AllBranchesMatch` result types
+    (`branch_outcome` uses the Reducer's `remove_cvref_t` raw return type for
+    `reduce`/`separated_list`, the argument type for `transparent_one`, and the
+    non-void seed type or `void` for `transparent_zero`), and must also satisfy
+    `branch_reduces_to_r` (which adds `R{}` well-formedness for
+    `transparent_zero`). Non-`void` Reducer seed types therefore do not silently
+    coerce a differing raw return type.
+  - **`void`-seeded rules** (`result_type = void` or `ResultOnlyReducer<void>`;
+    `void` is the unanchored sentinel and cannot be a `RULE(name, T)` anchor):
+    checked only by `branch_reduces_to_r` (which rejects `invalid` mode), because
+    runtime reduction with `R = void` discards branch results/arguments in every
+    branch mode.
+- Verification (`InferenceData::ok` → `AllRulesVerified`) covers **all reachable
+  rules from the root, including anchored rules**, not just the root. `TypedRuleFor<G,
+  Tag, Actions, Ctx>` and `rule_semantic_value_t<G, Tag, Actions, Ctx>` are public
+  compile-time queries; `TypedRuleFor` is strictly false for fixed-`value_type`
+  Actions. Public `G::parse` and `ParseResult::reduce` enforce reducibility with
+  the fixed function-body `static_assert` (`"peglib: Actions cannot reduce this rule"`).
+- Verification only checks the **selected** call mode of each branch: an
+  `operator()` overload never chosen by any branch is not type-checked, and a
+  branch that falls back to a transparent mode does not invoke its Reducer.
 
 Reducer objects can be stateless (returned by value from `reducer`), reference
 `Actions` state, or capture a long-lived pointer / `this` in a lambda. Never capture
@@ -267,8 +297,12 @@ tuples.
 
 ## Fixed `value_type` SemanticActions
 
-Fixed Actions define `using value_type = V;` (non-void, default-constructible and
-movable) and implement static hooks — no virtual calls:
+Fixed Actions define `using value_type = V;` and implement statically dispatched
+member template hooks (no virtual calls; they are ordinary member functions, not
+C++ `static` functions). The `FixedValueActions` concept itself requires only a
+non-`void` `value_type`. Values stored in the arena must be movable; paths that
+fall back to `V{}` (such as default-less `reduce` on a non-single argument or
+default-less `make_optional`) require `V` to be default-constructible when used:
 
 - `reduce<Tag>(peg::ActionContext&, peg::EntryView, peg::ArgRange<V>)` -> `V`
   (the main rule hook; `value_reduce_fits_v` probes `Tag` support).
@@ -302,8 +336,8 @@ Actions, returning `std::optional<V>` / `V` (never `bool`, since `value_type` is
 
 ## Whitespace
 
-`PEG_SKIPPER` and `lexeme` are **not supported** and have been removed. Write an
-explicit grammar rule (for example `ws`) and place it where whitespace belongs:
+Whitespace is written explicitly as an ordinary grammar rule (for example `ws`)
+and placed where whitespace belongs:
 
 ```cpp
 struct PEG_GRAMMAR(Names)
@@ -393,7 +427,7 @@ How it works (versioned Warth seed/grow):
 - Depth: recognition (`G::recognize`/`recognize_into_table`) and `seal` are
   non-recursive on body graphs, and entry chains can be walked iteratively for
   very long inputs (tested at 5,000 terms). Typed/fixed `reduce` recursion depth
-  follows the left-nesting depth of the parse (like recursive fold); keep
+  follows the left-nesting depth of the parse (like recursive AST reduction); keep
   `reduce` chains moderate (e.g. 150–200 on default 1 MB MSVC stacks) or reduce
   long chains explicitly. Iterative post-order reduction of extreme LR chains
   is a documented follow-up optimization, not a representation change.
@@ -409,8 +443,8 @@ diagnostic policies via its `Diag` parameter:
 | `peg::diag_single` | Records one expectation at the furthest failure position |
 | `peg::diag_none` | No expectation recording or summary allocations; control flow identical |
 
-All six entry points work with all three policies. After `G::recognize(ctx)` or
-`G::parse(...)` (or `recognize_into_table`) returns `false`:
+All six entry points work with all three policies. After `G::recognize(...)`
+returns `false` (or a `G::parse(...)` overload reports failure):
 
 ```cpp
 peg::Context ctx{input};
@@ -452,8 +486,9 @@ if (!Calc::recognize(ctx)) {
   public value exception class (`position()`, `expected()`, `to_diagnostic()`,
   `what()`) that applications may throw/catch themselves.
 
-`PEG_RECOVER` / recovery (`take_diagnostics`, recovery specs) are **not supported**
-and have been removed.
+Error reporting is a single furthest-failure diagnostic per parse (or one
+expectation under `diag_single`); applications that need multi-error recovery can
+segment input and retry explicitly.
 
 ## Token streams and match-time matchers
 
@@ -515,31 +550,90 @@ reused. Exception-unwinding rule frames and LR heads also clear their `lr_seed`/
 | Contiguous memory, token sequences, `FileSource` paging & `release_before` | Supported |
 | Typed `actions.reducer(Tag{})` and fixed `value_type` Actions | Supported |
 | `ParseResult` multi-consumer reduce and `seal` DAG publication | Supported |
-| `to_dot()`, `SourceMap`, `Diagnostic::format`, `FileSource` / `from_file` | Kept |
-| `PEG_SKIPPER` / `lexeme` automatic skipping; `PEG_RECOVER` / `take_diagnostics` | **Not supported (removed)** |
-| `ACT` / `parse_tree` / `parse_ast*` / `parse_direct` / `recognize_*_capture` / `parse_string` / `parse_recognition` / `recognition_grammar` / `core.h` | **Removed in R3** |
-| `transaction` / `AstUndo` experimental components | **Removed in R3** |
-| Benchmarks (`PEGLIB_BUILD_BENCHMARKS` target block) | Removed in R3; rebuilt in R4 |
+| `to_dot()`, `SourceMap`, `Diagnostic::format`, `FileSource` / `from_file` | Supported |
+| Whitespace placement | Explicit `ws` rules in the grammar (no implicit skipper) |
+| Error reporting | Furthest-failure expectations with `PEG_LABEL` and `take_error()` (no built-in multi-error recovery) |
+| Benchmarks | Rebuilt on the new API in R4; `PEGLIB_BUILD_BENCHMARKS` is currently an empty OFF placeholder |
+
+For migrating pre-R3 grammars, `ACT` grammars, old headers and yueshi parser
+calls, see the mapping table in [CHANGELOG.md](CHANGELOG.md#migration-from-pre-r3).
 
 ## Build and test
 
-CMake options:
+The library itself is header-only (`peglib` / `peglib::peglib` `INTERFACE` target,
+C++20). CMake options:
 
-- `PEGLIB_BUILD_TESTS` (`ON` when peglib is top-level)
-- `PEGLIB_BUILD_YUESHI` (`ON` when peglib is top-level)
-- `PEGLIB_BUILD_BENCHMARKS` (accepted placeholder; legacy drivers removed, R4 rebuilds)
-- `PEGLIB_ENABLE_CLANG_TIDY` (`ON` configures `peglib_tidy_check` with `clang-tidy`)
+| Option | Default | Effect |
+|---|---|---|
+| `PEGLIB_BUILD_TESTS` | `ON` top-level, `OFF` as subproject | Build peglib's own tests under `test/` (never pulls in yueshi when `PEGLIB_BUILD_YUESHI=OFF`) |
+| `PEGLIB_BUILD_YUESHI` | `ON` top-level, `OFF` as subproject | Build all of yueshi (`yueshi_frontend` object library, runtime, `yueshi` and `yueshic` CLIs, and—when `YUESHI_BUILD_TESTS` is ON—yueshi's tests) |
+| `YUESHI_BUILD_TESTS` | `${PEGLIB_BUILD_TESTS}` | Build yueshi's tests; only effective when `PEGLIB_BUILD_YUESHI=ON`. Setting `PEGLIB_BUILD_TESTS=OFF` disables all tests by default unless `YUESHI_BUILD_TESTS=ON` is passed explicitly |
+| `PEGLIB_BUILD_LUA_EXAMPLES` | `ON` top-level, `OFF` as subproject | Build `peglib_lua_test` (used only when `PEGLIB_BUILD_TESTS=ON`) |
+| `PEGLIB_BUILD_BENCHMARKS` | `OFF` | Reserved placeholder for R4; currently builds **no** targets even when `ON` (`third_party/lua-5.4.8` is kept for R4's official-reference benchmark) |
+| `PEGLIB_ENABLE_CLANG_TIDY` | `OFF` | GNU/Clang toolchains only (configure-time error on MSVC `cl`); creates `EXCLUDE_FROM_ALL` target `peglib_tidy_check` analyzed with clang-tidy |
+| `PEGLIB_ENABLE_SANITIZERS` | `OFF` | Add `-fsanitize=address,undefined -fno-omit-frame-pointer` (GNU/Clang only) |
+| `PEGLIB_COVERAGE` | `OFF` | Add `--coverage -O0 -g` (GNU/Clang only) |
 
-Typical MSVC verification:
+In a full top-level build (`PEGLIB_BUILD_TESTS=ON`, `PEGLIB_BUILD_YUESHI=ON`,
+default `YUESHI_BUILD_TESTS`), CTest registers **64 tests**: 7 peglib and 36 yueshi
+doctest executables (43 total), 18 `compile_fail` negative compile tests, and 3
+CMake build checks (`warnings_are_errors`, `configure_is_clean`, `as_subproject`).
+The `compile_fail` tests and `warnings_are_errors` share CTest `RESOURCE_LOCK
+peglib_build_tree` rather than `RUN_SERIAL`, so with `ctest --parallel N` they
+never build the same tree at the same time but also do not block other tests.
 
-```powershell
-cmake -S . -B build-r3-msvc -G "Visual Studio 18 2026" -A x64 -DCMAKE_CONFIGURATION_TYPES=Release -DPEGLIB_BUILD_TESTS=ON -DPEGLIB_BUILD_YUESHI=ON
-cmake --build build-r3-msvc --config Release
-ctest --test-dir build-r3-msvc -C Release --output-on-failure
+Canonical commands (these are the single maintained build/test command block;
+other docs link here):
+
+```sh
+# Linux / Unix Makefiles or Ninja (GCC or Clang): pass -DCMAKE_BUILD_TYPE here
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+  -DPEGLIB_BUILD_TESTS=ON -DPEGLIB_BUILD_YUESHI=ON
+cmake --build build --parallel 3
+ctest --test-dir build --output-on-failure
 ```
 
-Design and implementation records:
+```powershell
+# Windows Visual Studio (multi-config generator): do not pass CMAKE_BUILD_TYPE
+cmake -S . -B build-msvc -G "Visual Studio 18 2026" -A x64 `
+  -DPEGLIB_BUILD_TESTS=ON -DPEGLIB_BUILD_YUESHI=ON
+cmake --build build-msvc --config Release --parallel 4
+ctest --test-dir build-msvc -C Release --output-on-failure
 
-- [`docs/DESIGN.md`](docs/DESIGN.md) — R3 architecture and public API design
-- [`docs/plan/RECOGNITION_TABLE.md`](docs/plan/RECOGNITION_TABLE.md) — RecognitionTable
-  detailed design, §16 R3 implementation record, and R0–R2 historical baselines
+# Parallel local run (compile-fail MSBuild builds stay mutually locked)
+ctest --test-dir build-msvc -C Release --parallel 2 --output-on-failure
+```
+
+clang-tidy on a GNU/Clang toolchain (Linux example):
+
+```sh
+cmake -S . -B build-tidy -DCMAKE_BUILD_TYPE=Debug \
+  -DPEGLIB_BUILD_TESTS=ON -DPEGLIB_BUILD_YUESHI=OFF \
+  -DPEGLIB_ENABLE_CLANG_TIDY=ON -DCLANG_TIDY_EXE=clang-tidy-22
+cmake --build build-tidy --target peglib_tidy_check -j 2
+```
+
+Developer compile-measurement helpers (optional; neither is in default CMake
+targets or CTest):
+
+- `test/perf/compile_scale.ps1`: Windows/MSVC script that runs `vcvars64` once and
+  compiles standalone probe TUs (`test/perf/compile_scale_probe.cpp` with
+  `COMPILE_SCALE_PROBE_MODE` = 1 typed, 2 value_type, 3 reuse, 4 anchored DAG, 5
+  unanchored DAG, plus `test/perf/compile_scale_yueshi_probe.cpp` for yueshi's full
+  grammar unless `-SkipYueshi`) directly with `cl.exe /W4 /WX` **without**
+  `/bigobj`. Reports wall time, peak working set and `.obj` size to JSON/CSV in
+  `-OutDir` (default `build-compile-scale`). Example:
+  `powershell -NoProfile -ExecutionPolicy Bypass -File test/perf/compile_scale.ps1 -Samples 1`.
+- `test/perf/compile_time.cmake`: cross-platform CMake scratch-project cold
+  compile timing for representative grammar/example/yueshi TUs:
+  `cmake -DBUILD_DIR=build-compile-time -P test/perf/compile_time.cmake` (results
+  written to `compile_time_samples.txt` inside `BUILD_DIR`).
+
+Current documentation:
+
+- [`docs/DESIGN.md`](docs/DESIGN.md) — normative architecture and SemanticActions contract
+- [`CHANGELOG.md`](CHANGELOG.md) — net changes under `[Unreleased]` and pre-R3 migration table
+- [`TODO.md`](TODO.md) — open items and ruled-out directions
+- [`yueshi/README.md`](yueshi/README.md) and [`yueshi/TODO.md`](yueshi/TODO.md) — the bundled Lua 5.4 frontend/runtime
+- [`yueshi/docs/BYTECODE_ISA.md`](yueshi/docs/BYTECODE_ISA.md) — yueshi bytecode ISA specification
+- [`docs/archive/README.md`](docs/archive/README.md) — historical pre-R3 and R0–R3 snapshots (non-normative)

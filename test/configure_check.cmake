@@ -11,10 +11,10 @@
 # says so, and prints the line). CMake shows those only while this repository
 # is the top-level project: a project that adds it from elsewhere is not told.
 # So this is the place where a malformed generator expression, under whichever
-# compiler the outer build uses, comes out. The benchmarks are switched on to
-# configure every target there is. BUILD_TYPE is given by a single-configuration
-# build only: a multi-configuration generator warns about a CMAKE_BUILD_TYPE
-# it is handed.
+# compiler the outer build uses, comes out. PEGLIB_BUILD_BENCHMARKS=ON is passed
+# to verify that the reserved R4 placeholder configures cleanly. BUILD_TYPE is
+# given by a single-configuration build only: a multi-configuration generator
+# warns about a CMAKE_BUILD_TYPE it is handed.
 foreach(_var IN ITEMS PEGLIB_DIR BINARY_DIR GENERATOR)
     if(NOT DEFINED ${_var})
         message(FATAL_ERROR "pass -D${_var}=<...>")

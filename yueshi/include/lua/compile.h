@@ -56,14 +56,13 @@ ParseResult compile_source(std::string source, std::string chunkname = "input")
                 result.errors.push_back(*le);
     }
 
-    BasicParser<Diag> p{std::move(stream)};
-    p.set_chunkname(chunkname);
-    result.ast = p.parse();
-    for (auto& e : p.take_errors())
-        result.errors.push_back(std::move(e));
-
-    if (lex_failed)
-        result.ast = std::nullopt;
+    if (!lex_failed) {
+        BasicParser<Diag> p{std::move(stream)};
+        p.set_chunkname(chunkname);
+        result.ast = p.parse();
+        for (auto& e : p.take_errors())
+            result.errors.push_back(std::move(e));
+    }
     return result;
 }
 

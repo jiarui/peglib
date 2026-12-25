@@ -1,17 +1,15 @@
 // Heterogeneous typed SemanticActions reduction over a RecognitionTable.
 // Type-level deduction lives in semantic_node_types.h (expression/branch type
 // algebra) and semantic_type_deduce.h (fixed-point map, InferenceData,
-// rule_semantic_value_t, TypedRuleFor); including this header exposes all of
-// them as in R0/R1.
+// rule_semantic_value_t, TypedRuleFor).
 //
-// Reduction walks unbound AST types (rule_ref children, commit/attempt transparent) and
-// the owning rule entry's BodyItems. Child rule result types come from pure
-// lookup in ONE shared InferenceData::map per top-level (G, RootTag, Ctx,
-// Actions), never instantiating InferenceData per child rule. Arguments are
+// Reduction walks unbound expression types (rule_ref children, commit/attempt
+// transparent) and the owning rule entry's BodyItems. Child rule result types
+// come from pure lookup in ONE shared InferenceData::map per top-level (G, RootTag,
+// Ctx, Actions), never instantiating InferenceData per child rule. Arguments are
 // evaluated strictly left to right and forwarded to the Tag's Reducer as
 // xvalues via actions->reducer(Tag{})(span, ...) (matching RuleReducerInvocable
-// / reducer_call_result_t std::declval<Args>() probing). bound_rule class
-// bodies are never instantiated.
+// / reducer_call_result_t std::declval<Args>() probing).
 #pragma once
 
 #include "peglib/rule_plan.h"
@@ -555,9 +553,13 @@ public:
     R reduce_branch(SemBodyCursor& cur)
     {
         constexpr BranchCallMode mode = branch_call_mode<G, Tag, B, Ctx, Act, Map>();
-        static_assert(mode != BranchCallMode::invalid,
-                      "peglib: typed rule branch has no matching Reducer call or transparent form");
-        if constexpr (mode == BranchCallMode::separated_list) {
+        if constexpr (mode == BranchCallMode::invalid) {
+            static_assert(
+                mode != BranchCallMode::invalid,
+                "peglib: typed rule branch has no matching Reducer call or transparent form");
+            throw std::logic_error{
+                "peglib: typed rule branch has no matching Reducer call or transparent form"};
+        } else if constexpr (mode == BranchCallMode::separated_list) {
             using Shape = SeparatedListShape<B>;
             using Item = typename Shape::ItemType;
             using Suffix = typename Shape::Suffix;

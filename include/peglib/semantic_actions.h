@@ -200,7 +200,8 @@ concept FixedValueActions = requires { typename detail::fixed_value_type_t<Actio
 
 // Seed-only Reducer for transparent rules / pure transparent cycles that need a
 // rule result type seed without an operator(). Branches fall back to
-// transparent_one / transparent_zero and must match R under AllBranchesMatch.
+// transparent_one / transparent_zero; non-void R must match the branch type under
+// AllBranchesMatch, while R = void discards the branch value (AllBranchesReducibleToR).
 template<class R>
 struct ResultOnlyReducer
 {

@@ -4,7 +4,7 @@
 // from the rule it is drawn from: a node per rule, an edge per reference, the
 // start rule with a double border. A rule that nothing reachable references
 // is not in the picture. The walk follows the references in order, so the
-// output is deterministic. Same format as v1's Grammar::to_dot().
+// output is deterministic.
 #include "doctest.h"
 
 #include <string>

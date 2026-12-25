@@ -608,14 +608,6 @@ struct child<opt<A>>
 {
     using type = A;
 };
-template<class E>
-using child_t = typename child<E>::type;
-
-template<class T>
-inline constexpr bool is_tuple_v = false;
-template<class... Ts>
-inline constexpr bool is_tuple_v<std::tuple<Ts...>> = true;
-
 } // namespace detail
 
 template<class L, class R>

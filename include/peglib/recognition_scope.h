@@ -1,6 +1,6 @@
 // Scope stack for alternation, repetition, optional, predicate, attempt and
 // commit state on RecognitionTable. Mirrors Context's reach/floor/cut rules
-// with checked 32-bit offsets; table cut/eviction policy lives in R1.
+// with checked 32-bit offsets; table cut/eviction policy lives in RecognitionTable.
 #pragma once
 
 #include "peglib/recognition_entry.h"

@@ -1,5 +1,5 @@
-// SourceMap: element offset <-> (line, column) mapping. Ported from the v1
-// sourcemap_test.cpp, plus the fix for offset_of(line, 0) (DESIGN.md 4.5).
+// SourceMap: element offset <-> (line, column) mapping, including the
+// column-0 underflow guard on offset_of.
 #include "peglib/file.h"
 
 #include "doctest.h"
@@ -131,8 +131,8 @@ TEST_CASE("sourcemap-offset-of-out-of-range")
 
 TEST_CASE("sourcemap-offset-of-column-zero-is-npos")
 {
-    // Regression (DESIGN.md 4.5): column 0 used to underflow `column - 1` and
-    // wrap around to line_start - 1.
+    // Regression: column 0 must return npos rather than underflowing
+    // `column - 1` and wrapping around to line_start - 1.
     peg::SourceMap map{std::string_view{"ab\ncd"}};
     CHECK(map.offset_of(1, 0) == peg::SourceMap::npos);
     CHECK(map.offset_of(2, 0) == peg::SourceMap::npos);

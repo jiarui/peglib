@@ -13,6 +13,7 @@
 #include "lua/compile.h"
 #include "lua/evaluator.h"
 #include "lua/heap.h"
+#include "lua/parser.h"
 #include "lua/prototype.h"
 #include "lua/value.h"
 #include "lua/vm.h"
@@ -705,6 +706,79 @@ TEST_CASE("bytecode compiler: syntax diagnostics match parser for full and singl
         for (const auto& e : bc.errors)
             CHECK(e.find("attribute") == std::string::npos);
     }
+}
+
+TEST_CASE("bytecode compiler: syntax failures pin line and near token and never return empty errors")
+{
+    struct Pin
+    {
+        std::string_view src;
+        std::string_view prefix;
+        std::string_view suffix;
+    };
+    const Pin pins[] = {
+        {")", "badchunk:1: ", " near ')'"},
+        {"return )", "badchunk:1: ", " near ')'"},
+        {"42", "badchunk:1: ", " near '42'"},
+        {"return 1 2", "badchunk:1: ", " near '2'"},
+        {"if true return 1 end", "badchunk:1: ", " near 'return'"},
+        {"local x = 1\nreturn )", "badchunk:2: ", " near ')'"},
+        {"local x = 1\nif true return 2 end", "badchunk:2: ", " near 'return'"},
+    };
+    for (const auto& p : pins) {
+        INFO("input: " << std::string{p.src});
+        Heap h1, h2;
+        auto pr_full = compile_source<peg::diag_full>(std::string{p.src}, "badchunk");
+        auto bc_full = compile_bytecode<peg::diag_full>(h1, std::string{p.src}, "badchunk");
+        CHECK_FALSE(pr_full.ast.has_value());
+        CHECK_FALSE(bc_full);
+        REQUIRE(pr_full.errors.size() == 1);
+        CHECK(bc_full.errors == pr_full.errors);
+        CHECK(std::string_view{pr_full.errors[0]}.starts_with(p.prefix));
+        CHECK(std::string_view{pr_full.errors[0]}.ends_with(p.suffix));
+        CHECK(pr_full.errors[0].find("expected") != std::string::npos);
+
+        auto pr_single = compile_source<peg::diag_single>(std::string{p.src}, "badchunk");
+        auto bc_single = compile_bytecode<peg::diag_single>(h2, std::string{p.src}, "badchunk");
+        CHECK_FALSE(pr_single.ast.has_value());
+        CHECK_FALSE(bc_single);
+        REQUIRE(pr_single.errors.size() == 1);
+        CHECK(bc_single.errors == pr_single.errors);
+        CHECK(std::string_view{pr_single.errors[0]}.starts_with(p.prefix));
+        CHECK(std::string_view{pr_single.errors[0]}.ends_with(p.suffix));
+    }
+}
+
+TEST_CASE("bytecode compiler: lexical failure reports lex error once without parser cascade")
+{
+    for (const std::string& src : {std::string{"\"unterminated"}, std::string{"local a = 1 @@"}}) {
+        INFO("input: " << src);
+        Heap h;
+        auto pr = compile_source(src, "lexerr");
+        auto bc = compile_bytecode(h, src, "lexerr");
+        REQUIRE_FALSE(pr.ast.has_value());
+        REQUIRE_FALSE(bc);
+        REQUIRE(pr.errors.size() == 1);
+        CHECK(bc.errors == pr.errors);
+        CHECK(pr.errors[0].find(": error:") != std::string::npos);
+        CHECK(pr.errors[0].find("near ''") == std::string::npos);
+    }
+}
+
+TEST_CASE("parser: repeated failed parse drains diagnostics cleanly and fresh parser succeeds")
+{
+    Tokenizer tok{"if true return 1 end"};
+    Parser p{tok.tokenize_stream()};
+    REQUIRE_FALSE(p.parse().has_value());
+    const auto first = p.take_errors();
+    REQUIRE(first.size() == 1);
+    REQUIRE_FALSE(p.parse().has_value());
+    const auto second = p.take_errors();
+    CHECK(second == first);
+
+    Parser clean{Tokenizer{"return 7"}.tokenize_stream()};
+    REQUIRE(clean.parse().has_value());
+    CHECK(clean.take_errors().empty());
 }
 
 TEST_CASE("bytecode compiler: heap overload with manual _ENV binding and AST path untouched")

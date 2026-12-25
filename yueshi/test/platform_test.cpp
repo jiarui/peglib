@@ -25,7 +25,7 @@ namespace
 
         ValueVec run(std::string_view src)
         {
-            auto toks = Tokenizer{std::string{src}}.tokenize();
+            auto toks = Tokenizer{std::string{src}}.tokenize_stream();
             Parser p{std::move(toks)};
             auto ast = p.parse();
             REQUIRE_MESSAGE(ast.has_value(), "parse failed");

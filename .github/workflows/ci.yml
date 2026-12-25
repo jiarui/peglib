@@ -23,8 +23,8 @@ concurrency:
 # error under the tests' /W4 /WX) only in Debug builds, and iterator
 # assertions are live there.
 #
-# yueshi/ needs POSIX (ucontext.h, unistd.h, sys/wait.h) and is skipped on
-# Windows, so the MSVC jobs build peglib's tests only.
+# All matrix jobs build peglib's tests and yueshi (PEGLIB_BUILD_YUESHI=ON):
+# Linux uses POSIX ucontext fibers and Windows uses the Win32 Fiber backend.
 #
 # Matrix pinned to the local development toolchains so a CI run can be
 # reproduced exactly on a developer machine before pushing:
@@ -101,14 +101,17 @@ jobs:
       # Windows Visual Studio's (multi-config: --build-config and --config
       # below carry the configuration).
       - name: Configure
+        shell: bash
         env:
           # Empty on Windows, where the matrix has no cc/cxx.
           CC: ${{ matrix.config.cc }}
           CXX: ${{ matrix.config.cxx }}
-        run: >
-          cmake -S . -B build
-          -DCMAKE_BUILD_TYPE=${{ matrix.build_type }}
-          -DPEGLIB_BUILD_TESTS=ON
+        run: |
+          args=(-S . -B build -DPEGLIB_BUILD_TESTS=ON -DPEGLIB_BUILD_YUESHI=ON)
+          if [ "${{ runner.os }}" != "Windows" ]; then
+            args+=("-DCMAKE_BUILD_TYPE=${{ matrix.build_type }}")
+          fi
+          cmake "${args[@]}"
 
       # -j takes a number. Without one, make starts every translation unit at
       # once; the grammar-heavy ones take about 1 GB each (more under the
@@ -168,6 +171,7 @@ jobs:
           cmake -S . -B build \
             -DCMAKE_BUILD_TYPE=Debug \
             -DPEGLIB_BUILD_TESTS=ON \
+            -DPEGLIB_BUILD_YUESHI=ON \
             -DPEGLIB_ENABLE_SANITIZERS=ON
 
       - name: Build

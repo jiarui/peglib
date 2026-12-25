@@ -232,7 +232,7 @@ TEST_CASE("context-rec-release-before-on-filesource-rereads-from-disk")
 
 TEST_CASE("context-release-before-invoked-by-grammar-cut-on-filesource")
 {
-    const v2test::TmpFile tmp{"ctx_cut_page.txt", std::string(200, 'a') + "=="};
+    const peglib_test::TmpFile tmp{"ctx_cut_page.txt", std::string(200, 'a') + "=="};
     auto ctx = peg::from_file<char, 16>(tmp.path);
     CHECK(FileCutG::recognize(ctx));
     CHECK(ctx.ended());

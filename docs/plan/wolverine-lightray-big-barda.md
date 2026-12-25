@@ -1,5 +1,14 @@
 # RecognitionTable：以 Entry 表为核心的新解析架构
 
+> **计划状态说明（R3 收尾时补注，以下正文保持原文不变）**
+>
+> 本文件是 RecognitionTable 的 **R0–R5 总计划**。其中：
+>
+> - **已实施完成**：§9 第 1–4 项（R0 `2b8cb68`、R1 `a5b783d`、R2 `0e0dd18`/`f4145f5`、R3 `845028f`/`8dcc97f`）。现行硬契约已并入 [`docs/DESIGN.md`](../DESIGN.md)，R0–R3 过程浓缩见 [`docs/archive/recognition-table-r0-r3-log.md`](../archive/recognition-table-r0-r3-log.md)。
+> - **尚未实施**：§9 第 5 项 **R4（重新建立 benchmark）** 与第 6 项 **R5（依据新基线优化）**，以及 §1、§5、§6、§7 中明确留待“重构后 benchmark / 新基线 / 新 benchmark 峰值数据”再决定的候选项（物理压缩/24 B header 比较、无 memo 或静态省略 memo、Drop/Eager、容量上限驱逐与摊销分块 mark/sweep 的取舍等）。这些事项的当前汇总索引见根 [`TODO.md`](../../TODO.md) 的 Open 列表。
+>
+> 阅读正文时注意历史语境：Context / Key changes / Verification / Assumptions 中的“本轮只落设计文档”“本轮不修改 `include/`、`yueshi/` 或 `test/`”仅是**最初规划回合**的范围约束；正文中引用的 `RECOGNITION_TABLE.md` 是当时的合并设计文档，已在 R3 收尾退休——现行规范见 [`docs/DESIGN.md`](../DESIGN.md)，原文保存在 git 提交 `8dcc97f` 中；`ACT`、`direct`、旧 `parse_*` 等对比对象均已删除，只作历史参照。相对 pre-R3 的接口迁移见 [`CHANGELOG.md`](../../CHANGELOG.md)。
+
 ## Context
 
 新分支的目标不是再增加一套长期并存的执行器，而是验证并最终迁移到：

@@ -1,26 +1,35 @@
-# R2 compile-scale measurement on MSVC (no MSBuild, vcvars or link time in metric).
+# Standalone MSVC compile-scale measurement (no MSBuild, vcvars or link time in metric).
+# Not a CMake target and not part of CTest; compiles probe TUs directly with cl.exe /c.
 #
-#   powershell -NoProfile -ExecutionPolicy Bypass -File test/perf/recognition_r2_scale.ps1
-#   ... -Samples 3 -OutDir build-recognition-r2-scale
+#   powershell -NoProfile -ExecutionPolicy Bypass -File test/perf/compile_scale.ps1
+#   powershell -NoProfile -ExecutionPolicy Bypass -File test/perf/compile_scale.ps1 -Samples 1 -SkipYueshi
+#   ... -Samples 3 -OutDir build-compile-scale
 #
-# Same method as recognition_r1_scale.ps1: vcvars64.bat once, then cl.exe
-# directly for RECOGNITION_R2_PROBE_MODE = 1 (typed), 2 (value_type),
-# 3 (reuse), 5 (anchored root + 80-rule DAG) and 6 (unanchored root + same
-# DAG), plus a yueshi AST typed probe (mode 4) measuring full LuaParser
-# typed deduction + reduction instantiation. Flags: /W4 /WX, no /bigobj.
+# Modes:
+#   compile_scale_probe.cpp (COMPILE_SCALE_PROBE_MODE):
+#     typed (1), value_type (2), reuse (3), anchored_dag (4), unanchored_dag (5)
+#   compile_scale_yueshi_probe.cpp (no macro, includes yueshi/include): yueshi_ast
+#     (full LuaParser typed BasicLuaAstActions + fixed value_type BytecodeBackend).
+#
+# Method: vcvars64.bat exported once, then direct cl.exe child processes per sample
+# with /nologo /std:c++20 /EHsc /O2 /DNDEBUG /W4 /WX /utf-8 (NO /bigobj). Wall time
+# includes process creation (not vcvars). Peak working set is max of 5 ms polled
+# WorkingSet64 and PeakWorkingSet64 read after exit. Note: modes 4/5 (80-rule DAG)
+# are heavy (~114 s and ~2.9 GB peak each on historical MSVC measurements); use
+# -SkipYueshi to skip only the yueshi probe or edit $probeModes for a subset.
 [CmdletBinding()]
 param(
     [string]$OutDir = '',
     [ValidateRange(1, 20)]
     [int]$Samples = 3,
-    [switch]$SkipYueshiAst
+    [switch]$SkipYueshi
 )
 
 $ErrorActionPreference = 'Stop'
 
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
 if ([string]::IsNullOrEmpty($OutDir)) {
-    $OutDir = Join-Path $root 'build-recognition-r2-scale'
+    $OutDir = Join-Path $root 'build-compile-scale'
 }
 [void][IO.Directory]::CreateDirectory($OutDir)
 $OutDir = (Resolve-Path $OutDir).Path
@@ -62,36 +71,42 @@ if (-not (Test-Path -LiteralPath $clExe)) {
     throw "cl.exe not found after vcvars64: $clExe"
 }
 
-$probeSrc = Join-Path $root 'test\perf\recognition_r2_probe.cpp'
-$yueshiProbeSrc = Join-Path $root 'test\perf\recognition_r2_yueshi_probe.cpp'
+$probeDir = Join-Path $root 'test\perf'
+$probeSrc = Join-Path $probeDir 'compile_scale_probe.cpp'
+$yueshiProbeSrc = Join-Path $probeDir 'compile_scale_yueshi_probe.cpp'
 $includeDir = Join-Path $root 'include'
 $yueshiIncludeDir = Join-Path $root 'yueshi\include'
 $commonFlags = '/nologo /std:c++20 /EHsc /O2 /DNDEBUG /W4 /WX /utf-8'
+
 $probeModes = @(
-    @{ mode = 1; name = 'typed' },
-    @{ mode = 2; name = 'value_type' },
-    @{ mode = 3; name = 'reuse' },
-    @{ mode = 5; name = 'anchored_dag' },
-    @{ mode = 6; name = 'unanchored_dag' }
+    @{ tag = 'typed';            macroValue = 1; source = $probeSrc;      macro = 'COMPILE_SCALE_PROBE_MODE'; useYueshiInclude = $false },
+    @{ tag = 'value_type';       macroValue = 2; source = $probeSrc;      macro = 'COMPILE_SCALE_PROBE_MODE'; useYueshiInclude = $false },
+    @{ tag = 'reuse';            macroValue = 3; source = $probeSrc;      macro = 'COMPILE_SCALE_PROBE_MODE'; useYueshiInclude = $false },
+    @{ tag = 'anchored_dag';     macroValue = 4; source = $probeSrc;      macro = 'COMPILE_SCALE_PROBE_MODE'; useYueshiInclude = $false },
+    @{ tag = 'unanchored_dag';   macroValue = 5; source = $probeSrc;      macro = 'COMPILE_SCALE_PROBE_MODE'; useYueshiInclude = $false }
 )
-if (-not $SkipYueshiAst) {
-    $probeModes += @{ mode = 4; name = 'yueshi_ast' }
+if (-not $SkipYueshi) {
+    $probeModes += @{ tag = 'yueshi_ast'; macroValue = 0; source = $yueshiProbeSrc; macro = ''; useYueshiInclude = $true }
 }
 
 function Invoke-ClCompile {
     param(
-        [int]$Mode,
+        [hashtable]$Entry,
         [string]$ObjPath
     )
-    if ($Mode -eq 4) {
-        $clArgs = "$commonFlags /I`"$includeDir`" /I`"$yueshiIncludeDir`" /c `"$yueshiProbeSrc`" /Fo`"$ObjPath`""
-    } else {
-        $clArgs = "$commonFlags /DRECOGNITION_R2_PROBE_MODE=$Mode /I`"$includeDir`" /c `"$probeSrc`" /Fo`"$ObjPath`""
+    $args = $commonFlags
+    if ($Entry.macro) {
+        $args += " /D$($Entry.macro)=$($Entry.macroValue)"
     }
+    $args += " /I`"$includeDir`""
+    if ($Entry.useYueshiInclude) {
+        $args += " /I`"$yueshiIncludeDir`""
+    }
+    $args += " /c `"$($Entry.source)`" /Fo`"$ObjPath`""
 
     $psi = [System.Diagnostics.ProcessStartInfo]::new()
     $psi.FileName = $clExe
-    $psi.Arguments = $clArgs
+    $psi.Arguments = $args
     $psi.WorkingDirectory = $OutDir
     $psi.UseShellExecute = $false
     $psi.CreateNoWindow = $true
@@ -128,10 +143,10 @@ function Invoke-ClCompile {
     $p.Dispose()
 
     if ($exitCode -ne 0) {
-        throw "cl failed for mode $Mode (exit $exitCode):`n$stdout`n$stderr"
+        throw "cl failed for $($Entry.tag) (exit $exitCode):`n$stdout`n$stderr"
     }
     if ($peakWs -le 0) {
-        throw "Working set peak was zero for cl.exe in mode $Mode"
+        throw "Working set peak was zero for cl.exe in $($Entry.tag)"
     }
     $objBytes = (Get-Item -LiteralPath $ObjPath).Length
     [pscustomobject]@{
@@ -148,12 +163,12 @@ $vsVersion = $vsPath
 $records = New-Object System.Collections.Generic.List[object]
 foreach ($entry in $probeModes) {
     for ($s = 1; $s -le $Samples; ++$s) {
-        $objPath = Join-Path $OutDir ("probe_m{0}_s{1}.obj" -f $entry.mode, $s)
-        Write-Host ("mode {0} ({1}) sample {2}/{3}" -f $entry.mode, $entry.name, $s, $Samples)
-        $r = Invoke-ClCompile -Mode $entry.mode -ObjPath $objPath
+        $objPath = Join-Path $OutDir ("probe_{0}_s{1}.obj" -f $entry.tag, $s)
+        Write-Host ("variant {0} sample {1}/{2}" -f $entry.tag, $s, $Samples)
+        $r = Invoke-ClCompile -Entry $entry -ObjPath $objPath
         $records.Add([pscustomobject]@{
-            mode       = $entry.mode
-            variant    = $entry.name
+            variant    = $entry.tag
+            macro_mode = $entry.macroValue
             sample     = $s
             compile_ms = $r.mode_ms
             peak_ws_b  = $r.peak_ws
@@ -163,13 +178,13 @@ foreach ($entry in $probeModes) {
 }
 
 $summary = foreach ($entry in $probeModes) {
-    $group = @($records | Where-Object { $_.mode -eq $entry.mode })
+    $group = @($records | Where-Object { $_.variant -eq $entry.tag })
     $ms = @($group.compile_ms | Sort-Object)
     $ws = @($group.peak_ws_b | Sort-Object)
     $obj = $group[0].obj_bytes
     [pscustomobject]@{
-        mode          = $entry.mode
-        variant       = $entry.name
+        variant       = $entry.tag
+        macro_mode    = $entry.macroValue
         min_ms        = $ms[0]
         max_ms        = $ms[-1]
         min_peak_ws_b = $ws[0]
@@ -178,20 +193,12 @@ $summary = foreach ($entry in $probeModes) {
     }
 }
 
-$headers = @(
-    'recognition_entry.h',
-    'recognition_table.h',
-    'semantic_actions.h',
-    'semantic_node_types.h',
-    'semantic_type_deduce.h',
-    'semantic_reduce_typed.h',
-    'semantic_value_items.h',
-    'semantic_reduce_value.h',
-    'parse.h'
-)
+# Count all current library headers dynamically (umbrella + include/peglib/*.h).
 $headerLines = [ordered]@{}
+$headerLines['peglib.h'] = @(Get-Content -LiteralPath (Join-Path $includeDir 'peglib.h')).Count
+$headers = @(Get-ChildItem -LiteralPath (Join-Path $includeDir 'peglib') -Filter '*.h' | Sort-Object Name)
 foreach ($h in $headers) {
-    $headerLines[$h] = @(Get-Content -LiteralPath (Join-Path $includeDir "peglib\$h")).Count
+    $headerLines["peglib/$($h.Name)"] = @(Get-Content -LiteralPath $h.FullName).Count
 }
 
 $report = [ordered]@{
@@ -206,26 +213,27 @@ $report = [ordered]@{
     samples_raw   = $records
 }
 
-$jsonPath = Join-Path $OutDir 'recognition_r2_scale.json'
-$csvPath = Join-Path $OutDir 'recognition_r2_scale.csv'
-$report | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $jsonPath -Encoding utf8
-$records | Export-Csv -LiteralPath $csvPath -NoTypeInformation -Encoding utf8
+$utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+$jsonPath = Join-Path $OutDir 'compile_scale.json'
+$csvPath = Join-Path $OutDir 'compile_scale.csv'
+[IO.File]::WriteAllText($jsonPath, ($report | ConvertTo-Json -Depth 6), $utf8NoBom)
+[IO.File]::WriteAllText($csvPath, (($records | ConvertTo-Csv -NoTypeInformation) -join "`r`n") + "`r`n", $utf8NoBom)
 
 $lines = New-Object System.Collections.Generic.List[string]
 $lines.Add("compiler: $compilerText")
-$lines.Add("flags: $commonFlags (without /bigobj); samples per mode: $Samples")
-$lines.Add('mode  variant      min_ms  max_ms  peak_WS_MB_range   obj_bytes')
+$lines.Add("flags: $commonFlags (without /bigobj); samples per variant: $Samples")
+$lines.Add('variant        min_ms  max_ms  peak_WS_MB_range   obj_bytes')
 foreach ($s in $summary) {
     $minMb = [Math]::Round($s.min_peak_ws_b / 1MB, 1)
     $maxMb = [Math]::Round($s.max_peak_ws_b / 1MB, 1)
     $range = "$minMb-$maxMb"
-    $lines.Add(('{0,4}  {1,-11} {2,6}  {3,6}  {4,15}  {5,9}' -f $s.mode, $s.variant, $s.min_ms, $s.max_ms, $range, $s.obj_bytes))
+    $lines.Add(('{0,-14} {1,6}  {2,6}  {3,15}  {4,9}' -f $s.variant, $s.min_ms, $s.max_ms, $range, $s.obj_bytes))
 }
 $lines.Add('header line counts:')
 foreach ($k in $headerLines.Keys) {
     $lines.Add("  $k : $($headerLines[$k])")
 }
-$summaryPath = Join-Path $OutDir 'summary.txt'
-$lines | Set-Content -LiteralPath $summaryPath -Encoding utf8
+$summaryPath = Join-Path $OutDir 'compile_scale_summary.txt'
+[IO.File]::WriteAllLines($summaryPath, $lines, $utf8NoBom)
 $lines | ForEach-Object { Write-Host $_ }
-Write-Host "artifacts: $jsonPath"
+Write-Host "artifacts: $jsonPath, $csvPath, $summaryPath"

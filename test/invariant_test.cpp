@@ -167,7 +167,7 @@ struct PEG_GRAMMAR(Rep)
         PEG_START(zero);
 };
 
-TEST_CASE("I6: 0*e matches the empty input without consuming")
+TEST_CASE("0*e matches the empty input without consuming")
 {
         const std::string in{"123"};
         peg::Context ctx{in};
@@ -182,7 +182,7 @@ TEST_CASE("I6: 0*e matches the empty input without consuming")
         CHECK(parsed.table().invariants_hold());
 }
 
-TEST_CASE("I6: +e and e e* escalate a cut-committed first iteration alike")
+TEST_CASE("+e and e e* escalate a cut-committed first iteration alike")
 {
         for (const std::string in : {"y", "x", "xx", "xxy"}) {
             peg::Context plus_ctx{in};
@@ -220,7 +220,7 @@ TEST_CASE("I6: +e and e e* escalate a cut-committed first iteration alike")
         }
 }
 
-TEST_CASE("I6: a cut inside a predicate stays inside it and leaves table clean")
+TEST_CASE("a cut inside a predicate stays inside it and leaves table clean")
 {
         const std::string in{"c"};
         {
@@ -316,7 +316,7 @@ namespace
         };
 } // namespace
 
-TEST_CASE("I5: rec_reset_summaries also clears furthest-failure report fields")
+TEST_CASE("rec_reset_summaries also clears furthest-failure report fields")
 {
         std::string in{"xq"};
         peg::Context<char, void, peg::diag_full> ctx{in};
@@ -334,7 +334,7 @@ TEST_CASE("I5: rec_reset_summaries also clears furthest-failure report fields")
         CHECK_FALSE(ctx.take_error().has_value());
 }
 
-TEST_CASE("I5: an aborted failure leaves a reusable Context and table")
+TEST_CASE("an aborted failure leaves a reusable Context and table")
 {
         std::string in{"x!"};
         peg::Context ctx{in};
@@ -516,7 +516,7 @@ TEST_CASE("repetition memo floor sweeps amortize live memo links on long input")
         CHECK(t.memo_buckets().size() <= 64u);
 }
 
-TEST_CASE("I13: a memoized Abort is independent of attempt")
+TEST_CASE("a memoized Abort is independent of attempt")
 {
         {
             const std::string in{"x!"};
@@ -549,7 +549,7 @@ TEST_CASE("I13: a memoized Abort is independent of attempt")
         }
 }
 
-TEST_CASE("I13: attempt isolates speculation without changing the cached Abort")
+TEST_CASE("attempt isolates speculation without changing the cached Abort")
 {
         const std::string in{"x!"};
         peg::Context ctx{in};

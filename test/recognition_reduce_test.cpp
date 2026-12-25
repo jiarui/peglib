@@ -210,8 +210,9 @@ struct SepOnlyActions
 static_assert(peg::TypedRuleFor<CalcR2, CalcR2::sep_pair_tag, SepOnlyActions, DiagCtx>);
 static_assert(!peg::TypedRuleFor<CalcR2, CalcR2::sep_pair_tag, CalcTyped, DiagCtx>);
 
-// Independent pure-grammar reference (separate grammar type, tags and Actions) used
-// as cross-grammar value reference alongside curated pinned expectations.
+// Cross-check grammar with RULE(name, T) anchors on every rule: paired with CalcR2
+// (Map-inferred results) to compare anchored and Map-inferred paths on the same
+// engine, alongside curated pinned expectations.
 struct RefCalcR2 : ::peg::grammar<RefCalcR2>
 {
     RULE(number, long long) { return +tok(digit); };
@@ -270,11 +271,11 @@ struct RefCalcActions
 };
 
 // ---------------------------------------------------------------------------
-// Typed value cross-check: curated pinned values + independent grammar/Actions
-// reference over random inputs + shortcut vs sealed ParseResult consistency.
+// Typed value cross-check: curated pinned values + anchored-vs-Map path
+// consistency over random inputs + shortcut vs sealed ParseResult consistency.
 // ---------------------------------------------------------------------------
 
-TEST_CASE("recognition R2: typed reduction curated values and independent cross-check")
+TEST_CASE("typed reduction: curated values and anchored vs Map-inferred cross-check")
 {
     CalcTyped actions;
     RefCalcActions ref_actions;
@@ -2187,6 +2188,232 @@ TEST_CASE("recognition R2: selector executes once per invoked Reducer branch in 
         act.selector_events ==
         std::vector<char>{'L', 'l', 'L', 'l', 'T', 't'}); // selector runs per reduction, not cached
     CHECK(act.trans_selector_calls == 0);
+}
+
+struct EmptyAnchorActions
+{};
+
+struct AnchorVerifyG : peg::grammar<AnchorVerifyG>
+{
+    RULE(num) { return +tok(digit); };
+    RULE(bad_anchor, int) { return +tok(digit); };
+    RULE(noncast_call, int) { return tok(digit); };
+    RULE(multibranch, long long) { return num | tok(ch('x')); };
+    RULE(zero_anchor, long long) { return eps; };
+};
+
+struct NoDefaultVal
+{
+    int v;
+    NoDefaultVal() = delete;
+    explicit NoDefaultVal(int x) : v{x} {}
+    NoDefaultVal(NoDefaultVal&&) noexcept = default;
+    NoDefaultVal& operator=(NoDefaultVal&&) noexcept = default;
+};
+
+struct AnchorZeroG : peg::grammar<AnchorZeroG>
+{
+    RULE(anch_z, NoDefaultVal) { return eps; };
+    RULE(seeded_z) { return eps; };
+};
+
+struct SeedOnlyNoDefault
+{
+    peg::ResultOnlyReducer<NoDefaultVal> reducer(AnchorZeroG::seeded_z_tag) { return {}; }
+};
+
+struct AnchorBadActions
+{
+    struct BadCall
+    {
+        std::string operator()(peg::Span, char) { return "x"; }
+    };
+    BadCall reducer(AnchorVerifyG::noncast_call_tag) { return {}; }
+};
+
+struct MultiBranchAnchorActions
+{
+    struct TopR
+    {
+        int operator()(peg::Span, long long n) const { return static_cast<int>(n); }
+        long long operator()(peg::Span, char c) const { return static_cast<long long>(c); }
+    };
+    struct NumR
+    {
+        long long operator()(peg::Span, const std::vector<char>& d) const
+        {
+            return d.empty() ? 0LL : static_cast<long long>(d[0] - '0');
+        }
+    };
+    TopR reducer(AnchorVerifyG::multibranch_tag) { return {}; }
+    NumR reducer(AnchorVerifyG::num_tag) { return {}; }
+};
+
+struct VoidCallG : peg::grammar<VoidCallG>
+{
+    RULE(vr) { return +tok(digit); };
+    PEG_START(vr);
+};
+
+struct VoidCallActions
+{
+    int* calls;
+    struct VoidR
+    {
+        using result_type = void;
+        int* calls;
+        void operator()(peg::Span, const std::vector<char>&) const { ++(*calls); }
+    };
+    VoidR reducer(VoidCallG::vr_tag) { return {calls}; }
+};
+
+static_assert(!peg::TypedRuleFor<AnchorVerifyG,
+                                 AnchorVerifyG::bad_anchor_tag,
+                                 EmptyAnchorActions,
+                                 peg::Context<char>>);
+static_assert(!peg::TypedRuleFor<AnchorVerifyG,
+                                 AnchorVerifyG::noncast_call_tag,
+                                 AnchorBadActions,
+                                 peg::Context<char>>);
+static_assert(peg::TypedRuleFor<AnchorVerifyG,
+                                AnchorVerifyG::multibranch_tag,
+                                MultiBranchAnchorActions,
+                                peg::Context<char>>);
+static_assert(peg::TypedRuleFor<AnchorVerifyG,
+                                AnchorVerifyG::zero_anchor_tag,
+                                EmptyAnchorActions,
+                                peg::Context<char>>);
+static_assert(
+    !peg::
+        TypedRuleFor<AnchorZeroG, AnchorZeroG::anch_z_tag, EmptyAnchorActions, peg::Context<char>>);
+static_assert(!peg::TypedRuleFor<AnchorZeroG,
+                                 AnchorZeroG::seeded_z_tag,
+                                 SeedOnlyNoDefault,
+                                 peg::Context<char>>);
+static_assert(peg::TypedRuleFor<VoidCallG, VoidCallG::vr_tag, VoidCallActions, peg::Context<char>>);
+
+TEST_CASE("typed reduction: anchor and transparent branches verify runtime cast validity")
+{
+    {
+        std::string in = "3";
+        peg::Context ctx{in};
+        MultiBranchAnchorActions act;
+        auto v = AnchorVerifyG::parse(AnchorVerifyG::multibranch, ctx, act);
+        REQUIRE(v.has_value());
+        static_assert(std::is_same_v<std::remove_cvref_t<decltype(*v)>, long long>);
+        CHECK(*v == 3LL);
+        ctx.reset(0);
+        auto p = AnchorVerifyG::parse(AnchorVerifyG::multibranch, ctx);
+        REQUIRE(static_cast<bool>(p));
+        CHECK(p.reduce(act) == 3LL);
+    }
+    {
+        std::string in = "x";
+        peg::Context ctx{in};
+        MultiBranchAnchorActions act;
+        auto v = AnchorVerifyG::parse(AnchorVerifyG::multibranch, ctx, act);
+        REQUIRE(v.has_value());
+        CHECK(*v == static_cast<long long>('x'));
+    }
+    {
+        std::string in = "unused";
+        peg::Context ctx{in};
+        EmptyAnchorActions act;
+        auto z = AnchorVerifyG::parse(AnchorVerifyG::zero_anchor, ctx, act);
+        REQUIRE(z.has_value());
+        CHECK(*z == 0LL);
+    }
+    {
+        std::string in = "7";
+        peg::Context ctx{in};
+        int calls = 0;
+        VoidCallActions act{&calls};
+        auto r = VoidCallG::parse(ctx, act);
+        CHECK(r);
+        CHECK(calls == 1);
+        ctx.reset(0);
+        auto p = VoidCallG::parse(ctx);
+        REQUIRE(static_cast<bool>(p));
+        p.reduce(act);
+        CHECK(calls == 2);
+    }
+}
+
+struct VoidDiscardG : peg::grammar<VoidDiscardG>
+{
+    RULE(num) { return +tok(digit); };
+    RULE(v_call) { return +tok(digit); };
+    RULE(v_trans) { return num; };
+    RULE(v_bad_mode) { return num >> ch(',') >> num; };
+    PEG_START(v_call);
+};
+
+struct VoidDiscardActions
+{
+    int* calls;
+    struct NumR
+    {
+        long long operator()(peg::Span, const std::vector<char>& d) const
+        {
+            return d.empty() ? 0LL : static_cast<long long>(d[0] - '0');
+        }
+    };
+    struct SeedCall
+    {
+        using result_type = void;
+        int* calls;
+        int operator()(peg::Span, const std::vector<char>&) const
+        {
+            ++(*calls);
+            return 42;
+        }
+    };
+    struct BadModeCall
+    {
+        using result_type = void;
+        int operator()(peg::Span, char) const { return 1; }
+    };
+    NumR reducer(VoidDiscardG::num_tag) { return {}; }
+    SeedCall reducer(VoidDiscardG::v_call_tag) { return {calls}; }
+    peg::ResultOnlyReducer<void> reducer(VoidDiscardG::v_trans_tag) { return {}; }
+    BadModeCall reducer(VoidDiscardG::v_bad_mode_tag) { return {}; }
+};
+
+static_assert(peg::TypedRuleFor<VoidDiscardG,
+                                VoidDiscardG::v_call_tag,
+                                VoidDiscardActions,
+                                peg::Context<char>>);
+static_assert(peg::TypedRuleFor<VoidDiscardG,
+                                VoidDiscardG::v_trans_tag,
+                                VoidDiscardActions,
+                                peg::Context<char>>);
+static_assert(!peg::TypedRuleFor<VoidDiscardG,
+                                 VoidDiscardG::v_bad_mode_tag,
+                                 VoidDiscardActions,
+                                 peg::Context<char>>);
+
+TEST_CASE("typed reduction: void seed discards non-void Reducer return and transparent arg")
+{
+    std::string in = "12";
+    peg::Context ctx{in};
+    int calls = 0;
+    VoidDiscardActions act{&calls};
+
+    bool ok = VoidDiscardG::parse(ctx, act);
+    CHECK(ok);
+    CHECK(calls == 1);
+
+    ctx.reset(0);
+    auto p = VoidDiscardG::parse(ctx);
+    REQUIRE(static_cast<bool>(p));
+    static_assert(std::is_void_v<decltype(p.reduce(act))>);
+    p.reduce(act);
+    CHECK(calls == 2);
+
+    ctx.reset(0);
+    bool ok_trans = VoidDiscardG::parse(VoidDiscardG::v_trans, ctx, act);
+    CHECK(ok_trans);
+    CHECK(calls == 2);
 }
 
 } // namespace

@@ -444,6 +444,55 @@ consteval auto branch_outcome()
     }
 }
 
+template<class R, class From>
+concept StaticCastToR = std::is_void_v<R> || requires { static_cast<R>(std::declval<From>()); };
+
+template<class R>
+concept BraceInitializableR = std::is_void_v<R> || requires { R{}; };
+
+template<class Actions, class Tag, class R, class... Args>
+consteval bool reduce_call_casts_to_r(typelist<Args...>)
+{
+    using CallRet = reducer_call_result_t<Actions, Tag, Args...>;
+    return StaticCastToR<R, CallRet>;
+}
+
+// Whether runtime branch reduction for Tag can produce R using the same mode
+// and expressions as TypedValueReducer::reduce_branch. RULE(name, T) anchors
+// and void seeds verify their branches with this directly; non-void seeds and
+// Map-bound rules also require AllBranchesMatch (no seed type drift, and
+// transparent_zero checks R{} well-formedness).
+template<class G, class Tag, class B, class Ctx, class Actions, class Map, class R>
+consteval bool branch_reduces_to_r()
+{
+    constexpr BranchCallMode mode = branch_call_mode<G, Tag, B, Ctx, Actions, Map>();
+    if constexpr (mode == BranchCallMode::invalid) {
+        return false;
+    } else if constexpr (mode == BranchCallMode::reduce) {
+        using Args = decltype(branch_args_of<B>::template run<G, Ctx, Actions, Map>());
+        return reduce_call_casts_to_r<Actions, Tag, R>(Args{});
+    } else if constexpr (mode == BranchCallMode::separated_list) {
+        using ListBox = decltype(separated_list_arg_box<G, B, Ctx, Actions, Map>());
+        using ListArg = typename ListBox::type;
+        using CallRet = reducer_call_result_t<Actions, Tag, ListArg>;
+        return StaticCastToR<R, CallRet>;
+    } else if constexpr (mode == BranchCallMode::transparent_one) {
+        using Args = decltype(branch_args_of<B>::template run<G, Ctx, Actions, Map>());
+        using Arg0 = list_at_t<0, Args>;
+        return StaticCastToR<R, Arg0>;
+    } else {
+        return BraceInitializableR<R>;
+    }
+}
+
+template<class G, class Tag, class List, class Ctx, class Actions, class Map, class R>
+struct AllBranchesReducibleToR;
+
+template<class G, class Tag, class... B, class Ctx, class Actions, class Map, class R>
+struct AllBranchesReducibleToR<G, Tag, typelist<B...>, Ctx, Actions, Map, R>
+    : std::bool_constant<(branch_reduces_to_r<G, Tag, B, Ctx, Actions, Map, R>() && ...)>
+{};
+
 // Root commit/attempt wrappers emit no BodyItem of their own, so a rule body
 // like commit(alt(...)) has the same body layout as alt(...) and splits into
 // the inner alternation's branches for deduction and typed reduction.

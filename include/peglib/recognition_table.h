@@ -699,8 +699,6 @@ static_assert(sizeof(RecognitionTable::Mark) == sizeof(std::size_t) + 2 * sizeof
 template<class InputContext>
 struct RecognizerContext
 {
-    using input_context = InputContext;
-
     InputContext* input;
     RecognitionTable* table;
 

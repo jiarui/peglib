@@ -3,7 +3,6 @@
 #include "peglib/diagnostic_format.h"
 
 #include <charconv>
-#include <iostream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -233,7 +232,7 @@ std::string decode_escapes(std::string_view raw, std::size_t start, std::size_t 
 } // namespace
 
 // ---------------------------------------------------------------------------
-// Token building: what the lexer grammar's actions call (lua/lex_grammar.h).
+// StreamToken building: what the lexer grammar's actions call (lua/lex_grammar.h).
 // ---------------------------------------------------------------------------
 
 ys::lua::StreamToken ys::lua::lexconv::name_token(std::string_view text, peg::Span sp)
@@ -426,30 +425,6 @@ ys::lua::TokenStream ys::lua::BasicTokenizer<Diag>::tokenize_stream()
 }
 
 template<class Diag>
-std::vector<ys::lua::Token> ys::lua::BasicTokenizer<Diag>::tokenize()
-{
-    auto stream = lex_stream();
-    std::vector<Token> out;
-    out.reserve(stream.size());
-    for (const auto& st : stream) {
-        Token t;
-        t.id = st.id;
-        t.start = st.start;
-        t.end = st.end;
-        if (st.id == static_cast<StreamToken::TokenIDType>(TokenID::TK_INT)) {
-            t.info.integer = st.info.integer;
-        } else if (st.id == static_cast<StreamToken::TokenIDType>(TokenID::TK_FLT)) {
-            t.info.floating = st.info.floating;
-        } else if (st.id == static_cast<StreamToken::TokenIDType>(TokenID::TK_NAME) ||
-                   st.id == static_cast<StreamToken::TokenIDType>(TokenID::TK_STRING)) {
-            t.set_text(stream.text(st));
-        }
-        out.push_back(std::move(t));
-    }
-    return out;
-}
-
-template<class Diag>
 std::optional<std::string> ys::lua::BasicTokenizer<Diag>::take_error()
 {
     // An out-of-range escape error takes priority (it was the cause of the
@@ -549,71 +524,6 @@ std::optional<std::string> ys::lua::BasicTokenizer<Diag>::take_error()
             near_text = "<eof>";
     }
     return base + " near '" + near_text + "'";
-}
-
-#define STR_ELEMENT(p) #p
-
-// Keep in EXACT enum order (lex.h). Every TokenID >= TK_AND must have an entry
-// so operator<< never indexes out of bounds.
-const static std::vector<const char*> tk_type_str = {
-    STR_ELEMENT(TokenID::TK_AND),      STR_ELEMENT(TokenID::TK_BREAK),
-    STR_ELEMENT(TokenID::TK_DO),       STR_ELEMENT(TokenID::TK_ELSE),
-    STR_ELEMENT(TokenID::TK_ELSEIF),   STR_ELEMENT(TokenID::TK_END),
-    STR_ELEMENT(TokenID::TK_FALSE),    STR_ELEMENT(TokenID::TK_FOR),
-    STR_ELEMENT(TokenID::TK_FUNCTION), STR_ELEMENT(TokenID::TK_GOTO),
-    STR_ELEMENT(TokenID::TK_IF),       STR_ELEMENT(TokenID::TK_IN),
-    STR_ELEMENT(TokenID::TK_LOCAL),    STR_ELEMENT(TokenID::TK_NIL),
-    STR_ELEMENT(TokenID::TK_NOT),      STR_ELEMENT(TokenID::TK_OR),
-    STR_ELEMENT(TokenID::TK_REPEAT),   STR_ELEMENT(TokenID::TK_RETURN),
-    STR_ELEMENT(TokenID::TK_THEN),     STR_ELEMENT(TokenID::TK_TRUE),
-    STR_ELEMENT(TokenID::TK_UNTIL),    STR_ELEMENT(TokenID::TK_WHILE),
-    STR_ELEMENT(TokenID::TK_IDIV),     STR_ELEMENT(TokenID::TK_CONCAT),
-    STR_ELEMENT(TokenID::TK_DOTS),     STR_ELEMENT(TokenID::TK_EQ),
-    STR_ELEMENT(TokenID::TK_GE),       STR_ELEMENT(TokenID::TK_LE),
-    STR_ELEMENT(TokenID::TK_NE),       STR_ELEMENT(TokenID::TK_SHL),
-    STR_ELEMENT(TokenID::TK_SHR),      STR_ELEMENT(TokenID::TK_DBCOLON),
-    STR_ELEMENT(TokenID::TK_EOS),      STR_ELEMENT(TokenID::TK_FLT),
-    STR_ELEMENT(TokenID::TK_INT),      STR_ELEMENT(TokenID::TK_NAME),
-    STR_ELEMENT(TokenID::TK_STRING)};
-
-#undef STR_ELEMENT
-
-// The two constexpr lists of lex.h as a map.
-const std::map<std::string_view, TokenID> ys::lua::str2tkid = [] {
-    std::map<std::string_view, TokenID> table;
-    for (const auto& keyword : keywords) {
-        table.emplace(keyword.text, keyword.id);
-    }
-    for (const auto& op : long_operators) {
-        table.emplace(op.text, op.id);
-    }
-    return table;
-}();
-
-std::ostream& ys::lua::operator<<(std::ostream& s, const Token& t)
-{
-    auto id = static_cast<typename std::underlying_type<TokenID>::type>(t.id);
-    // TK_AND == UCHAR_MAX + 1 is the enum's base offset; tk_type_str[0] is
-    // TK_AND, so the index is id - (UCHAR_MAX + 1), NOT id - UCHAR_MAX.
-    auto index = id - (UCHAR_MAX + 1);
-    s << "Token Type" << id << ':' << tk_type_str[index] << std::endl;
-    return s;
-}
-
-bool ys::lua::Token::operator==(const Token& rhs) const
-{
-    if (id != rhs.id) {
-        return false;
-    } else if (id < static_cast<Token::TokenIDType>(TokenID::TK_FLT)) {
-        // Operators / keywords / single-char terminals carry no payload.
-        return true;
-    } else if (id == static_cast<TokenIDType>(TokenID::TK_INT)) {
-        return integer() == rhs.integer();
-    } else if (id == static_cast<TokenIDType>(TokenID::TK_FLT)) {
-        return floating() == rhs.floating();
-    } else {
-        return text() == rhs.text();
-    }
 }
 
 // The complete policy (Tokenizer) and the single-expectation one.

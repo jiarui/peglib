@@ -1,6 +1,5 @@
-// FileSource: the paged, double-buffered file reader behind streaming parses.
-// Ported from the v1 file_source_test.cpp. The paging is v1's; the
-// positioning is not: positions are 64-bit offsets.
+// FileSource: the paged file reader behind streaming parses, with 64-bit
+// element offsets.
 #include "peglib/file.h"
 
 #include "doctest.h"
@@ -123,7 +122,7 @@ TEST_CASE("filesource-size-and-elements-around-the-page-boundaries")
         for (std::size_t i = 0; i < bytes; ++i) {
             content[i] = static_cast<char>('a' + i % 26);
         }
-        const v2test::TmpFile tmp{"filesource_pages.tmp", content};
+        const peglib_test::TmpFile tmp{"filesource_pages.tmp", content};
 
         peg::FileSource<char, page> fs{tmp.path};
         CHECK(fs.size() == bytes);
@@ -152,7 +151,7 @@ TEST_CASE("filesource-reads-a-file-of-more-than-2-gib")
     const std::uintmax_t gib = std::uintmax_t{1} << 30;
     const std::uintmax_t size = 2 * gib + 12345;
     const std::string tail = "written beyond the 2 GiB mark";
-    const v2test::TmpFile tmp{"filesource_big.tmp", std::string(64, 'h')};
+    const peglib_test::TmpFile tmp{"filesource_big.tmp", std::string(64, 'h')};
 #if defined(_WIN32)
     if (!make_sparse(tmp.path)) {
         MESSAGE("skipped: the filesystem does not make the file sparse");
@@ -305,7 +304,7 @@ TEST_CASE("filesource-missing-file-throws")
 // POSIX, where a directory opens).
 TEST_CASE("filesource-refuses-a-directory")
 {
-    CHECK(v2test::throws<std::runtime_error>(
+    CHECK(peglib_test::throws<std::runtime_error>(
         [&] { (void)peg::FileSource<char, 64>{std::string{PEGLIB_TEST_DATA_DIR}}; }));
 }
 
@@ -321,7 +320,8 @@ TEST_CASE("filesource-refuses-a-pipe")
     close(fds[1]);
 
     const std::string pipe_end = "/dev/fd/" + std::to_string(fds[0]);
-    CHECK(v2test::throws<std::runtime_error>([&] { (void)peg::FileSource<char, 64>{pipe_end}; }));
+    CHECK(peglib_test::throws<std::runtime_error>(
+        [&] { (void)peg::FileSource<char, 64>{pipe_end}; }));
 
     close(fds[0]);
 }

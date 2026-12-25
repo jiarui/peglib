@@ -1086,12 +1086,14 @@ TEST_CASE("recognition: public parse/reduce/recognize signature types")
 // ---- R0 review regression fixtures ----------------------------------------
 
 // Two grammars differing in rule declaration order: anchored has declared
-// std::string but a body whose transparent candidate is num's long long.
-// Neither Map insertion nor query root may let long long shadow std::string.
+// std::string while its child text's inferred Map value is std::string_view.
+// Neither Map insertion nor query root may let std::string_view shadow std::string;
+// the anchor body is also genuinely reducible via static_cast to std::string.
 struct AnchorShadowOrderA : peg::grammar<AnchorShadowOrderA>
 {
     RULE(num) { return +tok(digit); };
-    RULE(anchored, std::string) { return num; };
+    RULE(text) { return num >> ch('!'); };
+    RULE(anchored, std::string) { return text; };
     RULE(parent) { return anchored; };
     RULE(pair_rule) { return anchored >> parent; };
     PEG_START(parent);
@@ -1101,7 +1103,8 @@ struct AnchorShadowOrderB : peg::grammar<AnchorShadowOrderB>
 {
     RULE(pair_rule) { return anchored >> parent; };
     RULE(parent) { return anchored; };
-    RULE(anchored, std::string) { return num; };
+    RULE(anchored, std::string) { return text; };
+    RULE(text) { return num >> ch('!'); };
     RULE(num) { return +tok(digit); };
     PEG_START(parent);
 };
@@ -1113,6 +1116,10 @@ struct AnchorShadowActions
     {
         long long operator()(peg::Span, std::vector<char>) { return {}; };
     };
+    struct TextReducer
+    {
+        auto operator()(peg::Span, long long) { return std::string_view{"abc"}; }
+    };
     struct ParentReducer
     {
         int operator()(peg::Span, std::string) { return 0; };
@@ -1123,6 +1130,7 @@ struct AnchorShadowActions
     };
 
     NumReducer reducer(typename G::num_tag) { return {}; }
+    TextReducer reducer(typename G::text_tag) { return {}; }
     ParentReducer reducer(typename G::parent_tag) { return {}; }
     PairReducer reducer(typename G::pair_rule_tag) { return {}; }
 };
@@ -1336,9 +1344,21 @@ TEST_CASE("recognition: declared anchors are never shadowed by inferred map entr
             peg::rule_semantic_value_t<AnchorShadowOrderB, AnchorShadowOrderB::anchored_tag, ActsB>,
             std::string>);
 
-    // An anchor is valid for typed Actions even when Actions has no overloads.
-    static_assert(
-        peg::TypedRuleFor<AnchorShadowOrderA, AnchorShadowOrderA::anchored_tag, EmptyTypedActions>);
+    // Without Reducers, text and num fall back to transparent argument types that
+    // cannot convert to std::string, so the anchor is rejected cleanly at type level.
+    static_assert(!peg::TypedRuleFor<AnchorShadowOrderA,
+                                     AnchorShadowOrderA::anchored_tag,
+                                     EmptyTypedActions>);
+
+    // With convertible body values, reducing the anchor never calls a Reducer on
+    // the anchored tag and produces the anchor type at runtime too.
+    std::string src = "7!";
+    peg::Context ctx{src};
+    AnchorShadowActions<AnchorShadowOrderA> acts;
+    auto anchored_v = AnchorShadowOrderA::parse(AnchorShadowOrderA::anchored, ctx, acts);
+    REQUIRE(anchored_v.has_value());
+    static_assert(std::is_same_v<std::remove_cvref_t<decltype(*anchored_v)>, std::string>);
+    CHECK(*anchored_v == "abc");
 }
 
 TEST_CASE("recognition: real Ctx drives leaf value types without element_type")

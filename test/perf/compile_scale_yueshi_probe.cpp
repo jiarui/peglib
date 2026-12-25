@@ -1,4 +1,5 @@
-// R3 yueshi full-grammar compile-scale and clang-tidy probe: instantiates full
+// Yueshi full-grammar compile-scale probe (compiled by compile_scale.ps1 without
+// a macro define and without /bigobj): instantiates full
 // LuaParser (~65 rules) typed AST deduction + reduction and fixed value_type
 // BytecodeBackend hooks/chain/reduce_custom reduction without linking.
 #include "lua/bytecode_backend.h"
@@ -6,7 +7,7 @@
 #include "lua/parser_grammar.h"
 #include <peglib/parse.h>
 
-namespace recognition_r2_yueshi_probe
+namespace compile_scale_yueshi_probe
 {
 
 using G = ys::lua::parserconv::LuaParser;
@@ -43,4 +44,4 @@ std::size_t run_bytecode_shortcut(Ctx& ctx, ys::lua::LoweringContext& lc)
     return out ? lc.built_root != nullptr : false;
 }
 
-} // namespace recognition_r2_yueshi_probe
+} // namespace compile_scale_yueshi_probe
