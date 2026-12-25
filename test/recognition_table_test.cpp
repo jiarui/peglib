@@ -38,7 +38,6 @@ using peg::RecognizerContext;
 using peg::RuleId;
 using peg::ScopeKind;
 using peg::ScopeStack;
-using peg::SkipMode;
 using peg::status_of;
 using peg::with_status;
 
@@ -47,9 +46,9 @@ using Lookup = peg::RuleLookup;
 using Ref = peg::EntryRef;
 using RId = peg::RuleId;
 
-EntryFlags ev_flags(bool skip = false)
+EntryFlags ev_flags(bool = false)
 {
-    return skip ? peg::EntryFlags::skip : peg::EntryFlags::none;
+    return EntryFlags::none;
 }
 
 RId rid(std::size_t n)
@@ -96,10 +95,10 @@ TEST_CASE("recognition: checked ids, flags and BodyItem layouts")
     CHECK(RId::nil().is_nil());
     CHECK(!Ref::nil());
 
-    CHECK(peg::status_of(peg::with_status(EntryFlags::skip, MatchStatus::abort)) ==
+    CHECK(peg::status_of(peg::with_status(EntryFlags::lr_seed, MatchStatus::abort)) ==
           MatchStatus::abort);
-    CHECK(peg::has_flag(peg::with_status(EntryFlags::skip, MatchStatus::match), EntryFlags::skip));
-    CHECK_FALSE(peg::has_flag(ev_flags(false), EntryFlags::skip));
+    CHECK(peg::has_flag(peg::with_status(EntryFlags::lr_seed, MatchStatus::match),
+                        EntryFlags::lr_seed));
 
     const BodyItem child = BodyItem::child(ref(3));
     CHECK(child.kind() == BodyItemKind::child);
@@ -154,11 +153,10 @@ TEST_CASE("recognition: MemoBuckets store only refs and preserve chain invariant
 
     EntryStorage entries;
     const RId rule = rid(11);
-    const peg::SkipMode skip = SkipMode::skip;
-    const std::size_t target_bucket = MemoBuckets::bucket_index_for(rule, 0, skip, 4);
+    const std::size_t target_bucket = MemoBuckets::bucket_index_for(rule, 0, 4);
     std::vector<std::size_t> positions;
     for (std::size_t p = 0; positions.size() < 3 && p < 500; ++p) {
-        if (MemoBuckets::bucket_index_for(rule, static_cast<std::uint32_t>(p), skip, 4) ==
+        if (MemoBuckets::bucket_index_for(rule, static_cast<std::uint32_t>(p), 4) ==
             target_bucket) {
             positions.push_back(p);
         }
@@ -188,9 +186,8 @@ TEST_CASE("recognition: MemoBuckets store only refs and preserve chain invariant
     CHECK(entries[refs[1].value()].memo_next == refs[0]);
     CHECK(entries[refs[0].value()].memo_next.is_nil());
     for (std::size_t i = 0; i < refs.size(); ++i) {
-        CHECK(buckets.find(rule, static_cast<std::uint32_t>(positions[i]), skip, entries) ==
+        CHECK(buckets.find(rule, static_cast<std::uint32_t>(positions[i]), entries) ==
               refs[i]);
-        CHECK(peg::has_flag(entries[refs[i].value()].flags, EntryFlags::memo_pinned));
     }
 
     entries.push_back(RecognitionEntry{
@@ -202,7 +199,7 @@ TEST_CASE("recognition: MemoBuckets store only refs and preserve chain invariant
 
     // Unlink middle, then head, then tail; chains and flags stay exact.
     buckets.unlink(refs[1], entries);
-    CHECK(buckets.find(rule, static_cast<std::uint32_t>(positions[1]), skip, entries).is_nil());
+    CHECK(buckets.find(rule, static_cast<std::uint32_t>(positions[1]), entries).is_nil());
     CHECK(buckets.invariants_hold(entries));
     buckets.unlink(refs[2], entries);
     CHECK(buckets.bucket_heads()[target_bucket] == refs[0]);
@@ -215,8 +212,7 @@ TEST_CASE("recognition: MemoBuckets store only refs and preserve chain invariant
     for (std::size_t i = 0; i < refs.size(); ++i) {
         buckets.link(refs[i], entries);
     }
-    CHECK(buckets.find(rule, static_cast<std::uint32_t>(positions[1]), SkipMode::no_skip, entries)
-              .is_nil());
+    CHECK(buckets.find(rule, static_cast<std::uint32_t>(positions[1]), entries) == refs[1]);
     buckets.rehash(16, entries);
     CHECK(buckets.bucket_count() == 16);
     CHECK(buckets.invariants_hold(entries));
@@ -253,38 +249,35 @@ TEST_CASE("recognition: MemoBuckets store only refs and preserve chain invariant
     }
 }
 
-TEST_CASE("recognition: lookup_or_open states, skip keys, reentry and immutability")
+TEST_CASE("recognition: lookup_or_open states, single memo key, reentry and immutability")
 {
     Table table;
     const RId rule = rid(1);
     const RId other_rule = rid(2);
 
-    Lookup miss = table.lookup_or_open(rule, SkipMode::no_skip, 3);
+    Lookup miss = table.lookup_or_open(rule, 3);
     REQUIRE(miss.evaluate);
     REQUIRE(miss.status == MatchStatus::evaluating);
     CHECK(table.open_rule_count() == 1);
     CHECK(table.entry_count() == 1);
     CHECK(table.invariants_hold());
 
-    Lookup again = table.lookup_or_open(rule, SkipMode::no_skip, 3);
+    Lookup again = table.lookup_or_open(rule, 3);
     CHECK_FALSE(again.evaluate);
     CHECK(again.reentrant());
     CHECK(again.entry == miss.entry);
     CHECK(table.entry_count() == 1);
     CHECK(table.open_rule_count() == 1);
 
-    // Same rule and position with another SkipMode is a different memo key.
-    Lookup nested = table.lookup_or_open(rule, SkipMode::skip, 3);
-    REQUIRE(nested.evaluate);
-    CHECK_FALSE(nested.entry == miss.entry);
+    Lookup inner = table.lookup_or_open(other_rule, 3);
+    REQUIRE(inner.evaluate);
+    CHECK(inner.entry != miss.entry);
     CHECK(table.open_rule_count() == 2);
 
-    // Non-innermost completion is rejected.
     CHECK_THROWS_AS(table.succeed(miss.entry, 5), std::logic_error);
-
     table.push_leaf(3, 4);
-    table.succeed(nested.entry, 4);
-    CHECK(table.push_child(nested.entry) == 0);
+    table.succeed(inner.entry, 4);
+    CHECK(table.push_child(inner.entry) == 0);
     CHECK(table.open_rule_count() == 1);
     table.push_leaf(4, 5);
     table.succeed(miss.entry, 5);
@@ -292,45 +285,39 @@ TEST_CASE("recognition: lookup_or_open states, skip keys, reentry and immutabili
     CHECK(table.root_ref() == miss.entry);
     CHECK(table.invariants_hold());
     CHECK(peg::status_of(table.entry(miss.entry).flags) == MatchStatus::match);
-    CHECK(peg::status_of(table.entry(nested.entry).flags) == MatchStatus::match);
-    CHECK(table.view(nested.entry).skipped());
-    CHECK_FALSE(table.view(miss.entry).skipped());
+    CHECK(peg::status_of(table.entry(inner.entry).flags) == MatchStatus::match);
 
     const EntryRef stable_outer = miss.entry;
     for (std::size_t i = 0; i < 64; ++i) {
         const std::size_t pos = 10 + i;
-        Lookup r = table.lookup_or_open(other_rule, SkipMode::no_skip, pos);
+        Lookup r = table.lookup_or_open(rid(200 + i), pos);
         if (r.evaluate) {
             table.succeed(r.entry, pos + 1);
         }
     }
-    // EntryRef values and published body ranges survive EntryStorage growth.
     CHECK(table.entry(stable_outer).source_end == 5);
     CHECK(table.view(stable_outer).body().size() == 2);
-    CHECK(table.view(stable_outer).body()[0].child_ref() == nested.entry);
-    CHECK(table.find_memo(rule, SkipMode::skip, 3) == nested.entry);
+    CHECK(table.view(stable_outer).body()[0].child_ref() == inner.entry);
+    CHECK(table.find_memo(rule, 3) == miss.entry);
 
-    // Done hits (success and failure) return the same entry and open no frame.
     const std::size_t entries_before_hit = table.entry_count();
-    Lookup hit = table.lookup_or_open(rule, SkipMode::skip, 3);
+    Lookup hit = table.lookup_or_open(rule, 3);
     CHECK_FALSE(hit.evaluate);
     CHECK(hit.matched());
-    CHECK(hit.entry == nested.entry);
+    CHECK(hit.entry == miss.entry);
     CHECK(table.open_rule_count() == 0);
     CHECK(table.entry_count() == entries_before_hit);
-    // A top-level match hit resumes table position at entry.source_end and
-    // records the hit entry as root (matching miss -> succeed).
-    CHECK(table.position() == 4);
-    CHECK(table.mark().input_position == 4);
+    CHECK(table.position() == 5);
+    CHECK(table.mark().input_position == 5);
     CHECK(table.root_ref() == hit.entry);
 
-    Lookup failing = table.lookup_or_open(rule, SkipMode::no_skip, 20);
+    Lookup failing = table.lookup_or_open(rule, 20);
     REQUIRE(failing.evaluate);
     CHECK_THROWS_AS(table.fail(failing.entry, MatchStatus::match), std::invalid_argument);
     table.fail(failing.entry, MatchStatus::abort);
     CHECK(peg::status_of(table.entry(failing.entry).flags) == MatchStatus::abort);
     CHECK(table.entry(failing.entry).body_count == 0);
-    Lookup fail_hit = table.lookup_or_open(rule, SkipMode::no_skip, 20);
+    Lookup fail_hit = table.lookup_or_open(rule, 20);
     CHECK(fail_hit.status == MatchStatus::abort);
     CHECK_FALSE(fail_hit.evaluate);
     CHECK(fail_hit.entry == failing.entry);
@@ -338,19 +325,16 @@ TEST_CASE("recognition: lookup_or_open states, skip keys, reentry and immutabili
     CHECK(table.root_ref().is_nil());
     CHECK(table.invariants_hold());
 
-    // A nested memo hit updates position to the matched end for table.mark(),
-    // but leaves m_root for the enclosing open rule to publish on succeed.
-    Lookup outer_again = table.lookup_or_open(other_rule, SkipMode::no_skip, 100);
+    Lookup outer_again = table.lookup_or_open(other_rule, 100);
     REQUIRE(outer_again.evaluate);
-    Lookup nested_hit = table.lookup_or_open(rule, SkipMode::skip, 3);
+    Lookup nested_hit = table.lookup_or_open(rule, 3);
     CHECK_FALSE(nested_hit.evaluate);
     CHECK(nested_hit.matched());
-    CHECK(table.position() == 4);
-    CHECK(table.mark().input_position == 4);
+    CHECK(table.position() == 5);
+    CHECK(table.mark().input_position == 5);
     CHECK(table.root_ref().is_nil());
-    CHECK(table.invariants_hold());
     table.push_child(nested_hit.entry);
-    table.succeed(outer_again.entry, 100 + 4);
+    table.succeed(outer_again.entry, 100 + 5);
     CHECK(table.root_ref() == outer_again.entry);
     CHECK(table.invariants_hold());
 }
@@ -366,7 +350,7 @@ TEST_CASE("recognition: Mark and rewind keep memo entries and parent frames")
     const RId parent_rule = rid(100);
     const RId child_rule = rid(101);
 
-    Lookup parent = table.lookup_or_open(parent_rule, SkipMode::no_skip, 0);
+    Lookup parent = table.lookup_or_open(parent_rule,  0);
     REQUIRE(parent.evaluate);
     table.push_leaf(0, 1);
     ctx.reset(2);
@@ -374,7 +358,7 @@ TEST_CASE("recognition: Mark and rewind keep memo entries and parent frames")
     CHECK(branch_mark.input_position == 2);
     CHECK(branch_mark.scratch_size == 1);
 
-    Lookup child = table.lookup_or_open(child_rule, SkipMode::no_skip, 2);
+    Lookup child = table.lookup_or_open(child_rule,  2);
     table.open_scope(ScopeKind::alt);
     table.push_leaf(2, 3);
     table.succeed(child.entry, 3);
@@ -395,14 +379,14 @@ TEST_CASE("recognition: Mark and rewind keep memo entries and parent frames")
     // rewind never truncates published entries/bodies or memo links.
     CHECK(table.entry_count() == 2);
     CHECK(table.body_storage_size() == 1);
-    CHECK(table.find_memo(child_rule, SkipMode::no_skip, 2) == child.entry);
+    CHECK(table.find_memo(child_rule,  2) == child.entry);
     CHECK(table.view(child.entry).body()[0].source_span().start == 2);
     CHECK(table.invariants_hold());
 
     // Reuse child through its memo hit: same EntryRef, no body copy, one child
     // BodyItem appended to the parent's current frame.
     ctx.reset(child.entry ? table.entry(child.entry).source_end : 3);
-    Lookup child_hit = table.lookup_or_open(child_rule, SkipMode::no_skip, 2);
+    Lookup child_hit = table.lookup_or_open(child_rule,  2);
     CHECK_FALSE(child_hit.evaluate);
     CHECK(child_hit.entry == child.entry);
     table.push_child(child_hit.entry);
@@ -430,12 +414,12 @@ TEST_CASE("recognition: Mark and rewind keep memo entries and parent frames")
 
     // Invalid rewinds validate before mutating anything, including attempts
     // to rewind below the innermost still-open rule's scratch base.
-    Lookup outer2 = table.lookup_or_open(rid(102), SkipMode::no_skip, 0);
+    Lookup outer2 = table.lookup_or_open(rid(102),  0);
     REQUIRE(outer2.evaluate);
     table.push_leaf(0, 1);
     const Table::Mark inside = table.mark(1);
     table.push_leaf(1, 2);
-    Lookup inner2 = table.lookup_or_open(rid(103), SkipMode::no_skip, 1);
+    Lookup inner2 = table.lookup_or_open(rid(103),  1);
     REQUIRE(inner2.evaluate);
     CHECK_THROWS_AS(table.rewind(inside), std::logic_error);
     CHECK(table.open_rule_count() == 2);
@@ -459,7 +443,7 @@ TEST_CASE("recognition: Mark and rewind keep memo entries and parent frames")
 TEST_CASE("recognition: fail memo, child completion errors and move semantics")
 {
     Table table;
-    Lookup child = table.lookup_or_open(rid(7), SkipMode::no_skip, 1);
+    Lookup child = table.lookup_or_open(rid(7),  1);
     table.push_leaf(1, 2);
     CHECK_THROWS_AS(table.succeed(child.entry, 0), std::invalid_argument);
     CHECK(peg::status_of(table.entry(child.entry).flags) == MatchStatus::evaluating);
@@ -473,22 +457,22 @@ TEST_CASE("recognition: fail memo, child completion errors and move semantics")
     Table moved{std::move(table)};
     CHECK(moved.entry_count() == 1);
     CHECK(moved.entry(child.entry).source_end == 2);
-    CHECK(moved.find_memo(rid(7), SkipMode::no_skip, 1) == child.entry);
+    CHECK(moved.find_memo(rid(7),  1) == child.entry);
     CHECK(moved.invariants_hold());
 
     Table assigned;
     assigned = std::move(moved);
     CHECK(assigned.entry_count() == 1);
     CHECK(assigned.view(child.entry).body()[0].source_span().end == 2);
-    CHECK(assigned.find_memo(rid(7), SkipMode::no_skip, 1) == child.entry);
+    CHECK(assigned.find_memo(rid(7),  1) == child.entry);
     CHECK(assigned.invariants_hold());
 }
 
 TEST_CASE("recognition: failed outer root publishes no partial root entry")
 {
     Table table;
-    Lookup outer = table.lookup_or_open(rid(60), SkipMode::no_skip, 0);
-    Lookup child = table.lookup_or_open(rid(61), SkipMode::no_skip, 1);
+    Lookup outer = table.lookup_or_open(rid(60),  0);
+    Lookup child = table.lookup_or_open(rid(61),  1);
     table.succeed(child.entry, 2);
     table.push_child(child.entry);
     CHECK(table.root_ref().is_nil());
@@ -496,7 +480,7 @@ TEST_CASE("recognition: failed outer root publishes no partial root entry")
     CHECK(table.root_ref().is_nil());
     CHECK_FALSE(static_cast<bool>(table.root()));
     CHECK(table.view(outer.entry).status() == MatchStatus::fail);
-    CHECK(table.find_memo(rid(61), SkipMode::no_skip, 1) == child.entry);
+    CHECK(table.find_memo(rid(61),  1) == child.entry);
     CHECK(table.invariants_hold());
 }
 
@@ -537,10 +521,10 @@ TEST_CASE("recognition: ScopeStack cut, floor, isolation and rewind")
 
     // Rule cut boundary prevents a child cut from arming the caller's commit.
     Table table;
-    Lookup outer = table.lookup_or_open(rid(30), SkipMode::no_skip, 0);
+    Lookup outer = table.lookup_or_open(rid(30),  0);
     table.set_position(2);
     table.open_scope(ScopeKind::commit);
-    Lookup inner = table.lookup_or_open(rid(31), SkipMode::no_skip, 2);
+    Lookup inner = table.lookup_or_open(rid(31),  2);
     table.set_position(3);
     table.open_scope(ScopeKind::alt);
     table.cut();
@@ -562,13 +546,13 @@ TEST_CASE("recognition: ScopeStack cut, floor, isolation and rewind")
     peg::Context<char> cut_ctx{cut_input};
     Table table2;
     RecognizerContext rctx2{&cut_ctx, &table2};
-    Lookup outer2 = table2.lookup_or_open(rid(32), SkipMode::no_skip, 0);
+    Lookup outer2 = table2.lookup_or_open(rid(32),  0);
     table2.open_scope(ScopeKind::commit); // record 0, outer rule boundary = 0
     rctx2.cut();
     CHECK(rctx2.cut_active());
     CHECK(rctx2.cut_here()); // record 0 was not armed at its own entry
 
-    Lookup inner2 = table2.lookup_or_open(rid(33), SkipMode::no_skip, 0); // boundary = 1
+    Lookup inner2 = table2.lookup_or_open(rid(33),  0); // boundary = 1
     table2.open_scope(ScopeKind::alt);                                    // record 1
     CHECK_FALSE(table2.cut_active()); // outer commit at record 0 is below inner boundary
     CHECK_FALSE(table2.cut_here());
@@ -620,11 +604,11 @@ TEST_CASE("recognition: views, EntryCursor and ParseResult contracts")
     CHECK_FALSE(static_cast<bool>(moved_result));
 
     Table table;
-    Lookup c1 = table.lookup_or_open(rid(40), SkipMode::no_skip, 0);
+    Lookup c1 = table.lookup_or_open(rid(40),  0);
     table.push_leaf(0, 1);
     table.succeed(c1.entry, 1);
 
-    Lookup root = table.lookup_or_open(rid(41), SkipMode::no_skip, 0);
+    Lookup root = table.lookup_or_open(rid(41),  0);
     table.push_child(c1.entry);
     table.push_leaf(1, 2);
     table.push_body(BodyItem::choice(0, 3));

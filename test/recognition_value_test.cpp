@@ -85,7 +85,7 @@ struct ValG : peg::recognition_grammar<ValG>
     RULE(opt_test) { return num >> -(ch(':') >> num) >> ch(';'); };
     RULE(star_group) { return *(num >> ch(':') >> num); };
     RULE(sep_r) { return num >> *(ch(',') >> num); };
-    RULE(wrap_sep) { return ch('[') >> lexeme(num >> *(ch(',') >> num)) >> ch(']'); };
+    RULE(wrap_sep) { return ch('[') >> commit(num >> *(ch(',') >> num)) >> ch(']'); };
     RULE(void_alt) { return (ch('x') | ch('y')) >> num; };
     RULE(void_star) { return *ch('z'); };
     PEG_START(two);
@@ -612,8 +612,8 @@ struct ChainG : peg::recognition_grammar<ChainG>
     PEG_START(add_l);
 };
 
-static_assert(peg::detail::rec::rec_chain_v<ChainG, ChainG::add_l_tag, true>);
-static_assert(peg::detail::rec::rec_chain_v<ChainG, ChainG::rpow_tag, true>);
+static_assert(peg::detail::rec::rec_chain_v<ChainG, ChainG::add_l_tag>);
+static_assert(peg::detail::rec::rec_chain_v<ChainG, ChainG::rpow_tag>);
 
 std::vector<CToken> make_chain_tokens(const std::string& text)
 {

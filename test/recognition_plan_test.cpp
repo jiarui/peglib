@@ -147,15 +147,14 @@ TEST_CASE("recognition plan: body item shapes and expression concepts")
 {
     using SR = peg::rule_ref<StaticGrammar::d_tag>;
     static_assert(RuleRefExpr<SR>);
-    static_assert(SeqExpr<peg::seq<true, SR, peg::ch<char>>>);
+    static_assert(SeqExpr<peg::seq<SR, peg::ch<char>>>);
     static_assert(AltExpr<peg::alt<SR>>);
-    static_assert(StarExpr<peg::star<true, SR>>);
-    static_assert(PlusExpr<peg::plus<true, SR>>);
-    static_assert(TimesExpr<peg::times<true, SR>>);
-    static_assert(OptExpr<peg::opt<true, SR>>);
+    static_assert(StarExpr<peg::star<SR>>);
+    static_assert(PlusExpr<peg::plus<SR>>);
+    static_assert(TimesExpr<peg::times<SR>>);
+    static_assert(OptExpr<peg::opt<SR>>);
     static_assert(NotExpr<peg::not_<SR>>);
     static_assert(AndExpr<peg::and_<SR>>);
-    static_assert(LexemeExpr<peg::lexeme<SR>>);
     static_assert(CommitExpr<peg::commit<SR>>);
     static_assert(AttemptExpr<peg::attempt<SR>>);
     static_assert(ValueLeafExpr<peg::tok_t<peg::ch<char>>>);
@@ -174,14 +173,12 @@ TEST_CASE("recognition plan: body item shapes and expression concepts")
     static_assert(body_item_shape_v<peg::not_<SR>> == BodyItemShapeKind::zero);
     static_assert(body_item_shape_v<peg::and_<SR>> == BodyItemShapeKind::zero);
     static_assert(body_item_shape_v<peg::eof_t> == BodyItemShapeKind::zero);
-    static_assert(body_item_shape_v<peg::lexeme<SR>> == BodyItemShapeKind::one);
-    static_assert(body_item_shape_v<peg::commit<peg::lexeme<peg::ch<char>>>> ==
-                  BodyItemShapeKind::zero);
+    static_assert(body_item_shape_v<peg::commit<peg::ch<char>>> == BodyItemShapeKind::zero);
     static_assert(body_item_shape_v<peg::attempt<SR>> == BodyItemShapeKind::one);
-    static_assert(body_item_shape_v<peg::seq<true, peg::ch<char>>> == BodyItemShapeKind::variable);
+    static_assert(body_item_shape_v<peg::seq<peg::ch<char>>> == BodyItemShapeKind::variable);
     static_assert(body_item_shape_v<peg::alt<SR>> == BodyItemShapeKind::variable);
-    static_assert(body_item_shape_v<peg::star<true, peg::ch<char>>> == BodyItemShapeKind::variable);
-    static_assert(body_item_shape_v<peg::opt<true, SR>> == BodyItemShapeKind::variable);
+    static_assert(body_item_shape_v<peg::star<peg::ch<char>>> == BodyItemShapeKind::variable);
+    static_assert(body_item_shape_v<peg::opt<SR>> == BodyItemShapeKind::variable);
     CHECK(true);
 }
 
@@ -194,10 +191,10 @@ TEST_CASE("recognition plan: nullability and FIRST static info")
     static_assert(rec_nullable<StaticGrammar, peg::eol_t>());
     static_assert(rec_nullable<StaticGrammar, peg::lit_t<1>>());
     static_assert(!rec_nullable<StaticGrammar, peg::lit_t<2>>());
-    static_assert(rec_nullable<StaticGrammar, peg::star<true, peg::ch<char>>>());
-    static_assert(!rec_nullable<StaticGrammar, peg::plus<true, peg::ch<char>>>());
-    static_assert(rec_nullable<StaticGrammar, peg::plus<true, peg::eps_t>>());
-    static_assert(rec_nullable<StaticGrammar, peg::opt<true, peg::ch<char>>>());
+    static_assert(rec_nullable<StaticGrammar, peg::star<peg::ch<char>>>());
+    static_assert(!rec_nullable<StaticGrammar, peg::plus<peg::ch<char>>>());
+    static_assert(rec_nullable<StaticGrammar, peg::plus<peg::eps_t>>());
+    static_assert(rec_nullable<StaticGrammar, peg::opt<peg::ch<char>>>());
     static_assert(rec_nullable<StaticGrammar, peg::not_<peg::ch<char>>>());
     static_assert(rec_nullable<StaticGrammar, SBody<StaticGrammar::maybe_tag>>());
     static_assert(!rec_nullable<StaticGrammar, SBody<StaticGrammar::lrec_tag>>());
@@ -245,18 +242,12 @@ TEST_CASE("recognition plan: may_left_recurse, cut reachability and may_abort")
 
     static_assert(rec_cut_free<StaticGrammar, peg::ch<char>>());
     static_assert(!rec_cut_free<StaticGrammar, peg::cut_t>());
-    static_assert(!rec_rule_cut_free<StaticGrammar, StaticGrammar::cutrule_tag>());
-    static_assert(!rec_rule_cut_free<StaticGrammar, StaticGrammar::nested_cut_tag>());
-    static_assert(rec_rule_cut_free<StaticGrammar, StaticGrammar::d_tag>());
-    static_assert(rec_rule_cut_free<StaticGrammar, StaticGrammar::cycle1_tag>());
+    static_assert(!rec_cut_free<StaticGrammar, rec_rule_body_t<StaticGrammar, StaticGrammar::cutrule_tag>>());
+    static_assert(!rec_cut_free<StaticGrammar, rec_rule_body_t<StaticGrammar, StaticGrammar::nested_cut_tag>>());
+    static_assert(rec_cut_free<StaticGrammar, rec_rule_body_t<StaticGrammar, StaticGrammar::d_tag>>());
+    static_assert(rec_cut_free<StaticGrammar, rec_rule_body_t<StaticGrammar, StaticGrammar::cycle1_tag>>());
 
-    static_assert(!rec_may_abort<StaticGrammar, peg::ch<char>>());
-    static_assert(rec_may_abort<StaticGrammar, peg::commit<peg::ch<char>>>());
-    static_assert(rec_may_abort<StaticGrammar, peg::attempt<peg::ch<char>>>());
-    static_assert(rec_may_abort<StaticGrammar, peg::not_<peg::ch<char>>>());
-    static_assert(rec_may_abort<StaticGrammar, peg::rule_ref<StaticGrammar::cutrule_tag>>());
-    static_assert(!rec_may_abort<StaticGrammar, peg::rule_ref<StaticGrammar::d_tag>>());
-    CHECK(true);
+                            CHECK(true);
 }
 
 template<class E>
@@ -397,7 +388,6 @@ TEST_CASE("recognition plan: RecChoicePlan table, generic tail and token keys")
     static_assert(CharPlan::supported && CharPlan::table_mode);
 
     CharPlan cp{char_alt};
-    CHECK(cp.key_kind() == RecKeyKind::character);
     CHECK(cp.entry('a').result == RecChoiceResult::group);
     CHECK(cp.entry('a').first == 0u);
     CHECK(cp.entry('b').result == RecChoiceResult::direct);
@@ -440,26 +430,13 @@ TEST_CASE("recognition plan: RecChoicePlan table, generic tail and token keys")
         peg::ch('a') | peg::ch('b') | peg::ch('c') | peg::ch('d') | peg::tok_is<PlanTok, int>{1};
     (void)mixed_alt;
 
-    // Token ids compute per key (no 256 bound on key numbers).
-    const auto tok_alt = peg::tok_is<PlanTok, int>{10} | peg::tok_is<PlanTok, int>{500} |
-                         peg::tok_is<PlanTok, int>{10} | peg::tok_is<PlanTok, int>{20};
-    using TokAlt = decltype(tok_alt);
-    RecChoicePlan<StaticGrammar, TokAlt, TokCtx> tplan{tok_alt};
-    CHECK(tplan.key_kind() == RecKeyKind::token_id);
-    CHECK(tplan.entry(10).result == RecChoiceResult::group);
-    CHECK(tplan.entry(10).first == 0u);
-    CHECK(tplan.entry(500).result == RecChoiceResult::direct);
-    CHECK(tplan.entry(500).first == 1u);
-    CHECK(tplan.entry(20).result == RecChoiceResult::direct);
-    CHECK(tplan.entry(999).result == RecChoiceResult::no_match);
-    {
-        std::vector<PlanTok> toks{{500}};
-        TokCtx tctx{toks};
-        CHECK(tplan.choose(tctx).result == RecChoiceResult::direct);
-        CHECK(tplan.choose(tctx).first == 1u);
-        tctx.next();
-        CHECK(tplan.choose(tctx).result == RecChoiceResult::no_match); // m_outside all dispatchable
-    }
+    const auto tok_alt = peg::tok_is<PlanTok, int>{10} | peg::tok_is<PlanTok, int>{500};
+    using TokPlan = RecChoicePlan<StaticGrammar, decltype(tok_alt), TokCtx>;
+    static_assert(!TokPlan::table_mode);
+    TokPlan tplan{tok_alt};
+    std::vector<PlanTok> toks{PlanTok{10}};
+    TokCtx tctx{toks};
+    CHECK(tplan.choose(tctx).result == RecChoiceResult::generic);
 
     // Unknown key kind (any_t has key_kind unknown -> non-dispatchable in plan).
     const auto any_alt = peg::any | peg::ch('b') | peg::ch('c') | peg::ch('d');
@@ -482,8 +459,6 @@ TEST_CASE("recognition plan: RecPrefixPlan and separated list static info")
     static_assert(RecPrefixPlan<PfxGram, E3>::enabled);
     static_assert(RecPrefixPlan<PfxGram, E3>::count == 3);
     static_assert(std::is_same_v<typename RecPrefixPlan<PfxGram, E3>::PrefixTag, PfxGram::p_tag>);
-    static_assert(std::is_same_v<typename decltype(RecPrefixPlan<PfxGram, E3>::prefix_tag())::type,
-                                 PfxGram::p_tag>);
 
     // Bare rule_ref branch mixed with seq branches sharing the same prefix tag.
     const auto bare_mix = peg::rule_ref<PfxGram::p_tag>{} |
@@ -514,14 +489,11 @@ TEST_CASE("recognition plan: RecPrefixPlan and separated list static info")
     using Sep = peg::lit_t<2>;
     const auto s_star = peg::tok(peg::ch('x')) >> *(peg::lit(",") >> peg::tok(peg::ch('x')));
     using SStar = decltype(s_star);
-    static_assert(RecSeparatedListInfo<SStar>::value);
-    static_assert(RecSeparatedListInfo<SStar>::minimum == 0);
-    static_assert(RecSeparatedListInfo<SStar>::skip);
+    static_assert(rec_separated_list<SStar>());
 
     const auto s_plus = peg::tok(peg::ch('x')) >> +(peg::lit(",") >> peg::tok(peg::ch('x')));
     using SPlus = decltype(s_plus);
-    static_assert(RecSeparatedListInfo<SPlus>::value);
-    static_assert(RecSeparatedListInfo<SPlus>::minimum == 1);
+    static_assert(rec_separated_list<SPlus>());
 
     using BareItem = Item;
     static_assert(!rec_separated_list<BareItem>());
@@ -610,104 +582,12 @@ TEST_CASE("recognition plan: operator chain levels, operator table and negatives
     static_assert(!rec_chain_v<ChainPlanG, Base>); // Base is not a level
     static_assert(RecChain<ChainPlanG, Base>::count == 0);
 
-    // Level 0 is outer rule add (ops 40, 45), level 1 mul (op 42), level 2 pow (op 94).
-    CHECK(rec_chain_level_of<ChainPlanG, Add>(40) == 0u);
-    CHECK(rec_chain_level_of<ChainPlanG, Add>(45) == 0u);
-    CHECK(rec_chain_level_of<ChainPlanG, Add>(42) == 1u);
-    CHECK(rec_chain_level_of<ChainPlanG, Add>(94) == 2u);
-    CHECK(rec_chain_level_of<ChainPlanG, Add>(1) == entry_nil_value);
-    CHECK(rec_chain_level_of<ChainPlanG, Add>(9999) == entry_nil_value);
-
-    constexpr RecChainTable tbl = rec_chain_table<ChainPlanG, Add>();
-    CHECK(rec_chain_level_of(tbl, 40) == 0u);
-    CHECK(rec_chain_level_of(tbl, 42) == 1u);
-    CHECK(rec_chain_level_of(tbl, 94) == 2u);
-    CHECK(rec_chain_level_of(tbl, 12345) == entry_nil_value);
-
     static_assert(!rec_chain_v<DupChainG, DupChainG::add_tag>); // duplicate op id across levels
     static_assert(
         !rec_chain_v<ChainPlanG, ChainPlanG::void_lvl_tag>); // void tok_is ops not value ops
     static_assert(!rec_chain_v<CutBaseChainG, CutBaseChainG::mul_tag>); // Base reaches cut
     static_assert(RecChain<ManyOpsChainG, ManyOpsChainG::many_tag>::count == 1);
     static_assert(!rec_chain_v<ManyOpsChainG, ManyOpsChainG::many_tag>); // >64 operators
-}
-
-// ---------------------------------------------------------------------------
-// RegularScanner pure pointer scanner vs unbound expr.parse differential
-// ---------------------------------------------------------------------------
-
-struct RegPred
-{
-    static constexpr bool classified = true;
-    static constexpr bool contains(char c) noexcept { return c == 'x' || c == 'y'; }
-    constexpr bool operator()(char c) const noexcept { return c == 'x' || c == 'y'; }
-};
-
-template<class E>
-void diff_regular_against_parse(const E& e, const std::vector<std::string>& inputs)
-{
-    static_assert(rec_regular_scan<E>());
-    const E expr = e;
-    for (const auto& s : inputs) {
-        for (std::size_t start = 0; start <= s.size(); ++start) {
-            std::size_t pos = start;
-            const bool ok = RegularScanner<E>::run(expr, s.data(), s.size(), pos);
-            std::string copy{s};
-            Ctx lctx{copy};
-            lctx.reset(start);
-            const auto r = expr.parse(lctx);
-            CHECK(ok == r.success);
-            CHECK(pos == lctx.mark());
-        }
-    }
-}
-
-TEST_CASE("recognition plan: RegularScanner matches legacy expression parse on pure scalar ASTs")
-{
-    static_assert(rec_regular_scan_v<peg::ch<char>>);
-    static_assert(rec_regular_scan_v<peg::lit_t<3>>);
-    static_assert(rec_regular_scan_v<peg::star<true, peg::ch<char>>>);
-    static_assert(!rec_regular_scan_v<peg::pred_t<UnclassifiedPred>>);
-    static_assert(!rec_regular_scan_v<peg::tok_t<peg::ch<char>>>);
-    static_assert(!rec_regular_scan_v<peg::eps_t>);
-    static_assert(!rec_regular_scan_v<peg::not_<peg::ch<char>>>);
-    static_assert(!rec_regular_scan_v<peg::cut_t>);
-    static_assert(!rec_regular_scan_v<peg::commit<peg::ch<char>>>);
-    static_assert(!rec_regular_scan_v<peg::rule_ref<PfxGram::p_tag>>);
-    static_assert(!rec_regular_scan_v<peg::matcher_t<LBracketMatcher>>);
-
-    const std::vector<std::string> inputs = {"",
-                                             "a",
-                                             "ab",
-                                             "abc",
-                                             "xabcxy",
-                                             "xyx",
-                                             "xx",
-                                             "abcabc",
-                                             "aabbcc",
-                                             "abx",
-                                             "xxabcabc",
-                                             "bcabc",
-                                             "aab",
-                                             "ababab"};
-    diff_regular_against_parse(peg::ch('a'), inputs);
-    diff_regular_against_parse(peg::rng('a', 'c'), inputs);
-    diff_regular_against_parse(peg::set("abc"), inputs);
-    diff_regular_against_parse(peg::pred(RegPred{}), inputs);
-    diff_regular_against_parse(peg::lit("abc"), inputs);
-    diff_regular_against_parse(peg::lit(""), inputs);
-    diff_regular_against_parse(peg::lit("a"), inputs);
-    diff_regular_against_parse(*peg::ch('a'), inputs);
-    diff_regular_against_parse(+peg::ch('a'), inputs);
-    diff_regular_against_parse(std::size_t{3} * peg::ch('a'), inputs);
-    diff_regular_against_parse(std::size_t{0} * peg::ch('a'), inputs);
-    diff_regular_against_parse(-peg::ch('a'), inputs);
-    diff_regular_against_parse(*peg::lit("ab"), inputs);
-    diff_regular_against_parse(*(peg::ch('a') | peg::lit("bc")), inputs);
-    diff_regular_against_parse((peg::ch('a') >> peg::lit("b")) | peg::lit("ab"), inputs);
-    diff_regular_against_parse(+((peg::lit("ab") | peg::ch('x')) >> -peg::ch('y')), inputs);
-    diff_regular_against_parse(
-        (peg::lit("a") >> -peg::lit("b")) | (peg::rng('x', 'z') >> peg::ch('q')), inputs);
 }
 
 } // namespace

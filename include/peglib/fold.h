@@ -312,10 +312,10 @@ struct folder
                   "library's containers, a value leaf with a static fold(), or a rule");
 };
 
-template<bool Skip, class... A, class Ctx>
-struct folder<seq<Skip, A...>, Ctx>
+template<class... A, class Ctx>
+struct folder<seq<A...>, Ctx>
 {
-    static expr_result_t<Ctx, seq<Skip, A...>> run(Ctx& ctx, const auto& node)
+    static expr_result_t<Ctx, seq<A...>> run(Ctx& ctx, const auto& node)
     {
         using Producers = typename node_children<Ctx, typelist<>, A...>::type;
         return fold_seq<Ctx, Producers>::run(ctx, node);
@@ -333,38 +333,38 @@ struct folder<alt<A...>, Ctx>
     }
 };
 
-template<bool Skip, class A, class Ctx>
-struct folder<star<Skip, A>, Ctx>
+template<class A, class Ctx>
+struct folder<star<A>, Ctx>
 {
-    static expr_result_t<Ctx, star<Skip, A>> run(Ctx& ctx, const auto& node)
+    static expr_result_t<Ctx, star<A>> run(Ctx& ctx, const auto& node)
     {
         return fold_rep<A>(ctx, node);
     }
 };
 
-template<bool Skip, class A, class Ctx>
-struct folder<plus<Skip, A>, Ctx>
+template<class A, class Ctx>
+struct folder<plus<A>, Ctx>
 {
-    static expr_result_t<Ctx, plus<Skip, A>> run(Ctx& ctx, const auto& node)
+    static expr_result_t<Ctx, plus<A>> run(Ctx& ctx, const auto& node)
     {
         return fold_rep<A>(ctx, node);
     }
 };
 
-template<bool Skip, class A, class Ctx>
-struct folder<times<Skip, A>, Ctx>
+template<class A, class Ctx>
+struct folder<times<A>, Ctx>
 {
-    static expr_result_t<Ctx, times<Skip, A>> run(Ctx& ctx, const auto& node)
+    static expr_result_t<Ctx, times<A>> run(Ctx& ctx, const auto& node)
     {
         return fold_rep<A>(ctx, node);
     }
 };
 
-template<bool Skip, class A, class Ctx>
-struct folder<opt<Skip, A>, Ctx>
+template<class A, class Ctx>
+struct folder<opt<A>, Ctx>
 {
     // -e: no child (absent) or exactly one.
-    static expr_result_t<Ctx, opt<Skip, A>> run(Ctx& ctx, const auto& node)
+    static expr_result_t<Ctx, opt<A>> run(Ctx& ctx, const auto& node)
     {
         if (node.children.empty()) {
             return std::nullopt;
@@ -392,10 +392,10 @@ struct folder<attempt<A>, Ctx>
     }
 };
 
-template<class G, class Tag, bool Skip, class Ctx>
-struct folder<bound_rule<G, Tag, Skip>, Ctx>
+template<class G, class Tag, class Ctx>
+struct folder<bound_rule<G, Tag>, Ctx>
 {
-    static expr_result_t<Ctx, bound_rule<G, Tag, Skip>> run(Ctx& ctx, const auto& node)
+    static expr_result_t<Ctx, bound_rule<G, Tag>> run(Ctx& ctx, const auto& node)
     {
         return fold_rule<G, Tag, Ctx>(ctx, node);
     }

@@ -60,11 +60,11 @@ struct ProbeGrammar : peg::recognition_grammar<ProbeGrammar>
     };
     RULE(lookahead) { return &ch('a') >> !ch('b') >> ch('a') >> eof; };
     RULE(counted) { return (std::size_t{2} * ch('a') >> -ch('b') >> *digit) >> eof; };
-    RULE(lexed) { return lexeme(num >> num) >> num >> eof; };
+    RULE(lexed) { return (num >> num) >> num >> eof; };
     RULE(term) { return num | (ch('(') >> sum >> ch(')')); };
     RULE(sum) { return term >> *(ch('+') >> term); };
     RULE(list) { return num >> *(ch(',') >> num); };
-    RULE(list_plus) { return num >> +(lexeme(ch(',')) >> num); };
+    RULE(list_plus) { return num >> +((ch(',')) >> num); };
     RULE(pshared) { return num | ident; };
     RULE(factored)
     {

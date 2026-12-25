@@ -68,8 +68,8 @@ consteval auto relax_tag()
                   boxed<decltype(reducer_seed_box<Actions, T>())> || FixedValueActions<Actions>) {
         return Map{};
     } else {
-        using BoundBody = bind_t<G, decltype(T::template body<G>()), true>;
-        using Branches = typename BodyBranches<BoundBody>::type;
+        using Body = rec::rec_rule_body_t<G, T>;
+        using Branches = typename BodyBranches<Body>::type;
         return relax_candidate<T>(Map{}, FirstCandidate<G, T, Branches, Ctx, Actions, Map>::run());
     }
 }
@@ -122,16 +122,16 @@ consteval bool rule_verified()
         return true;
     } else if constexpr (boxed<decltype(reducer_seed_box<Actions, Tag>())>) {
         using SeedR = typename decltype(reducer_seed_box<Actions, Tag>())::type;
-        using BoundBody = bind_t<G, decltype(Tag::template body<G>()), true>;
-        using Branches = typename BodyBranches<BoundBody>::type;
+        using Body = rec::rec_rule_body_t<G, Tag>;
+        using Branches = typename BodyBranches<Body>::type;
         return AllBranchesMatch<G, Tag, Branches, Ctx, Actions, Map, SeedR>::value;
     } else {
         using Found = decltype(find_binding<Tag>(Map{}));
         if constexpr (!boxed<Found>) {
             return false;
         } else {
-            using BoundBody = bind_t<G, decltype(Tag::template body<G>()), true>;
-            using Branches = typename BodyBranches<BoundBody>::type;
+            using Body = rec::rec_rule_body_t<G, Tag>;
+            using Branches = typename BodyBranches<Body>::type;
             return AllBranchesMatch<G, Tag, Branches, Ctx, Actions, Map, typename Found::type>::
                 value;
         }

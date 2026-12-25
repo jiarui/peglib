@@ -1,7 +1,5 @@
 // RecognitionTable: sole owner of rule entries, accepted bodies, memo buckets,
-// active scratch frames, scopes and root identity. Lookup/publish/rewind,
-// cut-floor memo link eviction and seal publication are implemented here;
-// expression recognition lives in recognizer_*.h.
+// active scratch frames, scopes, LR invalidation generations and root identity.
 #pragma once
 
 #include "peglib/recognition_memo.h"
@@ -13,6 +11,7 @@
 #include <cstdint>
 #include <limits>
 #include <stdexcept>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -47,14 +46,6 @@ public:
         return m_items.empty() ? nullptr : m_items.data();
     }
 
-    [[nodiscard]] const Frame& frame(std::size_t depth_from_bottom) const
-    {
-        if (depth_from_bottom >= m_frames.size()) {
-            throw std::out_of_range{"peglib: ScratchStack frame out of range"};
-        }
-        return m_frames[depth_from_bottom];
-    }
-
     const Frame& top_frame() const
     {
         if (m_frames.empty()) {
@@ -69,8 +60,6 @@ public:
             Frame{entry, size(), detail::checked_u32(scope_depth, "peglib: scope depth overflow")});
     }
 
-    // Appends to the innermost open rule frame and returns its body-relative
-    // item position within that frame.
     std::uint32_t push(BodyItem item)
     {
         if (m_frames.empty()) {
@@ -100,8 +89,6 @@ public:
         m_items.resize(new_size);
     }
 
-    // Replaces a placeholder item of the innermost open rule frame; index is
-    // relative to that frame's start, matching push() and body_item_count().
     void set_item(std::uint32_t relative_index, BodyItem item)
     {
         if (m_frames.empty() || relative_index >= size() - m_frames.back().scratch_begin) {
@@ -127,7 +114,7 @@ struct RuleLookup
 {
     EntryRef entry = EntryRef::nil();
     MatchStatus status = MatchStatus::evaluating;
-    bool evaluate = false; // true iff this call opened the entry and owns evaluation
+    bool evaluate = false;
 
     [[nodiscard]] bool owns_evaluation() const noexcept { return evaluate; }
     [[nodiscard]] bool reentrant() const noexcept
@@ -136,9 +123,6 @@ struct RuleLookup
     }
     [[nodiscard]] bool matched() const noexcept { return status == MatchStatus::match; }
 };
-
-struct AuxiliaryData
-{};
 
 class RecognitionTable
 {
@@ -198,60 +182,52 @@ public:
     [[nodiscard]] EntryRef root_ref() const noexcept { return m_root; }
     [[nodiscard]] EntryView root() const noexcept { return view(m_root); }
 
-    [[nodiscard]] EntryRef find_memo(RuleId rule, SkipMode skip, std::size_t position) const
+    [[nodiscard]] EntryRef find_memo(RuleId rule, std::size_t position) const
     {
         const auto pos =
             detail::checked_u32(position, "peglib: memo position exceeds 32-bit range");
-        return m_memo.find(rule, pos, skip, m_entries);
+        return m_memo.find(rule, pos, m_entries);
     }
 
-    // Miss appends an evaluating entry and links it to its bucket in one
-    // transaction, then opens its scratch frame. Done hit and evaluating
-    // reentry open no frame and return evaluate=false. On a match hit m_position
-    // becomes entry.source_end (the position the caller resumes input at after
-    // adopting the memoized match) and table.mark() agrees with it; on failure
-    // or reentry hits m_position stays position. When no rule frame is open, a
-    // matched hit also publishes m_root = found and a non-match clears m_root
-    // to nil, matching miss -> succeed / fail on an outermost rule. Inside an
-    // open outer rule m_root is left for that rule's own completion.
-    RuleLookup lookup_or_open(RuleId rule, SkipMode skip, std::size_t position)
+    // Ordinary memo lookup / evaluation frame open. Completed non-lr_seed hits
+    // below a recorded invalidation threshold are unlinked before any position
+    // or root side effect, so stale sibling answers are never served.
+    RuleLookup lookup_or_open(RuleId rule, std::size_t position)
     {
         if (rule.is_nil()) {
             throw std::invalid_argument{"peglib: lookup_or_open on nil RuleId"};
         }
         const Offset begin = detail::checked_u32(position, "peglib: position exceeds 32-bit range");
-        if (EntryRef found = m_memo.find(rule, begin, skip, m_entries); !found.is_nil()) {
-            const RecognitionEntry& entry = m_entries[found.value()];
-            const MatchStatus status = status_of(entry.flags);
-            if (m_scratch.open_rule_count() == 0) {
-                m_root = status == MatchStatus::match ? found : EntryRef::nil();
+        if (EntryRef found = m_memo.find(rule, begin, m_entries); !found.is_nil()) {
+            if (stale_memo_entry(found, position)) {
+                unlink_from_memo(found);
+            } else {
+                const RecognitionEntry& entry = m_entries[found.value()];
+                const MatchStatus status = status_of(entry.flags);
+                if (m_scratch.open_rule_count() == 0) {
+                    m_root = status == MatchStatus::match ? found : EntryRef::nil();
+                }
+                m_position = status == MatchStatus::match
+                                 ? static_cast<std::size_t>(entry.source_end)
+                                 : position;
+                return RuleLookup{found, status, false};
             }
-            m_position = status == MatchStatus::match ? static_cast<std::size_t>(entry.source_end)
-                                                      : position;
-            return RuleLookup{found, status, false};
-        }
-        if (m_entries.size() >= max_recognition_offset) {
-            throw std::length_error{"peglib: entry storage exceeds 32-bit capacity"};
         }
 
-        EntryFlags flags = with_status(EntryFlags::none, MatchStatus::evaluating);
-        if (skip == SkipMode::skip) {
-            flags |= EntryFlags::skip;
-        }
         const bool outermost = m_scratch.open_rule_count() == 0;
-        m_entries.push_back(RecognitionEntry{begin, begin, 0, 0, EntryRef::nil(), rule, flags});
-        const EntryRef ref{static_cast<std::size_t>(m_entries.size() - 1)};
+        const EntryRef ref =
+            append_entry(rule, begin, with_status(EntryFlags::none, MatchStatus::evaluating));
         try {
             m_scratch.open(ref, m_scopes.depth());
         } catch (...) {
-            m_entries.pop_back();
+            rollback_appended_entry(ref);
             throw;
         }
         try {
             m_memo.link(ref, m_entries);
         } catch (...) {
             m_scratch.close_innermost();
-            m_entries.pop_back();
+            rollback_appended_entry(ref);
             throw;
         }
 
@@ -262,9 +238,111 @@ public:
         return RuleLookup{ref, MatchStatus::evaluating, true};
     }
 
-    // Publishes match in place and moves the current frame's BodyItems into
-    // BodyStorage. The caller records a child match in its parent frame with
-    // push_child(returned_ref) after this returns.
+    // Appends an unlinked evaluating LR candidate with its own scratch frame.
+    // It never enters the memo and never changes m_root.
+    EntryRef open_lr_candidate(RuleId rule, std::size_t position)
+    {
+        if (rule.is_nil()) {
+            throw std::invalid_argument{"peglib: open_lr_candidate on nil RuleId"};
+        }
+        const Offset begin =
+            detail::checked_u32(position, "peglib: position exceeds 32-bit range");
+        const EntryRef ref =
+            append_entry(rule, begin, with_status(EntryFlags::none, MatchStatus::evaluating));
+        try {
+            m_scratch.open(ref, m_scopes.depth());
+        } catch (...) {
+            rollback_appended_entry(ref);
+            throw;
+        }
+        m_position = position;
+        return ref;
+    }
+
+    // Atomically replaces the bucket position of old_best with published
+    // new_best (match or abort), moving memo_linked and lr_seed. Never touches
+    // m_position; the caller synchronizes rctx/input position afterwards.
+    void replace_memo(EntryRef old_best, EntryRef new_best)
+    {
+        m_memo.replace(old_best, new_best, m_entries);
+        refresh_entry_round(new_best);
+    }
+
+    void set_lr_flag(EntryRef ref, EntryFlags flag, bool on) noexcept
+    {
+        if (on) {
+            m_entries[ref.value()].flags |= flag;
+        } else {
+            m_entries[ref.value()].flags &= ~flag;
+        }
+    }
+
+    void mark_lr_anchor(EntryRef ref) noexcept
+    {
+        m_entries[ref.value()].flags |= EntryFlags::lr_seed;
+        m_entries[ref.value()].flags &= ~EntryFlags::lr_reentered;
+    }
+
+    void mark_lr_reentered(EntryRef ref) noexcept
+    {
+        m_entries[ref.value()].flags |= EntryFlags::lr_reentered;
+    }
+
+    void end_lr_head(EntryRef best) noexcept
+    {
+        m_entries[best.value()].flags &= ~(EntryFlags::lr_seed | EntryFlags::lr_reentered);
+        refresh_entry_round(best);
+    }
+
+    void refresh_entry_round(EntryRef ref) noexcept
+    {
+        if (!m_entry_round.empty()) {
+            m_entry_round[ref.value()] = m_lr_round;
+        }
+    }
+
+    // Records a sibling-memo invalidation threshold at pos. Allocates on first
+    // use or on a new map key; callers run inside a head scope and the outer
+    // recognize_into_table catch resets the table and summaries on failure.
+    void note_invalidation(std::size_t position)
+    {
+        const auto pos = detail::checked_u32(
+            position, "peglib: invalidation position exceeds 32-bit range");
+        ++m_lr_round;
+        if (m_entry_round.empty()) {
+            m_entry_round.assign(m_entries.size(), 0);
+        }
+        m_invalidated_from[pos] = m_lr_round;
+        if (position < m_min_invalidated_pos) {
+            m_min_invalidated_pos = position;
+        }
+    }
+
+    void set_root_ref(EntryRef ref)
+    {
+        if (!ref.is_nil()) {
+            check_ref(ref);
+            if (status_of(m_entries[ref.value()].flags) != MatchStatus::match) {
+                throw std::logic_error{"peglib: set_root_ref requires a matched entry or nil"};
+            }
+        }
+        m_root = ref;
+    }
+
+    void push_lr_head_start(std::size_t position)
+    {
+        m_lr_head_starts.push_back(
+            detail::checked_u32(position, "peglib: LR head position exceeds 32-bit range"));
+    }
+
+    void pop_lr_head_start() noexcept
+    {
+        assert(!m_lr_head_starts.empty());
+        m_lr_head_starts.pop_back();
+    }
+
+    [[nodiscard]] std::size_t lr_head_count() const noexcept { return m_lr_head_starts.size(); }
+
     EntryRef succeed(EntryRef ref, std::size_t end)
     {
         check_innermost(ref);
@@ -315,8 +393,6 @@ public:
         return ref;
     }
 
-    // Appends a direct body item to the innermost open rule frame and returns
-    // its body-relative position in that frame.
     std::uint32_t push_body(BodyItem item) { return m_scratch.push(item); }
 
     std::uint32_t push_child(EntryRef child)
@@ -341,8 +417,6 @@ public:
 
     void set_position(std::size_t position) noexcept { m_position = position; }
 
-    // Restores scratch, scope depth and position. Never shrinks EntryStorage or
-    // BodyStorage and never overwrites a memo-linked entry.
     void rewind(Mark mark_value)
     {
         if (mark_value.scratch_size > m_scratch.size()) {
@@ -357,19 +431,13 @@ public:
     }
 
     void open_scope(ScopeKind kind) { open_scope(kind, m_position); }
-
     void open_scope(ScopeKind kind, std::size_t position)
     {
         m_scopes.push(kind, position, cut_boundary());
     }
-
     void close_scope() { m_scopes.pop(); }
-
-    // Non-throwing close for scope guards that track their own open count.
     void close_scope_noexcept() noexcept { m_scopes.pop_noexcept(); }
 
-    // Body-relative size of the innermost open rule frame's scratch items
-    // (0 when no rule frame is open).
     [[nodiscard]] std::uint32_t body_item_count() const noexcept
     {
         return m_scratch.open_rule_count() == 0
@@ -378,19 +446,11 @@ public:
                                                 m_scratch.frames().back().scratch_begin);
     }
 
-    // Replaces one BodyItem in the innermost open rule frame by its
-    // body-relative index (used to patch choice/optional/repetition/group
-    // placeholder headers in place once their ranges are known).
     void set_scratch_item(std::uint32_t relative_index, BodyItem item)
     {
         m_scratch.set_item(relative_index, item);
     }
 
-    // Cut/floor state uses the innermost open rule's entry scope depth as cut
-    // boundary, so a child rule's cut never arms a caller's commit across the
-    // rule boundary. Bucket-link sweeps run amortized on floor advances
-    // (cut / iteration_matched), never per rule lookup, so raw table-level
-    // callers that query below the current floor between sweeps are unaffected.
     void cut()
     {
         m_scopes.apply_cut(true, cut_boundary());
@@ -408,18 +468,14 @@ public:
 
     [[nodiscard]] std::size_t lowest_reach() const noexcept
     {
-        return m_scopes.lowest_reach(m_position);
+        const std::size_t base = m_scopes.lowest_reach(m_position);
+        if (m_lr_head_starts.empty()) {
+            return base;
+        }
+        const auto it = std::min_element(m_lr_head_starts.begin(), m_lr_head_starts.end());
+        return std::min(base, static_cast<std::size_t>(*it));
     }
 
-    // Drops memo bucket links strictly below lowest_reach() while keeping
-    // entries, bodies and answer fields intact. Protected links: every open
-    // frame entry, evaluating entries, lr_seed entries, m_root and every child
-    // EntryRef present in active scratch frames. Protected EntryRefs are
-    // collected, sorted and deduplicated before any bucket chain is modified,
-    // so any vector growth from child items also finishes before links are
-    // touched and a failed allocation leaves all links untouched. Reserve
-    // covers root and open frames only so large leaf/group runs do not inflate
-    // the temporary buffer. Returns the number of links removed.
     std::size_t sweep_memo_below_floor()
     {
         const std::size_t floor = lowest_reach();
@@ -449,9 +505,6 @@ public:
         return removed;
     }
 
-    // Removes an entry from memo buckets without changing its answer. Used by
-    // rule exception cleanup after publishing a synthetic fail so a later
-    // reuse of the same table never serves that exception-interrupted answer.
     void unlink_from_memo(EntryRef ref)
     {
         if (ref.is_nil() || static_cast<std::size_t>(ref.value()) >= m_entries.size()) {
@@ -466,16 +519,28 @@ public:
         }
     }
 
-    // Publishes a compact table containing only entries and bodies reachable
-    // from a matched root via child BodyItems. Memo buckets, scratch frames,
-    // scopes and unreachable speculative entries are dropped. Body-internal
-    // indices stay valid because bodies are relocated as contiguous slices.
-    // Defined inline after the class body.
+    void clear_memo() noexcept
+    {
+        m_memo.clear(m_entries);
+        m_entries.clear();
+        m_body.clear();
+        m_scratch.clear();
+        m_scopes.clear();
+        m_lr_head_starts.clear();
+        m_entry_round.clear();
+        m_invalidated_from.clear();
+        m_min_invalidated_pos = npos;
+        m_lr_round = 0;
+        m_root = EntryRef::nil();
+        m_swept_memo_links = 0;
+    }
+
     RecognitionTable seal(EntryRef root) &&;
 
     [[nodiscard]] bool invariants_hold() const
     {
-        if (!m_memo.invariants_hold(m_entries)) {
+        if (!m_memo.invariants_hold(m_entries) ||
+            (!m_entry_round.empty() && m_entry_round.size() != m_entries.size())) {
             return false;
         }
         std::vector<std::uint8_t> live_frames(m_entries.size(), 0);
@@ -492,7 +557,7 @@ public:
             } else if (e.body_count != 0) {
                 return false;
             }
-            if (status == MatchStatus::evaluating && has_flag(e.flags, EntryFlags::memo_linked)) {
+            if (status == MatchStatus::evaluating) {
                 ++live_evaluating;
             }
         }
@@ -529,7 +594,55 @@ public:
     }
 
 private:
-    // Same amortized doubling-plus-slack schedule as Context (2 * m_swept + 64).
+    static constexpr std::size_t npos = static_cast<std::size_t>(-1);
+
+    EntryRef append_entry(RuleId rule, Offset begin, EntryFlags flags)
+    {
+        if (m_entries.size() >= max_recognition_offset) {
+            throw std::length_error{"peglib: entry storage exceeds 32-bit capacity"};
+        }
+        m_entries.push_back(
+            RecognitionEntry{begin, begin, 0, 0, EntryRef::nil(), rule, flags});
+        const EntryRef ref{static_cast<std::size_t>(m_entries.size() - 1)};
+        if (!m_entry_round.empty()) {
+            try {
+                m_entry_round.push_back(m_lr_round);
+            } catch (...) {
+                m_entries.pop_back();
+                throw;
+            }
+        }
+        return ref;
+    }
+
+    void rollback_appended_entry(EntryRef ref) noexcept
+    {
+        assert(!m_entries.empty() && ref.value() == m_entries.size() - 1);
+        (void)ref;
+        m_entries.pop_back();
+        if (!m_entry_round.empty()) {
+            m_entry_round.pop_back();
+        }
+    }
+
+    [[nodiscard]] bool stale_memo_entry(EntryRef ref, std::size_t position) const noexcept
+    {
+        if (m_invalidated_from.empty() || position < m_min_invalidated_pos) {
+            return false;
+        }
+        const RecognitionEntry& e = m_entries[ref.value()];
+        if (status_of(e.flags) == MatchStatus::evaluating ||
+            has_flag(e.flags, EntryFlags::lr_seed)) {
+            return false;
+        }
+        const auto it = m_invalidated_from.find(e.source_begin);
+        if (it == m_invalidated_from.end()) {
+            return false;
+        }
+        const std::uint32_t round = m_entry_round.empty() ? 0 : m_entry_round[ref.value()];
+        return round < it->second;
+    }
+
     void maybe_sweep_memo()
     {
         if (m_memo.size() >= 2 * m_swept_memo_links + 64) {
@@ -567,100 +680,18 @@ private:
     MemoBuckets m_memo;
     ScratchStack m_scratch;
     ScopeStack m_scopes;
-    [[no_unique_address]] AuxiliaryData m_auxiliary;
+    std::vector<std::uint32_t> m_lr_head_starts;
+    std::vector<std::uint32_t> m_entry_round;
+    std::unordered_map<std::uint32_t, std::uint32_t> m_invalidated_from;
+    std::size_t m_min_invalidated_pos = npos;
+    std::uint32_t m_lr_round = 0;
     EntryRef m_root = EntryRef::nil();
     std::size_t m_position = 0;
     std::size_t m_swept_memo_links = 0;
 };
 
-// Entry bodies form a DAG by construction: push_child only records entries
-// already in match state, bodies are immutable once published and rewind never
-// touches m_entries/m_body. seal therefore needs no recursion or cycle state:
-// (1) mark reachable entries via a non-nil remap slot (todo dedups on push),
-// (2) assign dense new refs in old-index order and reserve exact storage,
-// (3) copy entries and contiguous bodies, remapping only child EntryRefs.
-// Only status and skip flags survive; memo/scratch/scopes stay default-empty.
-inline RecognitionTable RecognitionTable::seal(EntryRef root) &&
-{
-    check_ref(root);
-    if (status_of(entry(root).flags) != MatchStatus::match) {
-        throw std::invalid_argument{"peglib: seal requires a matched root entry"};
-    }
-
-    std::vector<EntryRef> remap(m_entries.size(), EntryRef::nil());
-    std::vector<EntryRef> todo{root};
-    remap[root.value()] = root;
-    while (!todo.empty()) {
-        const EntryRef cur = todo.back();
-        todo.pop_back();
-        const RecognitionEntry& e = m_entries[cur.value()];
-        const std::size_t end = static_cast<std::size_t>(e.body_begin) + e.body_count;
-        for (std::size_t j = e.body_begin; j < end; ++j) {
-            const BodyItem& item = m_body[j];
-            if (item.kind() != BodyItemKind::child) {
-                continue;
-            }
-            const EntryRef child = item.child_ref();
-            if (static_cast<std::size_t>(child.value()) >= m_entries.size()) {
-                throw std::logic_error{"peglib: child EntryRef out of range during seal"};
-            }
-            if (remap[child.value()].is_nil()) {
-                remap[child.value()] = child;
-                todo.push_back(child);
-            }
-        }
-    }
-
-    RecognitionTable out;
-    std::size_t next = 0;
-    std::size_t body_total = 0;
-    for (std::size_t i = 0; i < m_entries.size(); ++i) {
-        if (!remap[i].is_nil()) {
-            remap[i] = EntryRef{next};
-            ++next;
-            body_total += m_entries[i].body_count;
-        }
-    }
-    out.m_entries.reserve(next);
-    out.m_body.reserve(body_total);
-
-    for (std::size_t i = 0; i < m_entries.size(); ++i) {
-        if (remap[i].is_nil()) {
-            continue;
-        }
-        const RecognitionEntry& src = m_entries[i];
-        const ItemIndex body_begin =
-            detail::checked_u32(out.m_body.size(), "peglib: sealed body index overflow");
-        const EntryFlags flags = src.flags & (EntryFlags::status_mask | EntryFlags::skip);
-        out.m_entries.push_back(RecognitionEntry{src.source_begin,
-                                                 src.source_end,
-                                                 body_begin,
-                                                 src.body_count,
-                                                 EntryRef::nil(),
-                                                 src.rule,
-                                                 flags});
-        const std::size_t first = src.body_begin;
-        const std::size_t last = first + src.body_count;
-        for (std::size_t j = first; j < last; ++j) {
-            const BodyItem& item = m_body[j];
-            if (item.kind() == BodyItemKind::child) {
-                out.m_body.push_back(BodyItem::child(remap[item.child_ref().value()]));
-            } else {
-                out.m_body.push_back(item);
-            }
-        }
-    }
-
-    out.m_root = remap[root.value()];
-    out.m_position = static_cast<std::size_t>(m_entries[root.value()].source_end);
-    return out;
-}
-
 static_assert(sizeof(RecognitionTable::Mark) == sizeof(std::size_t) + 2 * sizeof(std::uint32_t));
 
-// Input position lives in InputContext; table-only rewind restores table
-// scratch/scopes, and RecognizerContext::rewind restores both atomically with
-// respect to validation errors.
 template<class InputContext>
 struct RecognizerContext
 {
@@ -680,12 +711,16 @@ struct RecognizerContext
         input->reset(mark_value.input_position);
     }
 
-    void cut() { table->cut(); }
+    void cut()
+    {
+        table->cut();
+        if constexpr (requires { input->rec_release_before(std::size_t{}); }) {
+            input->rec_release_before(table->lowest_reach());
+        }
+    }
     [[nodiscard]] bool cut_active() const noexcept { return table->cut_active(); }
     [[nodiscard]] bool cut_here() const noexcept { return table->cut_here(); }
 
-    // Synchronizing helpers: every position write updates input and table
-    // m_position together so input->mark() == table->position() always holds.
     [[nodiscard]] std::size_t position() const noexcept { return input->mark(); }
     void set_position(std::size_t pos)
     {
@@ -702,10 +737,18 @@ struct RecognizerContext
     void close_scope() { table->close_scope(); }
     void iteration_matched(std::size_t end)
     {
+        const std::size_t before = table->memo_buckets().size();
         table->iteration_matched(end);
         input->reset(end);
+        if (table->memo_buckets().size() < before) {
+            if constexpr (requires { input->rec_release_before(std::size_t{}); }) {
+                input->rec_release_before(table->lowest_reach());
+            }
+        }
     }
     [[nodiscard]] std::size_t lowest_reach() const noexcept { return table->lowest_reach(); }
 };
 
 } // namespace peg
+
+#include "peglib/recognition_table_seal.h"

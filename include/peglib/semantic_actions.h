@@ -9,7 +9,6 @@
 // SemBodyCursor used by both runtime reducers.
 #pragma once
 
-#include "peglib/grammar.h"
 #include "peglib/recognition_entry.h"
 
 #include <concepts>

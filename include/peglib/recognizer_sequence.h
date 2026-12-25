@@ -1,6 +1,5 @@
-// Sequence, predicates, lexeme, commit and attempt recognition.
-// All combinators restore input, table position and innermost scratch on
-// fail/abort, and never let scopes leak to their caller.
+// Sequence, predicates, commit and attempt recognition. All combinators restore
+// input, table position, scratch and scopes on fail/abort.
 #pragma once
 
 #include "peglib/recognizer_scan.h"
@@ -10,24 +9,39 @@
 namespace peg::detail::rec
 {
 
-template<class G, bool Skip, bool Build, SeqExpr E, class Ctx>
+template<class Ctx>
+struct QuietFailureGuard
+{
+    Ctx* input;
+
+    explicit QuietFailureGuard(Ctx* in) : input{in}
+    {
+        if constexpr (requires { input->quiet_failures(); }) {
+            input->quiet_failures();
+        }
+    }
+    QuietFailureGuard(const QuietFailureGuard&) = delete;
+    QuietFailureGuard& operator=(const QuietFailureGuard&) = delete;
+
+    ~QuietFailureGuard()
+    {
+        if constexpr (requires { input->unquiet_failures(); }) {
+            input->unquiet_failures();
+        }
+    }
+};
+
+template<class G, bool Build, SeqExpr E, class Ctx>
 MatchStatus recognize_seq_expr(peg::RecognizerContext<Ctx>& rctx, const E& e)
 {
     const auto entry_mark = rctx.mark();
     MatchStatus status = MatchStatus::match;
-    std::size_t index = 0;
     e.map_children([&](const auto&... kids) {
         auto step = [&](const auto& kid) {
-            const std::size_t i = index++;
             if (status != MatchStatus::match) {
                 return;
             }
-            if constexpr (Skip) {
-                if (i > 0) {
-                    run_joint_skipper(*rctx.input);
-                }
-            }
-            status = recognize_expr<G, Skip, Build>(rctx, kid);
+            status = recognize_expr<G, Build>(rctx, kid);
             if (status != MatchStatus::match) {
                 rctx.rewind(entry_mark);
             }
@@ -37,15 +51,21 @@ MatchStatus recognize_seq_expr(peg::RecognizerContext<Ctx>& rctx, const E& e)
     return status;
 }
 
-template<class G, bool Skip, bool Build, bool Negate, class Kid, class Ctx>
+template<class G, bool Build, bool Negate, class Kid, class Ctx>
 MatchStatus recognize_predicate(peg::RecognizerContext<Ctx>& rctx, const Kid& kid)
 {
     const auto entry_mark = rctx.mark();
     ScopeDepthGuard scope_guard{*rctx.table};
     rctx.open_scope(ScopeKind::pred);
-    const MatchStatus inner = recognize_expr<G, Skip, Build>(rctx, kid);
-    // Predicates rewind input and discard all inner scratch BodyItems whatever
-    // the result; inner abort still propagates unchanged.
+    MatchStatus inner = MatchStatus::fail;
+    if constexpr (Negate) {
+        {
+            QuietFailureGuard<Ctx> quiet{rctx.input};
+            inner = recognize_expr<G, Build>(rctx, kid);
+        }
+    } else {
+        inner = recognize_expr<G, Build>(rctx, kid);
+    }
     rctx.rewind(entry_mark);
     scope_guard.release();
     if (inner == MatchStatus::abort) {
@@ -58,38 +78,30 @@ MatchStatus recognize_predicate(peg::RecognizerContext<Ctx>& rctx, const Kid& ki
     }
 }
 
-template<class G, bool Skip, bool Build, NotExpr E, class Ctx>
+template<class G, bool Build, NotExpr E, class Ctx>
 MatchStatus recognize_not_expr(peg::RecognizerContext<Ctx>& rctx, const E& e)
 {
-    return recognize_predicate<G, Skip, Build, true>(rctx, e.kid);
+    return recognize_predicate<G, Build, true>(rctx, e.kid);
 }
 
-template<class G, bool Skip, bool Build, AndExpr E, class Ctx>
+template<class G, bool Build, AndExpr E, class Ctx>
 MatchStatus recognize_and_expr(peg::RecognizerContext<Ctx>& rctx, const E& e)
 {
-    return recognize_predicate<G, Skip, Build, false>(rctx, e.kid);
+    return recognize_predicate<G, Build, false>(rctx, e.kid);
 }
 
-template<class G, bool Skip, bool Build, LexemeExpr E, class Ctx>
-MatchStatus recognize_lexeme_expr(peg::RecognizerContext<Ctx>& rctx, const E& e)
-{
-    return recognize_expr<G, false, Build>(rctx, e.kid);
-}
-
-template<class G, bool Skip, bool Build, CommitExpr E, class Ctx>
+template<class G, bool Build, CommitExpr E, class Ctx>
 MatchStatus recognize_commit_expr(peg::RecognizerContext<Ctx>& rctx, const E& e)
 {
     const auto entry_mark = rctx.mark();
     ScopeDepthGuard scope_guard{*rctx.table};
     rctx.open_scope(ScopeKind::commit);
-    MatchStatus status = recognize_expr<G, Skip, Build>(rctx, e.kid);
+    MatchStatus status = recognize_expr<G, Build>(rctx, e.kid);
     if (status == MatchStatus::match) {
-        // A successful commit drops its own cut flag for its caller.
         rctx.close_scope();
         scope_guard.release();
         return MatchStatus::match;
     }
-    // Check cut_active() while commit scope is still on the stack.
     if (status == MatchStatus::fail && rctx.table->cut_active()) {
         status = MatchStatus::abort;
     }
@@ -98,19 +110,18 @@ MatchStatus recognize_commit_expr(peg::RecognizerContext<Ctx>& rctx, const E& e)
     return status;
 }
 
-template<class G, bool Skip, bool Build, AttemptExpr E, class Ctx>
+template<class G, bool Build, AttemptExpr E, class Ctx>
 MatchStatus recognize_attempt_expr(peg::RecognizerContext<Ctx>& rctx, const E& e)
 {
     const auto entry_mark = rctx.mark();
     ScopeDepthGuard scope_guard{*rctx.table};
     rctx.open_scope(ScopeKind::attempt);
-    const MatchStatus status = recognize_expr<G, Skip, Build>(rctx, e.kid);
+    const MatchStatus status = recognize_expr<G, Build>(rctx, e.kid);
     if (status == MatchStatus::match) {
         rctx.close_scope();
         scope_guard.release();
         return MatchStatus::match;
     }
-    // attempt is the only explicit Abort -> Fail downgrade.
     rctx.rewind(entry_mark);
     scope_guard.release();
     return MatchStatus::fail;

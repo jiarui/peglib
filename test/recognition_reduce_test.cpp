@@ -11,7 +11,7 @@
 #include <utility>
 #include <vector>
 
-#include <peglib.h>
+#include <peglib/core.h>
 #include <peglib/parse.h>
 
 namespace
@@ -410,7 +410,7 @@ struct ShapeG : peg::recognition_grammar<ShapeG>
     RULE(nested_wrap) { return commit(num >> ch(',') >> num) >> tok(';'); };
     RULE(anchor_long, long long) { return num; };
     RULE(anchor_parent) { return anchor_long >> ch(',') >> num; };
-    RULE(lex_wrap) { return lexeme(num >> ch(',') >> num); };
+    RULE(lex_wrap) { return (num >> ch(',') >> num); };
     RULE(match_leaf)
     {
         return matcher([](auto& c, peg::Span at) -> std::optional<peg::Span> {
@@ -837,7 +837,6 @@ TEST_CASE("recognition R2: seal drops speculative entries, keeps shared bodies a
     }
     REQUIRE(!sub0_ref.is_nil());
     const EntryRef root_before = work.root_ref();
-    const bool root_skip_before = work.view(root_before).skipped();
     CHECK(root_before.value() == 0u); // root entry was opened first in working table
 
     RecognitionTable sealed = std::move(work).seal(root_before);
@@ -853,8 +852,7 @@ TEST_CASE("recognition R2: seal drops speculative entries, keeps shared bodies a
     for (std::size_t i = 0; i < sealed.entry_count(); ++i) {
         const EntryView ev = sealed.view(EntryRef{i});
         CHECK(ev.status() == MatchStatus::match);
-        CHECK(!has_flag(ev.flags(), EntryFlags::memo_linked));
-        CHECK(!has_flag(ev.flags(), EntryFlags::memo_pinned));
+        CHECK(!has_flag(sealed.entries()[i].flags, EntryFlags::memo_linked));
         if (ev.rule() == grammar_rule_id<SealG, SealG::junk_tag>() ||
             ev.rule() == grammar_rule_id<SealG, SealG::bad_tag>()) {
             ++junk_or_bad;
@@ -866,7 +864,6 @@ TEST_CASE("recognition R2: seal drops speculative entries, keeps shared bodies a
     CHECK(sealed_root.valid());
     CHECK(sealed_root.span().start == 0u);
     CHECK(sealed_root.span().end == 2u);
-    CHECK(sealed_root.skipped() == root_skip_before);
     CHECK(sealed_root.body_count() == 5u); // 1 choice header + 4 child items
 
     const EntryView body_root = sealed_root;

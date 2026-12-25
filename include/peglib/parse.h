@@ -14,6 +14,7 @@
 // <peglib/parse.h> remains opt-in and is not included by <peglib.h>.
 #pragma once
 
+#include "peglib/grammar.h"
 #include "peglib/recognizer_rule.h"
 #include "peglib/semantic_reduce_typed.h"
 #include "peglib/semantic_reduce_value.h"
@@ -251,12 +252,6 @@ struct recognition_leaves
     }
 
     template<class E>
-    static constexpr auto lexeme(E e)
-    {
-        return ::peg::lexeme(e);
-    }
-
-    template<class E>
     static constexpr auto commit(E e)
     {
         return ::peg::commit(e);
@@ -314,10 +309,8 @@ public:
         return ::peg::parse_recognition<Derived, Tag>(ctx, actions);
     }
 
-    // R1 supports diag_none contexts only (R3 widens this constraint as
-    // full/single diagnostics land); internal static_assert stays as backstop.
     template<class Ctx>
-        requires(requires { Derived::_peg_start; }) && detail::rec::DiagNoneContext<Ctx>
+        requires(requires { Derived::_peg_start; })
     static bool recognize(Ctx& ctx)
     {
         using Tag = typename decltype(Derived::_peg_start)::tag;
@@ -326,7 +319,7 @@ public:
     }
 
     template<class Tag, class Ctx>
-        requires detail::GrammarRuleTag<Derived, Tag> && detail::rec::DiagNoneContext<Ctx>
+        requires detail::GrammarRuleTag<Derived, Tag>
     static bool recognize(rule_ref<Tag>, Ctx& ctx)
     {
         RecognitionTable table;

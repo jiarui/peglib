@@ -468,11 +468,6 @@ struct grammar
         return ::peg::matcher(f);
     }
     template<class E>
-    static constexpr auto lexeme(E e)
-    {
-        return ::peg::lexeme(e);
-    }
-    template<class E>
     static constexpr auto commit(E e)
     {
         return ::peg::commit(e);

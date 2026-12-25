@@ -39,24 +39,22 @@ struct rule_ref;
 // first: a parameter pack has to be the last parameter of a class template
 // (seq<A..., Skip> is ill-formed). The binding sets it: true, and false below
 // lexeme(e).
-template<bool Skip, class... A>
+template<class... A>
 struct seq;
 template<class... A>
 struct alt;
-template<bool Skip, class A>
+template<class A>
 struct star;
-template<bool Skip, class A>
+template<class A>
 struct plus;
-template<bool Skip, class A>
+template<class A>
 struct opt;
-template<bool Skip, class A>
+template<class A>
 struct times;
 template<class A>
 struct not_;
 template<class A>
 struct and_;
-template<class A>
-struct lexeme;
 template<class A>
 struct commit;
 template<class A>
@@ -75,6 +73,84 @@ struct typelist
 {
     static constexpr std::size_t size = sizeof...(Ts);
 };
+
+template<std::size_t I, class... Ts>
+struct ListAtImpl;
+template<class T, class... Ts>
+struct ListAtImpl<0, T, Ts...>
+{
+    using type = T;
+};
+template<std::size_t I, class T, class... Ts>
+struct ListAtImpl<I, T, Ts...>
+{
+    using type = typename ListAtImpl<I - 1, Ts...>::type;
+};
+template<std::size_t I, class List>
+struct ListAt;
+template<std::size_t I, class... Ts>
+struct ListAt<I, typelist<Ts...>>
+{
+    using type = typename ListAtImpl<I, Ts...>::type;
+};
+template<std::size_t I, class List>
+using list_at_t = typename ListAt<I, List>::type;
+
+template<class H, class List>
+struct PrependList;
+template<class H, class... Ts>
+struct PrependList<H, typelist<Ts...>>
+{
+    using type = typelist<H, Ts...>;
+};
+template<class H, class List>
+using prepend_list_t = typename PrependList<H, List>::type;
+
+template<class A, class B>
+struct ConcatTwo;
+template<class... A, class... B>
+struct ConcatTwo<typelist<A...>, typelist<B...>>
+{
+    using type = typelist<A..., B...>;
+};
+template<class A, class B>
+using concat_two_t = typename ConcatTwo<A, B>::type;
+
+template<class... Lists>
+struct ConcatLists;
+template<>
+struct ConcatLists<>
+{
+    using type = typelist<>;
+};
+template<class Head, class... Tail>
+struct ConcatLists<Head, Tail...>
+{
+    using type = concat_two_t<Head, typename ConcatLists<Tail...>::type>;
+};
+template<class... Lists>
+using concat_lists_t = typename ConcatLists<Lists...>::type;
+
+template<class T, class List>
+struct ListContains;
+template<class T, class... Ts>
+struct ListContains<T, typelist<Ts...>> : std::bool_constant<(std::is_same_v<T, Ts> || ...)>
+{};
+
+template<class T, class List, bool = ListContains<T, List>::value>
+struct AddUniqueList;
+template<class T, class List>
+struct AddUniqueList<T, List, true>
+{
+    using type = List;
+};
+template<class T, class List>
+struct AddUniqueList<T, List, false>
+{
+    using type = prepend_list_t<T, List>;
+};
+template<class T, class List>
+using add_unique_list_t = typename AddUniqueList<T, List>::type;
 
 // Append T unless it is void.
 template<class List, class T>
@@ -217,37 +293,34 @@ struct SeparatedListShape
     static constexpr bool value = false;
 };
 
-template<bool Skip, class Item, bool TailSkip, class Tail>
+template<class Item, class Tail>
 struct SeparatedListTailShape
 {
     static constexpr bool value = false;
 };
 
-template<bool Skip, class Item, bool TailSkip, class Sep, class TailItem>
-struct SeparatedListTailShape<Skip, Item, TailSkip, star<TailSkip, seq<Skip, Sep, TailItem>>>
+template<class Item, class Sep, class TailItem>
+struct SeparatedListTailShape<Item, star<seq<Sep, TailItem>>>
 {
-    static constexpr bool value = TailSkip == Skip && std::is_same_v<Item, TailItem>;
-    static constexpr bool skip = Skip;
+    static constexpr bool value = std::is_same_v<Item, TailItem>;
     using ItemType = Item;
     using Separator = Sep;
-    using Suffix = seq<Skip, Sep, TailItem>;
+    using Suffix = seq<Sep, TailItem>;
     static constexpr std::size_t minimum = 0;
 };
 
-template<bool Skip, class Item, bool TailSkip, class Sep, class TailItem>
-struct SeparatedListTailShape<Skip, Item, TailSkip, plus<TailSkip, seq<Skip, Sep, TailItem>>>
+template<class Item, class Sep, class TailItem>
+struct SeparatedListTailShape<Item, plus<seq<Sep, TailItem>>>
 {
-    static constexpr bool value = TailSkip == Skip && std::is_same_v<Item, TailItem>;
-    static constexpr bool skip = Skip;
+    static constexpr bool value = std::is_same_v<Item, TailItem>;
     using ItemType = Item;
     using Separator = Sep;
-    using Suffix = seq<Skip, Sep, TailItem>;
+    using Suffix = seq<Sep, TailItem>;
     static constexpr std::size_t minimum = 1;
 };
 
-template<bool Skip, class Item, class Tail>
-struct SeparatedListShape<seq<Skip, Item, Tail>>
-    : SeparatedListTailShape<Skip, Item, Skip, Tail>
+template<class Item, class Tail>
+struct SeparatedListShape<seq<Item, Tail>> : SeparatedListTailShape<Item, Tail>
 {};
 
 template<class E, class Ctx, bool Shape = SeparatedListShape<E>::value>
@@ -303,97 +376,77 @@ using rule_result =
 // The grammar-bound form of a rule reference. Declared here so the binding
 // can name it; defined after the expression types. `Skip` is the mode the
 // rule is applied in: it selects the rule's entity for that mode.
-template<class G, class Tag, bool Skip = true>
+template<class G, class Tag>
 struct bound_rule;
 
-// bind_type<G, E, Skip>: the type of E once every rule reference in it is
-// bound to G and every joint in it has the skip mode `Skip`. A container's
-// own mode is not asked: only an unbound expression is bound, and the mode
-// comes from the lexeme() above it, if any.
-template<class G, class E, bool Skip = true>
-struct bind_type;
-template<class G, class E, bool Skip = true>
-using bind_t = typename bind_type<G, E, Skip>::type;
-
-template<class G, class E, bool Skip>
+template<class G, class E>
 struct bind_type
 {
-    using type = E; // a leaf
+    using type = E;
 };
-template<class G, bool S, class... A, bool Skip>
-struct bind_type<G, seq<S, A...>, Skip>
+template<class G, class... A>
+struct bind_type<G, seq<A...>>
 {
-    using type = seq<Skip, typename bind_type<G, A, Skip>::type...>;
+    using type = seq<typename bind_type<G, A>::type...>;
 };
-template<class G, class... A, bool Skip>
-struct bind_type<G, alt<A...>, Skip>
+template<class G, class... A>
+struct bind_type<G, alt<A...>>
 {
-    using type = alt<typename bind_type<G, A, Skip>::type...>;
+    using type = alt<typename bind_type<G, A>::type...>;
 };
-template<class G, bool S, class A, bool Skip>
-struct bind_type<G, star<S, A>, Skip>
+template<class G, class A>
+struct bind_type<G, star<A>>
 {
-    using type = star<Skip, bind_t<G, A, Skip>>;
+    using type = star<typename bind_type<G, A>::type>;
 };
-template<class G, bool S, class A, bool Skip>
-struct bind_type<G, plus<S, A>, Skip>
+template<class G, class A>
+struct bind_type<G, plus<A>>
 {
-    using type = plus<Skip, bind_t<G, A, Skip>>;
+    using type = plus<typename bind_type<G, A>::type>;
 };
-template<class G, bool S, class A, bool Skip>
-struct bind_type<G, opt<S, A>, Skip>
+template<class G, class A>
+struct bind_type<G, opt<A>>
 {
-    using type = opt<Skip, bind_t<G, A, Skip>>;
+    using type = opt<typename bind_type<G, A>::type>;
 };
-template<class G, bool S, class A, bool Skip>
-struct bind_type<G, times<S, A>, Skip>
+template<class G, class A>
+struct bind_type<G, times<A>>
 {
-    using type = times<Skip, bind_t<G, A, Skip>>;
+    using type = times<typename bind_type<G, A>::type>;
 };
-template<class G, class A, bool Skip>
-struct bind_type<G, not_<A>, Skip>
+template<class G, class A>
+struct bind_type<G, not_<A>>
 {
-    using type = not_<bind_t<G, A, Skip>>;
+    using type = not_<typename bind_type<G, A>::type>;
 };
-template<class G, class A, bool Skip>
-struct bind_type<G, and_<A>, Skip>
+template<class G, class A>
+struct bind_type<G, and_<A>>
 {
-    using type = and_<bind_t<G, A, Skip>>;
+    using type = and_<typename bind_type<G, A>::type>;
 };
-// lexeme(e) is e with everything below it skipping nothing: a bound
-// expression holds no lexeme.
-template<class G, class A, bool Skip>
-struct bind_type<G, lexeme<A>, Skip>
+template<class G, class A>
+struct bind_type<G, commit<A>>
 {
-    using type = bind_t<G, A, false>;
+    using type = commit<typename bind_type<G, A>::type>;
 };
-template<class G, class A, bool Skip>
-struct bind_type<G, commit<A>, Skip>
+template<class G, class A>
+struct bind_type<G, attempt<A>>
 {
-    using type = commit<bind_t<G, A, Skip>>;
+    using type = attempt<typename bind_type<G, A>::type>;
 };
-template<class G, class A, bool Skip>
-struct bind_type<G, attempt<A>, Skip>
+template<class G, class Tag>
+struct bind_type<G, rule_ref<Tag>>
 {
-    using type = attempt<bind_t<G, A, Skip>>;
+    using type = bound_rule<G, Tag>;
 };
-template<class G, class Tag, bool Skip>
-struct bind_type<G, rule_ref<Tag>, Skip>
-{
-    using type = bound_rule<G, Tag, Skip>;
-};
+template<class G, class E>
+using bind_t = typename bind_type<G, E>::type;
 
 // A container (seq, alt and the unary ones) hands out its children as a pack:
 // map_children(f) calls f(child...). rebuild() takes the same pack back.
 template<class E>
 inline constexpr bool is_container_v =
     requires(const E& e) { e.map_children([](const auto & ...) {}); };
-
-// lexeme(e): the notation, before binding. The binding opens it up.
-template<class T>
-inline constexpr bool is_lexeme_v = false;
-template<class A>
-inline constexpr bool is_lexeme_v<lexeme<A>> = true;
 
 // A cut's lexical path to its commit may cross only transparent expression
 // nodes. Repetition, optional, predicates, attempt, and rule references are
@@ -411,8 +464,8 @@ struct cut_check<cut_t, InCommit>
                   "predicate, attempt, or a rule reference");
     static constexpr bool value = InCommit;
 };
-template<bool S, class... A, bool InCommit>
-struct cut_check<seq<S, A...>, InCommit>
+template<class... A, bool InCommit>
+struct cut_check<seq<A...>, InCommit>
 {
     static constexpr bool value = (cut_check<A, InCommit>::value && ...);
 };
@@ -420,11 +473,6 @@ template<class... A, bool InCommit>
 struct cut_check<alt<A...>, InCommit>
 {
     static constexpr bool value = (cut_check<A, InCommit>::value && ...);
-};
-template<class A, bool InCommit>
-struct cut_check<lexeme<A>, InCommit>
-{
-    static constexpr bool value = cut_check<A, InCommit>::value;
 };
 template<class A, bool InCommit>
 struct cut_check<commit<A>, InCommit>
@@ -436,23 +484,23 @@ struct cut_check<attempt<A>, InCommit>
 {
     static constexpr bool value = cut_check<A, false>::value;
 };
-template<bool S, class A, bool InCommit>
-struct cut_check<star<S, A>, InCommit>
+template<class A, bool InCommit>
+struct cut_check<star<A>, InCommit>
 {
     static constexpr bool value = cut_check<A, false>::value;
 };
-template<bool S, class A, bool InCommit>
-struct cut_check<plus<S, A>, InCommit>
+template<class A, bool InCommit>
+struct cut_check<plus<A>, InCommit>
 {
     static constexpr bool value = cut_check<A, false>::value;
 };
-template<bool S, class A, bool InCommit>
-struct cut_check<opt<S, A>, InCommit>
+template<class A, bool InCommit>
+struct cut_check<opt<A>, InCommit>
 {
     static constexpr bool value = cut_check<A, false>::value;
 };
-template<bool S, class A, bool InCommit>
-struct cut_check<times<S, A>, InCommit>
+template<class A, bool InCommit>
+struct cut_check<times<A>, InCommit>
 {
     static constexpr bool value = cut_check<A, false>::value;
 };
@@ -467,39 +515,14 @@ struct cut_check<and_<A>, InCommit>
     static constexpr bool value = cut_check<A, false>::value;
 };
 
-// The containers that have joints: their rebuild() takes the skip mode of
-// the result (the others' has nothing to decide).
-template<class E>
-inline constexpr bool has_joints_v = false;
-template<bool S, class... A>
-inline constexpr bool has_joints_v<seq<S, A...>> = true;
-template<bool S, class A>
-inline constexpr bool has_joints_v<star<S, A>> = true;
-template<bool S, class A>
-inline constexpr bool has_joints_v<plus<S, A>> = true;
-template<bool S, class A>
-inline constexpr bool has_joints_v<opt<S, A>> = true;
-template<bool S, class A>
-inline constexpr bool has_joints_v<times<S, A>> = true;
-
-// bind_expr<G, Skip>(e): the same expression with every rule reference bound
-// to G and every joint in the skip mode `Skip`. Containers rebuild themselves
-// over their bound children (`rebuild`), the ones with joints in that mode.
-// lexeme(e) opens up here: what it holds is bound to skip nothing.
-template<class G, bool Skip = true, class E>
-constexpr bind_t<G, E, Skip> bind_expr(const E& e)
+template<class G, class E>
+constexpr bind_t<G, E> bind_expr(const E& e)
 {
     if constexpr (requires { typename E::tag; }) {
-        return bound_rule<G, typename E::tag, Skip>{};
-    } else if constexpr (is_lexeme_v<E>) {
-        return bind_expr<G, false>(e.kid);
+        return bound_rule<G, typename E::tag>{};
     } else if constexpr (is_container_v<E>) {
         return e.map_children([&](const auto&... k) {
-            if constexpr (has_joints_v<E>) {
-                return e.template rebuild<Skip>(bind_expr<G, Skip>(k)...);
-            } else {
-                return e.rebuild(bind_expr<G, Skip>(k)...);
-            }
+            return e.rebuild(bind_expr<G>(k)...);
         });
     } else {
         return e;
@@ -524,7 +547,7 @@ constexpr bind_t<G, E, Skip> bind_expr(const E& e)
 // the memo's floor): never behind the end of an iteration that matched when
 // it is unbounded, back to where the failed iteration started when it is
 // bounded.
-template<bool Skip, class Ctx, class ChildFn>
+template<class Ctx, class ChildFn>
 ParseResult repeat_parse(
     Ctx& ctx, ChildFn parse_child, std::size_t min_rep, std::int64_t max_rep, bool node_out)
 {
@@ -549,11 +572,6 @@ ParseResult repeat_parse(
         // like *e did.)
         if (max_rep >= 0 && loop >= static_cast<std::size_t>(max_rep)) {
             break;
-        }
-        if constexpr (Skip) {
-            if (loop > 0) {
-                ctx.run_skipper();
-            }
         }
         const std::size_t start_state = ctx.mark();
         auto result = parse_child(ctx);
@@ -766,7 +784,7 @@ template<class... A, class... B>
 // Matches the children in order; all must succeed. Auto-skip fires between
 // adjacent children (index > 0) when `Skip` is set. Result: the children's
 // non-void results, 0 -> void, 1 -> T, more -> std::tuple.
-template<bool Skip, class... A>
+template<class... A>
 struct seq
 {
     using is_peg = void;
@@ -784,12 +802,10 @@ struct seq
     {
         return kids.visit(std::forward<F>(f));
     }
-    // Itself over new children, its joints in the mode `Mode`: the binding
-    // names it, anyone else keeps this one's.
-    template<bool Mode = Skip, class... K>
+    template<class... K>
     [[nodiscard]] constexpr auto rebuild(K&&... k) const
     {
-        return seq<Mode, std::remove_cvref_t<K>...>{
+        return seq<std::remove_cvref_t<K>...>{
             detail::child_list<std::remove_cvref_t<K>...>{std::forward<K>(k)...}};
     }
 
@@ -822,11 +838,6 @@ private:
     bool parse_rest(Ctx& ctx, std::size_t start, peg::TreeNode*& node, bool& aborted) const
     {
         if constexpr (I < sizeof...(A)) {
-            if constexpr (I > 0) {
-                if constexpr (Skip) {
-                    ctx.run_skipper();
-                }
-            }
             using E = std::remove_cvref_t<decltype(detail::get<I>(kids))>;
             auto r = detail::get<I>(kids).parse(ctx);
             if (!r.success) {
@@ -932,7 +943,7 @@ private:
 // The unary containers. Those with joints take their skip mode first, as
 // seq does (the forward declarations say why it comes first). lexeme forwards
 // its result type and node production to its child; the others derive theirs.
-template<bool Skip, class A>
+template<class A>
 struct star
 {
     using is_peg = void;
@@ -950,21 +961,21 @@ struct star
     {
         return std::forward<F>(f)(kid);
     }
-    template<bool Mode = Skip, class K>
+    template<class K>
     [[nodiscard]] constexpr auto rebuild(K&& k) const
     {
-        return star<Mode, std::remove_cvref_t<K>>{std::forward<K>(k)};
+        return star<std::remove_cvref_t<K>>{std::forward<K>(k)};
     }
 
     template<class Ctx>
     detail::ParseResult parse(Ctx& ctx) const
     {
-        return detail::repeat_parse<Skip>(
+        return detail::repeat_parse(
             ctx, [&](Ctx& c) { return kid.parse(c); }, 0, -1, produces_node<Ctx>);
     }
 };
 
-template<bool Skip, class A>
+template<class A>
 struct plus
 {
     using is_peg = void;
@@ -982,23 +993,23 @@ struct plus
     {
         return std::forward<F>(f)(kid);
     }
-    template<bool Mode = Skip, class K>
+    template<class K>
     [[nodiscard]] constexpr auto rebuild(K&& k) const
     {
-        return plus<Mode, std::remove_cvref_t<K>>{std::forward<K>(k)};
+        return plus<std::remove_cvref_t<K>>{std::forward<K>(k)};
     }
 
     template<class Ctx>
     detail::ParseResult parse(Ctx& ctx) const
     {
-        return detail::repeat_parse<Skip>(
+        return detail::repeat_parse(
             ctx, [&](Ctx& c) { return kid.parse(c); }, 1, -1, produces_node<Ctx>);
     }
 };
 
 // n * e: exactly n times. The count is a runtime value (it is an ordinary
 // function argument), so the result is std::vector<T>, not std::array.
-template<bool Skip, class A>
+template<class A>
 struct times
 {
     using is_peg = void;
@@ -1017,16 +1028,16 @@ struct times
     {
         return std::forward<F>(f)(kid);
     }
-    template<bool Mode = Skip, class K>
+    template<class K>
     [[nodiscard]] constexpr auto rebuild(K&& k) const
     {
-        return times<Mode, std::remove_cvref_t<K>>{std::forward<K>(k), n};
+        return times<std::remove_cvref_t<K>>{std::forward<K>(k), n};
     }
 
     template<class Ctx>
     detail::ParseResult parse(Ctx& ctx) const
     {
-        return detail::repeat_parse<Skip>(
+        return detail::repeat_parse(
             ctx,
             [&](Ctx& c) { return kid.parse(c); },
             n,
@@ -1036,7 +1047,7 @@ struct times
 };
 
 // -e: e or nothing. Result std::optional<T>.
-template<bool Skip, class A>
+template<class A>
 struct opt
 {
     using is_peg = void;
@@ -1054,16 +1065,16 @@ struct opt
     {
         return std::forward<F>(f)(kid);
     }
-    template<bool Mode = Skip, class K>
+    template<class K>
     [[nodiscard]] constexpr auto rebuild(K&& k) const
     {
-        return opt<Mode, std::remove_cvref_t<K>>{std::forward<K>(k)};
+        return opt<std::remove_cvref_t<K>>{std::forward<K>(k)};
     }
 
     template<class Ctx>
     detail::ParseResult parse(Ctx& ctx) const
     {
-        return detail::repeat_parse<Skip>(
+        return detail::repeat_parse(
             ctx, [&](Ctx& c) { return kid.parse(c); }, 0, 1, produces_node<Ctx>);
     }
 };
@@ -1129,40 +1140,6 @@ struct and_
     detail::ParseResult parse(Ctx& ctx) const
     {
         return detail::predicate_parse(ctx, [&](Ctx& c) { return kid.parse(c); }, false);
-    }
-};
-
-// lexeme(e): auto-skip is off inside e. Same result and node as e.
-//
-// It is notation for the binding: bind_expr opens it up and binds what it
-// holds to the no-skip mode, so a bound expression holds no lexeme, and
-// nothing decides at run time whether a joint skips. An unbound lexeme can
-// still be parsed on its own (to_dot walks it as it is): it then binds
-// itself, which is enough for what an expression outside a grammar can hold,
-// that is no rule.
-template<class A>
-struct lexeme
-{
-    using is_peg = void;
-    A kid{};
-
-    static constexpr std::size_t arity = 1;
-
-    template<class Ctx>
-    using result_type = detail::expr_result_t<Ctx, A>;
-    template<class Ctx>
-    static constexpr bool produces_node = A::template produces_node<Ctx>;
-
-    template<class F>
-    constexpr decltype(auto) map_children(F&& f) const
-    {
-        return std::forward<F>(f)(kid);
-    }
-
-    template<class Ctx>
-    detail::ParseResult parse(Ctx& ctx) const
-    {
-        return detail::bind_expr<void, false>(kid).parse(ctx);
     }
 };
 
@@ -1278,8 +1255,8 @@ namespace detail
 template<class T>
 struct is_seq : std::false_type
 {};
-template<bool S, class... A>
-struct is_seq<seq<S, A...>> : std::true_type
+template<class... A>
+struct is_seq<seq<A...>> : std::true_type
 {};
 template<class T>
 inline constexpr bool is_seq_v = is_seq<T>::value;
@@ -1298,28 +1275,28 @@ inline constexpr bool is_alt_v = is_alt<T>::value;
 // the left one (a >> b >> c is append), which is the cheap step; a
 // parenthesised right operand costs a full rebuild. What these build is an
 // expression as written: it skips.
-template<bool S, class... A, bool T, class... B>
-[[nodiscard]] constexpr auto make_seq(const seq<S, A...>& l, const seq<T, B...>& r)
+template<class... A, class... B>
+[[nodiscard]] constexpr auto make_seq(const seq<A...>& l, const seq<B...>& r)
 {
-    return seq<true, A..., B...>{concat_children(l.kids, r.kids)};
+    return seq<A..., B...>{concat_children(l.kids, r.kids)};
 }
-template<bool S, class... A, class E>
+template<class... A, class E>
     requires(!is_seq_v<E>)
-[[nodiscard]] constexpr auto make_seq(const seq<S, A...>& l, const E& r)
+[[nodiscard]] constexpr auto make_seq(const seq<A...>& l, const E& r)
 {
-    return seq<true, A..., E>{append_child(l.kids, r)};
+    return seq<A..., E>{append_child(l.kids, r)};
 }
-template<class E, bool T, class... B>
+template<class E, class... B>
     requires(!is_seq_v<E>)
-[[nodiscard]] constexpr auto make_seq(const E& l, const seq<T, B...>& r)
+[[nodiscard]] constexpr auto make_seq(const E& l, const seq<B...>& r)
 {
-    return seq<true, E, B...>{prepend_child(l, r.kids)};
+    return seq<E, B...>{prepend_child(l, r.kids)};
 }
 template<class E, class F>
     requires(!is_seq_v<E> && !is_seq_v<F>)
 [[nodiscard]] constexpr auto make_seq(const E& l, const F& r)
 {
-    return seq<true, E, F>{child_list<E, F>{l, r}};
+    return seq<E, F>{child_list<E, F>{l, r}};
 }
 
 template<class... A, class... B>
@@ -1349,46 +1326,41 @@ template<class E, class F>
 // *e, +e, -e are idempotent: **e is *e.
 template<class T>
 inline constexpr bool is_star_v = false;
-template<bool S, class A>
-inline constexpr bool is_star_v<star<S, A>> = true;
+template<class A>
+inline constexpr bool is_star_v<star<A>> = true;
 template<class T>
 inline constexpr bool is_plus_v = false;
-template<bool S, class A>
-inline constexpr bool is_plus_v<plus<S, A>> = true;
+template<class A>
+inline constexpr bool is_plus_v<plus<A>> = true;
 template<class T>
 inline constexpr bool is_opt_v = false;
-template<bool S, class A>
-inline constexpr bool is_opt_v<opt<S, A>> = true;
+template<class A>
+inline constexpr bool is_opt_v<opt<A>> = true;
 template<class T>
 inline constexpr bool is_times_v = false;
-template<bool S, class A>
-inline constexpr bool is_times_v<times<S, A>> = true;
+template<class A>
+inline constexpr bool is_times_v<times<A>> = true;
 
 // The unary containers carry the child type at depth 1.
 template<class E>
 struct child;
-template<bool S, class A>
-struct child<star<S, A>>
-{
-    using type = A;
-};
-template<bool S, class A>
-struct child<plus<S, A>>
-{
-    using type = A;
-};
-template<bool S, class A>
-struct child<times<S, A>>
-{
-    using type = A;
-};
-template<bool S, class A>
-struct child<opt<S, A>>
+template<class A>
+struct child<star<A>>
 {
     using type = A;
 };
 template<class A>
-struct child<lexeme<A>>
+struct child<plus<A>>
+{
+    using type = A;
+};
+template<class A>
+struct child<times<A>>
+{
+    using type = A;
+};
+template<class A>
+struct child<opt<A>>
 {
     using type = A;
 };
@@ -1422,7 +1394,7 @@ template<PegExpr E>
     requires(!detail::is_star_v<E>)
 [[nodiscard]] constexpr auto operator*(E e)
 {
-    return star<true, E>{e};
+    return star<E>{e};
 }
 template<PegExpr E>
     requires detail::is_star_v<E>
@@ -1434,7 +1406,7 @@ template<PegExpr E>
     requires(!detail::is_plus_v<E>)
 [[nodiscard]] constexpr auto operator+(E e)
 {
-    return plus<true, E>{e};
+    return plus<E>{e};
 }
 template<PegExpr E>
     requires detail::is_plus_v<E>
@@ -1446,7 +1418,7 @@ template<PegExpr E>
     requires(!detail::is_opt_v<E>)
 [[nodiscard]] constexpr auto operator-(E e)
 {
-    return opt<true, E>{e};
+    return opt<E>{e};
 }
 template<PegExpr E>
     requires detail::is_opt_v<E>
@@ -1472,7 +1444,7 @@ template<PegExpr E>
 template<PegExpr E>
 [[nodiscard]] constexpr auto operator*(std::size_t n, E e)
 {
-    return times<true, E>{e, n};
+    return times<E>{e, n};
 }
 
 namespace detail
@@ -1488,7 +1460,7 @@ const RuleEntity<Ctx>& rule_entity();
 // two references to two entities: one body, parsed with its joints skipping
 // and parsed with them not skipping. The memo keys by entity, so the two
 // never read each other's entries.
-template<class G, class Tag, bool Skip>
+template<class G, class Tag>
 struct bound_rule
 {
     using is_peg = void;
@@ -1503,14 +1475,9 @@ struct bound_rule
     template<class Ctx>
     ParseResult parse(Ctx& ctx) const
     {
-        return rule_entity<G, Tag, Ctx, Skip>().match(ctx);
+        return rule_entity<G, Tag, Ctx>().match(ctx);
     }
 };
-
-template<class T>
-inline constexpr bool is_bound_rule_v = false;
-template<class G, class Tag, bool Skip>
-inline constexpr bool is_bound_rule_v<bound_rule<G, Tag, Skip>> = true;
 
 template<class G, class Tag>
 [[nodiscard]] constexpr std::string_view label_of() noexcept
@@ -1596,71 +1563,46 @@ constexpr bool action_fits()
     }
 }
 
-// Whether binding this rule body is a constant expression. The capture
-// executor and the ordinary rule entity use the same probe so literal bodies
-// can have namespace-scope storage while dynamic bodies keep lazy initialization.
-template<class G, class Tag, bool Skip, class = void>
+template<class G, class Tag, class = void>
 inline constexpr bool constexpr_rule_body_v = false;
-template<class G, class Tag, bool Skip>
+template<class G, class Tag>
 inline constexpr bool constexpr_rule_body_v<
     G,
     Tag,
-    Skip,
-    std::void_t<std::integral_constant<int, (bind_expr<G, Skip>(Tag::template body<G>()), 0)>>> =
-    true;
+    std::void_t<std::integral_constant<int, (bind_expr<G>(Tag::template body<G>()), 0)>>> = true;
 
-// Namespace-scope storage avoids a thread-safety initialization guard on every
-// rule application. A dynamic body or recovery specification retains the lazy
-// path below: constructing a recovery entity can report a type mismatch as a
-// parse-time exception, which must not move to program initialization.
-template<class G, class Tag, class Ctx, bool Skip>
-    requires(constexpr_rule_body_v<G, Tag, Skip> && !Tag::template has_recover<G>())
+template<class G, class Tag, class Ctx>
+    requires(constexpr_rule_body_v<G, Tag> && !Tag::template has_recover<G>())
 inline const RuleEntity<Ctx> rule_entity_storage{
     Tag::name,
     label_of<G, Tag>(),
     recover_of<G, Tag>(),
-    bind_t<G, decltype(Tag::template body<G>()), Skip>::template produces_node<Ctx>,
+    bind_t<G, decltype(Tag::template body<G>())>::template produces_node<Ctx>,
     !std::is_void_v<rule_result<typename G::node_type, Tag>>,
     rule_number<Tag>(),
-    bind_expr<G, Skip>(Tag::template body<G>())};
+    bind_expr<G>(Tag::template body<G>())};
 
-// One rule entity per (grammar, rule, Context type, skip mode). Literal bodies
-// without recovery use rule_entity_storage; the other entities are function-
-// local statics, built on first use from the rule's body, bound in that mode.
-// Building one instantiates the body's parse code, which instantiates the
-// entities of the rules it references in the same mode - so every check below
-// runs for each rule reachable from the entry, and mutual recursion is just
-// mutually recursive function templates. A rule used in both modes has two
-// entities and one rule number (detail::rule_number), so a node is known for
-// its rule whichever of the two parsed it.
-//
-// `Tag` must be a rule of `G`. A handle of another grammar (G::parse(H::r, ctx),
-// PEG_START(H::r)) fails here, naming H's body function, which is not a member
-// of G. That is a hard error rather than a static_assert: body() has a
-// deduced return type, so probing it instantiates it.
+// Temporary 4th parameter keeps legacy grammar.h skipper_of source-compatible
+// during Stage A; Stage B removes rule_entity and the 4th parameter together.
 template<class G, class Tag, class Ctx, bool Skip>
 const RuleEntity<Ctx>& rule_entity()
 {
+    static_assert(Skip || !Skip, "unused skip mode");
     using Expr = decltype(Tag::template body<G>());
     static_assert(PegExpr<Expr>,
                   "peglib: RULE(name): the body must be a peg expression. A lone character "
                   "is not one: write lit(\"x\") or rng('x', 'x')");
     static_assert(detail::cut_check<Expr>::value,
                   "peglib: invalid cut/commit nesting in RULE(name)");
-    using Body = bind_t<G, Expr, Skip>;
+    using Body = bind_t<G, Expr>;
     using Result = rule_result<typename G::node_type, Tag>;
     using BodyResult = typename Body::template result_type<Ctx>;
     if constexpr (!Tag::template has_action<G>()) {
-        // A rule without an action is transparent: it passes its body's
-        // result through, or yields a default-constructed value for a void body.
         static_assert(std::is_void_v<BodyResult> || std::is_same_v<BodyResult, Result>,
                       "peglib: rule without ACT: the body's result type must be the rule's "
                       "result type (or void); add ACT(name) to convert");
     }
     if constexpr (Tag::template has_recover<G>()) {
-        // A spec is written where the grammar is, which does not know the
-        // Context's element type; the two meet here. (recover() hands the spec
-        // back by reference: strip that before looking inside.)
         using Spec = typename detail::recover_spec_type<G, Tag>::type;
         using Element = typename Ctx::value_type;
         if constexpr (requires { typename Spec::predicate_type; }) {
@@ -1680,16 +1622,13 @@ const RuleEntity<Ctx>& rule_entity()
                           "not a character; use recover_predicate");
         }
     }
-    // The action's signature is checked against the body's results here,
-    // where the Context type is known. The fold instantiates this entity
-    // too, so a grammar is checked the same way whichever entry is used.
     static_assert(action_fits<G, Tag, Ctx>(),
                   "peglib: ACT(name): the action must be callable as Result(Context&, Span, "
                   "<the rule body's results>...) and return the rule's result type; a "
                   "separated list may instead take one vector of all its elements; the "
                   "Context and Span parameters may be omitted");
-    if constexpr (constexpr_rule_body_v<G, Tag, Skip> && !Tag::template has_recover<G>()) {
-        return rule_entity_storage<G, Tag, Ctx, Skip>;
+    if constexpr (constexpr_rule_body_v<G, Tag> && !Tag::template has_recover<G>()) {
+        return rule_entity_storage<G, Tag, Ctx>;
     } else {
         static const RuleEntity<Ctx> entity{Tag::name,
                                             label_of<G, Tag>(),
@@ -1697,7 +1636,7 @@ const RuleEntity<Ctx>& rule_entity()
                                             Body::template produces_node<Ctx>,
                                             !std::is_void_v<Result>,
                                             rule_number<Tag>(),
-                                            bind_expr<G, Skip>(Tag::template body<G>())};
+                                            bind_expr<G>(Tag::template body<G>())};
         return entity;
     }
 }

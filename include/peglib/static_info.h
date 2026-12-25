@@ -1,10 +1,6 @@
 // Static analysis for unbound recognition ASTs: expression concepts, rule body
-// access, predicate/matcher classification, nullability and FIRST.
-//
-// Pure C++20: concepts, std::type_identity overloads on static member function
-// templates (complete-class context finds all overloads regardless of order)
-// and fold expressions. No enable_if/void_t, no trait inheritance chains, no
-// capture.h dependency, and never instantiates bound_rule / result_type.
+// access, predicate/matcher classification, nullability, FIRST and shared
+// rule-reference reachability. Pure C++20 concepts and consteval templates.
 #pragma once
 
 #include "peglib/expr.h"
@@ -19,10 +15,6 @@ namespace peg::detail::rec
 
 template<class T>
 using rec_clean_t = std::remove_cvref_t<T>;
-
-// ---------------------------------------------------------------------------
-// Expression concepts (unbound AST types; children are rule_ref, not bound_rule)
-// ---------------------------------------------------------------------------
 
 template<class T>
 inline constexpr bool rec_is_rule_ref_v = false;
@@ -80,6 +72,10 @@ template<class T>
 inline constexpr bool rec_is_pred_v = false;
 template<class F>
 inline constexpr bool rec_is_pred_v<pred_t<F>> = true;
+template<class T>
+inline constexpr bool rec_is_any_v = false;
+template<>
+inline constexpr bool rec_is_any_v<any_t> = true;
 
 template<class T>
 concept RuleRefExpr = rec_is_rule_ref_v<rec_clean_t<T>>;
@@ -104,8 +100,6 @@ concept AndExpr = rec_is_and_v<rec_clean_t<T>>;
 template<class T>
 concept PredicateExpr = NotExpr<T> || AndExpr<T>;
 template<class T>
-concept LexemeExpr = detail::is_lexeme_v<rec_clean_t<T>>;
-template<class T>
 concept CommitExpr = rec_is_commit_v<rec_clean_t<T>>;
 template<class T>
 concept AttemptExpr = rec_is_attempt_v<rec_clean_t<T>>;
@@ -114,51 +108,24 @@ concept CutExpr = std::is_same_v<rec_clean_t<T>, cut_t>;
 
 template<class T>
 concept ContainerExpr = SeqExpr<T> || AltExpr<T> || RepeatExpr<T> || OptExpr<T> ||
-                        PredicateExpr<T> || LexemeExpr<T> || CommitExpr<T> || AttemptExpr<T>;
+                        PredicateExpr<T> || CommitExpr<T> || AttemptExpr<T>;
 
 template<class T>
-concept ValueLeafExpr = rec_is_tok_v<rec_clean_t<T>> || rec_is_tok_lit_v<rec_clean_t<T>> ||
-                        rec_is_matcher_v<rec_clean_t<T>>;
+concept ValueLeafExpr =
+    rec_is_tok_v<rec_clean_t<T>> || rec_is_tok_lit_v<rec_clean_t<T>> ||
+    rec_is_matcher_v<rec_clean_t<T>>;
 template<class T>
 concept ScalarLeafExpr = is_single_leaf_v<rec_clean_t<T>>;
 template<class T>
 concept VoidLeafExpr =
-    ScalarLeafExpr<T> || rec_is_lit_v<rec_clean_t<T>> || std::is_same_v<rec_clean_t<T>, eof_t> ||
-    std::is_same_v<rec_clean_t<T>, eol_t> || std::is_same_v<rec_clean_t<T>, eps_t>;
+    ScalarLeafExpr<T> || rec_is_lit_v<rec_clean_t<T>> ||
+    std::is_same_v<rec_clean_t<T>, eof_t> || std::is_same_v<rec_clean_t<T>, eol_t> ||
+    std::is_same_v<rec_clean_t<T>, eps_t>;
 template<class T>
 concept LeafExpr = ValueLeafExpr<T> || VoidLeafExpr<T> || CutExpr<T>;
 
 template<class T>
 concept RecognizableExpr = RuleRefExpr<T> || ContainerExpr<T> || LeafExpr<T>;
-
-template<class Ctx>
-concept RecInputContext = requires(Ctx& ctx, std::size_t pos) {
-    typename Ctx::value_type;
-    { ctx.mark() } -> std::convertible_to<std::size_t>;
-    ctx.reset(pos);
-    ctx.next();
-    { ctx.current() };
-    ctx.at(pos);
-    { ctx.ended() } -> std::convertible_to<bool>;
-    { ctx.input_size() } -> std::convertible_to<std::size_t>;
-};
-
-template<class Ctx>
-constexpr bool rec_diag_none()
-{
-    if constexpr (requires { Ctx::diagnostics_enabled; }) {
-        return !static_cast<bool>(Ctx::diagnostics_enabled);
-    } else {
-        return true;
-    }
-}
-
-template<class Ctx>
-concept DiagNoneContext = rec_diag_none<Ctx>();
-
-// ---------------------------------------------------------------------------
-// Small compile-time helpers (Seen lists only ever contain rule Tag types)
-// ---------------------------------------------------------------------------
 
 template<class Tag, class... Ts>
 constexpr typelist<Tag, Ts...> rec_prepend(std::type_identity<Tag>, typelist<Ts...>)
@@ -173,17 +140,6 @@ constexpr bool rec_tag_in_list(typelist<Seen...>)
 }
 
 template<class G, class Tag>
-constexpr bool rec_has_recover()
-{
-    if constexpr (requires { Tag::template has_recover<G>(); }) {
-        return Tag::template has_recover<G>();
-    } else {
-        return false;
-    }
-}
-
-// Unbound body of a rule cached once per (G, Tag); children are rule_ref.
-template<class G, class Tag>
 const auto& rec_rule_body()
 {
     static const auto body = Tag::template body<G>();
@@ -193,7 +149,6 @@ const auto& rec_rule_body()
 template<class G, class Tag>
 using rec_rule_body_t = decltype(Tag::template body<G>());
 
-// Predicate and matcher functor classification (no void_t).
 template<class F>
 constexpr bool rec_builtin_pred()
 {
@@ -214,8 +169,6 @@ constexpr bool rec_pred_classified()
     }
 }
 
-// F::contains(const Elem&) is callable and returns bool-convertible (the second
-// half of capture.h's predicate_class / matcher_class contract, as a concept).
 template<class F, class Elem>
 concept RecClassContains = requires(const rec_clean_t<Elem>& e) {
     { F::contains(e) } -> std::convertible_to<bool>;
@@ -236,8 +189,6 @@ constexpr bool rec_pred_class_known_for()
 template<class F, class Elem>
 constexpr bool rec_pred_first_matches(const pred_t<F>& p, const Elem& e)
 {
-    // classified without a usable contains for Elem has an unknown class:
-    // fall back to the exact predicate instead of treating it as no-match.
     if constexpr (rec_builtin_pred<F>() || !rec_pred_class_known_for<F, Elem>()) {
         return static_cast<bool>(p.f(e));
     } else {
@@ -304,7 +255,6 @@ enum class RecEffect : unsigned
     none = 0,
     cut = 1,
     matcher = 2,
-    recovery = 4,
     left_recursion = 8,
     unknown = 16
 };
@@ -319,10 +269,6 @@ constexpr RecEffect& operator|=(RecEffect& a, RecEffect b) noexcept
     a = a | b;
     return a;
 }
-
-// ---------------------------------------------------------------------------
-// Nullability (matches capture_nullable conservatism, on unbound AST)
-// ---------------------------------------------------------------------------
 
 template<class G>
 struct RecNullable
@@ -381,8 +327,8 @@ struct RecNullable
         return false;
     }
 
-    template<bool S, class... A, class... Seen>
-    static constexpr bool run(std::type_identity<seq<S, A...>>, typelist<Seen...> seen)
+    template<class... A, class... Seen>
+    static constexpr bool run(std::type_identity<seq<A...>>, typelist<Seen...> seen)
     {
         return (run(std::type_identity<A>{}, seen) && ...);
     }
@@ -391,18 +337,18 @@ struct RecNullable
     {
         return (run(std::type_identity<A>{}, seen) || ...);
     }
-    template<bool S, class A, class... Seen>
-    static constexpr bool run(std::type_identity<star<S, A>>, typelist<Seen...>)
+    template<class A, class... Seen>
+    static constexpr bool run(std::type_identity<star<A>>, typelist<Seen...>)
     {
         return true;
     }
-    template<bool S, class A, class... Seen>
-    static constexpr bool run(std::type_identity<opt<S, A>>, typelist<Seen...>)
+    template<class A, class... Seen>
+    static constexpr bool run(std::type_identity<opt<A>>, typelist<Seen...>)
     {
         return true;
     }
-    template<bool S, class A, class... Seen>
-    static constexpr bool run(std::type_identity<times<S, A>>, typelist<Seen...>)
+    template<class A, class... Seen>
+    static constexpr bool run(std::type_identity<times<A>>, typelist<Seen...>)
     {
         return true;
     }
@@ -418,7 +364,7 @@ struct RecNullable
     }
 
     template<class U, class... Seen>
-        requires(PlusExpr<U> || LexemeExpr<U> || CommitExpr<U> || AttemptExpr<U>)
+        requires(PlusExpr<U> || CommitExpr<U> || AttemptExpr<U>)
     static constexpr bool run(std::type_identity<U>, typelist<Seen...> seen)
     {
         using K = std::remove_cvref_t<decltype(std::declval<const U&>().kid)>;
@@ -447,11 +393,6 @@ consteval bool rec_nullable()
 template<class G, class E>
 inline constexpr bool rec_nullable_v = rec_nullable<G, E>();
 
-// ---------------------------------------------------------------------------
-// FIRST (matches capture_first: nullable here is FIRST nullability, known is
-// whether the deciding element set is statically known)
-// ---------------------------------------------------------------------------
-
 struct RecFirstInfo
 {
     bool known = false;
@@ -469,7 +410,8 @@ struct RecFirst
     }
 
     template<class A, class... Seen>
-        requires(rec_is_ch_v<A> || rec_is_rng_v<A> || rec_is_set_v<A> || std::is_same_v<A, eol_t>)
+        requires(rec_is_ch_v<A> || rec_is_rng_v<A> || rec_is_set_v<A> ||
+                 std::is_same_v<A, eol_t>)
     static constexpr RecFirstInfo run(std::type_identity<A>, typelist<Seen...>)
     {
         return {true, false, RecKeyKind::character};
@@ -526,25 +468,25 @@ struct RecFirst
         return out;
     }
 
-    template<bool S, class... A, class... Seen>
-    static constexpr RecFirstInfo run(std::type_identity<seq<S, A...>>, typelist<Seen...> seen)
+    template<class... A, class... Seen>
+    static constexpr RecFirstInfo run(std::type_identity<seq<A...>>, typelist<Seen...> seen)
     {
         return seq_run(seen, typelist<A...>{});
     }
 
-    template<bool S, class A, class... Seen>
-    static constexpr RecFirstInfo run(std::type_identity<plus<S, A>>, typelist<Seen...> seen)
+    template<class A, class... Seen>
+    static constexpr RecFirstInfo run(std::type_identity<plus<A>>, typelist<Seen...> seen)
     {
         return run(std::type_identity<A>{}, seen);
     }
-    template<bool S, class A, class... Seen>
-    static constexpr RecFirstInfo run(std::type_identity<star<S, A>>, typelist<Seen...> seen)
+    template<class A, class... Seen>
+    static constexpr RecFirstInfo run(std::type_identity<star<A>>, typelist<Seen...> seen)
     {
         const RecFirstInfo inner = run(std::type_identity<A>{}, seen);
         return {inner.known, true, inner.key_kind};
     }
-    template<bool S, class A, class... Seen>
-    static constexpr RecFirstInfo run(std::type_identity<opt<S, A>>, typelist<Seen...> seen)
+    template<class A, class... Seen>
+    static constexpr RecFirstInfo run(std::type_identity<opt<A>>, typelist<Seen...> seen)
     {
         const RecFirstInfo inner = run(std::type_identity<A>{}, seen);
         return {inner.known, true, inner.key_kind};
@@ -556,11 +498,10 @@ struct RecFirst
         if constexpr (rec_tag_in_list<Tag>(seen)) {
             return {false, false, RecKeyKind::unknown};
         } else {
-            constexpr RecFirstInfo body_first = run(std::type_identity<rec_rule_body_t<G, Tag>>{},
-                                                    rec_prepend(std::type_identity<Tag>{}, seen));
-            return {body_first.known && !rec_has_recover<G, Tag>(),
-                    body_first.nullable,
-                    body_first.key_kind};
+            constexpr RecFirstInfo body_first = run(
+                std::type_identity<rec_rule_body_t<G, Tag>>{},
+                rec_prepend(std::type_identity<Tag>{}, seen));
+            return {body_first.known, body_first.nullable, body_first.key_kind};
         }
     }
 
@@ -596,8 +537,6 @@ concept RecFirstProbe = requires(Ctx& ctx) {
     ctx.current();
 };
 
-// Runtime FIRST probe on unbound AST values. Exact match for dispatchable
-// expressions; also defined for nullable/unknown ones as capture_first does.
 template<class G, RecFirstProbe Ctx, class E>
 constexpr bool rec_first_matches(Ctx& ctx, const E& e)
 {
@@ -678,9 +617,6 @@ constexpr bool rec_first_matches(Ctx& ctx, const E& e)
         if constexpr (!rec_matcher_classified<F>()) {
             return false;
         } else if constexpr (!rec_matcher_class_known_for<F, Elem>()) {
-            // Class unknown for this element type: non-EOF probes conservatively
-            // return true so !matches never excludes the branch; zero_width=false
-            // still excludes EOF.
             return !ctx.ended();
         } else {
             return !ctx.ended() && static_cast<bool>(F::contains(ctx.current()));
@@ -691,3 +627,100 @@ constexpr bool rec_first_matches(Ctx& ctx, const E& e)
 }
 
 } // namespace peg::detail::rec
+
+namespace peg::detail
+{
+
+// Shared direct rule-reference collection and deduplicated BFS reachability,
+// used by both cut reachability (static_effects.h) and typed InferenceData tags.
+template<class E, class Enable = void>
+struct RuleTagsOfExpr
+{
+    using type = typelist<>;
+};
+
+template<class Tag>
+struct RuleTagsOfExpr<rule_ref<Tag>, void>
+{
+    using type = typelist<Tag>;
+};
+
+template<class List>
+struct RefsInChildList;
+
+template<class... C>
+struct RefsInChildList<typelist<C...>>
+{
+    using type = concat_lists_t<typename RuleTagsOfExpr<C>::type...>;
+};
+
+template<class E>
+    requires is_container_v<E>
+struct RuleTagsOfExpr<E, void>
+{
+    using child_types =
+        decltype(std::declval<const E&>().map_children(
+            [](const auto&... kids) {
+                return typelist<std::remove_cvref_t<decltype(kids)>...>{};
+            }));
+    using type = typename RefsInChildList<child_types>::type;
+};
+
+template<class Seen, class Post>
+struct TagDfsResult
+{
+    using seen = Seen;
+    using post = Post;
+};
+
+template<class G, class Tag, class Seen, class Post, bool = ListContains<Tag, Seen>::value>
+struct TagDfsOne;
+
+template<class G, class List, class Seen, class Post>
+struct TagDfsMany;
+
+template<class G, class Seen, class Post>
+struct TagDfsMany<G, typelist<>, Seen, Post>
+{
+    using type = TagDfsResult<Seen, Post>;
+};
+
+template<class G, class H, class... T, class Seen, class Post>
+struct TagDfsMany<G, typelist<H, T...>, Seen, Post>
+{
+private:
+    using step = typename TagDfsOne<G, H, Seen, Post>::type;
+
+public:
+    using type = typename TagDfsMany<G,
+                                     typelist<T...>,
+                                     typename step::seen,
+                                     typename step::post>::type;
+};
+
+template<class G, class Tag, class Seen, class Post>
+struct TagDfsOne<G, Tag, Seen, Post, false>
+{
+private:
+    using walked = typename TagDfsMany<
+        G,
+        typename RuleTagsOfExpr<rec::rec_rule_body_t<G, Tag>>::type,
+        concat_two_t<Seen, typelist<Tag>>,
+        Post>::type;
+
+public:
+    using type = TagDfsResult<typename walked::seen,
+                              concat_two_t<typename walked::post, typelist<Tag>>>;
+};
+
+template<class G, class Tag, class Seen, class Post>
+struct TagDfsOne<G, Tag, Seen, Post, true>
+{
+    using type = TagDfsResult<Seen, Post>;
+};
+
+template<class G, class RootTag>
+using reachable_tags_t =
+    typename TagDfsOne<G, RootTag, typelist<>, typelist<>>::type::post;
+
+} // namespace peg::detail

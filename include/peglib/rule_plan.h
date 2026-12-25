@@ -1,25 +1,18 @@
 // Rule-body static plans for recognition: BodyItem shape contract, recognizer
-// forward declarations, separated-list shape info and operator-chain level
-// tables. All AST patterns are on unbound types (rule_ref children) and never
-// query ACT/has_action/expr_result or instantiate bound_rule.
+// forward declarations, separated-list shape predicate and operator-chain level
+// structure / validity checks. All AST patterns are on unbound types.
 #pragma once
 
 #include "peglib/recognition_table.h"
 #include "peglib/static_effects.h"
 
-#include <array>
 #include <cstddef>
 #include <cstdint>
-#include <limits>
 #include <type_traits>
 
 namespace peg::detail::rec
 {
 
-// How many BodyItems a matched expression appends to its owning rule body:
-//   one      -> exactly 1 item (child for rule_ref, leaf for value leaves)
-//   zero     -> 0 items (void leaves, cut, predicates, eps)
-//   variable -> any number (containers; commit/attempt/lexeme are transparent)
 enum class BodyItemShapeKind : unsigned char
 {
     zero,
@@ -37,7 +30,7 @@ constexpr BodyItemShapeKind shape_of_tag(std::type_identity<E>)
         return BodyItemShapeKind::one;
     } else if constexpr (CutExpr<E> || PredicateExpr<E> || VoidLeafExpr<E>) {
         return BodyItemShapeKind::zero;
-    } else if constexpr (LexemeExpr<E> || CommitExpr<E> || AttemptExpr<E>) {
+    } else if constexpr (CommitExpr<E> || AttemptExpr<E>) {
         using Kid = std::remove_cvref_t<decltype(std::declval<const E&>().kid)>;
         return shape_of_tag(std::type_identity<Kid>{});
     } else {
@@ -57,23 +50,11 @@ consteval BodyItemShapeKind body_item_shape()
 template<class E>
 inline constexpr BodyItemShapeKind body_item_shape_v = body_item_shape<E>();
 
-struct RuleMatch
-{
-    MatchStatus status = MatchStatus::fail;
-    EntryRef ref = EntryRef::nil();
-};
-
-// Forward declarations for two-stage lookup from recognizer_*.h headers;
-// defined in recognizer_rule.h (same pattern as fold.h's fold_expr).
-template<class G, bool Skip, bool Build, class Ctx, class E>
+template<class G, bool Build, class Ctx, class E>
 MatchStatus recognize_expr(peg::RecognizerContext<Ctx>& rctx, const E& e);
 
-template<class G, class Tag, bool Skip, bool Build, class Ctx>
-RuleMatch recognize_rule(peg::RecognizerContext<Ctx>& rctx);
-
-// ---------------------------------------------------------------------------
-// Separated list shape info (Item >> *(Sep >> Item) and Item >> +(Sep >> Item))
-// ---------------------------------------------------------------------------
+template<class G, class Tag, bool Build, class Ctx>
+MatchStatus recognize_rule(peg::RecognizerContext<Ctx>& rctx);
 
 template<class E>
 consteval bool rec_separated_list()
@@ -91,50 +72,7 @@ consteval bool rec_separated_list()
 }
 
 template<class E>
-consteval std::size_t rec_separated_list_min()
-{
-    using Clean = rec_clean_t<E>;
-    if constexpr (detail::SeparatedListShape<Clean>::value) {
-        return detail::SeparatedListShape<Clean>::minimum;
-    } else {
-        return 0;
-    }
-}
-
-template<class E>
-consteval bool rec_separated_list_skip()
-{
-    using Clean = rec_clean_t<E>;
-    if constexpr (detail::SeparatedListShape<Clean>::value) {
-        return detail::SeparatedListShape<Clean>::skip;
-    } else {
-        return false;
-    }
-}
-
-template<class E>
-struct RecSeparatedListInfo
-{
-    static constexpr bool value = rec_separated_list<E>();
-    static constexpr std::size_t minimum = rec_separated_list_min<E>();
-    static constexpr bool skip = rec_separated_list_skip<E>();
-};
-
-template<class E>
 inline constexpr bool rec_separated_list_v = rec_separated_list<E>();
-
-// ---------------------------------------------------------------------------
-// Operator chain static level table (no ACT / has_action / bound_rule)
-// ---------------------------------------------------------------------------
-
-struct RecChainOp
-{
-    std::int64_t id = 0;
-    std::uint32_t level = 0;
-};
-
-inline constexpr std::size_t rec_chain_table_size = 64;
-using RecChainTable = std::array<RecChainOp, rec_chain_table_size>;
 
 namespace chain_detail
 {
@@ -189,22 +127,24 @@ template<bool Left, bool Right, class Operand, class Ops>
 struct LevelShape
 {
     static constexpr bool matched = true;
+    static constexpr bool left = Left;
     using OperandTag = Operand;
     using OpsType = Ops;
+    using ops_type = Ops;
 };
 
 struct NoLevelShape
 {
     static constexpr bool matched = false;
+    static constexpr bool left = false;
     using OperandTag = void;
     using OpsType = void;
+    using ops_type = void;
 };
 
-// Context skip mode: bind_type overrides container Skip parameters with the
-// context Skip, so unbound S parameters are ignored and rule_refs carry Skip.
-template<class Tag, bool S0, class Next, bool S1, class Ops, bool S2, class Next2>
+template<class Tag, class Next, class Ops, class Next2>
 constexpr auto
-match_level(std::type_identity<seq<S0, rule_ref<Next>, star<S1, seq<S2, Ops, rule_ref<Next2>>>>>)
+match_level(std::type_identity<seq<rule_ref<Next>, star<seq<Ops, rule_ref<Next2>>>>>)
 {
     if constexpr (std::is_same_v<Next, Next2> && OpsInfo<Ops>::value) {
         return LevelShape<true, false, Next, Ops>{};
@@ -213,9 +153,9 @@ match_level(std::type_identity<seq<S0, rule_ref<Next>, star<S1, seq<S2, Ops, rul
     }
 }
 
-template<class Tag, bool S0, class Next, bool S1, class Ops, bool S2, class SelfRef>
+template<class Tag, class Next, class Ops, class SelfRef>
 constexpr auto
-match_level(std::type_identity<seq<S0, rule_ref<Next>, opt<S1, seq<S2, Ops, rule_ref<SelfRef>>>>>)
+match_level(std::type_identity<seq<rule_ref<Next>, opt<seq<Ops, rule_ref<SelfRef>>>>>)
 {
     if constexpr (std::is_same_v<Tag, SelfRef> && OpsInfo<Ops>::value) {
         return LevelShape<false, true, Next, Ops>{};
@@ -232,13 +172,17 @@ constexpr auto match_level(std::type_identity<Body>)
 
 } // namespace chain_detail
 
-template<class G, bool Skip>
+template<class Tag, class Body>
+using rec_chain_level_info =
+    decltype(chain_detail::match_level<Tag>(std::type_identity<Body>{}));
+
+template<class G>
 struct RecChainWalk
 {
     template<class Tag, class... Seen>
     static constexpr bool is_level(typelist<Seen...> seen)
     {
-        if constexpr (rec_tag_in_list<Tag>(seen) || rec_has_recover<G, Tag>()) {
+        if constexpr (rec_tag_in_list<Tag>(seen)) {
             return false;
         } else {
             using Level = decltype(chain_detail::match_level<Tag>(
@@ -275,11 +219,11 @@ struct RecChainWalk
     }
 };
 
-template<class G, class Tag, bool Skip = true>
+template<class G, class Tag>
 struct RecChain
 {
 private:
-    using Walk = RecChainWalk<G, Skip>;
+    using Walk = RecChainWalk<G>;
 
 public:
     using Levels = decltype(Walk::template levels_walk<Tag>(typelist<>{}));
@@ -287,128 +231,81 @@ public:
     static constexpr std::size_t count = Levels::size;
 };
 
-constexpr void
-rec_chain_put(RecChainTable& table, std::size_t& at, std::int64_t id, std::size_t level)
-{
-    if (at < table.size()) {
-        table[at] = RecChainOp{id, static_cast<std::uint32_t>(level)};
-    }
-    ++at;
-}
-
-template<class T, class V>
-constexpr void rec_chain_add_ops(RecChainTable& table,
-                                 std::size_t& at,
-                                 std::size_t level,
-                                 const tok_t<tok_is<T, V>>& ops)
-{
-    rec_chain_put(table, at, chain_detail::id_number(ops.inner.v), level);
-}
-
-template<class... A>
-constexpr void
-rec_chain_add_ops(RecChainTable& table, std::size_t& at, std::size_t level, const alt<A...>& ops)
-{
-    ops.map_children([&](const auto&... branch) {
-        (rec_chain_put(table, at, chain_detail::id_number(branch.inner.v), level), ...);
-    });
-}
-
 namespace chain_detail
 {
 
-template<class G, bool Skip, class... LevelTags>
-constexpr void fill_levels(RecChainTable& table, std::size_t& at, typelist<LevelTags...>)
+template<class T, class V>
+constexpr void collect_ops_ids(const tok_t<tok_is<T, V>>& ops,
+                               std::int64_t* ids,
+                               std::size_t& n,
+                               std::size_t cap)
 {
-    std::size_t level = 0;
-    auto one = [&](auto tag) {
-        using LT = typename decltype(tag)::type;
-        constexpr auto body = LT::template body<G>();
-        const auto& rep = get<1>(body.kids);
-        const auto& ops = get<0>(rep.kid.kids);
-        rec_chain_add_ops(table, at, level, ops);
-        ++level;
-    };
-    (one(std::type_identity<LevelTags>{}), ...);
-}
-
-template<class G, class Tag, bool Skip>
-constexpr std::size_t op_count()
-{
-    RecChainTable scratch{};
-    std::size_t at = 0;
-    fill_levels<G, Skip>(scratch, at, typename RecChain<G, Tag, Skip>::Levels{});
-    return at;
-}
-
-template<class G, class Tag, bool Skip>
-constexpr RecChainTable table_value()
-{
-    RecChainTable table{};
-    std::size_t at = 0;
-    using Chain = RecChain<G, Tag, Skip>;
-    fill_levels<G, Skip>(table, at, typename Chain::Levels{});
-    const auto none_level = static_cast<std::uint32_t>(Chain::count);
-    const std::int64_t below = (std::numeric_limits<std::int64_t>::min)();
-    for (std::size_t slot = at; slot < table.size(); ++slot) {
-        table[slot] = RecChainOp{below + static_cast<std::int64_t>(slot), none_level};
+    if (n < cap) {
+        ids[n] = id_number(ops.inner.v);
     }
-    return table;
+    ++n;
 }
 
-template<class G, class Tag, bool Skip>
+template<class... A>
+constexpr void collect_ops_ids(const alt<A...>& ops,
+                               std::int64_t* ids,
+                               std::size_t& n,
+                               std::size_t cap)
+{
+    ops.map_children([&](const auto&... branch) {
+        (collect_ops_ids(branch, ids, n, cap), ...);
+    });
+}
+
+template<class G, class List>
+struct ChainOpsCollector;
+
+template<class G, class... L>
+struct ChainOpsCollector<G, typelist<L...>>
+{
+    static constexpr std::size_t run(std::int64_t* ids, std::size_t cap)
+    {
+        std::size_t n = 0;
+        auto one = [&](auto tag) {
+            using LT = typename decltype(tag)::type;
+            constexpr auto body = LT::template body<G>();
+            const auto& rep = get<1>(body.kids);
+            const auto& ops = get<0>(rep.kid.kids);
+            collect_ops_ids(ops, ids, n, cap);
+        };
+        (one(std::type_identity<L>{}), ...);
+        return n;
+    }
+};
+
+template<class G, class Tag>
 consteval bool valid_chain()
 {
-    using Chain = RecChain<G, Tag, Skip>;
+    using Chain = RecChain<G, Tag>;
     if constexpr (Chain::count == 0) {
         return false;
     } else {
-        constexpr std::size_t ops = op_count<G, Tag, Skip>();
-        if constexpr (ops > rec_chain_table_size) {
+        constexpr std::size_t cap = 64;
+        std::int64_t ids[cap]{};
+        const std::size_t n = ChainOpsCollector<G, typename Chain::Levels>::run(ids, cap);
+        if (n > cap) {
             return false;
-        } else {
-            constexpr RecChainTable table = table_value<G, Tag, Skip>();
-            for (std::size_t i = 0; i < ops; ++i) {
-                for (std::size_t j = 0; j < i; ++j) {
-                    if (table[i].id == table[j].id) {
-                        return false;
-                    }
+        }
+        for (std::size_t i = 0; i < n; ++i) {
+            for (std::size_t j = 0; j < i; ++j) {
+                if (ids[i] == ids[j]) {
+                    return false;
                 }
             }
-            using Base = typename Chain::Base;
-            return rec_cut_free<G, rule_ref<Base>>();
         }
+        using Base = typename Chain::Base;
+        return rec_cut_free<G, rule_ref<Base>>();
     }
 }
 
 } // namespace chain_detail
 
-template<class G, class Tag, bool Skip = true>
-consteval RecChainTable rec_chain_table()
-{
-    return chain_detail::table_value<G, Tag, Skip>();
-}
-
-template<class G, class Tag, bool Skip = true>
-inline constexpr bool rec_chain_v = chain_detail::valid_chain<G, Tag, Skip>();
-
-// Level of operator token id `id` in the prebuilt table; entry_nil_value when
-// id is not an operator of this chain.
-constexpr std::uint32_t rec_chain_level_of(const RecChainTable& table, std::int64_t id) noexcept
-{
-    for (std::size_t i = 0; i < rec_chain_table_size; ++i) {
-        if (table[i].id == id) {
-            return table[i].level;
-        }
-    }
-    return entry_nil_value;
-}
-
-template<class G, class Tag, bool Skip = true>
-std::uint32_t rec_chain_level_of(std::int64_t id) noexcept
-{
-    static constexpr RecChainTable table = rec_chain_table<G, Tag, Skip>();
-    return rec_chain_level_of(table, id);
-}
+template<class G, class Tag>
+inline constexpr bool rec_chain_v = chain_detail::valid_chain<G, Tag>();
 
 } // namespace peg::detail::rec

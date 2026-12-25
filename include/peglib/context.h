@@ -636,15 +636,7 @@ public:
         m_entries = 0;
         m_limit_swept = 0;
         m_swept = 0;
-        if constexpr (full_diagnostics) {
-            m_full.extensions.clear();
-            m_full.extension_count = 0;
-            m_full.set_store.clear();
-            m_full.sets_at_last_gc = 0;
-        }
-        m_owned_text.clear();
-        m_owned.clear();
-        m_owned_at_last_gc = 0;
+        clear_expectation_storage();
         m_memo_from_left_recursion = false;
     }
 
@@ -1099,6 +1091,49 @@ public:
         return diag;
     }
 
+    // RecognitionTable per-entry diagnostic summaries, indexed by EntryRef.
+    // All access is compiled out under diag_none.
+    void rec_entry_opened(std::size_t idx)
+    {
+        if constexpr (diagnostics_enabled) {
+            if (m_rec_summaries.size() <= idx) {
+                m_rec_summaries.resize(idx + 1);
+            }
+        }
+    }
+
+    void rec_publish_summary(std::size_t idx, const FailureSummary& summary)
+    {
+        if constexpr (diagnostics_enabled) {
+            if (m_rec_summaries.size() <= idx) {
+                m_rec_summaries.resize(idx + 1);
+            }
+            m_rec_summaries[idx] = summary;
+        }
+    }
+
+    void rec_replay_summary(std::size_t idx)
+    {
+        if constexpr (diagnostics_enabled) {
+            if (idx < m_rec_summaries.size()) {
+                absorb(m_rec_summaries[idx]);
+            }
+        }
+    }
+
+    void rec_reset_summaries()
+    {
+        if constexpr (diagnostics_enabled) {
+            m_rec_summaries.clear();
+            clear_expectation_storage();
+        }
+    }
+
+    void rec_release_before(std::size_t floor)
+    {
+        m_input->release_before(floor);
+    }
+
     // Recovery diagnostics are derived from the final tree. Backtracked
     // recovered nodes are unreachable, and a memo hit needs no side channel.
     void collect_diagnostics(const TreeNode* root)
@@ -1127,6 +1162,19 @@ public:
     }
 
 private:
+    void clear_expectation_storage()
+    {
+        if constexpr (full_diagnostics) {
+            m_full.extensions.clear();
+            m_full.extension_count = 0;
+            m_full.set_store.clear();
+            m_full.sets_at_last_gc = 0;
+        }
+        m_owned_text.clear();
+        m_owned.clear();
+        m_owned_at_last_gc = 0;
+    }
+
     // The sets of a full Context: one object per distinct set of expectations,
     // shared by every summary that holds it, gone with the memo (clear_memo).
     // Every set is one set with one more expectation in it, and is found by
@@ -1710,6 +1758,7 @@ private:
     bool m_has_error = false;
     std::uint32_t m_quiet = 0; // !e operands and skipper runs being evaluated (quiet_failures)
 
+    std::vector<FailureSummary> m_rec_summaries;
     std::vector<Diagnostic> m_diagnostics;
     // Full sets exist only in the full policy. Owned texts are shared by both;
     // list nodes keep their addresses stable across memo-linked collection.

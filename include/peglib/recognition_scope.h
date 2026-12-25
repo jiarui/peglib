@@ -187,6 +187,8 @@ public:
         return floor == std::numeric_limits<Offset>::max() ? current_position : floor;
     }
 
+    void clear() noexcept { m_records.clear(); }
+
     [[nodiscard]] const std::vector<ScopeRecord>& records() const noexcept { return m_records; }
 
 private:

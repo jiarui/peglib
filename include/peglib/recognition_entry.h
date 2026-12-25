@@ -138,21 +138,14 @@ enum class MatchStatus : std::uint8_t
     abort = 3
 };
 
-enum class SkipMode : std::uint8_t
-{
-    no_skip = 0,
-    skip = 1
-};
-
 // Low two bits store MatchStatus (0..3); the remaining bits are flags.
 enum class EntryFlags : std::uint8_t
 {
     none = 0,
     status_mask = 0x03,
-    skip = 0x04,
-    memo_linked = 0x08,
-    memo_pinned = 0x10,
-    lr_seed = 0x20
+    memo_linked = 0x04,
+    lr_seed = 0x08,
+    lr_reentered = 0x10
 };
 
 constexpr EntryFlags operator|(EntryFlags a, EntryFlags b) noexcept
@@ -200,14 +193,9 @@ constexpr EntryFlags& operator&=(EntryFlags& a, EntryFlags b) noexcept
                                    static_cast<std::uint8_t>(EntryFlags::status_mask));
 }
 
-[[nodiscard]] constexpr EntryFlags with_flag(EntryFlags flags, EntryFlags flag, bool on) noexcept
-{
-    return on ? (flags | flag) : (flags & ~flag);
-}
-
-// One rule answer. Key = (rule, source_begin, skip flag); answer =
-// (status in flags, source_end, body range). For fail/abort, body_count is 0 and
-// source_end equals source_begin until auxiliary failure summaries are added.
+// One immutable rule version answer. Key = (rule, source_begin) while linked
+// in memo; answer = (status in flags, source_end, body range). For fail/abort,
+// body_count is 0 and source_end equals source_begin.
 struct RecognitionEntry
 {
     Offset source_begin = 0;
@@ -412,8 +400,6 @@ public:
     {
         return m_size == 0 ? m_data : m_data + m_size;
     }
-    [[nodiscard]] constexpr const_iterator cbegin() const noexcept { return begin(); }
-    [[nodiscard]] constexpr const_iterator cend() const noexcept { return end(); }
     [[nodiscard]] constexpr std::size_t size() const noexcept { return m_size; }
     [[nodiscard]] constexpr bool empty() const noexcept { return m_size == 0; }
     [[nodiscard]] constexpr const BodyItem* data() const noexcept { return m_data; }
@@ -456,16 +442,6 @@ public:
     [[nodiscard]] MatchStatus status() const noexcept
     {
         return m_entry ? status_of(m_entry->flags) : MatchStatus::fail;
-    }
-
-    [[nodiscard]] EntryFlags flags() const noexcept
-    {
-        return m_entry ? m_entry->flags : EntryFlags::none;
-    }
-
-    [[nodiscard]] bool skipped() const noexcept
-    {
-        return m_entry && has_flag(m_entry->flags, EntryFlags::skip);
     }
 
     [[nodiscard]] std::size_t source_begin() const noexcept
@@ -627,8 +603,6 @@ public:
         ++m_frames.back().current;
     }
 
-    void advance() { next(); }
-
     // Moves current frame position to body-relative index target within the
     // innermost frame. Target must lie in [index(), frame_body_size].
     void advance_to(std::size_t target)
@@ -642,11 +616,6 @@ public:
             throw std::out_of_range{"peglib: EntryCursor::advance_to out of range"};
         }
         m_frames.back().current = f.begin + target;
-    }
-
-    [[nodiscard]] const BodyItem* current() const noexcept
-    {
-        return at_end() ? nullptr : m_frames.back().current;
     }
 
     [[nodiscard]] const BodyItem& item() const

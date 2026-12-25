@@ -16,28 +16,6 @@
 namespace peg::detail::rec
 {
 
-template<std::size_t I, class... Ts>
-struct RecListAtImpl;
-template<class T, class... Ts>
-struct RecListAtImpl<0, T, Ts...>
-{
-    using type = T;
-};
-template<std::size_t I, class T, class... Ts>
-struct RecListAtImpl<I, T, Ts...>
-{
-    using type = typename RecListAtImpl<I - 1, Ts...>::type;
-};
-template<std::size_t I, class List>
-struct RecListAt;
-template<std::size_t I, class... Ts>
-struct RecListAt<I, typelist<Ts...>>
-{
-    using type = typename RecListAtImpl<I, Ts...>::type;
-};
-template<std::size_t I, class List>
-using rec_list_at_t = typename RecListAt<I, List>::type;
-
 // Whether an unbound expression contributes a value argument in an enclosing
 // fixed value_type sequence: rule references and value leaves contribute one
 // value; void leaves, predicates and cut contribute none; containers combine
@@ -70,8 +48,8 @@ struct FixedProduces<matcher_t<F>>
     static constexpr bool value = true;
 };
 
-template<bool Skip, class... A>
-struct FixedProduces<seq<Skip, A...>>
+template<class... A>
+struct FixedProduces<seq<A...>>
 {
     static constexpr bool value = (FixedProduces<A>::value || ...);
 };
@@ -81,20 +59,17 @@ struct FixedProduces<alt<A...>>
     static constexpr bool value = (FixedProduces<A>::value && ...);
 };
 
-template<bool Skip, class A>
-struct FixedProduces<star<Skip, A>> : FixedProduces<A>
-{};
-template<bool Skip, class A>
-struct FixedProduces<plus<Skip, A>> : FixedProduces<A>
-{};
-template<bool Skip, class A>
-struct FixedProduces<times<Skip, A>> : FixedProduces<A>
-{};
-template<bool Skip, class A>
-struct FixedProduces<opt<Skip, A>> : FixedProduces<A>
+template<class A>
+struct FixedProduces<star<A>> : FixedProduces<A>
 {};
 template<class A>
-struct FixedProduces<lexeme<A>> : FixedProduces<A>
+struct FixedProduces<plus<A>> : FixedProduces<A>
+{};
+template<class A>
+struct FixedProduces<times<A>> : FixedProduces<A>
+{};
+template<class A>
+struct FixedProduces<opt<A>> : FixedProduces<A>
 {};
 template<class A>
 struct FixedProduces<commit<A>> : FixedProduces<A>
@@ -207,7 +182,7 @@ struct FixedAltRange;
 template<std::size_t I, std::size_t Hi, class... A>
 struct FixedAltRange<I, Hi, typelist<A...>, false>
 {
-    using Branch = rec_list_at_t<I, typelist<A...>>;
+    using Branch = list_at_t<I, typelist<A...>>;
 
     template<class Red>
     static typename Red::value_type run(Red& red, SemBodyCursor& cur, std::size_t)
@@ -317,10 +292,10 @@ struct FixedExprOps<rule_ref<Tag>>
     }
 };
 
-template<bool Skip, class... A>
-struct FixedExprOps<seq<Skip, A...>>
+template<class... A>
+struct FixedExprOps<seq<A...>>
 {
-    using E = seq<Skip, A...>;
+    using E = seq<A...>;
 
     template<class Red>
     static typename Red::value_type run(Red& red, SemBodyCursor& cur)
@@ -382,8 +357,8 @@ struct FixedExprOps<alt<A...>>
     }
 };
 
-template<bool Skip, class A>
-struct FixedExprOps<star<Skip, A>>
+template<class A>
+struct FixedExprOps<star<A>>
 {
     template<class Red>
     static typename Red::value_type run(Red& red, SemBodyCursor& cur)
@@ -392,8 +367,8 @@ struct FixedExprOps<star<Skip, A>>
     }
 };
 
-template<bool Skip, class A>
-struct FixedExprOps<plus<Skip, A>>
+template<class A>
+struct FixedExprOps<plus<A>>
 {
     template<class Red>
     static typename Red::value_type run(Red& red, SemBodyCursor& cur)
@@ -402,8 +377,8 @@ struct FixedExprOps<plus<Skip, A>>
     }
 };
 
-template<bool Skip, class A>
-struct FixedExprOps<times<Skip, A>>
+template<class A>
+struct FixedExprOps<times<A>>
 {
     template<class Red>
     static typename Red::value_type run(Red& red, SemBodyCursor& cur)
@@ -412,8 +387,8 @@ struct FixedExprOps<times<Skip, A>>
     }
 };
 
-template<bool Skip, class A>
-struct FixedExprOps<opt<Skip, A>>
+template<class A>
+struct FixedExprOps<opt<A>>
 {
     template<class Red>
     static typename Red::value_type run(Red& red, SemBodyCursor& cur)
@@ -445,16 +420,6 @@ struct FixedExprOps<opt<Skip, A>>
                 return V{};
             }
         }
-    }
-};
-
-template<class A>
-struct FixedExprOps<lexeme<A>>
-{
-    template<class Red>
-    static typename Red::value_type run(Red& red, SemBodyCursor& cur)
-    {
-        return red.template reduce_value<A>(cur);
     }
 };
 
@@ -503,20 +468,10 @@ struct FixedRuleBodyArgs
     }
 };
 
-template<class A>
-struct FixedRuleBodyArgs<lexeme<A>>
+template<class... A>
+struct FixedRuleBodyArgs<seq<A...>>
 {
-    template<class Tag, class Red>
-    static typename Red::value_type run(Red& red, EntryView view)
-    {
-        return FixedRuleBodyArgs<A>::template run<Tag>(red, view);
-    }
-};
-
-template<bool Skip, class... A>
-struct FixedRuleBodyArgs<seq<Skip, A...>>
-{
-    using E = seq<Skip, A...>;
+    using E = seq<A...>;
 
     template<class Tag, class Red>
     static typename Red::value_type run(Red& red, EntryView view)

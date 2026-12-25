@@ -10,7 +10,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
-#include <utility>
 #include <vector>
 
 namespace peg
@@ -37,7 +36,6 @@ public:
     [[nodiscard]] std::size_t size() const noexcept { return m_size; }
     [[nodiscard]] bool empty() const noexcept { return m_size == 0; }
 
-    // Exposed for diagnostics/tests: the element type itself is only EntryRef.
     [[nodiscard]] const EntryRef* bucket_heads() const noexcept
     {
         return m_buckets.empty() ? nullptr : m_buckets.data();
@@ -48,12 +46,11 @@ public:
         return count >= 4 && (count & (count - 1)) == 0;
     }
 
-    [[nodiscard]] static std::size_t
-    hash_key(RuleId rule, std::uint32_t position, SkipMode skip) noexcept
+    [[nodiscard]] static std::size_t hash_key(RuleId rule, std::uint32_t position) noexcept
     {
         auto h = static_cast<std::uint64_t>(rule.value());
         h ^= static_cast<std::uint64_t>(position) + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
-        h ^= skip == SkipMode::skip ? 0xd6e8feb86659fd93ull : 0xa5a3564e27f8862bull;
+        h ^= 0xa5a3564e27f8862bull;
         h ^= h >> 30;
         h *= 0xbf58476d1ce4e5b9ull;
         h ^= h >> 27;
@@ -64,22 +61,19 @@ public:
 
     [[nodiscard]] static std::size_t bucket_index_for(RuleId rule,
                                                       std::uint32_t position,
-                                                      SkipMode skip,
                                                       std::size_t bucket_count) noexcept
     {
         assert(valid_bucket_count(bucket_count));
-        return hash_key(rule, position, skip) & (bucket_count - 1);
+        return hash_key(rule, position) & (bucket_count - 1);
     }
 
-    [[nodiscard]] EntryRef find(RuleId rule,
-                                std::uint32_t position,
-                                SkipMode skip,
-                                const EntryStorage& entries) const noexcept
+    [[nodiscard]] EntryRef
+    find(RuleId rule, std::uint32_t position, const EntryStorage& entries) const noexcept
     {
         if (m_buckets.empty()) {
             return EntryRef::nil();
         }
-        const std::size_t b = bucket_index_for(rule, position, skip, m_buckets.size());
+        const std::size_t b = bucket_index_for(rule, position, m_buckets.size());
         EntryRef current = m_buckets[b];
         std::size_t steps = 0;
         while (!current.is_nil()) {
@@ -89,8 +83,7 @@ public:
                 return EntryRef::nil();
             }
             const RecognitionEntry& entry = entries[index];
-            if (entry.rule == rule && entry.source_begin == position &&
-                skip_of(entry.flags) == skip) {
+            if (entry.rule == rule && entry.source_begin == position) {
                 return current;
             }
             current = entry.memo_next;
@@ -98,8 +91,6 @@ public:
         return EntryRef::nil();
     }
 
-    // Links an unlinked entry at the head of its key's bucket. Duplicate live
-    // keys are rejected rather than creating ambiguous memo answers.
     void link(EntryRef ref, EntryStorage& entries)
     {
         check_ref(ref, entries);
@@ -110,7 +101,7 @@ public:
         if (!entry.memo_next.is_nil()) {
             throw std::logic_error{"peglib: unlinked entry has non-nil memo_next"};
         }
-        if (!find(entry.rule, entry.source_begin, skip_of(entry.flags), entries).is_nil()) {
+        if (!find(entry.rule, entry.source_begin, entries).is_nil()) {
             throw std::logic_error{"peglib: duplicate memo key"};
         }
 
@@ -120,16 +111,14 @@ public:
             rehash(m_buckets.size() * 2, entries);
         }
 
-        const std::size_t b = bucket_index_for(
-            entry.rule, entry.source_begin, skip_of(entry.flags), m_buckets.size());
+        const std::size_t b =
+            bucket_index_for(entry.rule, entry.source_begin, m_buckets.size());
         entry.memo_next = m_buckets[b];
         m_buckets[b] = ref;
-        entry.flags |= EntryFlags::memo_linked | EntryFlags::memo_pinned;
+        entry.flags |= EntryFlags::memo_linked;
         ++m_size;
     }
 
-    // Unlinks without touching entries_, body ranges or answers. Cut sweeps use
-    // this to drop unreachable bucket links; entries and bodies stay allocated.
     void unlink(EntryRef ref, EntryStorage& entries)
     {
         check_ref(ref, entries);
@@ -138,30 +127,53 @@ public:
             throw std::logic_error{"peglib: MemoBuckets::unlink on unlinked entry"};
         }
 
-        const std::size_t b = bucket_index_for(
-            entry.rule, entry.source_begin, skip_of(entry.flags), m_buckets.size());
-        EntryRef current = m_buckets[b];
-        EntryRef previous = EntryRef::nil();
-        std::size_t steps = 0;
-        while (!current.is_nil() && current != ref) {
-            if (current.value() >= entries.size() || ++steps > entries.size()) {
-                throw std::logic_error{"peglib: corrupt memo chain"};
-            }
-            previous = current;
-            current = entries[current.value()].memo_next;
-        }
-        if (current != ref) {
-            throw std::logic_error{"peglib: linked entry missing from its memo bucket"};
-        }
-
+        const std::size_t b =
+            bucket_index_for(entry.rule, entry.source_begin, m_buckets.size());
+        const EntryRef previous = find_predecessor(ref, m_buckets[b], entries);
         if (previous.is_nil()) {
             m_buckets[b] = entry.memo_next;
         } else {
             entries[previous.value()].memo_next = entry.memo_next;
         }
         entry.memo_next = EntryRef::nil();
-        entry.flags &= ~(EntryFlags::memo_linked | EntryFlags::memo_pinned);
+        entry.flags &= ~EntryFlags::memo_linked;
         --m_size;
+    }
+
+    // Atomically replaces the linked entry old_ref with the unlinked entry
+    // new_ref in place in its bucket chain. All checks and the predecessor walk
+    // finish before any link is modified; the splice itself is noexcept and
+    // allocation-free. memo_linked and lr_seed move from old to new; m_size is
+    // unchanged and old's answer/body/memo_next become an ordinary unlinked entry.
+    void replace(EntryRef old_ref, EntryRef new_ref, EntryStorage& entries)
+    {
+        check_ref(old_ref, entries);
+        check_ref(new_ref, entries);
+        if (old_ref == new_ref) {
+            throw std::logic_error{"peglib: MemoBuckets::replace requires distinct entries"};
+        }
+        const RecognitionEntry& old_entry = entries[old_ref.value()];
+        const RecognitionEntry& new_entry = entries[new_ref.value()];
+        if (!has_flag(old_entry.flags, EntryFlags::memo_linked)) {
+            throw std::logic_error{"peglib: MemoBuckets::replace old entry is not memo-linked"};
+        }
+        if (has_flag(new_entry.flags, EntryFlags::memo_linked) ||
+            !new_entry.memo_next.is_nil()) {
+            throw std::logic_error{"peglib: MemoBuckets::replace new entry is already linked"};
+        }
+        if (old_entry.rule != new_entry.rule ||
+            old_entry.source_begin != new_entry.source_begin) {
+            throw std::invalid_argument{"peglib: MemoBuckets::replace key mismatch"};
+        }
+        const MatchStatus new_status = status_of(new_entry.flags);
+        if (new_status != MatchStatus::match && new_status != MatchStatus::abort) {
+            throw std::logic_error{"peglib: MemoBuckets::replace new entry must be match or abort"};
+        }
+
+        const std::size_t b =
+            bucket_index_for(old_entry.rule, old_entry.source_begin, m_buckets.size());
+        const EntryRef previous = find_predecessor(old_ref, m_buckets[b], entries);
+        replace_linked(old_ref, new_ref, b, previous, entries);
     }
 
     void rehash(std::size_t bucket_count, EntryStorage& entries)
@@ -175,16 +187,14 @@ public:
             return;
         }
 
-        // Allocation happens before any link mutation; relinking itself is
-        // noexcept, so rehash has the strong exception guarantee.
         std::vector<EntryRef> next_buckets(bucket_count, EntryRef::nil());
         for (EntryRef head : m_buckets) {
             EntryRef current = head;
             while (!current.is_nil()) {
                 RecognitionEntry& entry = entries[current.value()];
                 EntryRef following = entry.memo_next;
-                const std::size_t b = bucket_index_for(
-                    entry.rule, entry.source_begin, skip_of(entry.flags), bucket_count);
+                const std::size_t b =
+                    bucket_index_for(entry.rule, entry.source_begin, bucket_count);
                 entry.memo_next = next_buckets[b];
                 next_buckets[b] = current;
                 current = following;
@@ -193,12 +203,6 @@ public:
         m_buckets.swap(next_buckets);
     }
 
-    // Single-pass removal of bucket links for published entries with
-    // source_begin < floor. protected_sorted must be sorted and contain no
-    // duplicates (binary searched by EntryRef). Entries still being evaluated
-    // and lr_seed entries are always kept. Allocation-free and noexcept: only
-    // chain links, memo_next and link flags are touched; entry answers and
-    // bodies stay intact. Returns the number of links removed.
     std::size_t unlink_below(Offset floor,
                              EntryStorage& entries,
                              const std::vector<EntryRef>& protected_sorted) noexcept
@@ -215,7 +219,7 @@ public:
             EntryRef previous = EntryRef::nil();
             while (!current.is_nil()) {
                 if (current.value() >= entries.size()) {
-                    return removed; // corrupt index: stop rather than walk out of bounds
+                    return removed;
                 }
                 RecognitionEntry& entry = entries[current.value()];
                 const EntryRef next = entry.memo_next;
@@ -230,7 +234,7 @@ public:
                         entries[previous.value()].memo_next = next;
                     }
                     entry.memo_next = EntryRef::nil();
-                    entry.flags &= ~(EntryFlags::memo_linked | EntryFlags::memo_pinned);
+                    entry.flags &= ~EntryFlags::memo_linked;
                     --m_size;
                     ++removed;
                 } else {
@@ -245,9 +249,7 @@ public:
     void clear(EntryStorage& entries) noexcept
     {
         for (RecognitionEntry& entry : entries) {
-            if (has_flag(entry.flags, EntryFlags::memo_linked)) {
-                entry.flags &= ~(EntryFlags::memo_linked | EntryFlags::memo_pinned);
-            }
+            entry.flags &= ~(EntryFlags::memo_linked | EntryFlags::lr_seed);
             entry.memo_next = EntryRef::nil();
         }
         std::vector<EntryRef>{}.swap(m_buckets);
@@ -277,9 +279,7 @@ public:
                 ++linked_count;
                 const RecognitionEntry& entry = entries[index];
                 if (!has_flag(entry.flags, EntryFlags::memo_linked) ||
-                    bucket_index_for(
-                        entry.rule, entry.source_begin, skip_of(entry.flags), m_buckets.size()) !=
-                        b) {
+                    bucket_index_for(entry.rule, entry.source_begin, m_buckets.size()) != b) {
                     return false;
                 }
                 if (!entry.memo_next.is_nil() && entry.memo_next.value() >= entries.size()) {
@@ -295,9 +295,9 @@ public:
         for (std::size_t i = 0; i < entries.size(); ++i) {
             const RecognitionEntry& entry = entries[i];
             const bool linked = has_flag(entry.flags, EntryFlags::memo_linked);
-            const bool pinned = has_flag(entry.flags, EntryFlags::memo_pinned);
-            if (linked != (seen[i] != 0) || (pinned && !linked) ||
-                (!linked && !entry.memo_next.is_nil())) {
+            if (linked != (seen[i] != 0) ||
+                (!linked && (!entry.memo_next.is_nil() ||
+                             has_flag(entry.flags, EntryFlags::lr_seed)))) {
                 return false;
             }
         }
@@ -305,11 +305,6 @@ public:
     }
 
 private:
-    static SkipMode skip_of(EntryFlags flags) noexcept
-    {
-        return has_flag(flags, EntryFlags::skip) ? SkipMode::skip : SkipMode::no_skip;
-    }
-
     static void validate_bucket_count(std::size_t count)
     {
         if (!valid_bucket_count(count)) {
@@ -322,6 +317,51 @@ private:
         if (ref.is_nil() || static_cast<std::size_t>(ref.value()) >= entries.size()) {
             throw std::out_of_range{"peglib: EntryRef out of range"};
         }
+    }
+
+    static EntryRef find_predecessor(EntryRef ref,
+                                     EntryRef head,
+                                     const EntryStorage& entries)
+    {
+        EntryRef current = head;
+        EntryRef previous = EntryRef::nil();
+        std::size_t steps = 0;
+        while (!current.is_nil() && current != ref) {
+            if (current.value() >= entries.size() || ++steps > entries.size()) {
+                throw std::logic_error{"peglib: corrupt memo chain"};
+            }
+            previous = current;
+            current = entries[current.value()].memo_next;
+        }
+        if (current != ref) {
+            throw std::logic_error{"peglib: linked entry missing from its memo bucket"};
+        }
+        return previous;
+    }
+
+    void replace_linked(EntryRef old_ref,
+                        EntryRef new_ref,
+                        std::size_t b,
+                        EntryRef previous,
+                        EntryStorage& entries) noexcept
+    {
+        RecognitionEntry& old_entry = entries[old_ref.value()];
+        RecognitionEntry& new_entry = entries[new_ref.value()];
+        const EntryRef next = old_entry.memo_next;
+        if (previous.is_nil()) {
+            m_buckets[b] = new_ref;
+        } else {
+            entries[previous.value()].memo_next = new_ref;
+        }
+        new_entry.memo_next = next;
+        if (has_flag(old_entry.flags, EntryFlags::lr_seed)) {
+            new_entry.flags |= EntryFlags::lr_seed;
+        } else {
+            new_entry.flags &= ~EntryFlags::lr_seed;
+        }
+        new_entry.flags |= EntryFlags::memo_linked;
+        old_entry.memo_next = EntryRef::nil();
+        old_entry.flags &= ~(EntryFlags::memo_linked | EntryFlags::lr_seed);
     }
 
     void allocate_buckets(std::size_t count) { m_buckets.assign(count, EntryRef::nil()); }

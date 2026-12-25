@@ -4,7 +4,7 @@
 // rule_semantic_value_t, TypedRuleFor); including this header exposes all of
 // them as in R0/R1.
 //
-// Reduction walks unbound AST types (rule_ref children, lexeme transparent) and
+// Reduction walks unbound AST types (rule_ref children, commit/attempt transparent) and
 // the owning rule entry's BodyItems. Child rule result types come from pure
 // lookup in ONE shared InferenceData::map per top-level (G, RootTag, Ctx,
 // Actions), never instantiating InferenceData per child rule. Arguments are
@@ -191,7 +191,7 @@ struct TypedRuleBranchCall
 };
 
 // Branch runner mirroring branch_args_of: seq flattens its non-void direct
-// child values, commit/attempt/lexeme forward to their child, other nodes
+// child values, commit/attempt forward to their child, other nodes
 // contribute their node value (or nothing when void). Mode is fixed once by
 // branch_call_mode on the unwrapped branch and never recomputed here.
 template<class B, BranchCallMode Mode>
@@ -220,8 +220,8 @@ struct TypedBranchRunner
     }
 };
 
-template<bool Skip, class... A, BranchCallMode Mode>
-struct TypedBranchRunner<seq<Skip, A...>, Mode>
+template<class... A, BranchCallMode Mode>
+struct TypedBranchRunner<seq<A...>, Mode>
 {
     template<class Tag, class R, class Red>
     static R run(Red& red, SemBodyCursor& cur)
@@ -252,16 +252,6 @@ struct TypedBranchRunner<commit<A>, Mode>
 
 template<class A, BranchCallMode Mode>
 struct TypedBranchRunner<attempt<A>, Mode>
-{
-    template<class Tag, class R, class Red>
-    static R run(Red& red, SemBodyCursor& cur)
-    {
-        return TypedBranchRunner<A, Mode>::template run<Tag, R>(red, cur);
-    }
-};
-
-template<class A, BranchCallMode Mode>
-struct TypedBranchRunner<lexeme<A>, Mode>
 {
     template<class Tag, class R, class Red>
     static R run(Red& red, SemBodyCursor& cur)
@@ -310,14 +300,14 @@ struct TypedExprOps<rule_ref<Tag>>
     }
 };
 
-template<bool Skip, class... A>
-struct TypedExprOps<seq<Skip, A...>>
+template<class... A>
+struct TypedExprOps<seq<A...>>
 {
     template<class Red>
-    static typename Red::template node_t<seq<Skip, A...>> run(Red& red, SemBodyCursor& cur)
+    static typename Red::template node_t<seq<A...>> run(Red& red, SemBodyCursor& cur)
     {
         return TypedSeqFold<typelist<A...>>::run(
-            red, cur, TypedSeqValueCall<typename Red::template node_t<seq<Skip, A...>>>{});
+            red, cur, TypedSeqValueCall<typename Red::template node_t<seq<A...>>>{});
     }
 };
 
@@ -402,44 +392,44 @@ struct TypedRepNode
     }
 };
 
-template<bool Skip, class A>
-struct TypedExprOps<star<Skip, A>>
+template<class A>
+struct TypedExprOps<star<A>>
 {
     template<class Red>
-    static typename Red::template node_t<star<Skip, A>> run(Red& red, SemBodyCursor& cur)
+    static typename Red::template node_t<star<A>> run(Red& red, SemBodyCursor& cur)
     {
         return TypedRepNode<A>::run(red, cur);
     }
 };
 
-template<bool Skip, class A>
-struct TypedExprOps<plus<Skip, A>>
+template<class A>
+struct TypedExprOps<plus<A>>
 {
     template<class Red>
-    static typename Red::template node_t<plus<Skip, A>> run(Red& red, SemBodyCursor& cur)
+    static typename Red::template node_t<plus<A>> run(Red& red, SemBodyCursor& cur)
     {
         return TypedRepNode<A>::run(red, cur);
     }
 };
 
-template<bool Skip, class A>
-struct TypedExprOps<times<Skip, A>>
+template<class A>
+struct TypedExprOps<times<A>>
 {
     template<class Red>
-    static typename Red::template node_t<times<Skip, A>> run(Red& red, SemBodyCursor& cur)
+    static typename Red::template node_t<times<A>> run(Red& red, SemBodyCursor& cur)
     {
         return TypedRepNode<A>::run(red, cur);
     }
 };
 
-template<bool Skip, class A>
-struct TypedExprOps<opt<Skip, A>>
+template<class A>
+struct TypedExprOps<opt<A>>
 {
     template<class Red>
-    static typename Red::template node_t<opt<Skip, A>> run(Red& red, SemBodyCursor& cur)
+    static typename Red::template node_t<opt<A>> run(Red& red, SemBodyCursor& cur)
     {
         using KidVal = typename Red::template node_t<A>;
-        using OptVal = typename Red::template node_t<opt<Skip, A>>;
+        using OptVal = typename Red::template node_t<opt<A>>;
         const BodyItem head_item =
             cur.take_header(BodyItemKind::optional, "peglib: optional expected optional header");
         if (head_item.count() > 1) {
@@ -463,16 +453,6 @@ struct TypedExprOps<opt<Skip, A>>
                 return OptVal{std::move(inner)};
             }
         }
-    }
-};
-
-template<class A>
-struct TypedExprOps<lexeme<A>>
-{
-    template<class Red>
-    static typename Red::template node_t<lexeme<A>> run(Red& red, SemBodyCursor& cur)
-    {
-        return red.template reduce_node<A>(cur);
     }
 };
 
@@ -518,11 +498,7 @@ public:
 
     typename Ctx::value_type token_at(Span sp)
     {
-        if constexpr (requires(Ctx& c) { c.fold_at(sp.start); }) {
-            return m_input->fold_at(sp.start);
-        } else {
-            return typename Ctx::value_type(m_input->at(sp.start));
-        }
+        return m_input->at(sp.start);
     }
 
     template<class E>
@@ -542,9 +518,8 @@ public:
         }
         SemBodyCursor cur{view};
         using Body = rec_rule_body_t<G, Tag>;
-        using BodyCore = unwrap_outer_lexeme_t<Body>;
-        if constexpr (AltExpr<BodyCore>) {
-            using Branches = typename BodyBranches<BodyCore>::type;
+        if constexpr (AltExpr<Body>) {
+            using Branches = typename BodyBranches<Body>::type;
             const BodyItem head_item = cur.take_header(
                 BodyItemKind::choice, "peglib: rule alternation missing choice header");
             const std::size_t winner = head_item.winner();
@@ -585,8 +560,7 @@ public:
         static_assert(mode != BranchCallMode::invalid,
                       "peglib: typed rule branch has no matching Reducer call or transparent form");
         if constexpr (mode == BranchCallMode::separated_list) {
-            using BSeq = unwrap_outer_lexeme_t<B>;
-            using Shape = SeparatedListShape<BSeq>;
+            using Shape = SeparatedListShape<B>;
             using Item = typename Shape::ItemType;
             using Suffix = typename Shape::Suffix;
             using ItemVal = node_t<Item>;

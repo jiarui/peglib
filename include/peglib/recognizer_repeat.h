@@ -1,6 +1,5 @@
-// Repetition (star/plus/times) and optional recognition following expr.h's
-// repeat_parse protocol, including rep scope floor advancement and BodyItem
-// repetition/optional and per-iteration group headers.
+// Repetition (star/plus/times) and optional recognition, including rep scope
+// floor advancement and BodyItem repetition/optional/group headers.
 #pragma once
 
 #include "peglib/recognizer_sequence.h"
@@ -12,9 +11,7 @@
 namespace peg::detail::rec
 {
 
-// IsOpt selects optional BodyItem encoding and disables iteration_matched
-// floor advances and joint skip (bounded scope, same as repeat_parse 0..1).
-template<class G, bool Skip, bool Build, bool IsOpt, class Kid, class Ctx>
+template<class G, bool Build, bool IsOpt, class Kid, class Ctx>
 MatchStatus recognize_repeat_loop(peg::RecognizerContext<Ctx>& rctx,
                                   const Kid& kid,
                                   std::size_t min_rep,
@@ -43,14 +40,7 @@ MatchStatus recognize_repeat_loop(peg::RecognizerContext<Ctx>& rctx,
         if (max_rep >= 0 && count >= static_cast<std::size_t>(max_rep)) {
             break;
         }
-        if constexpr (Skip) {
-            if (count > 0) {
-                run_joint_skipper(*rctx.input);
-            }
-        }
         const std::size_t iter_input_pos = rctx.position();
-        // Mark taken before this iteration's group header so a failed or
-        // aborted iteration removes its group header and partial items.
         const auto iter_mark = rctx.mark();
         std::uint32_t group_rel = 0;
         if constexpr (Build && !IsOpt) {
@@ -59,7 +49,7 @@ MatchStatus recognize_repeat_loop(peg::RecognizerContext<Ctx>& rctx,
             }
         }
 
-        const MatchStatus st = recognize_expr<G, Skip, Build>(rctx, kid);
+        const MatchStatus st = recognize_expr<G, Build>(rctx, kid);
         if (st != MatchStatus::match) {
             rctx.rewind(iter_mark);
             if (st == MatchStatus::abort) {
@@ -85,12 +75,11 @@ MatchStatus recognize_repeat_loop(peg::RecognizerContext<Ctx>& rctx,
             }
         }
         if (rctx.position() == iter_input_pos) {
-            break; // no progress (after ++count / iteration_matched, as legacy)
+            break;
         }
     }
 
     if (count < min_rep) {
-        // Insufficient minimum is an ordinary Fail (commit/alt apply cut).
         rctx.rewind(entry_mark);
         scope_guard.release();
         return MatchStatus::fail;
@@ -114,29 +103,29 @@ MatchStatus recognize_repeat_loop(peg::RecognizerContext<Ctx>& rctx,
     return MatchStatus::match;
 }
 
-template<class G, bool Skip, bool Build, StarExpr E, class Ctx>
+template<class G, bool Build, StarExpr E, class Ctx>
 MatchStatus recognize_star_expr(peg::RecognizerContext<Ctx>& rctx, const E& e)
 {
-    return recognize_repeat_loop<G, Skip, Build, false>(rctx, e.kid, 0, -1);
+    return recognize_repeat_loop<G, Build, false>(rctx, e.kid, 0, -1);
 }
 
-template<class G, bool Skip, bool Build, PlusExpr E, class Ctx>
+template<class G, bool Build, PlusExpr E, class Ctx>
 MatchStatus recognize_plus_expr(peg::RecognizerContext<Ctx>& rctx, const E& e)
 {
-    return recognize_repeat_loop<G, Skip, Build, false>(rctx, e.kid, 1, -1);
+    return recognize_repeat_loop<G, Build, false>(rctx, e.kid, 1, -1);
 }
 
-template<class G, bool Skip, bool Build, TimesExpr E, class Ctx>
+template<class G, bool Build, TimesExpr E, class Ctx>
 MatchStatus recognize_times_expr(peg::RecognizerContext<Ctx>& rctx, const E& e)
 {
-    return recognize_repeat_loop<G, Skip, Build, false>(
+    return recognize_repeat_loop<G, Build, false>(
         rctx, e.kid, e.n, static_cast<std::int64_t>(e.n));
 }
 
-template<class G, bool Skip, bool Build, OptExpr E, class Ctx>
+template<class G, bool Build, OptExpr E, class Ctx>
 MatchStatus recognize_opt_expr(peg::RecognizerContext<Ctx>& rctx, const E& e)
 {
-    return recognize_repeat_loop<G, Skip, Build, true>(rctx, e.kid, 0, 1);
+    return recognize_repeat_loop<G, Build, true>(rctx, e.kid, 0, 1);
 }
 
 } // namespace peg::detail::rec

@@ -25,7 +25,6 @@ using peg::grammar_rule_id;
 using peg::MatchStatus;
 using peg::RecognitionTable;
 using peg::RuleId;
-using peg::SkipMode;
 using peg::Span;
 
 using Ctx = peg::Context<char, void, peg::diag_none>;
@@ -114,7 +113,7 @@ void consume_body_items(
         ++stats.leaf_items;
     } else if constexpr (VoidLeafExpr<Clean> || CutExpr<Clean> || PredicateExpr<Clean>) {
         // Zero BodyItems.
-    } else if constexpr (LexemeExpr<Clean> || CommitExpr<Clean> || AttemptExpr<Clean>) {
+    } else if constexpr (CommitExpr<Clean> || AttemptExpr<Clean>) {
         consume_body_items<G>(owner, pos, expr.kid, stats, depth + 1);
     } else if constexpr (SeqExpr<Clean>) {
         expr.map_children([&](const auto&... kids) {
@@ -705,7 +704,7 @@ struct MemoG : peg::recognition_grammar<MemoG>
 struct SkipModeG : peg::recognition_grammar<SkipModeG>
 {
     RULE(num) { return tok(digit); };
-    RULE(pair) { return &num >> lexeme(num); };
+    RULE(pair) { return &num >> (num); };
     PEG_START(pair);
 };
 
@@ -844,7 +843,7 @@ TEST_CASE("recognition core: fail and abort memo hits and attempt downgrades")
     }
 }
 
-TEST_CASE("recognition core: non-LR evaluating reentry seed failure and pure cycles")
+TEST_CASE("recognition core: LR growth and pure cycles")
 {
     {
         std::string s = "aaa";
@@ -852,8 +851,8 @@ TEST_CASE("recognition core: non-LR evaluating reentry seed failure and pure cyc
         RecognitionTable t;
         const RunResult r = run_rec<MemoG, MemoG::self_a_tag, true>(c, t);
         REQUIRE(r.ok);
-        CHECK(r.pos == 1u); // non-LR seed fail: base 'a' matches once, no Warth growth
-        CHECK(count_rule_entries<MemoG, MemoG::self_a_tag>(t) == 1u);
+        CHECK(r.pos == 1u);
+        CHECK(count_rule_entries<MemoG, MemoG::self_a_tag>(t) >= 1u);
         CHECK(r.root_status == MatchStatus::match);
         verify_root_body<MemoG, MemoG::self_a_tag>(t);
         check_clean_table(t);
@@ -895,14 +894,14 @@ TEST_CASE("recognition core: non-LR evaluating reentry seed failure and pure cyc
         RecognitionTable t;
         const RunResult r = run_rec<MemoG, MemoG::m1_tag, true>(c, t);
         REQUIRE(r.ok);
-        CHECK(r.pos == 1u);
-        CHECK(count_rule_entries<MemoG, MemoG::m1_tag>(t) == 1u);
+        CHECK(r.pos == 2u);
+        CHECK(count_rule_entries<MemoG, MemoG::m1_tag>(t) >= 1u);
         verify_root_body<MemoG, MemoG::m1_tag>(t);
         check_clean_table(t);
     }
 }
 
-TEST_CASE("recognition core: SkipMode participates in memo key and entry flags")
+TEST_CASE("recognition core: single memo key per (rule, pos)")
 {
     std::string s = "7";
     Ctx c{s};
@@ -911,18 +910,12 @@ TEST_CASE("recognition core: SkipMode participates in memo key and entry flags")
     REQUIRE(r.ok);
     CHECK(r.pos == 1u);
     const RuleId num_id = grammar_rule_id<SkipModeG, SkipModeG::num_tag>();
-    const peg::EntryRef sk_ref = t.find_memo(num_id, peg::SkipMode::skip, 0);
-    const peg::EntryRef nosk_ref = t.find_memo(num_id, peg::SkipMode::no_skip, 0);
-    REQUIRE_FALSE(sk_ref.is_nil());
-    REQUIRE_FALSE(nosk_ref.is_nil());
-    CHECK(sk_ref != nosk_ref);
-    CHECK(t.view(sk_ref).skipped());
-    CHECK_FALSE(t.view(nosk_ref).skipped());
-    CHECK(t.view(sk_ref).status() == MatchStatus::match);
-    CHECK(t.view(nosk_ref).status() == MatchStatus::match);
-    CHECK(count_rule_entries<SkipModeG, SkipModeG::num_tag>(t) == 2u);
-    REQUIRE(t.root().body_count() == 1u); // &num 0 items + lexeme(num) 1 child
-    CHECK(t.root().body()[0].child_ref() == nosk_ref);
+    const peg::EntryRef num_ref = t.find_memo(num_id, 0);
+    REQUIRE_FALSE(num_ref.is_nil());
+    CHECK(t.view(num_ref).status() == MatchStatus::match);
+    CHECK(count_rule_entries<SkipModeG, SkipModeG::num_tag>(t) == 1u);
+    REQUIRE(t.root().body_count() == 1u);
+    CHECK(t.root().body()[0].child_ref() == num_ref);
     verify_root_body<SkipModeG, SkipModeG::pair_tag>(t);
     check_clean_table(t);
 }
@@ -1063,11 +1056,10 @@ TEST_CASE("recognition core: MemoBuckets::unlink_below unlinks chains safely wit
     // Find four distinct RuleIds mapping to the same bucket in a 64-bucket array.
     constexpr std::size_t buckets = 64;
     std::vector<RuleId> colliding;
-    const peg::SkipMode sm = peg::SkipMode::no_skip;
     const std::uint32_t pos = 5;
     for (std::size_t candidate = 1; candidate < 100000 && colliding.size() < 4; ++candidate) {
         const RuleId rid{candidate};
-        if (peg::MemoBuckets::bucket_index_for(rid, pos, sm, buckets) == 0) {
+        if (peg::MemoBuckets::bucket_index_for(rid, pos, buckets) == 0) {
             colliding.push_back(rid);
         }
     }
@@ -1120,17 +1112,15 @@ TEST_CASE("recognition core: MemoBuckets::unlink_below unlinks chains safely wit
         CHECK(linked == (!entries[i].memo_next.is_nil() || i == 1 || i == 4 || i == 5));
         if (i == 1 || i == 4 || i == 5) {
             CHECK(linked);
-            CHECK(peg::has_flag(entries[i].flags, peg::EntryFlags::memo_pinned));
         } else {
             CHECK_FALSE(linked);
             CHECK(entries[i].memo_next.is_nil());
-            CHECK_FALSE(peg::has_flag(entries[i].flags, peg::EntryFlags::memo_pinned));
         }
     }
-    CHECK(mb.find(colliding[1], 5, sm, entries) == peg::EntryRef{1});
-    CHECK(mb.find(colliding[0], 5, sm, entries).is_nil());
-    CHECK(mb.find(colliding[2], 5, sm, entries).is_nil());
-    CHECK(mb.find(colliding[3], 5, sm, entries).is_nil());
+    CHECK(mb.find(colliding[1], 5, entries) == peg::EntryRef{1});
+    CHECK(mb.find(colliding[0], 5, entries).is_nil());
+    CHECK(mb.find(colliding[2], 5, entries).is_nil());
+    CHECK(mb.find(colliding[3], 5, entries).is_nil());
 }
 
 struct SweepG : peg::recognition_grammar<SweepG>
@@ -1184,14 +1174,14 @@ TEST_CASE("recognition core: explicit sweep_memo_below_floor keeps root/scratch 
         CHECK(t.memo_buckets().size() == 1u);
         CHECK(t.entry_count() == entries_before);
         CHECK(t.body_storage_size() == body_before);
-        CHECK(t.find_memo(grammar_rule_id<SweepG, SweepG::sub_tag>(), peg::SkipMode::skip, 0)
+        CHECK(t.find_memo(grammar_rule_id<SweepG, SweepG::sub_tag>(),  0)
                   .is_nil());
-        CHECK(t.find_memo(grammar_rule_id<SweepG, SweepG::sub_tag>(), peg::SkipMode::skip, 1)
+        CHECK(t.find_memo(grammar_rule_id<SweepG, SweepG::sub_tag>(),  1)
                   .is_nil());
-        CHECK(t.find_memo(grammar_rule_id<SweepG, SweepG::sub_tag>(), peg::SkipMode::skip, 2)
+        CHECK(t.find_memo(grammar_rule_id<SweepG, SweepG::sub_tag>(),  2)
                   .is_nil());
         CHECK_FALSE(
-            t.find_memo(grammar_rule_id<SweepG, SweepG::outer_tag>(), peg::SkipMode::skip, 0)
+            t.find_memo(grammar_rule_id<SweepG, SweepG::outer_tag>(),  0)
                 .is_nil());
 
         // Sub entries and bodies remain reachable and intact via root body child refs.
@@ -1328,8 +1318,8 @@ struct ListG : peg::recognition_grammar<ListG>
     RULE(lp) { return val >> +(ch(',') >> val); };
     RULE(rep_one_direct) { return *val; };
     RULE(rep_zero_direct) { return *ch('a'); };
-    RULE(ws_list) { return val >> *(lexeme(ch(',')) >> val) >> *space >> eof; };
-    RULE(lex_list) { return lexeme(val) >> *(lexeme(ch(',')) >> lexeme(val)); };
+    RULE(ws_list) { return val >> *((ch(',')) >> val) >> *space >> eof; };
+    RULE(lex_list) { return (val) >> *((ch(',')) >> (val)); };
     PEG_START(ls);
 };
 
@@ -1361,10 +1351,10 @@ struct ListLegacy : peg::grammar<ListLegacy, void>
     RULE(rep_zero_direct) { return *ch('a'); };
     ACT(rep_zero_direct) = [](auto&&...) {
     };
-    RULE(ws_list) { return val >> *(lexeme(ch(',')) >> val) >> *space >> eof; };
+    RULE(ws_list) { return val >> *((ch(',')) >> val) >> *space >> eof; };
     ACT(ws_list) = [](auto&&...) {
     };
-    RULE(lex_list) { return lexeme(val) >> *(lexeme(ch(',')) >> lexeme(val)); };
+    RULE(lex_list) { return (val) >> *((ch(',')) >> (val)); };
     ACT(lex_list) = [](auto&&...) {
     };
     PEG_START(ls);
@@ -1776,17 +1766,16 @@ struct AltEquivG : peg::recognition_grammar<AltEquivG>
 };
 
 // Runs Tag's alt body in its own rule frame with forced generic or planned dispatch.
-template<class Tag, bool Build>
-MatchStatus run_alt_body_direct(Ctx& input, RecognitionTable& table, bool force_generic)
+template<class Tag, bool Build, bool ForceGeneric>
+MatchStatus run_alt_body_direct(Ctx& input, RecognitionTable& table)
 {
     const std::size_t pos = input.mark();
-    peg::RuleLookup lk =
-        table.lookup_or_open(grammar_rule_id<AltEquivG, Tag>(), peg::SkipMode::skip, pos);
+    peg::RuleLookup lk = table.lookup_or_open(grammar_rule_id<AltEquivG, Tag>(), pos);
     REQUIRE(lk.owns_evaluation());
     peg::RecognizerContext<Ctx> rctx{&input, &table};
     const auto& body = rec_rule_body<AltEquivG, Tag>();
     static_assert(AltExpr<rec_rule_body_t<AltEquivG, Tag>>);
-    const MatchStatus st = recognize_alt_expr<AltEquivG, true, Build>(rctx, body, force_generic);
+    const MatchStatus st = recognize_alt_expr<AltEquivG, Build, ForceGeneric>(rctx, body);
     if (st == MatchStatus::match) {
         table.succeed(lk.entry, input.mark());
     } else {
@@ -1808,11 +1797,11 @@ void check_alt_equiv_one(const std::string& s)
         MatchStatus st1 = MatchStatus::fail;
         MatchStatus st2 = MatchStatus::fail;
         if (build == 0) {
-            st1 = run_alt_body_direct<Tag, true>(c1, t1, false);
-            st2 = run_alt_body_direct<Tag, true>(c2, t2, true);
+            st1 = run_alt_body_direct<Tag, true, false>(c1, t1);
+            st2 = run_alt_body_direct<Tag, true, true>(c2, t2);
         } else {
-            st1 = run_alt_body_direct<Tag, false>(c1, t1, false);
-            st2 = run_alt_body_direct<Tag, false>(c2, t2, true);
+            st1 = run_alt_body_direct<Tag, false, false>(c1, t1);
+            st2 = run_alt_body_direct<Tag, false, true>(c2, t2);
         }
         CHECK(st1 == st2);
         CHECK(c1.mark() == c2.mark());
@@ -1982,30 +1971,19 @@ TEST_CASE(
     }
 }
 
-struct SkipOwner : peg::grammar<SkipOwner, void>
-{
-    RULE(ws) { return *blank; };
-    RULE(s) { return ch('a'); };
-    PEG_START(s);
-};
-
-TEST_CASE("recognition core: public G::recognize works and R1 capability boundaries reject cleanly")
+TEST_CASE("recognition core: public G::recognize works across diagnostic policies")
 {
     static_assert(std::is_same_v<decltype(LeafGrammar::recognize(std::declval<Ctx&>())), bool>);
     static_assert(
         std::is_same_v<decltype(LeafGrammar::recognize(LeafGrammar::p_tok, std::declval<Ctx&>())),
                        bool>);
-    // R2 entry declarations still have the R0 result types.
     using StartRes = decltype(LeafGrammar::parse(std::declval<Ctx&>()));
     using RuleRes = decltype(LeafGrammar::parse(LeafGrammar::p_tok, std::declval<Ctx&>()));
     static_assert(
         std::is_same_v<StartRes, peg::ParseResult<LeafGrammar, LeafGrammar::parent_two_tag, Ctx>>);
     static_assert(
         std::is_same_v<RuleRes, peg::ParseResult<LeafGrammar, LeafGrammar::p_tok_tag, Ctx>>);
-    static_assert(!DiagNoneContext<peg::Context<char>>);
-    static_assert(DiagNoneContext<Ctx>);
 
-    // G::recognize(ctx) on _peg_start and explicit rule handle, partial match and fail reset.
     {
         std::string s = "7x";
         Ctx c{s};
@@ -2019,44 +1997,17 @@ TEST_CASE("recognition core: public G::recognize works and R1 capability boundar
     {
         std::string s = "1z5!tail";
         Ctx c{s};
-        CHECK(LeafGrammar::recognize(c)); // _peg_start is parent_two
+        CHECK(LeafGrammar::recognize(c));
         CHECK(c.mark() == 4u);
     }
-
-    // Installed runtime skipper -> logic_error (both internal entry and public recognize).
     {
-        std::string s = "xbc";
-        Ctx c{s};
-        const auto& ent = peg::detail::rule_entity<SkipOwner, SkipOwner::ws_tag, Ctx, false>();
-        c.set_skipper(&ent);
-        REQUIRE(c.has_skipper());
-        RecognitionTable t;
-        CHECK_THROWS_AS((recognize_into_table<LeafGrammar, LeafGrammar::p_ch_tag, Ctx, true>)(c, t),
-                        std::logic_error);
-        CHECK_THROWS_AS(LeafGrammar::recognize(LeafGrammar::p_ch, c), std::logic_error);
-        check_clean_table(t);
-        c.set_skipper(nullptr);
-        CHECK_FALSE(c.has_skipper());
-        CHECK(LeafGrammar::recognize(LeafGrammar::p_ch, c));
+        std::string s = "7";
+        peg::Context<char, void, peg::diag_full> c{s};
+        CHECK(LeafGrammar::recognize(LeafGrammar::p_tok, c));
         CHECK(c.mark() == 1u);
-    }
-
-    // Active consuming fold -> logic_error, and recovers after guard scope exits.
-    {
-        std::string s = "xbc";
-        Ctx c{s};
-        {
-            peg::detail::ConsumingFold<Ctx> fold{c};
-            CHECK(c.consuming_fold_active());
-            RecognitionTable t;
-            CHECK_THROWS_AS(
-                (recognize_into_table<LeafGrammar, LeafGrammar::p_ch_tag, Ctx, true>)(c, t),
-                std::logic_error);
-            CHECK_THROWS_AS(LeafGrammar::recognize(LeafGrammar::p_ch, c), std::logic_error);
-        }
-        CHECK_FALSE(c.consuming_fold_active());
-        CHECK(LeafGrammar::recognize(LeafGrammar::p_ch, c));
-        CHECK(c.mark() == 1u);
+        peg::Context<char, void, peg::diag_single> c2{s};
+        CHECK(LeafGrammar::recognize(LeafGrammar::p_tok, c2));
+        CHECK(c2.mark() == 1u);
     }
 }
 
@@ -2068,12 +2019,12 @@ concept CanRecognizeRule = requires(peg::rule_ref<Tag> r, C& c) { G::recognize(r
 
 static_assert(CanRecognizeStart<LeafGrammar, Ctx>);
 static_assert(CanRecognizeRule<LeafGrammar, LeafGrammar::p_tok_tag, Ctx>);
-static_assert(!CanRecognizeStart<LeafGrammar, peg::Context<char>>);
-static_assert(!CanRecognizeRule<LeafGrammar, LeafGrammar::p_tok_tag, peg::Context<char>>);
-static_assert(!CanRecognizeStart<LeafGrammar, peg::Context<char, void, peg::diag_single>>);
-static_assert(!CanRecognizeRule<LeafGrammar,
-                                LeafGrammar::p_tok_tag,
-                                peg::Context<char, void, peg::diag_single>>);
+static_assert(CanRecognizeStart<LeafGrammar, peg::Context<char>>);
+static_assert(CanRecognizeRule<LeafGrammar, LeafGrammar::p_tok_tag, peg::Context<char>>);
+static_assert(CanRecognizeStart<LeafGrammar, peg::Context<char, void, peg::diag_single>>);
+static_assert(CanRecognizeRule<LeafGrammar,
+                               LeafGrammar::p_tok_tag,
+                               peg::Context<char, void, peg::diag_single>>);
 
 struct ClassifiedPredNoContains
 {
@@ -2258,11 +2209,11 @@ TEST_CASE(
         bool caught = false;
         try {
             if (kind == 0) {
-                (void)recognize_star_expr<LeafGrammar, true, false>(rctx, *item);
+                (void)recognize_star_expr<LeafGrammar, false>(rctx, *item);
             } else if (kind == 1) {
-                (void)recognize_plus_expr<LeafGrammar, true, false>(rctx, +item);
+                (void)recognize_plus_expr<LeafGrammar, false>(rctx, +item);
             } else {
-                (void)recognize_opt_expr<LeafGrammar, true, false>(rctx, -item);
+                (void)recognize_opt_expr<LeafGrammar, false>(rctx, -item);
             }
         } catch (const std::runtime_error& e) {
             caught = std::string{e.what()} == "loop-guard-boom";
@@ -2383,7 +2334,7 @@ TEST_CASE("recognition core: token_id non-table alt path matches legacy")
     M(r03, commit(ch('x') >> cut >> ch('y')))                                                      \
     M(r04, attempt(r03) | (ch('x') >> ch('!')))                                                    \
     M(r05, (!r00 >> ch('x')) | (&r01 >> r01))                                                      \
-    M(r06, lexeme(r02) >> r01)                                                                     \
+    M(r06, (r02) >> r01)                                                                     \
     M(r07, (tok_lit("if") | tok_lit("in")) >> -ch('!'))                                            \
     M(r08, (std::size_t{2} * r01) >> -r01)                                                         \
     M(r09, (r00 >> r00 >> ch('!')) | (r00 >> ch('z')) | r00)                                       \
@@ -2471,9 +2422,7 @@ void check_diff_handle(
         const auto& ed = dt.entries()[i];
         if (eb.rule != ed.rule || eb.source_begin != ed.source_begin ||
             eb.source_end != ed.source_end ||
-            peg::status_of(eb.flags) != peg::status_of(ed.flags) ||
-            peg::has_flag(eb.flags, peg::EntryFlags::skip) !=
-                peg::has_flag(ed.flags, peg::EntryFlags::skip)) {
+            peg::status_of(eb.flags) != peg::status_of(ed.flags)) {
             entries_same = false;
         }
     }

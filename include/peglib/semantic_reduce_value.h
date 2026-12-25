@@ -17,31 +17,6 @@
 namespace peg::detail::rec
 {
 
-// Chain level body traits from the unbound rule body (left star vs right opt).
-template<class LevelTag, class Body>
-struct FixedChainBody
-{
-    static constexpr bool matched = false;
-    static constexpr bool left = false;
-    using ops_type = void;
-};
-
-template<class LevelTag, bool S0, class Next, bool S1, bool S2, class Ops>
-struct FixedChainBody<LevelTag, seq<S0, rule_ref<Next>, star<S1, seq<S2, Ops, rule_ref<Next>>>>>
-{
-    static constexpr bool matched = true;
-    static constexpr bool left = true;
-    using ops_type = Ops;
-};
-
-template<class LevelTag, bool S0, class Next, bool S1, bool S2, class Ops>
-struct FixedChainBody<LevelTag, seq<S0, rule_ref<Next>, opt<S1, seq<S2, Ops, rule_ref<LevelTag>>>>>
-{
-    static constexpr bool matched = true;
-    static constexpr bool left = false;
-    using ops_type = Ops;
-};
-
 // Fixed value_type Actions reducer sharing one arena and ActionContext across
 // one top-level reduction. Rule hook precedence: enter -> reduce_custom (for
 // Tags providing it) -> chain hooks (for chain rules with chain hooks) ->
@@ -122,7 +97,7 @@ template<class RootChainTag, std::size_t SubI>
 FixedValueReducer<G, Ctx, Act>::value_type
 FixedValueReducer<G, Ctx, Act>::chain_sub_value(EntryView child_view)
 {
-    using Chain = RecChain<G, RootChainTag, true>;
+    using Chain = RecChain<G, RootChainTag>;
     if constexpr (SubI == Chain::count) {
         using BaseTag = typename Chain::Base;
         if (child_view.rule() != grammar_rule_id<G, BaseTag>()) {
@@ -130,7 +105,7 @@ FixedValueReducer<G, Ctx, Act>::chain_sub_value(EntryView child_view)
         }
         return reduce_rule<BaseTag>(child_view);
     } else {
-        using LevelTag = rec_list_at_t<SubI, typename Chain::Levels>;
+        using LevelTag = list_at_t<SubI, typename Chain::Levels>;
         if (child_view.rule() != grammar_rule_id<G, LevelTag>()) {
             throw std::logic_error{"peglib: chain level child rule mismatch"};
         }
@@ -145,9 +120,9 @@ void FixedValueReducer<G, Ctx, Act>::chain_step_round(SemBodyCursor& cur,
                                                       value_type& acc)
 {
     using V = value_type;
-    using Chain = RecChain<G, RootChainTag, true>;
-    using LevelTag = rec_list_at_t<I, typename Chain::Levels>;
-    using CBody = FixedChainBody<LevelTag, rec_rule_body_t<G, LevelTag>>;
+    using Chain = RecChain<G, RootChainTag>;
+    using LevelTag = list_at_t<I, typename Chain::Levels>;
+    using CBody = rec_chain_level_info<LevelTag, rec_rule_body_t<G, LevelTag>>;
     using Ops = typename CBody::ops_type;
 
     V op = reduce_value<Ops>(cur);
@@ -173,10 +148,10 @@ FixedValueReducer<G, Ctx, Act>::value_type
 FixedValueReducer<G, Ctx, Act>::chain_level_run(EntryView level_view)
 {
     using V = value_type;
-    using Chain = RecChain<G, RootChainTag, true>;
+    using Chain = RecChain<G, RootChainTag>;
     static_assert(I < Chain::count, "peglib: chain level index out of range");
-    using LevelTag = rec_list_at_t<I, typename Chain::Levels>;
-    using CBody = FixedChainBody<LevelTag, rec_rule_body_t<G, LevelTag>>;
+    using LevelTag = list_at_t<I, typename Chain::Levels>;
+    using CBody = rec_chain_level_info<LevelTag, rec_rule_body_t<G, LevelTag>>;
     static_assert(CBody::matched, "peglib: chain level body does not match chain plan");
 
     SemBodyCursor cur{level_view};
@@ -238,7 +213,7 @@ FixedValueReducer<G, Ctx, Act>::reduce_rule(EntryView view)
             throw std::logic_error{"peglib: reduce_custom cursor did not consume rule body"};
         }
         return out;
-    } else if constexpr (rec_chain_v<G, Tag, true> &&
+    } else if constexpr (rec_chain_v<G, Tag> &&
                          (has_chain_begin_v<Act, Tag> || has_chain_step_v<Act, Tag> ||
                           has_chain_step_rhs_tok_v<Act, Tag>)) {
         value_type chain_val = chain_level_run<Tag, 0>(view);
