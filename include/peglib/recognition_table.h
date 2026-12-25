@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <stdexcept>
 #include <unordered_map>
 #include <utility>
@@ -245,8 +246,7 @@ public:
         if (rule.is_nil()) {
             throw std::invalid_argument{"peglib: open_lr_candidate on nil RuleId"};
         }
-        const Offset begin =
-            detail::checked_u32(position, "peglib: position exceeds 32-bit range");
+        const Offset begin = detail::checked_u32(position, "peglib: position exceeds 32-bit range");
         const EntryRef ref =
             append_entry(rule, begin, with_status(EntryFlags::none, MatchStatus::evaluating));
         try {
@@ -306,13 +306,17 @@ public:
     // recognize_into_table catch resets the table and summaries on failure.
     void note_invalidation(std::size_t position)
     {
-        const auto pos = detail::checked_u32(
-            position, "peglib: invalidation position exceeds 32-bit range");
+        const auto pos =
+            detail::checked_u32(position, "peglib: invalidation position exceeds 32-bit range");
         ++m_lr_round;
         if (m_entry_round.empty()) {
             m_entry_round.assign(m_entries.size(), 0);
         }
-        m_invalidated_from[pos] = m_lr_round;
+        if (!m_invalidated_from) {
+            m_invalidated_from =
+                std::make_unique<std::unordered_map<std::uint32_t, std::uint32_t>>();
+        }
+        (*m_invalidated_from)[pos] = m_lr_round;
         if (position < m_min_invalidated_pos) {
             m_min_invalidated_pos = position;
         }
@@ -528,7 +532,7 @@ public:
         m_scopes.clear();
         m_lr_head_starts.clear();
         m_entry_round.clear();
-        m_invalidated_from.clear();
+        m_invalidated_from.reset();
         m_min_invalidated_pos = npos;
         m_lr_round = 0;
         m_root = EntryRef::nil();
@@ -601,8 +605,7 @@ private:
         if (m_entries.size() >= max_recognition_offset) {
             throw std::length_error{"peglib: entry storage exceeds 32-bit capacity"};
         }
-        m_entries.push_back(
-            RecognitionEntry{begin, begin, 0, 0, EntryRef::nil(), rule, flags});
+        m_entries.push_back(RecognitionEntry{begin, begin, 0, 0, EntryRef::nil(), rule, flags});
         const EntryRef ref{static_cast<std::size_t>(m_entries.size() - 1)};
         if (!m_entry_round.empty()) {
             try {
@@ -627,7 +630,8 @@ private:
 
     [[nodiscard]] bool stale_memo_entry(EntryRef ref, std::size_t position) const noexcept
     {
-        if (m_invalidated_from.empty() || position < m_min_invalidated_pos) {
+        if (!m_invalidated_from || m_invalidated_from->empty() ||
+            position < m_min_invalidated_pos) {
             return false;
         }
         const RecognitionEntry& e = m_entries[ref.value()];
@@ -635,8 +639,8 @@ private:
             has_flag(e.flags, EntryFlags::lr_seed)) {
             return false;
         }
-        const auto it = m_invalidated_from.find(e.source_begin);
-        if (it == m_invalidated_from.end()) {
+        const auto it = m_invalidated_from->find(e.source_begin);
+        if (it == m_invalidated_from->end()) {
             return false;
         }
         const std::uint32_t round = m_entry_round.empty() ? 0 : m_entry_round[ref.value()];
@@ -682,7 +686,7 @@ private:
     ScopeStack m_scopes;
     std::vector<std::uint32_t> m_lr_head_starts;
     std::vector<std::uint32_t> m_entry_round;
-    std::unordered_map<std::uint32_t, std::uint32_t> m_invalidated_from;
+    std::unique_ptr<std::unordered_map<std::uint32_t, std::uint32_t>> m_invalidated_from;
     std::size_t m_min_invalidated_pos = npos;
     std::uint32_t m_lr_round = 0;
     EntryRef m_root = EntryRef::nil();

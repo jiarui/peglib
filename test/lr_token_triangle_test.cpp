@@ -5,9 +5,7 @@
 // routed through the indirect / mutual cycle
 //     exp -> prefixexp -> var -> var_field -> prefixexp
 //
-// Ported from the v1 lr_token_triangle_test.cpp. The grammar is a class
-// template so the branch order of `var` is a parameter; v1 rebuilt one
-// mutable grammar per permutation.
+// The grammar is a class template so the branch order of `var` is a parameter.
 #include "doctest.h"
 
 #include <string>
@@ -54,7 +52,7 @@ auto mk(int id, std::string text = "") -> Tok
 // The factored triangle. P0..P2 is the order of var's branches:
 // 0 = var_name (base), 1 = var_index, 2 = var_field.
 template<int P0, int P1, int P2>
-struct Triangle : peg::grammar<Triangle<P0, P1, P2>, void>
+struct Triangle : peg::grammar<Triangle<P0, P1, P2>>
 {
     template<int I>
     static constexpr auto var_part()
@@ -103,7 +101,7 @@ bool ok_tok(std::vector<Tok> input)
 {
     input.push_back(mk(T_EOF));
     peg::Context ctx{input};
-    return G::parse(ctx) && ctx.mark() + 1 == ctx.input_size();
+    return static_cast<bool>(G::parse(ctx)) && ctx.mark() + 1 == ctx.input_size();
 }
 
 struct Input
@@ -159,7 +157,7 @@ TEST_CASE("lr-token-triangle: suffix-first grows all suffix forms")
     CHECK_MESSAGE(ok_tok<SuffixFirst>(inputs[5].toks), "a()() - chained-call suffix");
 }
 
-struct PEG_GRAMMAR(TokIsG, void)
+struct PEG_GRAMMAR(TokIsG)
 {
     RULE(dot_name) { return tok_is<Tok, int>{T_DOT} >> tok_is<Tok, int>{T_NAME}; };
     PEG_START(dot_name);
@@ -169,12 +167,12 @@ TEST_CASE("lr-token-triangle: tok_is matches a token by id")
 {
     const std::vector<Tok> good{mk(T_DOT), mk(T_NAME, "x")};
     peg::Context ctx{good};
-    CHECK(TokIsG::parse(ctx));
+    CHECK(TokIsG::recognize(ctx));
     CHECK(ctx.mark() == 2);
 
     const std::vector<Tok> bad{mk(T_DOT), mk(T_DIGIT, "1")};
     peg::Context ctx2{bad};
-    CHECK_FALSE(TokIsG::parse(ctx2));
+    CHECK_FALSE(TokIsG::recognize(ctx2));
     CHECK(ctx2.mark() == 0);
     // A failed token leaf reports "<token>".
     REQUIRE(ctx2.expected().size() == 1);

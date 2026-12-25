@@ -6,7 +6,89 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
-### Added — RecognitionTable R2 SemanticActions reduction, seal and yueshi bridge (experimental, opt-in)
+### Changed — R3 breaking rewrite (RecognitionTable becomes the sole engine)
+
+This release candidate completes R3 of `docs/plan/RECOGNITION_TABLE.md` (current contract in
+sections 1–10 and implementation/gate record in section 16). It is deliberately
+source-incompatible with every pre-R3 grammar and parser call.
+
+- **Macros and grammar declaration**: `PEG_GRAMMAR(Name)` now takes **one** argument (no
+  grammar-wide `NodeType`); `struct Name : peg::grammar<Name>` remains the hand-written form.
+  Only four macros exist: `PEG_GRAMMAR(Name)`, `RULE(name)` / `RULE(name, T)`, `PEG_START(name)`
+  and `PEG_LABEL(name, text)`. `ACT` is removed; rule bodies are pure PEG expressions.
+- **Public parse/recognize surface**: `peg::grammar<Derived>` provides exactly four `G::parse`
+  overloads (`parse(ctx)`, `parse(rule, ctx)` returning `ParseResult<G, Tag, Ctx>`; and
+  `parse(ctx, actions)`, `parse(rule, ctx, actions)` returning `std::optional<R>` or `bool` for
+  `R = void`) and two `G::recognize` overloads (`recognize(ctx)`, `recognize(rule, ctx)`) returning
+  `bool` over a Drop-body packrat table. `ParseResult` is move-only, default-constructs to a failed
+  state, and exposes `explicit operator bool()`, `root()`, `view()`, `table()` and `reduce(actions)`
+  (returns `R` directly, throws `std::logic_error` on failed results). Constraints are enforced by
+  fixed-message `static_assert`s inside function bodies (`"peglib: Actions cannot reduce this rule"`,
+  `"peglib: parse(ctx) requires PEG_START in grammar"`,
+  `"peglib: rule handle is not a RULE of this grammar"`,
+  `"peglib: RULE body must be a peg expression"`, `"peglib: cut must be inside commit(...)"` etc.);
+  `peg::TypedRuleFor` remains a type-query concept only. `<peglib.h>` now includes the complete new
+  API (`context.h`, `grammar.h`, `parse.h`, `file.h`), and `<peglib/parse.h>` also works standalone.
+- **Removed entry points, types and headers**: `ACT`, `PEG_SKIPPER`/`lexeme`/`Skip`/`SkipMode` and
+  automatic whitespace skipping (grammars use explicit `ws` rules), `PEG_RECOVER` and error recovery
+  (`RecoverSpec`, `recover_predicate`/`sync_set`/`recover_eol`, `Context::take_diagnostics`), `TreeNode`,
+  `parse_tree`, `parse_ast*`, `parse_direct`, `recognize_*_capture`, `parse_string`,
+  `parse_table`/`parse_with`/`parse_semantic_capture`, `recognition_grammar`, `recognition_leaves`,
+  `peg::parse_recognition`, `ParseResult::action_context()`, `VerboseContext`, `ConsumingFold`,
+  `Context::memo_limit`/`memo_count` and `SkipMode`/`EntryFlags::skip`/`EntryView::skipped()` are all
+  removed. The seven headers `peglib/core.h`, `peglib/capture.h`, `peglib/capture_fold.h`,
+  `peglib/direct.h`, `peglib/fold.h`, `peglib/semantic_fold.h` and `peglib/transaction.h` are deleted,
+  along with `transaction`/`AstUndo` and yueshi's `AstUndoBackend` hookup. `peg::ParseError` remains a
+  plain public value exception class for callers to throw themselves. The transitional R2
+  `recognition_grammar`/`parse_recognition` bridge and `yueshi/include/lua/recognition_actions.h`
+  are removed.
+- **Diagnostics**: `peg::Context<CharT, UserData = void, Diag = diag_full>` supports all three
+  policies `diag_full`, `diag_single` and `diag_none` (the old `DiagNoneContext` restriction on
+  `G::recognize` is gone). `PEG_LABEL` and `Context::take_error()` (returning
+  `std::optional<peg::Diagnostic>` once) provide error reporting with `peg::SourceMap` and
+  `Diagnostic::format`. `diag_full`/`diag_single` evaluate alternatives in plain ordered sequence so
+  furthest-failure expectations match sequential PEG semantics; `diag_none` uses `FIRST` tables,
+  `RecChoicePlan` and `RecPrefixPlan` fast paths.
+- **Versioned Warth left recursion**: direct, indirect and mutual left recursion are supported on a
+  versioned immutable-entry protocol. Each version entry undergoes exactly one in-place
+  `evaluating -> match/fail/abort` publication; growth rounds evaluate unlinked candidates
+  (`RecognitionTable::open_lr_candidate`) against the current bucket best and atomically swap a
+  strictly longer published candidate into the best's bucket slot via `MemoBuckets::replace`
+  (moving `memo_linked`/`memo_next`/`lr_seed`, keeping bucket count `m_size` unchanged and never
+  overwriting an older published entry or its body). Sibling memo answers made stale by growth use a
+  persistent threshold table with lazy unlink-on-hit and `m_entry_round` survivor re-stamping
+  (no extra bytes in the 28 B `RecognitionEntry`); active `lr_seed` flags protect live heads from
+  sweeps, and `m_lr_head_starts` clamps `lowest_reach()` so paged `FileSource::release_before` never
+  releases input pages still needed by an active LR head (invoked from cut and amortized sweeps).
+- **Memo/entry layout**: `MemoBuckets` stores only `EntryRef` bucket heads; key is
+  `(rule, source_begin)` and answer lives in `RecognitionEntry` (28 B, `status` kept by `seal` via
+  `status_mask` only; `BodyItem` is 16 B; 32-bit offsets/indices checked with `std::length_error`).
+- **SemanticActions**: typed Actions use the single entry `actions.reducer(Tag{})(peg::Span, args...)`
+  with per-branch `BranchCallMode` dispatch (`reduce`, flat `vector<Item>` `separated_list`,
+  `transparent_one`, `transparent_zero` returning `R{}` for non-void seeds) and shared
+  `InferenceData` whole-graph verification. Fixed `value_type` Actions implement `value_type` plus
+  static hooks (`reduce<Tag>`, optional `enter`/`reduce_custom`/`leaf`/`make_list`/`make_optional`,
+  and `chain_begin`/`chain_pre_rhs`/`chain_step`/`chain_finish`) run over `ReductionArena<V>`.
+- **yueshi migration (all production paths)**: `LuaParser` (`parser_grammar.h`) and `LuaLexer`
+  (`lex_grammar.h`) are pure grammars; new `parser_actions.h` (`BasicLuaAstActions<Ctx>`) and
+  `lex_actions.h` (`BasicLuaLexerActions<Ctx>`) supply external reducers, and `BytecodeBackend`
+  implements fixed-`value_type` hooks directly (`reduce_custom<Tag>` covers the 10 custom rules).
+  `ParserMode` and `LexerMode` are removed: `BasicParser<Diag>` uses single-argument `parse()` and
+  `take_errors()` (`diag_full`/`diag_single` explicit instantiations), `BasicTokenizer` takes only
+  the input string, and `compile_source<Diag>(source, chunkname)` / `compile_bytecode` drop the
+  mode/`capture` parameters (bytecode failure diagnostics use `LuaParser::recognize` +
+  `format_chunk_error`, matching `BasicParser::take_errors()`). Removed
+  `parser_executor.h`, `parser_tree_*.cpp`, `parser_capture_*.cpp`, `recognition_actions.h` and the
+  legacy `fold_*_custom` bytecode hooks.
+- **Tests, compile-fail suite and benchmarks**: migrated all unit tests to `peg::grammar` and the six
+  entry points, adding `test/recognition_lr_test.cpp` (11 test cases covering Warth LR semantics,
+  invalidation/re-stamping, Build/Drop parity, exceptions, long chains and paged `FileSource` LR).
+  `compile_fail` now has 14 cases checking fixed `static_assert` messages. Removed nine legacy test
+  files and all pre-R3 benchmark drivers and PowerShell benchmark scripts; `PEGLIB_BUILD_BENCHMARKS`
+  remains an option placeholder with no targets until R4 rebuilds benchmarks on the new API. CI
+  step matrices are unchanged.
+
+### Added — RecognitionTable R2 SemanticActions reduction, seal and yueshi bridge (historical entry from R2; superseded by R3 above)
 
 - R2 of `docs/plan/RECOGNITION_TABLE.md` defines `RecognitionTable::seal(EntryRef)&&`,
   `ParseResult::reduce` and all four `G::parse` overloads on `recognition_grammar`, and adds free

@@ -1,10 +1,11 @@
 # peglib TODO
 
 peglib is a **generic** header-only C++20 PEG library. A grammar is a C++ class
-(`struct PEG_GRAMMAR(Name, NodeType) { RULE(r) { return body; }; ... };`), and
-the compiler checks it. That redesign is specified in
-[docs/DESIGN.md](docs/DESIGN.md); all five of its phases are done
-(2026-12-04), and the previous API is gone.
+(`struct PEG_GRAMMAR(Name) { RULE(r) { return body; }; ... };`) deriving from
+`peg::grammar<Name>`; recognition produces a `RecognitionTable` and semantics run
+afterwards through external SemanticActions. The current contract is specified in
+[docs/DESIGN.md](docs/DESIGN.md) and
+[docs/plan/RECOGNITION_TABLE.md](docs/plan/RECOGNITION_TABLE.md) (§1–§10 and §16).
 
 Application-specific work lives in consumer projects or in this repository:
 [yueshi](yueshi/) is the Lua 5.4 frontend, a real-world grammar built on
@@ -12,95 +13,104 @@ peglib.
 
 ## Done
 
-- Grammars as compile-time types: `PEG_GRAMMAR`, `RULE`, `ACT`, `PEG_START`,
-  `PEG_SKIPPER`, `PEG_LABEL`, `PEG_RECOVER`; `parse`, `parse_tree`,
-  `parse_ast`, `parse_string`, `to_dot`.
-- The operators `>>`, `|`, `*` `+` `-` `n*e`, `!`, `&`, `cut`, `commit()`,
-  `attempt()`, `lexeme()`; leaves for characters, strings, tokens and
-  match-time predicates.
-- Packrat memoization, evicted by what can still rewind (DESIGN.md I9) and
-  capped by `Context::memo_limit`; direct, indirect and mutual left recursion;
-  streaming `FileSource` input; error recovery with
-  many diagnostics per parse; automatic whitespace (the skipper's match makes
-  no node and no memo entry); `SourceMap`.
-- Error reports name neither what the operand of `!e` tried nor the skipper's
-  leaves (DESIGN.md I11).
-- "Must not compile" tests: every grammar the compiler has to reject is a test
-  that builds it and wants the failure (`test/compile_fail/`).
-- yueshi's lexer and parser are peglib grammars.
-- Faster than the previous API on every benchmark workload
-  (`test/perf/BASELINE.md`).
-- Parameters and locals of the headers' non-template functions end in an
-  underscore (`offset_`), so that no global object of the user's translation
-  unit can collide with one under MSVC `/W4 /WX` (DESIGN.md 5.13).
-- The data files of the text-grammar era (`meta/peg.peg`,
-  `test/lua_syntax`) are gone.
+- R3 RecognitionTable architecture is the sole engine: four macros
+  (`PEG_GRAMMAR(Name)` single-argument, `RULE(name)`/`RULE(name, T)`, `PEG_START`,
+  `PEG_LABEL`), four `G::parse` overloads, two `G::recognize` overloads and
+  move-only `ParseResult` (`table()`/`root()`/`view()`, multi-consumer `reduce`).
+- External SemanticActions without `ACT`: typed `actions.reducer(Tag{})(Span, ...)`
+  with static result seeds (`result_type`, explicit non-`auto` `operator()` return
+  type, or `peg::ResultOnlyReducer<R>`) and fixed `value_type` hooks
+  (`enter`/`reduce`/`reduce_custom`/`leaf`/`make_list`/`make_optional`/chain hooks)
+  over `ReductionArena<V>`.
+- Default packrat with `RecognitionEntry` (28 B, carries both key and answer) and
+  `MemoBuckets` (`EntryRef` chains only); memo key is `(rule, source_begin)`.
+  Versioned Warth left recursion (direct, indirect and mutual) grows by publishing
+  immutable version entries and swapping the current best into its bucket slot via
+  `MemoBuckets::replace`, with lazy sibling-threshold invalidation and survivor
+  round re-stamping.
+- `cut` (inside `commit(...)` only), `attempt`, `commit`, amortized memo link sweep
+  below floor, and paged `FileSource` input with `release_before` (including active
+  LR head start clamping of `lowest_reach`).
+- Three diagnostic policies `diag_full`, `diag_single`, `diag_none` on
+  `peg::Context<CharT, UserData, Diag>` with `PEG_LABEL` and one-shot
+  `Context::take_error()`; `SourceMap` and `Diagnostic::format`.
+- Removal of legacy engines and experiments: `ACT`, `PEG_SKIPPER`/`lexeme`,
+  `PEG_RECOVER`, `SkipMode`, `TreeNode`, old `parse_*` entries,
+  `recognition_grammar`/`parse_recognition`, `transaction`/`AstUndo`, `ConsumingFold`,
+  `VerboseContext`, `Context::memo_limit`/`memo_count`, and the seven old headers
+  (`core.h`, `capture.h`, `capture_fold.h`, `direct.h`, `fold.h`, `semantic_fold.h`,
+  `transaction.h`).
+- yueshi's production lexer, AST parser and bytecode compiler run directly on the
+  new public API (`BasicLuaLexerActions`, `BasicLuaAstActions`, `BytecodeBackend`).
+- `"Must not compile"` tests in `test/compile_fail/` assert fixed body
+  `static_assert` messages (14 cases).
 
 ## Open
 
 1. **Unreachable rules are not checked**, and `to_dot()` draws only what is
-   reachable from the start rule: without a name list the library does not
-   know the other rules exist (DESIGN.md 3.2, 5.6). An optional list macro
+   reachable from the start rule (or the explicitly passed rule): without a name
+   list the library does not know the other rules exist. An optional list macro
    would serve introspection alone.
-2. **The memo is still two `std::unordered_map`s.** The position nodes come
-   from the Context's pool (DESIGN.md 4.4), but the entries at a position are
-   still heap nodes, a position with one entry is some 260-300 bytes (the
-   node, the buckets of its table of entries, the entry), and a sweep walks
-   every position. A table that keeps a position's entries together and is
-   ordered by position would make an entry tens of bytes, make the limit's
-   drop proportional to what it drops, and cut parse time further.
-   `MemoHit::state` is a reference held for a whole rule application, so
-   entries must keep their addresses. Nothing has been profiled since the
-   rewrite: profile before touching it.
-3. **Deep nesting needs C++ stack.** The engine is recursive descent: one
-   frame chain per nesting level, about 1.8 KB under GCC `-O2`, 3.3 KB under
-   MSVC Release, 13 KB under AddressSanitizer (`test/perf/BASELINE.md`).
-   With the json deep nest grammar an 8 MB stack takes about 4750 levels
-   (GCC `-O2`), 2500 on MSVC Release and 600 under AddressSanitizer; MSVC's
-   default 1 MB takes 350, and an unoptimized MSVC build takes 175. Today's
-   answers are a bigger stack (`/STACK` on MSVC, or a thread with one) and
-   repetitions instead of right recursion where the grammar allows. Frames on
-   the heap would be an engine rewrite; it is not planned.
-4. **CI.** All ten jobs pass (2026-12-05): GCC 15, Clang 22 and MSVC v145 in
-   Debug and Release, GCC 15 ASan/UBSan, `clang-format` with the ASCII
-   check, `clang-tidy` and `coverage`. Getting there took fixes to the
-   workflow and to the headers, which CHANGELOG has. Two of them are worth
-   knowing. Clang 17 is not supported and not built: it rejects `lexeme(e)`,
-   a class template argument deduced from a parenthesized aggregate
-   initialization (C++20); where between 17 and 22 the library starts to
-   compile has not been tested. And the `clang-tidy` job had been running
-   the runner image's older `clang-tidy`, not the installed `clang-tidy-22`,
-   while `.clang-tidy`'s header filter matched no Windows path, so no local
-   run had ever shown a header diagnostic; clang-tidy 22 then had five
-   places in the headers, all fixed.
-   Still open: MSVC's traditional preprocessor is not on CI at
-   all, though the test units compile under it locally; and Clang's benchmark
-   numbers, `peglib_bench --depth` included, have not been measured.
+2. **Memo layout and static memo elision (R5)**. Memo buckets now store `EntryRef`
+   heads into flat `RecognitionEntry` storage, removing per-position hash-map nodes.
+   Further gains to evaluate after the R4 baseline exist: `MemoBuckets` bucket array
+   sizing/hash mix, statically eliding memo for rules proven never to be revisited,
+   and no-memo comparison modes. Each needs paired measurements, not assumptions.
+3. **Deep nesting needs C++ stack.** The recognizer and the typed/fixed reducers
+   recurse on the C++ stack (left-recursive chains grow iteratively during
+   recognition, but their left-child entry chain is reduced recursively). Older
+   measurements on the pre-R3 engine (`test/perf/BASELINE.md`, historical snapshot)
+   showed only a few thousand nesting levels fit in an 8 MB stack under sanitizers
+   and far fewer on a default 1 MB MSVC stack; R4 must re-measure frame costs on
+   the new engine. Today's answers are a bigger stack (`/STACK` on MSVC, or a thread
+   with one) and repetitions instead of right recursion where the grammar allows.
+   Explicit post-order reduction of very long LR chains (where recognition/seal
+   handle 5,000+ terms iteratively) is a possible targeted improvement.
+4. **Rebuild benchmarks on the new API (R4).** R3 removed all pre-R3 benchmark
+   drivers (`bench.cpp`, `frontend_*`, `official_lua_bench`, direct/transaction
+   benches) because they targeted deleted executors. R4 should rebuild quick/full
+   harnesses separating recognition (memo hit/miss, entry/body writes), `seal` and
+   Actions (typed AST / fixed-V bytecode), covering success/failure, revisit-heavy
+   backtracking, live/retained memory and compile scale, before setting time gates.
+5. **CI and compiler coverage.** CI runs GCC 15, Clang 22 and MSVC v145 in Debug
+   and Release, GCC 15 ASan+UBSan, `clang-format` + header ASCII check, `clang-tidy`
+   22 (`peglib_tidy_check` TU) and `gcovr` line coverage >= 80%. Local development
+   on Windows covers MSVC builds and `clang-format`/`clang-tidy` 22.1.3; GCC-only
+   warnings (e.g. `-Wmaybe-uninitialized` from codegen) and libstdc++/libc++ header
+   differences rely on CI. A future cleanup may evaluate running clang-tidy on
+   additional dedicated TUs (currently one TU is used to avoid doctest macro
+   false positives under `bugprone-unchecked-optional-access`).
 
 ## Ruled out
 
-- **Tracer callbacks, hit counters, per-rule timing.** The parse tree, the
-  furthest-failure diagnostic and a system profiler each do the job better.
-- **A bytecode VM.** Every semantic change would be made twice, for a speed-up
-  bounded by memo and tree allocation, and no consumer needs persistence,
-  bindings or sandboxing.
+- **Tracer callbacks, hit counters, per-rule timing.** The furthest-failure
+  diagnostic, `EntryView` inspection on a sealed table and a system profiler each
+  do the job better.
+- **A bytecode VM for grammar recognition.** Every semantic change would be made
+  twice; packrat `RecognitionTable` already bounds backtracking.
 - **A textual grammar format with a runtime compiler.** Superseded: rules are
-  C++ now, and the compiler checks them.
-- **An `atomic()` sugar that hides a cut.** A cut is a commitment the reader
-  of the grammar must see; `lexeme()` and `cut` compose.
-- **Parameterized rules.** Ordinary C++ already has them: a `static constexpr`
-  function or function template over an expression (`list(item, sep)`).
+  C++ types and the compiler checks them.
+- **An `atomic()` sugar that hides a cut.** A cut is a commitment the reader of
+  the grammar must see; explicit `commit`/`attempt` compose and stay visible.
+- **Parameterized rules as grammar macros.** Ordinary C++ already has them: a
+  `static constexpr` function or function template over an expression
+  (`list(item, sep)`).
 - **Captures and backreferences.** No consumer has asked; they would need a
   stack on the Context with backtracking discipline of its own.
+- **Automatic whitespace skipping and built-in error recovery.** Removed in R3
+  (`PEG_SKIPPER`/`lexeme`, `PEG_RECOVER`): explicit `ws` rules and
+  `PEG_LABEL`/`take_error()` cover the supported use cases without extra memo
+  dimensions or speculative recovery state.
 
 ## Ideas, not scheduled
 
-- A nesting-depth limit for untrusted input. Today input nested deeper than
-  the C++ stack takes is a crash, not a diagnostic (Open 5). A counter the
-  grammar could read from a `pred` or a `matcher`, and fail on, would turn it
-  into a parse error at a depth of the grammar's choosing.
+- A nesting-depth limit for untrusted input. Input nested deeper than the C++
+  stack takes is a crash, not a diagnostic (Open 3). A counter the grammar could
+  read from a `pred` or a `matcher`, and fail on, would turn it into a parse error
+  at a depth of the grammar's choosing.
 - Unicode: UTF-8 decoding leaves and a codepoint-aware `any`. Today a
   `char32_t` input works when the caller decodes.
 - A precedence operator, so that a ladder of operator levels is one
   declaration. yueshi's `YS_BIN_LEFT` macro is the proof of concept.
-- A `peglint` command line: check a grammar, dump a tree, time a parse.
+- A `peglint` command line: check a grammar, dump its rule graph (`to_dot`) or
+  sealed `RecognitionTable` structure, and time a parse.

@@ -77,7 +77,7 @@ TEST_CASE("recognition R2: ReductionArena LIFO pop_to and marks")
 // Full fixed value_type Actions with hooks and ordered hook log.
 // ---------------------------------------------------------------------------
 
-struct ValG : peg::recognition_grammar<ValG>
+struct ValG : peg::grammar<ValG>
 {
     RULE(num) { return +tok(digit); };
     RULE(two) { return num >> ch(' ') >> num; };
@@ -335,7 +335,7 @@ TEST_CASE("recognition R2: optional hook fallbacks and no-hook Actions")
 // Custom cursor hooks on specific tags only (other tags use default reduce).
 // ---------------------------------------------------------------------------
 
-struct CustomG : peg::recognition_grammar<CustomG>
+struct CustomG : peg::grammar<CustomG>
 {
     static constexpr auto opt_branch() { return -(ch('-') >> num); };
     RULE(num) { return +tok(digit); };
@@ -602,7 +602,7 @@ struct CToken
 };
 using TokCtx = peg::Context<CToken, void, peg::diag_none>;
 
-struct ChainG : peg::recognition_grammar<ChainG>
+struct ChainG : peg::grammar<ChainG>
 {
     static constexpr auto tk(int id) { return peg::tok(peg::tok_is<CToken, int>{id}); }
     RULE(base) { return tk(1); };
@@ -888,7 +888,7 @@ struct MoveVal
 
 int MoveVal::alive = 0;
 
-struct WideG : peg::recognition_grammar<WideG>
+struct WideG : peg::grammar<WideG>
 {
     RULE(r0) { return tok(digit); };
     RULE(r1) { return tok(digit); };

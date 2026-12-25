@@ -82,8 +82,7 @@ class RecChoicePlan
     using Elem = typename Ctx::value_type;
 
 public:
-    static constexpr RecKeyKind element_kind =
-        choice_plan_detail::alt_key_kind<G, CleanAlt>();
+    static constexpr RecKeyKind element_kind = choice_plan_detail::alt_key_kind<G, CleanAlt>();
     static constexpr bool supported =
         element_kind == RecKeyKind::character ? std::is_integral_v<Elem> : false;
     static constexpr bool table_mode =

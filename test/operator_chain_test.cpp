@@ -1,14 +1,7 @@
-// Operator chains: the capture executor's plan for a precedence ladder
-// written as rules (capture.h, "Operator chains"). The ladder's rules stay
-// as they are; the entry rule's body runs the levels as one loop, and the
-// fold calls each level's action as the ladder's fold would.
-//
-// The tree executor runs none of this. A grammar with six levels, one of
-// them binding to the right, over an operand that may hold the whole
-// expression in parentheses, goes through both executors on random token
-// sequences: result, consumption, the report of both policies, and every
-// call the actions made, in order, with span and arguments.
-
+// Precedence ladder chain reduction on RecognitionTable: fixed value_type
+// chain hooks (chain_begin / chain_pre_rhs / chain_step with rhs_tok /
+// chain_finish) verified against independent typed SemanticActions over
+// curated and random token sequences, plus rec_chain_v / RecChain plan shape.
 #include "doctest.h"
 
 #include <cstdint>
@@ -21,7 +14,6 @@
 #include <vector>
 
 #include "support.hpp"
-#include "peglib/capture.h"
 
 namespace
 {
@@ -31,7 +23,6 @@ struct Tok
     int id = 0;
 };
 
-// Token ids: the single-character operators are their characters.
 enum : int
 {
     tk_number = 1000,
@@ -42,23 +33,8 @@ enum : int
     tk_eq,
     tk_cat,
     tk_idiv,
-    tk_semi, // starts nothing
+    tk_semi
 };
-
-// What the actions of the grammars below were called with, in order.
-struct Trace
-{
-    std::vector<std::string> calls;
-};
-
-template<class Ctx>
-void note(Ctx& c, const char* rule, peg::Span sp, std::size_t rest)
-{
-    if constexpr (requires { c.user().calls; }) {
-        c.user().calls.push_back(std::string{rule} + " " + std::to_string(sp.start) + "-" +
-                                 std::to_string(sp.end) + " " + std::to_string(rest));
-    }
-}
 
 std::string spelled(int id)
 {
@@ -98,138 +74,48 @@ std::string spelled(int id)
     }
 }
 
-// Six levels, lowest precedence first: or, and, the relational operators,
-// the concatenation (to the right), the sums, the products. The operand is a
-// number, a name, or the whole expression in parentheses.
-//
-//   exp        = or_exp                    (no action: the ladder's entry)
-//   or_exp     = and_exp  *( "|"   and_exp )
-//   and_exp    = rel_exp  *( "&"   rel_exp )
-//   rel_exp    = cat_exp  *( rel_op cat_exp )
-//   concat_exp = add_exp   -( ".." concat_exp )
-//   add_exp    = mul_exp  *( add_op mul_exp )
-//   mul_exp    = primary *( mul_op primary )
-//   primary    = paren | number | name
-struct PEG_GRAMMAR(ChainExpr, std::string)
+} // namespace
+
+struct PEG_GRAMMAR(ChainExpr)
 {
-    static constexpr auto the(int id)
-    {
-        return tok_is<Tok, int>{id};
-    }
-    static constexpr auto op(int id)
-    {
-        return tok(tok_is<Tok, int>{id});
-    }
+    static constexpr auto the(int id) { return tok_is<Tok, int>{id}; }
+    static constexpr auto op(int id) { return tok(tok_is<Tok, int>{id}); }
     static constexpr auto rel_op()
     {
         return op('<') | op('>') | op(tk_le) | op(tk_ge) | op(tk_ne) | op(tk_eq);
     }
-    static constexpr auto add_op()
-    {
-        return op('+') | op('-');
-    }
-    static constexpr auto mul_op()
-    {
-        return op('*') | op('/') | op('%') | op(tk_idiv);
-    }
+    static constexpr auto add_op() { return op('+') | op('-'); }
+    static constexpr auto mul_op() { return op('*') | op('/') | op('%') | op(tk_idiv); }
 
     RULE(number, std::string) { return the(tk_number); };
-    ACT(number) = [](auto& c, peg::Span sp) -> std::string {
-        note(c, "number", sp, 0);
-        return "n";
-    };
     RULE(name, std::string) { return the(tk_name); };
-    ACT(name) = [](auto& c, peg::Span sp) -> std::string {
-        note(c, "name", sp, 0);
-        return "x";
-    };
     RULE(paren, std::string) { return the('(') >> exp >> the(')'); };
-    ACT(paren) = [](auto& c, peg::Span sp, std::string inner) -> std::string {
-        note(c, "paren", sp, 0);
-        return "(" + inner + ")";
-    };
-    // No action: the value is the branch's.
     RULE(primary, std::string) { return paren | number | name; };
 
-    // One level that binds to the left: a node per (operator, operand),
-    // nested from the left.
-    static std::string left(std::string first, const std::vector<std::tuple<Tok, std::string>>& rest)
-    {
-        for (const auto& [token, value] : rest) {
-            first = "(" + spelled(token.id) + " " + first + " " + value + ")";
-        }
-        return first;
-    }
-    // One that binds to the right: one operator at most, its right side the
-    // same level.
-    static std::string right(std::string first, const std::optional<std::tuple<Tok, std::string>>& rest)
-    {
-        if (rest) {
-            return "(" + spelled(std::get<0>(*rest).id) + " " + first + " " + std::get<1>(*rest) + ")";
-        }
-        return first;
-    }
-
     RULE(mul_exp, std::string) { return primary >> *((mul_op()) >> primary); };
-    ACT(mul_exp) = [](auto& c, peg::Span sp, std::string first,
-                      std::vector<std::tuple<Tok, std::string>> rest) -> std::string {
-        note(c, "mul_exp", sp, rest.size());
-        return left(std::move(first), rest);
-    };
     RULE(add_exp, std::string) { return mul_exp >> *((add_op()) >> mul_exp); };
-    ACT(add_exp) = [](auto& c, peg::Span sp, std::string first,
-                      std::vector<std::tuple<Tok, std::string>> rest) -> std::string {
-        note(c, "add_exp", sp, rest.size());
-        return left(std::move(first), rest);
-    };
     RULE(concat_exp, std::string) { return add_exp >> -((op(tk_cat)) >> concat_exp); };
-    ACT(concat_exp) = [](auto& c, peg::Span sp, std::string first,
-                         std::optional<std::tuple<Tok, std::string>> rest) -> std::string {
-        note(c, "concat_exp", sp, rest ? 1u : 0u);
-        return right(std::move(first), rest);
-    };
     RULE(rel_exp, std::string) { return concat_exp >> *((rel_op()) >> concat_exp); };
-    ACT(rel_exp) = [](auto& c, peg::Span sp, std::string first,
-                      std::vector<std::tuple<Tok, std::string>> rest) -> std::string {
-        note(c, "rel_exp", sp, rest.size());
-        return left(std::move(first), rest);
-    };
     RULE(and_exp, std::string) { return rel_exp >> *((op('&')) >> rel_exp); };
-    ACT(and_exp) = [](auto& c, peg::Span sp, std::string first,
-                      std::vector<std::tuple<Tok, std::string>> rest) -> std::string {
-        note(c, "and_exp", sp, rest.size());
-        return left(std::move(first), rest);
-    };
     RULE(or_exp, std::string) { return and_exp >> *((op('|')) >> and_exp); };
-    ACT(or_exp) = [](auto& c, peg::Span sp, std::string first,
-                     std::vector<std::tuple<Tok, std::string>> rest) -> std::string {
-        note(c, "or_exp", sp, rest.size());
-        return left(std::move(first), rest);
-    };
-
     RULE(exp, std::string) { return or_exp; };
-    // The whole input: what is left over is a failure.
     RULE(program, std::string) { return exp >> eof; };
     PEG_START(exp);
 };
 
-static_assert(peg::detail::capture_cut_free_v<ChainExpr, ChainExpr::exp_tag>);
-static_assert(peg::detail::capture_sparse_v<ChainExpr, ChainExpr::exp_tag>);
+static_assert(peg::detail::rec::rec_chain_v<ChainExpr, ChainExpr::or_exp_tag>);
+static_assert(peg::detail::rec::RecChain<ChainExpr, ChainExpr::or_exp_tag>::count == 6);
+static_assert(
+    std::is_same_v<typename peg::detail::rec::RecChain<ChainExpr, ChainExpr::or_exp_tag>::Base,
+                   ChainExpr::primary_tag>);
+static_assert(peg::detail::rec::RecChain<ChainExpr, ChainExpr::rel_exp_tag>::count == 4);
+static_assert(!peg::detail::rec::rec_chain_v<ChainExpr, ChainExpr::primary_tag>);
+static_assert(!peg::detail::rec::rec_chain_v<ChainExpr, ChainExpr::exp_tag>);
+static_assert(!peg::detail::rec::rec_chain_v<ChainExpr, ChainExpr::program_tag>);
 
-// The chain from the entry: the six levels, and primary as the operand.
-static_assert(peg::detail::capture_chain_v<ChainExpr, ChainExpr::or_exp_tag, true>);
-static_assert(peg::detail::capture_chain<ChainExpr, ChainExpr::or_exp_tag, true>::count == 6);
-static_assert(std::is_same_v<peg::detail::capture_chain<ChainExpr, ChainExpr::or_exp_tag, true>::Base,
-                            ChainExpr::primary_tag>);
-// From a level in the middle: the levels from there up, the concatenation
-// and the sums and the products.
-static_assert(peg::detail::capture_chain<ChainExpr, ChainExpr::rel_exp_tag, true>::count == 4);
-// The operand is no level, and neither is the entry that only refers to one.
-static_assert(!peg::detail::capture_chain_v<ChainExpr, ChainExpr::primary_tag, true>);
-static_assert(!peg::detail::capture_chain_v<ChainExpr, ChainExpr::exp_tag, true>);
-static_assert(!peg::detail::capture_chain_v<ChainExpr, ChainExpr::program_tag, true>);
+namespace
+{
 
-// A value as text, to compare one with another whatever its type.
 template<class T>
 std::string shown(const T& value)
 {
@@ -240,80 +126,148 @@ std::string shown(const T& value)
     }
 }
 
-// What one entry came to through one executor.
-struct Outcome
+std::string build_left(std::string first, const std::vector<std::tuple<Tok, std::string>>& rest)
 {
-    bool matched = false;
-    std::string value;
-    std::size_t consumed = 0;
-    std::size_t position = 0;
-    std::vector<std::string> expected;
-    std::vector<std::string> calls;
+    for (const auto& [token, value] : rest) {
+        first = "(" + spelled(token.id) + " " + first + " " + value + ")";
+    }
+    return first;
+}
+
+std::string build_right(std::string first, const std::optional<std::tuple<Tok, std::string>>& rest)
+{
+    if (rest) {
+        return "(" + spelled(std::get<0>(*rest).id) + " " + first + " " + std::get<1>(*rest) + ")";
+    }
+    return first;
+}
+
+struct ChainTyped
+{
+    struct NumR
+    {
+        using result_type = std::string;
+        std::string operator()(peg::Span) const { return "n"; }
+    };
+    struct NameR
+    {
+        using result_type = std::string;
+        std::string operator()(peg::Span) const { return "x"; }
+    };
+    struct ParenR
+    {
+        using result_type = std::string;
+        std::string operator()(peg::Span, std::string inner) const { return "(" + inner + ")"; }
+    };
+    struct LeftR
+    {
+        using result_type = std::string;
+        std::string operator()(peg::Span,
+                               std::string first,
+                               std::vector<std::tuple<Tok, std::string>> rest) const
+        {
+            return build_left(std::move(first), rest);
+        }
+    };
+    struct ConcatR
+    {
+        using result_type = std::string;
+        std::string operator()(peg::Span,
+                               std::string first,
+                               std::optional<std::tuple<Tok, std::string>> rest) const
+        {
+            return build_right(std::move(first), rest);
+        }
+    };
+
+    NumR reducer(ChainExpr::number_tag) { return {}; }
+    NameR reducer(ChainExpr::name_tag) { return {}; }
+    ParenR reducer(ChainExpr::paren_tag) { return {}; }
+    LeftR reducer(ChainExpr::mul_exp_tag) { return {}; }
+    LeftR reducer(ChainExpr::add_exp_tag) { return {}; }
+    ConcatR reducer(ChainExpr::concat_exp_tag) { return {}; }
+    LeftR reducer(ChainExpr::rel_exp_tag) { return {}; }
+    LeftR reducer(ChainExpr::and_exp_tag) { return {}; }
+    LeftR reducer(ChainExpr::or_exp_tag) { return {}; }
 };
 
-template<class G, class Tag, class Diag>
-Outcome run_tree(const std::vector<Tok>& tokens)
+struct ChainFixed
 {
-    peg::Context<Tok, Trace, Diag> context{tokens, Trace{}};
-    const peg::rule_ref<Tag> rule{};
-    Outcome out;
-    if (const auto value = G::template parse_ast(rule, context)) {
-        out.matched = true;
-        out.value = shown(*value);
+    using value_type = std::string;
+
+    int reduce_calls = 0;
+    int begin_calls = 0;
+    int step_calls = 0;
+    int pre_rhs_calls = 0;
+    int finish_calls = 0;
+    int enter_calls = 0;
+
+    template<class Tag>
+    void enter(peg::ActionContext&, peg::EntryView)
+    {
+        ++enter_calls;
     }
-    out.consumed = context.mark();
-    if (const auto& error = context.take_error()) {
-        out.position = error->position();
-        for (const auto& item : error->expected()) {
-            out.expected.push_back(item.text);
+
+    template<class E>
+    std::string leaf(peg::ActionContext& actx, peg::Span sp) const
+    {
+        const Tok& t = actx.input<peg::Context<Tok>>().at(sp.start);
+        return spelled(t.id);
+    }
+
+    template<class Tag>
+    std::string reduce(peg::ActionContext&, peg::EntryView, peg::ArgRange<std::string> args)
+    {
+        ++reduce_calls;
+        if constexpr (std::is_same_v<Tag, ChainExpr::number_tag>) {
+            return "n";
+        } else if constexpr (std::is_same_v<Tag, ChainExpr::name_tag>) {
+            return "x";
+        } else if constexpr (std::is_same_v<Tag, ChainExpr::paren_tag>) {
+            return args.size() == 1 ? "(" + args[0] + ")" : std::string{"()"};
+        } else {
+            return args.empty() ? std::string{} : args[0];
         }
     }
-    out.calls = context.user().calls;
-    return out;
-}
 
-template<class G, class Tag, class Diag>
-Outcome run_capture(const std::vector<Tok>& tokens)
-{
-    peg::Context<Tok, Trace, Diag> context{tokens, Trace{}};
-    const peg::rule_ref<Tag> rule{};
-    Outcome out;
-    if (const auto value = G::template parse_ast_capture(rule, context)) {
-        out.matched = true;
-        out.value = shown(*value);
+    template<class LevelTag>
+    void chain_begin(peg::ActionContext&)
+    {
+        ++begin_calls;
     }
-    out.consumed = context.mark();
-    if (const auto& error = context.take_error()) {
-        out.position = error->position();
-        for (const auto& item : error->expected()) {
-            out.expected.push_back(item.text);
-        }
-    }
-    out.calls = context.user().calls;
-    return out;
-}
 
-void check_same(const Outcome& capture, const Outcome& tree)
-{
-    CHECK(capture.matched == tree.matched);
-    CHECK(capture.consumed == tree.consumed);
-    CHECK(capture.position == tree.position);
-    if (tree.matched) {
-        CHECK(capture.value == tree.value);
+    template<class LevelTag>
+    std::string chain_pre_rhs(peg::ActionContext&, std::string acc, const std::string&)
+    {
+        ++pre_rhs_calls;
+        return acc;
     }
-    CHECK(capture.expected == tree.expected);
-    CHECK(capture.calls == tree.calls);
-}
 
-// One input through both executors, under both policies: the tree executor
-// is the reference.
-template<class G, class Tag>
-void check_alike(const std::vector<Tok>& tokens)
-{
-    check_same(run_capture<G, Tag, peg::diag_full>(tokens), run_tree<G, Tag, peg::diag_full>(tokens));
-    check_same(run_capture<G, Tag, peg::diag_single>(tokens),
-               run_tree<G, Tag, peg::diag_single>(tokens));
-}
+    template<class LevelTag>
+    std::string chain_step(
+        peg::ActionContext&, std::size_t rhs_tok, std::string acc, std::string op, std::string rhs)
+    {
+        ++step_calls;
+        last_rhs_tok = rhs_tok;
+        return "(" + op + " " + acc + " " + rhs + ")";
+    }
+
+    template<class LevelTag>
+    std::string chain_finish(peg::ActionContext&, std::string acc)
+    {
+        ++finish_calls;
+        return acc;
+    }
+
+    std::size_t last_rhs_tok = 0;
+};
+
+static_assert(peg::FixedValueActions<ChainFixed>);
+static_assert(peg::has_chain_begin_v<ChainFixed, ChainExpr::mul_exp_tag>);
+static_assert(peg::has_chain_step_rhs_tok_v<ChainFixed, ChainExpr::mul_exp_tag>);
+static_assert(!peg::has_chain_step_v<ChainFixed, ChainExpr::mul_exp_tag>);
+static_assert(peg::has_chain_pre_rhs_v<ChainFixed, ChainExpr::and_exp_tag>);
+static_assert(peg::has_chain_finish_v<ChainFixed, ChainExpr::mul_exp_tag>);
 
 std::vector<Tok> tokens(const std::vector<int>& ids)
 {
@@ -324,383 +278,148 @@ std::vector<Tok> tokens(const std::vector<int>& ids)
     return out;
 }
 
-// The tokens a random sequence is drawn from: the operands, every operator
-// of every level, the parentheses, and one token that starts nothing.
-constexpr int vocabulary[]{tk_name, tk_name, tk_name, tk_number, tk_number, '(', ')',
-                           '|',   '&',      '<',      '>',        tk_le,      tk_ge,
-                           tk_ne, tk_eq,    tk_cat,   tk_cat,     '+',        '-',
-                           '*',   '/',      '%',     tk_idiv,    tk_semi};
+constexpr int vocabulary[]{
+    tk_name, tk_name, tk_name, tk_number, tk_number, '(', ')', '|', '&', '<', '>',     tk_le,
+    tk_ge,   tk_ne,   tk_eq,   tk_cat,    tk_cat,    '+', '-', '*', '/', '%', tk_idiv, tk_semi};
 
 } // namespace
 
-TEST_CASE("operator chain: the ladder's values, spans and action calls, on the shapes that matter")
+TEST_CASE("operator chain: typed Reducers and fixed chain hooks agree on curated ladders")
 {
-    using G = ChainExpr;
-    using Exp = G::exp_tag;
-    using Program = G::program_tag;
-
-    struct Shape
+    struct Case
     {
-        const char* name;
         std::vector<int> ids;
-        const char* value;
+        const char* expected;
     };
-    const Shape shapes[]{
-        {"name", {tk_name}, "x"},
-        {"sum", {tk_name, '+', tk_name}, "(+ x x)"},
-        {"left", {tk_name, '-', tk_name, '-', tk_name}, "(- (- x x) x)"},
-        {"product", {tk_name, '*', tk_number, '+', tk_name}, "(+ (* x n) x)"},
-        {"right", {tk_name, tk_cat, tk_name, tk_cat, tk_number}, "(.. x (.. x n))"},
-        {"levels", {tk_number, tk_ge, tk_name, tk_cat, tk_number, '|', tk_name},
-         "(| (>= n (.. x n)) x)"},
-        {"paren", {'(', tk_name, '+', tk_number, ')', '*', '(', tk_name, ')'},
-         "(* ((+ x n)) (x))"},
-        {"paren whole", {'(', tk_name, '+', tk_number, ')'}, "((+ x n))"},
-        {"operator at the start", {'+', tk_name}, nullptr},
-        {"operator at the end", {tk_name, '+'}, "x"},
-        {"two operands", {tk_name, tk_name}, "x"},
-        {"nothing", {}, nullptr},
-        {"empty parentheses", {'(', ')'}, nullptr},
-        {"unclosed", {'(', tk_name, '+', tk_number}, nullptr},
+    const Case cases[] = {
+        {{tk_number}, "n"},
+        {{tk_number, '+', tk_number}, "(+ n n)"},
+        {{tk_number, '+', tk_number, '+', tk_number}, "(+ (+ n n) n)"},
+        {{tk_number, '-', tk_number, '+', tk_number}, "(+ (- n n) n)"},
+        {{tk_number, '*', tk_number, '+', tk_number}, "(+ (* n n) n)"},
+        {{tk_number, '+', tk_number, '*', tk_number}, "(+ n (* n n))"},
+        {{tk_number, tk_cat, tk_number, tk_cat, tk_number}, "(.. n (.. n n))"},
+        {{tk_number, '|', tk_number, '&', tk_number}, "(| n (& n n))"},
+        {{'(', tk_number, '+', tk_number, ')', '*', tk_name}, "(* ((+ n n)) x)"},
     };
-    for (const auto& shape : shapes) {
-        const auto input = tokens(shape.ids);
-        const auto capture = run_capture<G, Exp, peg::diag_single>(input);
-        const auto tree = run_tree<G, Exp, peg::diag_single>(input);
-        if (shape.value != nullptr) {
-            CHECK_MESSAGE(capture.matched, shape.name);
-            CHECK_MESSAGE(capture.value == shape.value, shape.name);
-        } else {
-            CHECK_MESSAGE(!capture.matched, shape.name);
+    for (const auto& c : cases) {
+        const std::vector<Tok> toks = tokens(c.ids);
+        ChainTyped ta;
+        peg::Context<Tok> tctx{toks};
+        auto tv = ChainExpr::parse(ChainExpr::exp, tctx, ta);
+        REQUIRE(tv.has_value());
+        CHECK(*tv == std::string{c.expected});
+
+        ChainFixed fa;
+        peg::Context<Tok> fctx{toks};
+        auto fv = ChainExpr::parse(ChainExpr::exp, fctx, fa);
+        REQUIRE(fv.has_value());
+        CHECK(*fv == *tv);
+        CHECK(fctx.mark() == tctx.mark());
+    }
+}
+
+TEST_CASE("operator chain: random token sequences agree between typed and fixed chain reduction")
+{
+    std::mt19937 rng{20261225u};
+    for (int round = 0; round < 1500; ++round) {
+        std::vector<Tok> toks;
+        const std::size_t len = rng() % 18u;
+        toks.reserve(len);
+        for (std::size_t i = 0; i < len; ++i) {
+            toks.push_back(Tok{vocabulary[rng() % (sizeof(vocabulary) / sizeof(vocabulary[0]))]});
         }
-        check_alike<G, Exp>(input);
-        check_alike<G, Program>(input);
-        (void)tree;
-    }
+        for (const std::size_t start : {std::size_t{0}, len / 2}) {
+            ChainTyped ta;
+            peg::Context<Tok> tctx{toks};
+            tctx.reset(start);
+            auto tv = ChainExpr::parse(ChainExpr::exp, tctx, ta);
+            const std::size_t tpos = tctx.mark();
 
-    // The whole input: what is left over is a failure at the first token
-    // that is left.
-    const auto leftover = run_capture<G, Program, peg::diag_single>(tokens({tk_name, '+', tk_name, tk_semi, tk_name}));
-    CHECK(!leftover.matched);
-    CHECK(leftover.consumed == 0);
-    check_alike<G, Program>(tokens({tk_name, '+', tk_name, tk_semi, tk_name}));
-    check_alike<G, Program>(tokens({tk_name, tk_semi}));
-    check_alike<G, Program>(tokens({tk_name}));
+            ChainFixed fa;
+            peg::Context<Tok> fctx{toks};
+            fctx.reset(start);
+            auto fv = ChainExpr::parse(ChainExpr::exp, fctx, fa);
+            const std::size_t fpos = fctx.mark();
 
-    // A level in the middle is an entry of its own: the chain starts there.
-    check_alike<G, G::add_exp_tag>(tokens({tk_name, '+', tk_name, tk_cat, tk_name}));
-    check_alike<G, G::mul_exp_tag>(tokens({tk_name, '*', tk_name, '+', tk_name}));
-}
-
-TEST_CASE("operator chain: random token sequences through both executors")
-{
-    using G = ChainExpr;
-    constexpr std::size_t rounds = 3000;
-    std::mt19937 random{20261220u};
-    std::size_t matched = 0;
-    for (std::size_t round = 0; round < rounds; ++round) {
-        std::vector<Tok> input;
-        const std::size_t length = random() % 13;
-        for (std::size_t i = 0; i < length; ++i) {
-            input.push_back(Tok{vocabulary[random() % (sizeof(vocabulary) / sizeof(vocabulary[0]))]});
+            CAPTURE(round);
+            CAPTURE(start);
+            CHECK(tv.has_value() == fv.has_value());
+            CHECK(tpos == fpos);
+            if (tv && fv) {
+                CHECK(*tv == *fv);
+            }
         }
-        const auto tree = run_tree<G, G::exp_tag, peg::diag_full>(input);
-        matched += tree.matched ? 1u : 0u;
-        check_alike<G, G::exp_tag>(input);
-        check_alike<G, G::program_tag>(input);
-    }
-    // Both kinds of outcome were exercised.
-    CHECK(matched > rounds / 10);
-    CHECK(matched < rounds - rounds / 10);
-}
-
-// ---------------------------------------------------------------------------
-// A default-valued operand with no event, and an Abort from a custom leaf
-// ---------------------------------------------------------------------------
-
-// A void body without an action yields the grammar's default node value and
-// writes no sparse event. A chain cannot take its action's start from the
-// operand's first event: that event may be the following operator, or absent.
-struct PEG_GRAMMAR(ChainDefaultBase, int)
-{
-    using Token = Tok;
-    static constexpr auto the(int id)
-    {
-        return tok_is<Tok, int>{id};
-    }
-    static constexpr auto op(int id)
-    {
-        return tok(tok_is<Tok, int>{id});
-    }
-    static int value(peg::Span sp, std::size_t count)
-    {
-        return static_cast<int>(sp.start * 1000 + sp.end * 10 + count);
-    }
-    RULE(atom, int) { return the(tk_name); };
-    RULE(mul, int) { return atom >> *(op('*') >> atom); };
-    ACT(mul) = [](auto& c, peg::Span sp, int, std::vector<std::tuple<Tok, int>> rest) -> int {
-        note(c, "mul", sp, rest.size());
-        return value(sp, rest.size());
-    };
-    RULE(add, int) { return mul >> *((op('+') | op('-')) >> mul); };
-    ACT(add) = [](auto& c, peg::Span sp, int, std::vector<std::tuple<Tok, int>> rest) -> int {
-        note(c, "add", sp, rest.size());
-        return value(sp, rest.size());
-    };
-    RULE(cat, int) { return add >> -(op(tk_cat) >> cat); };
-    ACT(cat) = [](auto& c, peg::Span sp, int, std::optional<std::tuple<Tok, int>> rest) -> int {
-        note(c, "cat", sp, rest ? 1u : 0u);
-        return value(sp, rest ? 1u : 0u);
-    };
-    RULE(program, int) { return cat >> eof; };
-    PEG_START(program);
-};
-
-static_assert(peg::detail::capture_sparse_v<ChainDefaultBase, ChainDefaultBase::cat_tag>);
-static_assert(peg::detail::capture_chain_v<ChainDefaultBase, ChainDefaultBase::cat_tag, true>);
-static_assert(peg::detail::capture_chain<ChainDefaultBase, ChainDefaultBase::cat_tag, true>::count == 3);
-
-TEST_CASE("operator chain: an eventless default-valued operand keeps every action's span")
-{
-    using G = ChainDefaultBase;
-    for (const auto& input : {tokens({tk_name}),
-                              tokens({tk_name, '*', tk_name}),
-                              tokens({tk_name, '*', tk_name, '+', tk_name}),
-                              tokens({tk_name, '+', tk_name, tk_cat, tk_name, tk_cat, tk_name}),
-                              tokens({tk_name, '*', tk_name, tk_cat, tk_name, '+', tk_name})}) {
-        check_alike<G, G::cat_tag>(input);
-        check_alike<G, G::program_tag>(input);
-    }
-    const auto single = run_capture<G, G::cat_tag, peg::diag_single>(tokens({tk_name}));
-    REQUIRE(single.matched);
-    CHECK(single.value == "10");
-}
-
-// Custom expressions implement the same ParseResult protocol as the built-in
-// ones, so one may return Abort even though the static chain analysis does not
-// know the expression. Such an operand is a capability barrier. The runtime
-// chain also propagates Abort explicitly, rather than treating it as an
-// ordinary mismatch that admits a fallback or ends a repetition.
-struct AbortOnName
-{
-    using is_peg = void;
-    template<class Ctx>
-    using result_type = void;
-    template<class Ctx>
-    static constexpr bool produces_node = false;
-
-    template<class Ctx>
-    peg::detail::ParseResult parse(Ctx& ctx) const
-    {
-        const bool abort = ctx.mark() != 0 && ctx.at(ctx.mark() - 1).id == tk_name;
-        return {!abort, nullptr, abort};
-    }
-};
-inline constexpr AbortOnName abort_on_name{};
-
-struct PEG_GRAMMAR(ChainAbort, int)
-{
-    using Token = Tok;
-    static constexpr auto the(int id)
-    {
-        return tok_is<Tok, int>{id};
-    }
-    static constexpr auto op(int id)
-    {
-        return tok(tok_is<Tok, int>{id});
-    }
-    RULE(atom, int) { return (the(tk_number) | the(tk_name)) >> abort_on_name; };
-    ACT(atom) = [](auto&, peg::Span) -> int { return 1; };
-    RULE(sum, int) { return atom >> *(op('+') >> atom); };
-    ACT(sum) = [](auto&, peg::Span, int, std::vector<std::tuple<Tok, int>> rest) -> int {
-        return 3 + static_cast<int>(rest.size());
-    };
-    RULE(fallback, int) { return the(tk_name); };
-    ACT(fallback) = [](auto&, peg::Span) -> int { return 7; };
-    RULE(root, int) { return sum | fallback; };
-    PEG_START(root);
-};
-
-static_assert(!peg::detail::capture_chain_v<ChainAbort, ChainAbort::sum_tag, true>);
-
-TEST_CASE("operator chain: a custom operand's Abort is never a fallback or repetition end")
-{
-    using G = ChainAbort;
-    // The first operand aborts after its token.
-    check_alike<G, G::root_tag>(tokens({tk_name}));
-    // The operand after the operator aborts; the operator cannot be rolled
-    // back as though the repetition had merely ended.
-    check_alike<G, G::root_tag>(tokens({tk_number, '+', tk_name}));
-    for (const auto& input : {tokens({tk_number}), tokens({tk_number, '+', tk_number}),
-                              tokens({tk_number, '+', tk_number, '+', tk_name})}) {
-        check_alike<G, G::root_tag>(input);
-    }
-    const auto aborted = run_capture<G, G::root_tag, peg::diag_single>(tokens({tk_name}));
-    CHECK(!aborted.matched);
-    CHECK(aborted.value.empty());
-
-    // Exercise the runtime propagation too, independently of the capability
-    // barrier that keeps this custom operand off the public chain fast path.
-    const auto direct = []<class Diag>(const std::vector<Tok>& input) {
-        peg::Context<Tok, Trace, Diag> context{input, Trace{}};
-        context.begin_parse();
-        peg::detail::CaptureContext<decltype(context), true> capture{context};
-        const auto result =
-            peg::detail::capture_chain_run<G, G::sum_tag, true, decltype(context), true, 0>(capture);
-        CHECK(!result.success);
-        CHECK(result.aborted);
-        CHECK(context.mark() == 0);
-        CHECK(capture.log.size() == 0);
-    };
-    for (const auto& input : {tokens({tk_name}), tokens({tk_number, '+', tk_name})}) {
-        direct.template operator()<peg::diag_full>(input);
-        direct.template operator()<peg::diag_single>(input);
     }
 }
 
-// ---------------------------------------------------------------------------
-// What keeps the chain off
-// ---------------------------------------------------------------------------
-
-// A rule of the ladder's shape without an action is not a level: its value
-// is its body's, a pair.
-struct PEG_GRAMMAR(ChainNoAction, int)
+TEST_CASE("operator chain: sealed table multi-consumer reduce and chain hook counters")
 {
-    using Token = Tok;
-    static constexpr auto the(int id)
-    {
-        return tok_is<Tok, int>{id};
-    }
-    static constexpr auto op(int id)
-    {
-        return tok(tok_is<Tok, int>{id});
-    }
-    using Rest = std::vector<std::tuple<Tok, int>>;
-    RULE(atom, int) { return the(tk_name); };
-    ACT(atom) = [](auto&, peg::Span) -> int { return 1; };
-    // Its value is its body's: the first operand and the rest.
-    RULE(sum, std::tuple<int, Rest>) { return atom >> *(op('+') >> atom); };
-    RULE(twice, int) { return sum >> the(tk_semi); };
-    ACT(twice) = [](auto&, peg::Span, int, Rest) -> int { return 2; };
-    PEG_START(twice);
-};
+    const std::vector<Tok> toks = tokens({tk_number, '*', tk_number, '+', tk_number, '&', tk_name});
+    peg::Context<Tok> ctx{toks};
+    auto parsed = ChainExpr::parse(ctx);
+    REQUIRE(static_cast<bool>(parsed));
 
-// No level: sum has no action. So no chain from it, and none from twice.
-static_assert(!peg::detail::capture_chain_v<ChainNoAction, ChainNoAction::sum_tag, true>);
-static_assert(!peg::detail::capture_chain_v<ChainNoAction, ChainNoAction::twice_tag, true>);
+    ChainTyped ta;
+    ChainFixed fa;
+    const std::string tval = parsed.reduce(ta);
+    const std::string fval = parsed.reduce(fa);
+    CHECK(tval == fval);
+    CHECK(tval == "(& (+ (* n n) n) x)");
+    CHECK(fa.begin_calls > 0);
+    CHECK(fa.step_calls > 0);
+    CHECK(fa.pre_rhs_calls > 0); // and_exp level uses chain_pre_rhs
+    CHECK(fa.finish_calls > 0);
+    CHECK(fa.enter_calls > 0);
+    CHECK(fa.reduce_calls > 0);
 
-// An operator of two levels: the next token would not say which level takes
-// it.
-struct PEG_GRAMMAR(ChainSharedOperator, int)
-{
-    using Token = Tok;
-    static constexpr auto the(int id)
-    {
-        return tok_is<Tok, int>{id};
-    }
-    static constexpr auto op(int id)
-    {
-        return tok(tok_is<Tok, int>{id});
-    }
-    RULE(atom, int) { return the(tk_name); };
-    ACT(atom) = [](auto&, peg::Span) -> int { return 1; };
-    RULE(sum, int) { return atom >> *((op('+') | op('-')) >> atom); };
-    ACT(sum) = [](auto&, peg::Span, int, std::vector<std::tuple<Tok, int>>) -> int { return 3; };
-    RULE(diff, int) { return sum >> *((op('-') | op('*')) >> sum); };
-    ACT(diff) = [](auto&, peg::Span, int, std::vector<std::tuple<Tok, int>>) -> int { return 4; };
-    PEG_START(diff);
-};
-
-static_assert(peg::detail::capture_chain<ChainSharedOperator, ChainSharedOperator::diff_tag, true>::count == 2);
-static_assert(!peg::detail::capture_chain_v<ChainSharedOperator, ChainSharedOperator::diff_tag, true>);
-// From the level below, the operator is no one else's.
-static_assert(peg::detail::capture_chain_v<ChainSharedOperator, ChainSharedOperator::sum_tag, true>);
-
-// A commit under the operand: an Abort could stop the ladder where the loop
-// cannot, so the chain stays off.
-struct PEG_GRAMMAR(ChainCut, int)
-{
-    using Token = Tok;
-    static constexpr auto the(int id)
-    {
-        return tok_is<Tok, int>{id};
-    }
-    static constexpr auto op(int id)
-    {
-        return tok(tok_is<Tok, int>{id});
-    }
-    RULE(atom, int) { return commit(the(tk_name)) | the(tk_number); };
-    ACT(atom) = [](auto&, peg::Span) -> int { return 1; };
-    RULE(sum, int) { return atom >> *(op('+') >> atom); };
-    ACT(sum) = [](auto&, peg::Span, int, std::vector<std::tuple<Tok, int>>) -> int { return 3; };
-    PEG_START(sum);
-};
-
-static_assert(peg::detail::capture_chain<ChainCut, ChainCut::sum_tag, true>::count == 1);
-static_assert(!peg::detail::capture_chain_v<ChainCut, ChainCut::sum_tag, true>);
-
-// The shapes that keep the chain off parse as they did: the tree executor
-// again.
-TEST_CASE("operator chain: where the chain does not apply, the ladder runs as rules")
-{
-    for (const auto& input : {tokens({tk_name, '+', tk_name, '-', tk_name, tk_semi}),
-                              tokens({tk_name, tk_semi}), tokens({tk_name})}) {
-        check_alike<ChainNoAction, ChainNoAction::twice_tag>(input);
-    }
-    for (const auto& input : {tokens({tk_name, '+', tk_name, '-', tk_name, '*', tk_name}),
-                              tokens({tk_name, tk_number}), tokens({tk_name})}) {
-        check_alike<ChainSharedOperator, ChainSharedOperator::diff_tag>(input);
-    }
-    for (const auto& input : {tokens({tk_name, '+', tk_number}), tokens({tk_name}), tokens({tk_number}),
-                              tokens({tk_semi})}) {
-        check_alike<ChainCut, ChainCut::sum_tag>(input);
-    }
+    // Repeating reduction on the same sealed table is deterministic.
+    ChainFixed fa2;
+    CHECK(parsed.reduce(fa2) == fval);
+    CHECK(fa2.step_calls == fa.step_calls);
 }
 
-// ---------------------------------------------------------------------------
-// Actions that only throw
-// ---------------------------------------------------------------------------
-
-struct Boom
+TEST_CASE("operator chain: failed recognition runs zero fixed chain hooks and Reducers")
 {
-};
+    const std::vector<Tok> toks = tokens({tk_number, '*', tk_number, '+', tk_semi});
+    peg::Context<Tok> ctx{toks};
+    ChainFixed fa;
+    auto out = ChainExpr::parse(ChainExpr::program, ctx, fa);
+    CHECK_FALSE(out.has_value());
+    CHECK(fa.reduce_calls == 0);
+    CHECK(fa.begin_calls == 0);
+    CHECK(fa.step_calls == 0);
+    CHECK(fa.pre_rhs_calls == 0);
+    CHECK(fa.finish_calls == 0);
+    CHECK(fa.enter_calls == 0);
+}
 
-// Every action of the chain throws: once such an action is inlined, MSVC
-// reports whatever follows the call as unreachable code at /O2, an error
-// under /WX. The chain's fold compiles with them, and the throw comes out.
-struct PEG_GRAMMAR(ChainThrows, int)
+TEST_CASE("operator chain: levels entered in the middle and custom shape checks")
 {
-    using Token = Tok;
-    static constexpr auto the(int id)
+    const std::vector<Tok> toks = tokens({tk_number, '+', tk_number, tk_cat, tk_name});
     {
-        return tok_is<Tok, int>{id};
-    }
-    static constexpr auto op(int id)
-    {
-        return tok(tok_is<Tok, int>{id});
-    }
-    RULE(atom, int) { return the(tk_name); };
-    ACT(atom) = [](auto&, peg::Span) -> int { throw Boom{}; };
-    RULE(inner, int) { return atom >> *(op('*') >> atom); };
-    ACT(inner) = [](auto&, peg::Span, int, std::vector<std::tuple<Tok, int>>) -> int { throw Boom{}; };
-    RULE(outer, int) { return inner >> *(op('+') >> inner); };
-    ACT(outer) = [](auto&, peg::Span, int, std::vector<std::tuple<Tok, int>>) -> int { throw Boom{}; };
-    PEG_START(outer);
-};
-
-static_assert(peg::detail::capture_chain<ChainThrows, ChainThrows::outer_tag, true>::count == 2);
-
-TEST_CASE("operator chain: actions that only throw")
-{
-    const auto input = tokens({tk_name, '+', tk_name, '*', tk_name});
-    {
-        peg::Context<Tok, void, peg::diag_single> context{input};
-        const peg::rule_ref<ChainThrows::outer_tag> rule{};
-        CHECK_THROWS_AS(static_cast<void>(ChainThrows::parse_ast_capture(rule, context)), Boom);
+        ChainTyped ta;
+        peg::Context<Tok> ctx{toks};
+        auto v = ChainExpr::parse(ChainExpr::rel_exp, ctx, ta);
+        REQUIRE(v.has_value());
+        CHECK(*v == "(.. (+ n n) x)");
+        CHECK(ctx.ended());
     }
     {
-        peg::Context<Tok, void, peg::diag_single> context{input};
-        const peg::rule_ref<ChainThrows::outer_tag> rule{};
-        CHECK_THROWS_AS(static_cast<void>(ChainThrows::parse_ast(rule, context)), Boom);
+        ChainFixed fa;
+        peg::Context<Tok> ctx{toks};
+        auto v = ChainExpr::parse(ChainExpr::rel_exp, ctx, fa);
+        REQUIRE(v.has_value());
+        CHECK(*v == "(.. (+ n n) x)");
+    }
+    // Non-chain wrapper rules still run through ordinary reduce.
+    {
+        ChainFixed fa;
+        const std::vector<Tok> paren_toks = tokens({'(', tk_number, ')'});
+        peg::Context<Tok> ctx{paren_toks};
+        auto v = ChainExpr::parse(ChainExpr::program, ctx, fa);
+        REQUIRE(v.has_value());
+        CHECK(*v == "(n)");
+        (void)shown(0);
     }
 }

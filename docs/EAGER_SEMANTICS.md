@@ -1,6 +1,6 @@
 # 即时语义值与延迟副作用：设计及可行性研究
 
-状态：设计提案，尚未实施。本文以 `eb2dade` 的代码和测量为基线；现有 tree、capture、ACT、事件及诊断契约不因本文自动改变。
+状态：设计提案，未实施（历史档案）。本文以 `eb2dade` 的代码和测量为基线，原文保留作研究记录；文中所述 tree、capture、`ACT`、事件与 `parse_direct` 执行模型已在 R3 删除，现行识别+后置归约架构见 [DESIGN.md](DESIGN.md) 与 [plan/RECOGNITION_TABLE.md](plan/RECOGNITION_TABLE.md) 第 16 节。
 
 ## 1. 摘要
 

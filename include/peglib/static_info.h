@@ -111,16 +111,14 @@ concept ContainerExpr = SeqExpr<T> || AltExpr<T> || RepeatExpr<T> || OptExpr<T> 
                         PredicateExpr<T> || CommitExpr<T> || AttemptExpr<T>;
 
 template<class T>
-concept ValueLeafExpr =
-    rec_is_tok_v<rec_clean_t<T>> || rec_is_tok_lit_v<rec_clean_t<T>> ||
-    rec_is_matcher_v<rec_clean_t<T>>;
+concept ValueLeafExpr = rec_is_tok_v<rec_clean_t<T>> || rec_is_tok_lit_v<rec_clean_t<T>> ||
+                        rec_is_matcher_v<rec_clean_t<T>>;
 template<class T>
 concept ScalarLeafExpr = is_single_leaf_v<rec_clean_t<T>>;
 template<class T>
 concept VoidLeafExpr =
-    ScalarLeafExpr<T> || rec_is_lit_v<rec_clean_t<T>> ||
-    std::is_same_v<rec_clean_t<T>, eof_t> || std::is_same_v<rec_clean_t<T>, eol_t> ||
-    std::is_same_v<rec_clean_t<T>, eps_t>;
+    ScalarLeafExpr<T> || rec_is_lit_v<rec_clean_t<T>> || std::is_same_v<rec_clean_t<T>, eof_t> ||
+    std::is_same_v<rec_clean_t<T>, eol_t> || std::is_same_v<rec_clean_t<T>, eps_t>;
 template<class T>
 concept LeafExpr = ValueLeafExpr<T> || VoidLeafExpr<T> || CutExpr<T>;
 
@@ -410,8 +408,7 @@ struct RecFirst
     }
 
     template<class A, class... Seen>
-        requires(rec_is_ch_v<A> || rec_is_rng_v<A> || rec_is_set_v<A> ||
-                 std::is_same_v<A, eol_t>)
+        requires(rec_is_ch_v<A> || rec_is_rng_v<A> || rec_is_set_v<A> || std::is_same_v<A, eol_t>)
     static constexpr RecFirstInfo run(std::type_identity<A>, typelist<Seen...>)
     {
         return {true, false, RecKeyKind::character};
@@ -498,9 +495,8 @@ struct RecFirst
         if constexpr (rec_tag_in_list<Tag>(seen)) {
             return {false, false, RecKeyKind::unknown};
         } else {
-            constexpr RecFirstInfo body_first = run(
-                std::type_identity<rec_rule_body_t<G, Tag>>{},
-                rec_prepend(std::type_identity<Tag>{}, seen));
+            constexpr RecFirstInfo body_first = run(std::type_identity<rec_rule_body_t<G, Tag>>{},
+                                                    rec_prepend(std::type_identity<Tag>{}, seen));
             return {body_first.known, body_first.nullable, body_first.key_kind};
         }
     }
@@ -658,11 +654,8 @@ template<class E>
     requires is_container_v<E>
 struct RuleTagsOfExpr<E, void>
 {
-    using child_types =
-        decltype(std::declval<const E&>().map_children(
-            [](const auto&... kids) {
-                return typelist<std::remove_cvref_t<decltype(kids)>...>{};
-            }));
+    using child_types = decltype(std::declval<const E&>().map_children(
+        [](const auto&... kids) { return typelist<std::remove_cvref_t<decltype(kids)>...>{}; }));
     using type = typename RefsInChildList<child_types>::type;
 };
 
@@ -692,25 +685,22 @@ private:
     using step = typename TagDfsOne<G, H, Seen, Post>::type;
 
 public:
-    using type = typename TagDfsMany<G,
-                                     typelist<T...>,
-                                     typename step::seen,
-                                     typename step::post>::type;
+    using type =
+        typename TagDfsMany<G, typelist<T...>, typename step::seen, typename step::post>::type;
 };
 
 template<class G, class Tag, class Seen, class Post>
 struct TagDfsOne<G, Tag, Seen, Post, false>
 {
 private:
-    using walked = typename TagDfsMany<
-        G,
-        typename RuleTagsOfExpr<rec::rec_rule_body_t<G, Tag>>::type,
-        concat_two_t<Seen, typelist<Tag>>,
-        Post>::type;
+    using walked = typename TagDfsMany<G,
+                                       typename RuleTagsOfExpr<rec::rec_rule_body_t<G, Tag>>::type,
+                                       concat_two_t<Seen, typelist<Tag>>,
+                                       Post>::type;
 
 public:
-    using type = TagDfsResult<typename walked::seen,
-                              concat_two_t<typename walked::post, typelist<Tag>>>;
+    using type =
+        TagDfsResult<typename walked::seen, concat_two_t<typename walked::post, typelist<Tag>>>;
 };
 
 template<class G, class Tag, class Seen, class Post>
@@ -720,7 +710,6 @@ struct TagDfsOne<G, Tag, Seen, Post, true>
 };
 
 template<class G, class RootTag>
-using reachable_tags_t =
-    typename TagDfsOne<G, RootTag, typelist<>, typelist<>>::type::post;
+using reachable_tags_t = typename TagDfsOne<G, RootTag, typelist<>, typelist<>>::type::post;
 
 } // namespace peg::detail

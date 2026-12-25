@@ -5,7 +5,7 @@ set(doctest_include_dir ${peglib_SOURCE_DIR}/third_party)
 
 # Shared doctest main() — defines DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN once.
 add_library(yueshi_test_main OBJECT doctest_main.cpp)
-target_include_directories(yueshi_test_main PRIVATE ${doctest_include_dir})
+target_include_directories(yueshi_test_main SYSTEM PRIVATE ${doctest_include_dir})
 
 # Helper: declare a test target that compiles `main_src` against the shared
 # runtime OBJECT libraries, links peglib + doctest, optionally defines
@@ -26,9 +26,8 @@ function(yueshi_eval_test name main_src)
     if(MSVC)
         target_link_options(${name} PRIVATE /STACK:8388608)
     endif()
-    target_include_directories(${name} PRIVATE
-        ${doctest_include_dir}
-        ${PROJECT_SOURCE_DIR}/include)
+    target_include_directories(${name} SYSTEM PRIVATE ${doctest_include_dir})
+    target_include_directories(${name} PRIVATE ${PROJECT_SOURCE_DIR}/include)
     if(ARG_CORPUS_DIR)
         target_compile_definitions(${name} PRIVATE
             YUESHI_CORPUS_DIR="${ARG_CORPUS_DIR}")
@@ -44,9 +43,8 @@ add_executable(yueshi_lua_lex_test
     test.cpp
     lex_correctness.cpp)
 target_link_libraries(yueshi_lua_lex_test PRIVATE peglib peglib_yueshi_frontend yueshi_test_main)
-target_include_directories(yueshi_lua_lex_test PRIVATE
-    ${doctest_include_dir}
-    ${PROJECT_SOURCE_DIR}/include)
+target_include_directories(yueshi_lua_lex_test SYSTEM PRIVATE ${doctest_include_dir})
+target_include_directories(yueshi_lua_lex_test PRIVATE ${PROJECT_SOURCE_DIR}/include)
 target_compile_options(yueshi_lua_lex_test PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/utf-8 /bigobj>)
 add_test(NAME yueshi_lua_lex_test COMMAND yueshi_lua_lex_test)
 
@@ -57,9 +55,8 @@ add_executable(yueshi_lua_parser_test
     parser_test.cpp
     parser_structure.cpp)
 target_link_libraries(yueshi_lua_parser_test PRIVATE peglib peglib_yueshi_frontend yueshi_test_main)
-target_include_directories(yueshi_lua_parser_test PRIVATE
-    ${doctest_include_dir}
-    ${PROJECT_SOURCE_DIR}/include)
+target_include_directories(yueshi_lua_parser_test SYSTEM PRIVATE ${doctest_include_dir})
+target_include_directories(yueshi_lua_parser_test PRIVATE ${PROJECT_SOURCE_DIR}/include)
 target_compile_options(yueshi_lua_parser_test PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/utf-8 /bigobj>)
 add_test(NAME yueshi_lua_parser_test COMMAND yueshi_lua_parser_test)
 
@@ -70,9 +67,8 @@ add_test(NAME yueshi_lua_parser_test COMMAND yueshi_lua_parser_test)
 add_executable(yueshi_lua_parser_corpus
     parser_corpus.cpp)
 target_link_libraries(yueshi_lua_parser_corpus PRIVATE peglib peglib_yueshi_frontend yueshi_test_main)
-target_include_directories(yueshi_lua_parser_corpus PRIVATE
-    ${doctest_include_dir}
-    ${PROJECT_SOURCE_DIR}/include)
+target_include_directories(yueshi_lua_parser_corpus SYSTEM PRIVATE ${doctest_include_dir})
+target_include_directories(yueshi_lua_parser_corpus PRIVATE ${PROJECT_SOURCE_DIR}/include)
 target_compile_definitions(yueshi_lua_parser_corpus PRIVATE
     YUESHI_CORPUS_DIR="${PROJECT_SOURCE_DIR}/test/corpus/lua-5.4.8-tests")
 target_compile_options(yueshi_lua_parser_corpus PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/utf-8 /bigobj>)
@@ -87,9 +83,8 @@ add_executable(yueshi_lua_gc_test
     ../src/lua/fiber_backend.cpp)
 target_link_libraries(yueshi_lua_gc_test PRIVATE peglib yueshi_test_main)
 target_compile_options(yueshi_lua_gc_test PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/utf-8 /bigobj>)
-target_include_directories(yueshi_lua_gc_test PRIVATE
-    ${doctest_include_dir}
-    ${PROJECT_SOURCE_DIR}/include)
+target_include_directories(yueshi_lua_gc_test SYSTEM PRIVATE ${doctest_include_dir})
+target_include_directories(yueshi_lua_gc_test PRIVATE ${PROJECT_SOURCE_DIR}/include)
 add_test(NAME yueshi_lua_gc_test COMMAND yueshi_lua_gc_test)
 
 # Evaluator unit tests: lex -> parse -> Evaluator::run, assert on returned
@@ -202,17 +197,15 @@ add_executable(yueshi_lua_pattern_test
     ../src/lua/pattern.cpp)
 target_link_libraries(yueshi_lua_pattern_test PRIVATE peglib yueshi_test_main)
 target_compile_options(yueshi_lua_pattern_test PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/utf-8 /bigobj>)
-target_include_directories(yueshi_lua_pattern_test PRIVATE
-    ${doctest_include_dir}
-    ${PROJECT_SOURCE_DIR}/include)
+target_include_directories(yueshi_lua_pattern_test SYSTEM PRIVATE ${doctest_include_dir})
+target_include_directories(yueshi_lua_pattern_test PRIVATE ${PROJECT_SOURCE_DIR}/include)
 add_test(NAME yueshi_lua_pattern_test COMMAND yueshi_lua_pattern_test)
 
 # Pure bytecode encoding tests (bytecode.h has no runtime/Heap dependency).
 add_executable(yueshi_lua_bytecode_test bytecode_test.cpp)
 target_link_libraries(yueshi_lua_bytecode_test PRIVATE peglib yueshi_test_main)
-target_include_directories(yueshi_lua_bytecode_test PRIVATE
-    ${doctest_include_dir}
-    ${PROJECT_SOURCE_DIR}/include)
+target_include_directories(yueshi_lua_bytecode_test SYSTEM PRIVATE ${doctest_include_dir})
+target_include_directories(yueshi_lua_bytecode_test PRIVATE ${PROJECT_SOURCE_DIR}/include)
 target_compile_options(yueshi_lua_bytecode_test PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/utf-8 /bigobj>)
 add_test(NAME yueshi_lua_bytecode_test COMMAND yueshi_lua_bytecode_test)
 
@@ -229,14 +222,21 @@ yueshi_eval_test(yueshi_lua_bytecode_stmt_test bytecode_stmt_test.cpp WITHOUT_ST
 yueshi_eval_test(yueshi_lua_bytecode_corpus_test bytecode_corpus_test.cpp WITHOUT_STATE
     CORPUS_DIR "${PROJECT_SOURCE_DIR}/test/corpus/lua-5.4.8-tests"
     TIMEOUT 180)
+if(MSVC)
+    # MSVC Debug (/Od) VM children are much slower than GCC/Clang -O0; give the
+    # whole differential loop headroom on top of its per-child watchdog.
+    set_tests_properties(yueshi_lua_bytecode_corpus_test PROPERTIES TIMEOUT 600)
+endif()
 # M5.4 production runtime integration, GC/coroutine/debug tests and VM corpus gates.
 yueshi_eval_test(yueshi_lua_bytecode_runtime_test bytecode_runtime_test.cpp
     CORPUS_DIR "${PROJECT_SOURCE_DIR}/test/corpus"
     TIMEOUT 120)
 
-# R2 RecognitionTable AST/bytecode bridge differential and fingerprint tests.
-# Reuses existing runtime/frontend objects via the header-only bridge header.
+# RecognitionTable AST/bytecode differential and fingerprint tests sharing
+# sealed tables across production Actions and bytecode lowering backends.
 yueshi_eval_test(yueshi_lua_recognition_test recognition_test.cpp WITHOUT_STATE
     CORPUS_DIR "${PROJECT_SOURCE_DIR}/test/corpus/lua-5.4.8-tests"
     TIMEOUT 120)
-target_link_libraries(yueshi_lua_recognition_test PRIVATE peglib_test_warnings)
+if(TARGET peglib_test_warnings)
+    target_link_libraries(yueshi_lua_recognition_test PRIVATE peglib_test_warnings)
+endif()

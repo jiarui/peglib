@@ -1,20 +1,12 @@
-// JSON, as a v2 grammar: a real-world example of the whole surface at work.
-//
-//   value   = literal | number | object | array | string   (each branch cuts)
-//   object  = '{' (member (',' member)*)? '}'
-//   member  = string ':' value
-//   array   = '[' (value (',' value)*)? ']'
-//
-// The rules build a DOM through ACT: parse_ast returns a Json. One
-// PEG_SKIPPER line replaces the `>> ws >>` that a grammar without a skipper
-// threads between every pair of terminals. Ported from v1's json_test.cpp
-// and json_skipper_test.cpp, which could only check that an input matched.
+// JSON DOM built by typed SemanticActions on RecognitionTable.
+// Whitespace is an explicit `ws` rule threaded between tokens (no skipper
+// switch and no lexeme wrapper).
 #include "doctest.h"
 
 #include <map>
 #include <optional>
 #include <string>
-#include <tuple>
+#include <string_view>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -34,13 +26,6 @@ struct Json
     bool operator==(const Json&) const = default;
 };
 
-// Text of a parsed JSON document, for the failure messages.
-std::string text(const peg::Context<char>& ctx, peg::Span sp)
-{
-    return ctx.slice(sp);
-}
-
-// Decodes the escapes of a JSON string body (without the quotes).
 std::string unescape(std::string_view s)
 {
     std::string out;
@@ -83,7 +68,6 @@ std::string unescape(std::string_view s)
                                                      : h <= 'F' ? h - 'A' + 10
                                                                 : h - 'a' + 10);
             }
-            // UTF-8 (BMP only).
             if (cp < 0x80) {
                 out.push_back(static_cast<char>(cp));
             } else if (cp < 0x800) {
@@ -112,7 +96,6 @@ constexpr auto is_string_char = [](char c) {
     return c != '"' && c != '\\' && static_cast<unsigned char>(c) >= 0x20;
 };
 
-// Builders for expected values.
 Json jbool(bool b)
 {
     return Json{b};
@@ -123,7 +106,7 @@ Json jnum(double d)
 }
 Json jstr(std::string s)
 {
-    return Json{s};
+    return Json{std::move(s)};
 }
 Json jnull()
 {
@@ -140,91 +123,174 @@ Json jobject(Object o)
 
 } // namespace
 
-struct PEG_GRAMMAR(JsonG, Json)
+struct PEG_GRAMMAR(JsonG)
 {
+    using Member = std::pair<std::string, Json>;
+
     RULE(ws) { return *pred(is_json_space); };
-    RULE(literal) { return lit("true") | lit("false") | lit("null"); };
-    ACT(literal) = [](auto& c, peg::Span sp) -> Json {
-        const std::string t = text(c, sp);
-        return t == "true" ? jbool(true) : t == "false" ? jbool(false) : jnull();
-    };
-    // Parts that carry no value of their own are expressions, not rules (a
-    // rule has the grammar's result type). As member functions they see every
-    // rule handle, whatever the order of the lines.
+
+    RULE(literal, Json) { return lit("true") | lit("false") | lit("null"); };
+
     static constexpr auto integer() { return -ch('-') >> (ch('0') | (rng('1', '9') >> *digit)); }
-    static constexpr auto exp_part() { return (ch('e') | 'E') >> -(ch('+') | '-') >> +digit; }
+    static constexpr auto exp_part()
+    {
+        return (ch('e') | ch('E')) >> -(ch('+') | ch('-')) >> +digit;
+    }
     static constexpr auto escape()
     {
-        return ch('\\') >> (set("\"\\/bfnrt") | (lit("u") >> 4 * xdigit));
+        return ch('\\') >> (set("\"\\/bfnrt") | (lit("u") >> (std::size_t{4} * xdigit)));
     }
-    RULE(number) { return lexeme(integer() >> -(ch('.') >> +digit) >> -exp_part()); };
-    ACT(number) = [](auto& c, peg::Span sp) -> Json {
-        return jnum(std::stod(text(c, sp)));
+    RULE(number, double) { return integer() >> -(ch('.') >> +digit) >> -exp_part(); };
+    RULE(string, std::string) { return ch('"') >> *(escape() | pred(is_string_char)) >> ch('"'); };
+
+    RULE(elements, std::vector<Json>) { return value >> *(ws >> ch(',') >> ws >> value); };
+    RULE(array, Json) { return ch('[') >> ws >> -elements >> ws >> ch(']'); };
+
+    RULE(member, Member) { return string >> ws >> ch(':') >> ws >> value; };
+    RULE(members, std::vector<Member>) { return member >> *(ws >> ch(',') >> ws >> member); };
+    RULE(object, Json) { return ch('{') >> ws >> -members >> ws >> ch('}'); };
+
+    RULE(value, Json) { return literal | number | object | array | string; };
+    RULE(document) { return ws >> value >> ws >> eof; };
+    PEG_START(document);
+};
+
+struct JsonActions
+{
+    const peg::Context<char>* input;
+
+    struct LiteralR
+    {
+        using result_type = Json;
+        const peg::Context<char>* input;
+        Json operator()(peg::Span sp) const
+        {
+            const std::string t = input->slice(sp);
+            return t == "true" ? jbool(true) : t == "false" ? jbool(false) : jnull();
+        }
     };
-    RULE(string) { return lexeme(ch('"') >> *(escape() | pred(is_string_char)) >> ch('"')); };
-    ACT(string) = [](auto& c, peg::Span sp) -> Json {
-        return jstr(unescape(std::string_view{text(c, sp)}.substr(1, sp.end - sp.start - 2)));
+
+    struct NumberR
+    {
+        using result_type = double;
+        const peg::Context<char>* input;
+        double operator()(peg::Span sp) const { return std::stod(input->slice(sp)); }
     };
-    // A helper rule keeps its body's shape only by declaring it.
-    RULE(elements, std::tuple<Json, std::vector<Json>>) { return value >> *(ch(',') >> value); };
-    RULE(array) { return ch('[') >> -elements >> ch(']'); };
-    ACT(array) =
-        [](auto&, peg::Span, std::optional<std::tuple<Json, std::vector<Json>>> items) -> Json {
-        Array out;
-        if (items.has_value()) {
-            out.push_back(std::move(std::get<0>(*items)));
-            for (Json& j : std::get<1>(*items)) {
+
+    struct StringR
+    {
+        using result_type = std::string;
+        const peg::Context<char>* input;
+        std::string operator()(peg::Span sp) const
+        {
+            const std::string body = input->slice(sp);
+            return unescape(std::string_view{body}.substr(1, body.size() - 2));
+        }
+    };
+
+    struct ElementsR
+    {
+        using result_type = std::vector<Json>;
+        std::vector<Json> operator()(peg::Span, Json first, std::vector<Json> rest) const
+        {
+            std::vector<Json> out;
+            out.reserve(rest.size() + 1);
+            out.push_back(std::move(first));
+            for (Json& j : rest) {
                 out.push_back(std::move(j));
             }
+            return out;
         }
-        return jarray(std::move(out));
     };
-    using Member = std::pair<std::string, Json>;
-    RULE(member, Member) { return string >> ':' >> value; };
-    ACT(member) = [](auto&, peg::Span, Json key, Json val) -> Member {
-        return {std::get<std::string>(key.v), std::move(val)};
-    };
-    RULE(members, std::tuple<Member, std::vector<Member>>)
+
+    struct ArrayR
     {
-        return member >> *(ch(',') >> member);
-    };
-    RULE(object) { return ch('{') >> -members >> ch('}'); };
-    ACT(object) =
-        [](auto&, peg::Span, std::optional<std::tuple<Member, std::vector<Member>>> m) -> Json {
-        Object out;
-        if (m.has_value()) {
-            out.insert(std::move(std::get<0>(*m)));
-            for (auto& kv : std::get<1>(*m)) {
-                out.insert(std::move(kv));
+        using result_type = Json;
+        Json operator()(peg::Span, std::optional<std::vector<Json>> items) const
+        {
+            if (items) {
+                return jarray(std::move(*items));
             }
+            return jarray({});
         }
-        return jobject(std::move(out));
     };
-    // Each alternative commits once its kind is known: after '{' nothing
-    // else can match here, so nothing is backtracked into.
-    RULE(value) { return literal | number | object | array | string; };
-    RULE(document) { return value >> eof; };
-    PEG_SKIPPER(ws);
-    PEG_START(document);
+
+    struct MemberR
+    {
+        using result_type = JsonG::Member;
+        JsonG::Member operator()(peg::Span, std::string key, Json val) const
+        {
+            return {std::move(key), std::move(val)};
+        }
+    };
+
+    struct MembersR
+    {
+        using result_type = std::vector<JsonG::Member>;
+        std::vector<JsonG::Member>
+        operator()(peg::Span, JsonG::Member first, std::vector<JsonG::Member> rest) const
+        {
+            std::vector<JsonG::Member> out;
+            out.reserve(rest.size() + 1);
+            out.push_back(std::move(first));
+            for (auto& kv : rest) {
+                out.push_back(std::move(kv));
+            }
+            return out;
+        }
+    };
+
+    struct ObjectR
+    {
+        using result_type = Json;
+        Json operator()(peg::Span, std::optional<std::vector<JsonG::Member>> m) const
+        {
+            Object out;
+            if (m) {
+                for (auto& kv : *m) {
+                    out.insert(std::move(kv));
+                }
+            }
+            return jobject(std::move(out));
+        }
+    };
+
+    struct ValueR
+    {
+        using result_type = Json;
+        Json operator()(peg::Span, Json v) const { return v; }
+        Json operator()(peg::Span, double d) const { return jnum(d); }
+        Json operator()(peg::Span, std::string s) const { return jstr(std::move(s)); }
+    };
+
+    LiteralR reducer(JsonG::literal_tag) { return {input}; }
+    NumberR reducer(JsonG::number_tag) { return {input}; }
+    StringR reducer(JsonG::string_tag) { return {input}; }
+    ElementsR reducer(JsonG::elements_tag) { return {}; }
+    ArrayR reducer(JsonG::array_tag) { return {}; }
+    MemberR reducer(JsonG::member_tag) { return {}; }
+    MembersR reducer(JsonG::members_tag) { return {}; }
+    ObjectR reducer(JsonG::object_tag) { return {}; }
+    ValueR reducer(JsonG::value_tag) { return {}; }
 };
 
 namespace
 {
 
-std::optional<Json> parse(std::string_view in)
+std::optional<Json> parse_doc(std::string_view in)
 {
     const std::string input{in};
     peg::Context ctx{input};
-    return JsonG::parse_ast(ctx);
+    JsonActions actions{&ctx};
+    return JsonG::parse(ctx, actions);
 }
 
-// Parses `rule` over `in`: true when it matches the whole of it.
 template<class Tag>
 bool whole(peg::rule_ref<Tag> rule, std::string_view in)
 {
     const std::string input{in};
     peg::Context ctx{input};
-    return JsonG::parse(rule, ctx) && ctx.ended();
+    return JsonG::recognize(rule, ctx) && ctx.ended();
 }
 
 } // namespace
@@ -234,14 +300,14 @@ TEST_CASE("[json] keyword rule")
     for (std::string_view in : {"true", "false", "null"}) {
         const std::string input{in};
         peg::Context ctx{input};
-        CHECK(JsonG::parse(JsonG::literal, ctx));
+        CHECK(JsonG::recognize(JsonG::literal, ctx));
         CHECK(ctx.ended());
     }
-    CHECK(parse("true") == jbool(true));
-    CHECK(parse("false") == jbool(false));
-    CHECK(parse("null") == jnull());
-    CHECK_FALSE(parse("tru").has_value());
-    CHECK_FALSE(parse("nul").has_value());
+    CHECK(parse_doc("true") == jbool(true));
+    CHECK(parse_doc("false") == jbool(false));
+    CHECK(parse_doc("null") == jnull());
+    CHECK_FALSE(parse_doc("tru").has_value());
+    CHECK_FALSE(parse_doc("nul").has_value());
 }
 
 TEST_CASE("[json] number rule")
@@ -265,10 +331,10 @@ TEST_CASE("[json] number rule")
          {"-", "-01", "+1", "01", ".5", "1.", "1e", "1e+", "0x1", "--1", "1,5"}) {
         CHECK_FALSE(whole(JsonG::number, in));
     }
-    CHECK(parse("42") == jnum(42.0));
-    CHECK(parse("-2.5") == jnum(-2.5));
-    CHECK(parse("1e3") == jnum(1000.0));
-    CHECK(parse("1.5e-2") == jnum(0.015));
+    CHECK(parse_doc("42") == jnum(42.0));
+    CHECK(parse_doc("-2.5") == jnum(-2.5));
+    CHECK(parse_doc("1e3") == jnum(1000.0));
+    CHECK(parse_doc("1.5e-2") == jnum(0.015));
 }
 
 TEST_CASE("[json] string rule")
@@ -283,24 +349,24 @@ TEST_CASE("[json] string rule")
                                 "\" \""}) {
         const std::string input{in};
         peg::Context ctx{input};
-        CHECK(JsonG::parse(JsonG::string, ctx));
+        CHECK(JsonG::recognize(JsonG::string, ctx));
         CHECK(ctx.ended());
     }
-    // Unterminated, a raw control character, a bad escape, a short \u.
     for (std::string_view in : {"\"abc", "\"a\nb\"", "\"\\x\"", "\"\\u12\"", "abc", "\"ab\"x"}) {
         CHECK_FALSE(whole(JsonG::string, in));
     }
-    CHECK(parse("\"hello\"") == jstr("hello"));
-    CHECK(parse("\"\"") == jstr(""));
-    CHECK(parse("\"a\\nb\\t\\\"\\\\\"") == jstr("a\nb\t\"\\"));
-    CHECK(parse("\"\\u0041\\u00e9\"") == jstr("A\xc3\xa9"));
+    CHECK(parse_doc("\"hello\"") == jstr("hello"));
+    CHECK(parse_doc("\"\"") == jstr(""));
+    CHECK(parse_doc("\"a\\nb\\t\\\"\\\\\"") == jstr("a\nb\t\"\\"));
+    CHECK(parse_doc("\"\\u0041\\u00e9\"") == jstr("A\xc3\xa9"));
 }
 
-TEST_CASE("[json] whitespace is the skipper's business")
+TEST_CASE("[json] explicit ws handles whitespace between tokens")
 {
     const std::string in{"  { \"a\" : 1 , \"b\" : [ 2 , 3 ] }  "};
     peg::Context ctx{in};
-    auto doc = JsonG::parse_ast(ctx);
+    JsonActions actions{&ctx};
+    auto doc = JsonG::parse(ctx, actions);
     REQUIRE(doc.has_value());
     CHECK(ctx.ended());
     CHECK(*doc == jobject({{"a", jnum(1)}, {"b", jarray({jnum(2), jnum(3)})}}));
@@ -309,35 +375,35 @@ TEST_CASE("[json] whitespace is the skipper's business")
 
 TEST_CASE("[json] array rule")
 {
-    CHECK(parse("[]") == jarray({}));
-    CHECK(parse("[ ]") == jarray({}));
-    CHECK(parse("[1,2,3]") == jarray({jnum(1), jnum(2), jnum(3)}));
-    CHECK(parse("[ 1 , 2 ]") == jarray({jnum(1), jnum(2)}));
-    CHECK(parse(R"(["a", 1, true, null, [2], {"k": "v"}])") ==
+    CHECK(parse_doc("[]") == jarray({}));
+    CHECK(parse_doc("[ ]") == jarray({}));
+    CHECK(parse_doc("[1,2,3]") == jarray({jnum(1), jnum(2), jnum(3)}));
+    CHECK(parse_doc("[ 1 , 2 ]") == jarray({jnum(1), jnum(2)}));
+    CHECK(parse_doc(R"(["a", 1, true, null, [2], {"k": "v"}])") ==
           jarray({jstr("a"),
                   jnum(1),
                   jbool(true),
                   jnull(),
                   jarray({jnum(2)}),
                   jobject({{"k", jstr("v")}})}));
-    CHECK_FALSE(parse("[1,2,]").has_value()); // trailing comma
-    CHECK_FALSE(parse("[1 2]").has_value());  // missing comma
-    CHECK_FALSE(parse("[,1]").has_value());   // missing element
-    CHECK_FALSE(parse("[1,2").has_value());   // unterminated: the cut made it final
+    CHECK_FALSE(parse_doc("[1,2,]").has_value());
+    CHECK_FALSE(parse_doc("[1 2]").has_value());
+    CHECK_FALSE(parse_doc("[,1]").has_value());
+    CHECK_FALSE(parse_doc("[1,2").has_value());
 }
 
 TEST_CASE("[json] object rule")
 {
-    CHECK(parse("{}") == jobject({}));
-    CHECK(parse("{ }") == jobject({}));
-    CHECK(parse(R"({"a": 1})") == jobject({{"a", jnum(1)}}));
+    CHECK(parse_doc("{}") == jobject({}));
+    CHECK(parse_doc("{ }") == jobject({}));
+    CHECK(parse_doc(R"({"a": 1})") == jobject({{"a", jnum(1)}}));
     const Json nested =
         jobject({{"a", jobject({{"b", jarray({jnum(1), jobject({{"c", jnum(2)}})})}})}});
-    CHECK(parse(R"({"a": {"b": [1, {"c": 2}]}})") == nested);
-    CHECK_FALSE(parse(R"({"a" 1})").has_value());  // missing colon
-    CHECK_FALSE(parse(R"({"a": })").has_value());  // missing value
-    CHECK_FALSE(parse(R"({a: 1})").has_value());   // key must be a string
-    CHECK_FALSE(parse(R"({"a": 1,)").has_value()); // trailing comma
+    CHECK(parse_doc(R"({"a": {"b": [1, {"c": 2}]}})") == nested);
+    CHECK_FALSE(parse_doc(R"({"a" 1})").has_value());
+    CHECK_FALSE(parse_doc(R"({"a": })").has_value());
+    CHECK_FALSE(parse_doc(R"({a: 1})").has_value());
+    CHECK_FALSE(parse_doc(R"({"a": 1,)").has_value());
 }
 
 TEST_CASE("[json] deeply nested structures")
@@ -350,7 +416,7 @@ TEST_CASE("[json] deeply nested structures")
     for (int i = 0; i < 40; ++i) {
         in = i % 2 == 0 ? "[" + in + "]" : "{\"k\": " + in + "}";
     }
-    CHECK(parse(in) == doc);
+    CHECK(parse_doc(in) == doc);
 }
 
 TEST_CASE("[json] a realistic document")
@@ -379,8 +445,8 @@ TEST_CASE("[json] a realistic document")
         {"pi", jnum(3.14159)},
         {"neg", jnum(-150.0)},
     });
-    CHECK(parse(in) == want);
-    CHECK(parse(in) != jnull());
+    CHECK(parse_doc(in) == want);
+    CHECK(parse_doc(in) != jnull());
 }
 
 TEST_CASE("[json] an error reports where the input went wrong")
@@ -388,27 +454,23 @@ TEST_CASE("[json] an error reports where the input went wrong")
     const std::string in{R"({"a": 1, "b": })"};
     const std::string input{in};
     peg::Context ctx{input};
-    CHECK_FALSE(JsonG::parse_ast(ctx).has_value());
+    JsonActions actions{&ctx};
+    CHECK_FALSE(JsonG::parse(ctx, actions).has_value());
     auto diag = ctx.take_error();
     REQUIRE(diag.has_value());
-    // After "b": the value that is missing, at the closing brace (13).
     CHECK(diag->position() == in.find('}'));
-    CHECK(ctx.diagnostics().empty()); // no PEG_RECOVER here: the furthest failure says it
-    CHECK_FALSE(ctx.has_error());     // take_error moved it out
+    CHECK_FALSE(ctx.has_error());
 }
 
 TEST_CASE("[json] a value matches as much of the input as it can")
 {
-    // The start rule requires the whole input; the value rule alone is a
-    // partial match (v1's "value leaves residual input").
-    CHECK_FALSE(parse("1 2").has_value());
+    CHECK_FALSE(parse_doc("1 2").has_value());
     const std::string in{"1 2"};
     peg::Context ctx{in};
-    auto v = JsonG::parse_ast(JsonG::value, ctx);
+    JsonActions actions{&ctx};
+    auto v = JsonG::parse(JsonG::value, ctx, actions);
     REQUIRE(v.has_value());
     CHECK(*v == jnum(1));
-    // The value ends at "1". There is no trailing cut child now, so no
-    // skipper runs after the number; the trailing blank is outside the match.
     CHECK(ctx.mark() == 1);
 }
 

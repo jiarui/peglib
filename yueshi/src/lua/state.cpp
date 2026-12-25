@@ -16,7 +16,7 @@ namespace ys
         State::State()
             : m_out(&std::cout), m_eval(m_heap, *m_out) {}
 
-        std::optional<AstDocument> State::parse_string(const std::string& source,
+        std::optional<AstDocument> State::parse_source(const std::string& source,
                                                        std::vector<std::string>& errors)
         {
             auto pr = compile_source(source);
@@ -44,7 +44,7 @@ namespace ys
             }
 
             std::vector<std::string> errors;
-            auto ast = parse_string(source, errors);
+            auto ast = parse_source(source, errors);
             if (!ast)
                 throw LuaError("syntax error before evaluation", 0);
             check_goto_scopes(*ast, source);
@@ -87,7 +87,7 @@ namespace ys
             }
 
             std::vector<std::string> errors;
-            auto ast = parse_string(source, errors);
+            auto ast = parse_source(source, errors);
 
             if (!errors.empty()) {
                 for (const auto& e : errors) *m_out << e << "\n";

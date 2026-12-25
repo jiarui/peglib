@@ -1,5 +1,5 @@
 // Paged file input and its Context/SourceMap integration. Include this header
-// for FileSource and from_file(); peglib/core.h handles in-memory input.
+// (or <peglib.h>) for FileSource and from_file().
 #pragma once
 #include "peglib/context.h"
 #include "peglib/diagnostic_format.h"
@@ -18,8 +18,8 @@ template<class CharT, class UserData, class Diag>
 template<class C, std::size_t PageSize>
     requires std::same_as<C, CharT>
 Context<CharT, UserData, Diag>::Context(FileSource<C, PageSize>&& fs)
-    : m_input{std::make_unique<FileSourceSource<C, PageSize>>(std::move(fs))},
-      m_fast_data{nullptr}, m_input_size{m_input->size()}
+    : m_input{std::make_unique<FileSourceSource<C, PageSize>>(std::move(fs))}, m_fast_data{nullptr},
+      m_input_size{m_input->size()}
 {}
 
 template<class CharT, class UserData, class Diag>

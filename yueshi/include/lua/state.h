@@ -55,7 +55,7 @@ namespace ys
 
             // Tokenize + parse a source string; on success returns the owning
             // AST document, on failure returns std::nullopt and fills `errors`.
-            std::optional<AstDocument> parse_string(const std::string& source,
+            std::optional<AstDocument> parse_source(const std::string& source,
                                                     std::vector<std::string>& errors);
         };
     } // namespace lua

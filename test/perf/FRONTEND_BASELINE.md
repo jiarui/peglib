@@ -1,3 +1,5 @@
+> **历史快照档案**：本文件记录的是旧执行器（tree/capture/direct）与已退役 benchmark 驱动在 R3 之前的基线数据；相关源码已在 R3 删除，数字仅作历史参考，benchmark 将在 R4 基于新公开 API 重建。
+
 # Lua frontend benchmark and baseline
 
 `yueshi_frontend_bench` measures yueshi's real lexer, token-level parser and

@@ -1,6 +1,6 @@
-// expect: cut must be inside commit
+// expect: peglib: cut must be inside commit
 #include "peglib.h"
-struct PEG_GRAMMAR(CutWithoutCommit, void)
+struct PEG_GRAMMAR(CutWithoutCommit)
 {
     RULE(r) { return ch('x') >> cut; };
     PEG_START(r);

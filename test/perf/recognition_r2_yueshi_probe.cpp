@@ -1,25 +1,46 @@
-// R2 yueshi AST typed Actions compile-scale probe: instantiates full LuaParser
-// (~65 rules) typed deduction (shared type map) and reduction without linking.
-#include "lua/recognition_actions.h"
+// R3 yueshi full-grammar compile-scale and clang-tidy probe: instantiates full
+// LuaParser (~65 rules) typed AST deduction + reduction and fixed value_type
+// BytecodeBackend hooks/chain/reduce_custom reduction without linking.
+#include "lua/bytecode_backend.h"
+#include "lua/parser_actions.h"
+#include "lua/parser_grammar.h"
+#include <peglib/parse.h>
 
 namespace recognition_r2_yueshi_probe
 {
 
 using G = ys::lua::parserconv::LuaParser;
-using Ctx = ys::lua::RecognitionInputCtx;
+using Ctx = ys::lua::BytecodeBackend::InputCtx;
 
-static_assert(peg::TypedRuleFor<G, G::chunk_tag, ys::lua::LuaAstActions, Ctx>);
+static_assert(peg::TypedRuleFor<G, G::chunk_tag, ys::lua::BasicLuaAstActions<Ctx>, Ctx>);
+static_assert(peg::FixedValueActions<ys::lua::BytecodeBackend>);
 
 std::size_t run_ast_table(Ctx& ctx, ys::lua::AstDocument& doc)
 {
-    auto parsed = peg::parse_recognition<G, G::chunk_tag>(ctx);
+    ctx.user().doc = &doc;
+    auto parsed = G::parse(ctx);
     if (!parsed) {
         return 0;
     }
-    ys::lua::LuaAstActions actions{ctx};
+    ys::lua::BasicLuaAstActions<Ctx> actions{ctx};
     ys::lua::AstNode root = parsed.reduce(actions);
     doc.set_root(root);
     return parsed.view().size();
+}
+
+std::size_t run_shortcuts(Ctx& ctx, ys::lua::AstDocument& doc)
+{
+    ctx.user().doc = &doc;
+    ys::lua::BasicLuaAstActions<Ctx> ast_actions{ctx};
+    auto ast = G::parse(ctx, ast_actions);
+    return ast ? 1u : 0u;
+}
+
+std::size_t run_bytecode_shortcut(Ctx& ctx, ys::lua::LoweringContext& lc)
+{
+    ys::lua::BytecodeBackend backend{lc};
+    auto out = G::parse(G::chunk, ctx, backend);
+    return out ? lc.built_root != nullptr : false;
 }
 
 } // namespace recognition_r2_yueshi_probe

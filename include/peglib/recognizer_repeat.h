@@ -118,8 +118,7 @@ MatchStatus recognize_plus_expr(peg::RecognizerContext<Ctx>& rctx, const E& e)
 template<class G, bool Build, TimesExpr E, class Ctx>
 MatchStatus recognize_times_expr(peg::RecognizerContext<Ctx>& rctx, const E& e)
 {
-    return recognize_repeat_loop<G, Build, false>(
-        rctx, e.kid, e.n, static_cast<std::int64_t>(e.n));
+    return recognize_repeat_loop<G, Build, false>(rctx, e.kid, e.n, static_cast<std::int64_t>(e.n));
 }
 
 template<class G, bool Build, OptExpr E, class Ctx>

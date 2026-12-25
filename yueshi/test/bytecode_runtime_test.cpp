@@ -74,7 +74,7 @@ namespace
 
     ValueVec run_tree_src(Rig& r, const std::string& src, const std::string& name = "t")
     {
-        auto pr = compile_source(src, name, ParserMode::tree);
+        auto pr = compile_source(src, name);
         if (!pr.ast.has_value() || !pr.errors.empty())
             throw LuaError("tree compile error: " + join_errors(pr.errors), 0);
         check_goto_scopes(*pr.ast, src);

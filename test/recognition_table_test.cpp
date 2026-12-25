@@ -1,4 +1,3 @@
-#include "peglib/core.h"
 #include "peglib/parse.h"
 
 #include "doctest.h"
@@ -11,6 +10,8 @@
 #include <type_traits>
 #include <utility>
 #include <vector>
+
+#include <peglib.h>
 
 namespace
 {
@@ -61,20 +62,20 @@ Ref ref(std::size_t n)
     return Ref{n};
 }
 
-struct G1 : peg::recognition_grammar<G1>
+struct G1 : peg::grammar<G1>
 {
     RULE(a) { return digit; };
     RULE(b) { return alpha; };
     PEG_START(a);
 };
 
-struct G2 : peg::recognition_grammar<G2>
+struct G2 : peg::grammar<G2>
 {
     RULE(a) { return digit; };
     PEG_START(a);
 };
 
-struct G3 : peg::recognition_grammar<G3>
+struct G3 : peg::grammar<G3>
 {
     RULE(a) { return digit; };
     PEG_START(a);
@@ -132,11 +133,7 @@ TEST_CASE("recognition: checked ids, flags and BodyItem layouts")
     CHECK_FALSE(g1a0.is_nil());
     // Grammar-local counter: another grammar starts its own sequence at 0.
     CHECK(g2a.value() == 0);
-    // Touching the legacy process-wide rule registry does not shift a fresh
-    // grammar's local RuleId counter (independent of registration order).
-    (void)peg::detail::rule_number<G1::a_tag>();
-    (void)peg::detail::rule_number<G1::b_tag>();
-    (void)peg::detail::rule_number<G2::a_tag>();
+    // Local RuleId counters are independent of earlier lookups.
     CHECK(grammar_rule_id<G3, G3::a_tag>().value() == 0);
 }
 
@@ -186,8 +183,7 @@ TEST_CASE("recognition: MemoBuckets store only refs and preserve chain invariant
     CHECK(entries[refs[1].value()].memo_next == refs[0]);
     CHECK(entries[refs[0].value()].memo_next.is_nil());
     for (std::size_t i = 0; i < refs.size(); ++i) {
-        CHECK(buckets.find(rule, static_cast<std::uint32_t>(positions[i]), entries) ==
-              refs[i]);
+        CHECK(buckets.find(rule, static_cast<std::uint32_t>(positions[i]), entries) == refs[i]);
     }
 
     entries.push_back(RecognitionEntry{
@@ -350,7 +346,7 @@ TEST_CASE("recognition: Mark and rewind keep memo entries and parent frames")
     const RId parent_rule = rid(100);
     const RId child_rule = rid(101);
 
-    Lookup parent = table.lookup_or_open(parent_rule,  0);
+    Lookup parent = table.lookup_or_open(parent_rule, 0);
     REQUIRE(parent.evaluate);
     table.push_leaf(0, 1);
     ctx.reset(2);
@@ -358,7 +354,7 @@ TEST_CASE("recognition: Mark and rewind keep memo entries and parent frames")
     CHECK(branch_mark.input_position == 2);
     CHECK(branch_mark.scratch_size == 1);
 
-    Lookup child = table.lookup_or_open(child_rule,  2);
+    Lookup child = table.lookup_or_open(child_rule, 2);
     table.open_scope(ScopeKind::alt);
     table.push_leaf(2, 3);
     table.succeed(child.entry, 3);
@@ -379,14 +375,14 @@ TEST_CASE("recognition: Mark and rewind keep memo entries and parent frames")
     // rewind never truncates published entries/bodies or memo links.
     CHECK(table.entry_count() == 2);
     CHECK(table.body_storage_size() == 1);
-    CHECK(table.find_memo(child_rule,  2) == child.entry);
+    CHECK(table.find_memo(child_rule, 2) == child.entry);
     CHECK(table.view(child.entry).body()[0].source_span().start == 2);
     CHECK(table.invariants_hold());
 
     // Reuse child through its memo hit: same EntryRef, no body copy, one child
     // BodyItem appended to the parent's current frame.
     ctx.reset(child.entry ? table.entry(child.entry).source_end : 3);
-    Lookup child_hit = table.lookup_or_open(child_rule,  2);
+    Lookup child_hit = table.lookup_or_open(child_rule, 2);
     CHECK_FALSE(child_hit.evaluate);
     CHECK(child_hit.entry == child.entry);
     table.push_child(child_hit.entry);
@@ -414,12 +410,12 @@ TEST_CASE("recognition: Mark and rewind keep memo entries and parent frames")
 
     // Invalid rewinds validate before mutating anything, including attempts
     // to rewind below the innermost still-open rule's scratch base.
-    Lookup outer2 = table.lookup_or_open(rid(102),  0);
+    Lookup outer2 = table.lookup_or_open(rid(102), 0);
     REQUIRE(outer2.evaluate);
     table.push_leaf(0, 1);
     const Table::Mark inside = table.mark(1);
     table.push_leaf(1, 2);
-    Lookup inner2 = table.lookup_or_open(rid(103),  1);
+    Lookup inner2 = table.lookup_or_open(rid(103), 1);
     REQUIRE(inner2.evaluate);
     CHECK_THROWS_AS(table.rewind(inside), std::logic_error);
     CHECK(table.open_rule_count() == 2);
@@ -443,7 +439,7 @@ TEST_CASE("recognition: Mark and rewind keep memo entries and parent frames")
 TEST_CASE("recognition: fail memo, child completion errors and move semantics")
 {
     Table table;
-    Lookup child = table.lookup_or_open(rid(7),  1);
+    Lookup child = table.lookup_or_open(rid(7), 1);
     table.push_leaf(1, 2);
     CHECK_THROWS_AS(table.succeed(child.entry, 0), std::invalid_argument);
     CHECK(peg::status_of(table.entry(child.entry).flags) == MatchStatus::evaluating);
@@ -457,22 +453,22 @@ TEST_CASE("recognition: fail memo, child completion errors and move semantics")
     Table moved{std::move(table)};
     CHECK(moved.entry_count() == 1);
     CHECK(moved.entry(child.entry).source_end == 2);
-    CHECK(moved.find_memo(rid(7),  1) == child.entry);
+    CHECK(moved.find_memo(rid(7), 1) == child.entry);
     CHECK(moved.invariants_hold());
 
     Table assigned;
     assigned = std::move(moved);
     CHECK(assigned.entry_count() == 1);
     CHECK(assigned.view(child.entry).body()[0].source_span().end == 2);
-    CHECK(assigned.find_memo(rid(7),  1) == child.entry);
+    CHECK(assigned.find_memo(rid(7), 1) == child.entry);
     CHECK(assigned.invariants_hold());
 }
 
 TEST_CASE("recognition: failed outer root publishes no partial root entry")
 {
     Table table;
-    Lookup outer = table.lookup_or_open(rid(60),  0);
-    Lookup child = table.lookup_or_open(rid(61),  1);
+    Lookup outer = table.lookup_or_open(rid(60), 0);
+    Lookup child = table.lookup_or_open(rid(61), 1);
     table.succeed(child.entry, 2);
     table.push_child(child.entry);
     CHECK(table.root_ref().is_nil());
@@ -480,7 +476,7 @@ TEST_CASE("recognition: failed outer root publishes no partial root entry")
     CHECK(table.root_ref().is_nil());
     CHECK_FALSE(static_cast<bool>(table.root()));
     CHECK(table.view(outer.entry).status() == MatchStatus::fail);
-    CHECK(table.find_memo(rid(61),  1) == child.entry);
+    CHECK(table.find_memo(rid(61), 1) == child.entry);
     CHECK(table.invariants_hold());
 }
 
@@ -521,10 +517,10 @@ TEST_CASE("recognition: ScopeStack cut, floor, isolation and rewind")
 
     // Rule cut boundary prevents a child cut from arming the caller's commit.
     Table table;
-    Lookup outer = table.lookup_or_open(rid(30),  0);
+    Lookup outer = table.lookup_or_open(rid(30), 0);
     table.set_position(2);
     table.open_scope(ScopeKind::commit);
-    Lookup inner = table.lookup_or_open(rid(31),  2);
+    Lookup inner = table.lookup_or_open(rid(31), 2);
     table.set_position(3);
     table.open_scope(ScopeKind::alt);
     table.cut();
@@ -546,14 +542,14 @@ TEST_CASE("recognition: ScopeStack cut, floor, isolation and rewind")
     peg::Context<char> cut_ctx{cut_input};
     Table table2;
     RecognizerContext rctx2{&cut_ctx, &table2};
-    Lookup outer2 = table2.lookup_or_open(rid(32),  0);
+    Lookup outer2 = table2.lookup_or_open(rid(32), 0);
     table2.open_scope(ScopeKind::commit); // record 0, outer rule boundary = 0
     rctx2.cut();
     CHECK(rctx2.cut_active());
     CHECK(rctx2.cut_here()); // record 0 was not armed at its own entry
 
-    Lookup inner2 = table2.lookup_or_open(rid(33),  0); // boundary = 1
-    table2.open_scope(ScopeKind::alt);                                    // record 1
+    Lookup inner2 = table2.lookup_or_open(rid(33), 0); // boundary = 1
+    table2.open_scope(ScopeKind::alt);                 // record 1
     CHECK_FALSE(table2.cut_active()); // outer commit at record 0 is below inner boundary
     CHECK_FALSE(table2.cut_here());
 
@@ -599,16 +595,15 @@ TEST_CASE("recognition: views, EntryCursor and ParseResult contracts")
     CHECK_FALSE(static_cast<bool>(empty_result));
     CHECK_FALSE(empty_result.root());
     CHECK(empty_result.view().empty());
-    CHECK(empty_result.action_context().input_size() == 0);
     ParseResult<G1, G1::a_tag> moved_result{std::move(empty_result)};
     CHECK_FALSE(static_cast<bool>(moved_result));
 
     Table table;
-    Lookup c1 = table.lookup_or_open(rid(40),  0);
+    Lookup c1 = table.lookup_or_open(rid(40), 0);
     table.push_leaf(0, 1);
     table.succeed(c1.entry, 1);
 
-    Lookup root = table.lookup_or_open(rid(41),  0);
+    Lookup root = table.lookup_or_open(rid(41), 0);
     table.push_child(c1.entry);
     table.push_leaf(1, 2);
     table.push_body(BodyItem::choice(0, 3));
@@ -670,7 +665,7 @@ struct MoveBox
     MoveBox& operator=(const MoveBox&) = delete;
 };
 
-struct ChainCalc : peg::recognition_grammar<ChainCalc>
+struct ChainCalc : peg::grammar<ChainCalc>
 {
     RULE(number) { return +tok(digit); };
     RULE(factor) { return number | (ch('(') >> expr >> ch(')')); };
@@ -743,7 +738,7 @@ struct SelfTyped
     ExprReducer reducer(ChainCalc::expr_tag) { return {}; }
 };
 
-struct SelfGrammar : peg::recognition_grammar<SelfGrammar>
+struct SelfGrammar : peg::grammar<SelfGrammar>
 {
     RULE(number) { return +tok(digit); };
     RULE(expr) { return (expr >> ch('+') >> number) | number; };
@@ -777,7 +772,7 @@ struct MixedOutcomeTyped
     ExprReducer reducer(SelfGrammar::expr_tag) { return {}; }
 };
 
-struct MutualBase : peg::recognition_grammar<MutualBase>
+struct MutualBase : peg::grammar<MutualBase>
 {
     RULE(a) { return b | number; };
     RULE(b) { return a >> ch('x'); };
@@ -799,7 +794,7 @@ struct TokenElement
     int id = 0;
 };
 
-struct TokenCalc : peg::recognition_grammar<TokenCalc>
+struct TokenCalc : peg::grammar<TokenCalc>
 {
     using element_type = TokenElement;
     RULE(one) { return tok(any); };
@@ -895,13 +890,6 @@ struct NoReduceFixed
 {
     using value_type = int;
 };
-
-template<class R, class A>
-concept HasReduceCall = requires(R& r, A& a) { r.reduce(a); };
-
-template<class G, class Tag, class A>
-concept HasRuleShortcutCall =
-    requires(peg::Context<char>& c, peg::rule_ref<Tag> r, A& a) { G::parse(r, c, a); };
 
 TEST_CASE("recognition: typed rule result deduction and R0 seed findings")
 {
@@ -1035,8 +1023,13 @@ TEST_CASE("recognition: public parse/reduce/recognize signature types")
                                                            std::declval<Ctx&>(),
                                                            std::declval<FixedMoveActions&>())),
                                  std::optional<MoveBox>>);
-    // R1 recognize is constrained to diag_none contexts; return type stays bool.
+    // recognize works on all three diagnostic policies and returns bool.
     using RecCtx = peg::Context<char, void, peg::diag_none>;
+    static_assert(
+        std::is_same_v<decltype(ChainCalc::recognize(std::declval<peg::Context<char>&>())), bool>);
+    static_assert(std::is_same_v<decltype(ChainCalc::recognize(
+                                     std::declval<peg::Context<char, void, peg::diag_single>&>())),
+                                 bool>);
     static_assert(std::is_same_v<decltype(ChainCalc::recognize(std::declval<RecCtx&>())), bool>);
     static_assert(
         std::is_same_v<decltype(ChainCalc::recognize(ChainCalc::number, std::declval<RecCtx&>())),
@@ -1053,10 +1046,8 @@ TEST_CASE("recognition: public parse/reduce/recognize signature types")
                                      std::declval<FixedMoveActions&>())),
                                  MoveBox>);
 
-    // An unsupported typed rule result cleanly removes shortcut and reduce.
-    using Unsupported = peg::ParseResult<ChainCalc, ChainCalc::term_tag, Ctx>;
-    static_assert(!HasReduceCall<Unsupported, NumberOnlyTyped>);
-    static_assert(!HasRuleShortcutCall<ChainCalc, ChainCalc::term_tag, NumberOnlyTyped>);
+    // Unsupported typed rule result fails TypedRuleFor (entry points report a fixed static_assert).
+    static_assert(!peg::TypedRuleFor<ChainCalc, ChainCalc::term_tag, NumberOnlyTyped, Ctx>);
 }
 
 // ---- R0 review regression fixtures ----------------------------------------
@@ -1064,7 +1055,7 @@ TEST_CASE("recognition: public parse/reduce/recognize signature types")
 // Two grammars differing in rule declaration order: anchored has declared
 // std::string but a body whose transparent candidate is num's long long.
 // Neither Map insertion nor query root may let long long shadow std::string.
-struct AnchorShadowOrderA : peg::recognition_grammar<AnchorShadowOrderA>
+struct AnchorShadowOrderA : peg::grammar<AnchorShadowOrderA>
 {
     RULE(num) { return +tok(digit); };
     RULE(anchored, std::string) { return num; };
@@ -1073,7 +1064,7 @@ struct AnchorShadowOrderA : peg::recognition_grammar<AnchorShadowOrderA>
     PEG_START(parent);
 };
 
-struct AnchorShadowOrderB : peg::recognition_grammar<AnchorShadowOrderB>
+struct AnchorShadowOrderB : peg::grammar<AnchorShadowOrderB>
 {
     RULE(pair_rule) { return anchored >> parent; };
     RULE(parent) { return anchored; };
@@ -1087,15 +1078,15 @@ struct AnchorShadowActions
 {
     struct NumReducer
     {
-        long long operator()(peg::Span, std::vector<char>);
+        long long operator()(peg::Span, std::vector<char>) { return {}; };
     };
     struct ParentReducer
     {
-        int operator()(peg::Span, std::string);
+        int operator()(peg::Span, std::string) { return 0; };
     };
     struct PairReducer
     {
-        double operator()(peg::Span, std::string, int);
+        double operator()(peg::Span, std::string, int) { return 0.0; };
     };
 
     NumReducer reducer(typename G::num_tag) { return {}; }
@@ -1103,7 +1094,7 @@ struct AnchorShadowActions
     PairReducer reducer(typename G::pair_rule_tag) { return {}; }
 };
 
-struct TokenNoAlias : peg::recognition_grammar<TokenNoAlias>
+struct TokenNoAlias : peg::grammar<TokenNoAlias>
 {
     RULE(one) { return tok(any); };
     RULE(many) { return +tok(any); };
@@ -1114,11 +1105,11 @@ struct TokenNoAliasTyped
 {
     struct OneReducer
     {
-        int operator()(peg::Span, TokenElement);
+        int operator()(peg::Span, TokenElement) { return 0; };
     };
     struct ManyReducer
     {
-        int operator()(peg::Span, std::vector<TokenElement>);
+        int operator()(peg::Span, std::vector<TokenElement>) { return 0; };
     };
 
     OneReducer reducer(TokenNoAlias::one_tag) { return {}; }
@@ -1130,7 +1121,7 @@ struct MinimalTokenContext
     using value_type = TokenElement;
 };
 
-struct ValueCatGrammar : peg::recognition_grammar<ValueCatGrammar>
+struct ValueCatGrammar : peg::grammar<ValueCatGrammar>
 {
     RULE(base) { return +tok(digit); };
     RULE(moved_pair) { return base >> base; };
@@ -1143,19 +1134,19 @@ struct ValueCatActions
 {
     struct BaseReducer
     {
-        MoveBox operator()(peg::Span, std::vector<char>);
+        MoveBox operator()(peg::Span, std::vector<char>) { return {}; };
     };
     struct MovedPairReducer
     {
-        MoveBox operator()(peg::Span, MoveBox, MoveBox);
+        MoveBox operator()(peg::Span, MoveBox, MoveBox) { return {}; };
     };
     struct RvalueRefReducer
     {
-        int operator()(peg::Span, MoveBox&&, const MoveBox&);
+        int operator()(peg::Span, MoveBox&&, const MoveBox&) { return 0; };
     };
     struct LvalueOnlyReducer
     {
-        long long operator()(peg::Span, MoveBox&, MoveBox&);
+        long long operator()(peg::Span, MoveBox&, MoveBox&) { return {}; };
     };
 
     BaseReducer reducer(ValueCatGrammar::base_tag) { return {}; }
@@ -1164,7 +1155,7 @@ struct ValueCatActions
     LvalueOnlyReducer reducer(ValueCatGrammar::lvalue_only_tag) { return {}; }
 };
 
-struct OverloadGrammar : peg::recognition_grammar<OverloadGrammar>
+struct OverloadGrammar : peg::grammar<OverloadGrammar>
 {
     RULE(text, std::string) { return +alpha; };
     RULE(pick) { return text; };
@@ -1175,8 +1166,8 @@ struct RvalueFirstActions
 {
     struct PickReducer
     {
-        int operator()(peg::Span, std::string&&);
-        long long operator()(peg::Span, const std::string&);
+        int operator()(peg::Span, std::string&&) { return 0; };
+        long long operator()(peg::Span, const std::string&) { return {}; };
     };
 
     PickReducer reducer(OverloadGrammar::pick_tag) { return {}; }
@@ -1186,7 +1177,7 @@ struct ConstRefActions
 {
     struct PickReducer
     {
-        long long operator()(peg::Span, const std::string&);
+        long long operator()(peg::Span, const std::string&) { return {}; };
     };
 
     PickReducer reducer(OverloadGrammar::pick_tag) { return {}; }
@@ -1196,13 +1187,13 @@ struct RefResultActions
 {
     struct PickReducer
     {
-        const int& operator()(peg::Span, std::string);
+        const int& operator()(peg::Span, std::string) { return {}; };
     };
 
     PickReducer reducer(OverloadGrammar::pick_tag) { return {}; }
 };
 
-struct TupleCommitGrammar : peg::recognition_grammar<TupleCommitGrammar>
+struct TupleCommitGrammar : peg::grammar<TupleCommitGrammar>
 {
     RULE(num) { return +tok(digit); };
     RULE(committed) { return commit(num >> num); };
@@ -1216,23 +1207,23 @@ struct TupleCommitActions
 {
     struct NumReducer
     {
-        int operator()(peg::Span, std::vector<char>);
+        int operator()(peg::Span, std::vector<char>) { return 0; };
     };
     struct CommittedReducer
     {
-        long long operator()(peg::Span, int, int);
+        long long operator()(peg::Span, int, int) { return {}; };
     };
     struct AttemptedReducer
     {
-        double operator()(peg::Span, int, int);
+        double operator()(peg::Span, int, int) { return 0.0; };
     };
     struct TupleChildReducer
     {
-        std::tuple<int, int> operator()(peg::Span, int);
+        std::tuple<int, int> operator()(peg::Span, int) { return {0, 0}; }
     };
     struct TupleParentReducer
     {
-        short operator()(peg::Span, std::tuple<int, int>, int);
+        short operator()(peg::Span, std::tuple<int, int>, int) { return 0; };
     };
 
     NumReducer reducer(TupleCommitGrammar::num_tag) { return {}; }
@@ -1264,19 +1255,13 @@ struct NonStringSliceInput
     int slice(peg::Span) const noexcept { return 42; } // not convertible to std::string
 };
 
-struct NoStartGrammar : peg::recognition_grammar<NoStartGrammar>
+struct NoStartGrammar : peg::grammar<NoStartGrammar>
 {
     RULE(only, int) { return digit; };
 };
 
 struct EmptyTypedActions
 {};
-
-template<class G, class Ctx>
-concept HasStartOnlyParse = requires(Ctx& c) { G::parse(c); };
-
-template<class G, class Ctx, class A>
-concept HasStartShortcutParse = requires(Ctx& c, A& a) { G::parse(c, a); };
 
 TEST_CASE("recognition: declared anchors are never shadowed by inferred map entries")
 {
@@ -1460,9 +1445,8 @@ TEST_CASE("recognition: ActionContext constructor constraints and start-tag gati
     CHECK_THROWS_AS((void)actx.slice(peg::Span{0, 1}), std::logic_error);
 
     using Ctx = peg::Context<char>;
-    static_assert(!HasStartOnlyParse<NoStartGrammar, Ctx>);
-    static_assert(!HasStartShortcutParse<NoStartGrammar, Ctx, EmptyTypedActions>);
-    static_assert(HasStartOnlyParse<ChainCalc, Ctx>);
+    static_assert(!peg::detail::has_peg_start<NoStartGrammar>());
+    static_assert(peg::detail::has_peg_start<ChainCalc>());
     static_assert(
         std::is_same_v<decltype(NoStartGrammar::parse(NoStartGrammar::only, std::declval<Ctx&>())),
                        peg::ParseResult<NoStartGrammar, NoStartGrammar::only_tag, Ctx>>);
@@ -1472,4 +1456,159 @@ TEST_CASE("recognition: ActionContext constructor constraints and start-tag gati
                                                       std::declval<EmptyTypedActions&>())),
                        std::optional<int>>);
 }
+
+TEST_CASE("recognition: MemoBuckets::replace swaps link in place with flag transfer and checks")
+{
+    using Flags = peg::EntryFlags;
+    const Flags match_f = peg::with_status(Flags::none, MatchStatus::match);
+    const Flags fail_f = peg::with_status(Flags::none, MatchStatus::fail);
+    const Flags abort_f = peg::with_status(Flags::none, MatchStatus::abort);
+
+    MemoBuckets buckets{8};
+    EntryStorage entries;
+    const RId rule = rid(77);
+    const std::size_t target_b = MemoBuckets::bucket_index_for(rule, 0, 8);
+    std::size_t neighbor_pos = 1;
+    while (MemoBuckets::bucket_index_for(rule, static_cast<std::uint32_t>(neighbor_pos), 8) !=
+           target_b) {
+        ++neighbor_pos;
+    }
+
+    auto push = [&](Offset begin, Offset end, Flags f, RId r) {
+        entries.push_back(RecognitionEntry{begin, end, 0, 0, Ref::nil(), r, f});
+        return Ref{entries.size() - 1};
+    };
+
+    // Chain built: link old0 (K0) then neighbor (K1, same bucket) -> chain [neighbor, old0].
+    Ref old0 = push(0, 2, match_f | Flags::lr_seed, rule);
+    Ref neighbor = push(
+        static_cast<Offset>(neighbor_pos), static_cast<Offset>(neighbor_pos + 1), match_f, rule);
+    Ref cand = push(0, 3, match_f, rule);
+    Ref abort_cand = push(0, 0, abort_f, rule);
+    Ref fail_cand = push(0, 1, fail_f, rule);
+    Ref wrong_pos = push(1, 2, match_f, rule);
+    Ref wrong_rule = push(0, 2, match_f, rid(78));
+
+    buckets.link(old0, entries);
+    buckets.link(neighbor, entries);
+    REQUIRE(buckets.size() == 2u);
+    REQUIRE(buckets.bucket_heads()[target_b] == neighbor);
+
+    // Non-allocating in-place splice in middle/tail position (predecessor = neighbor).
+    buckets.replace(old0, cand, entries);
+    CHECK(buckets.size() == 2u);
+    CHECK(buckets.bucket_heads()[target_b] == neighbor);
+    CHECK(entries[neighbor.value()].memo_next == cand);
+    CHECK(entries[cand.value()].memo_next.is_nil());
+    CHECK(buckets.find(rule, 0, entries) == cand);
+    CHECK(has_flag(entries[cand.value()].flags, Flags::memo_linked));
+    CHECK(has_flag(entries[cand.value()].flags, Flags::lr_seed));
+    CHECK_FALSE(has_flag(entries[old0.value()].flags, Flags::memo_linked));
+    CHECK_FALSE(has_flag(entries[old0.value()].flags, Flags::lr_seed));
+    CHECK(entries[old0.value()].memo_next.is_nil());
+    CHECK(entries[old0.value()].source_end == 2u);
+    CHECK(buckets.invariants_hold(entries));
+
+    // Negative checks leave chain, flags and size untouched.
+    CHECK_THROWS_AS(buckets.replace(cand, cand, entries), std::logic_error);
+    CHECK_THROWS_AS(buckets.replace(Ref::nil(), cand, entries), std::out_of_range);
+    CHECK_THROWS_AS(buckets.replace(cand, Ref{9999}, entries), std::out_of_range);
+    CHECK_THROWS_AS(buckets.replace(cand, neighbor, entries),
+                    std::logic_error); // new already linked
+    CHECK_THROWS_AS(buckets.replace(neighbor, wrong_pos, entries),
+                    std::invalid_argument); // key pos mismatch
+    CHECK_THROWS_AS(buckets.replace(cand, wrong_rule, entries),
+                    std::invalid_argument); // key rule mismatch
+    CHECK_THROWS_AS(buckets.replace(cand, fail_cand, entries), std::logic_error); // new status fail
+
+    // Unlinked old entry, and new entry with non-nil memo_next despite memo_linked clear.
+    Ref unlinked_old = push(0, 2, match_f, rule);
+    CHECK_THROWS_AS(buckets.replace(unlinked_old, cand, entries), std::logic_error);
+    Ref bad_next = push(0, 2, match_f, rule);
+    entries[bad_next.value()].memo_next = neighbor;
+    CHECK_THROWS_AS(buckets.replace(cand, bad_next, entries), std::logic_error);
+    entries[bad_next.value()].memo_next = Ref::nil();
+
+    CHECK(buckets.size() == 2u);
+    CHECK(buckets.find(rule, 0, entries) == cand);
+    CHECK(buckets.invariants_hold(entries));
+
+    // abort status candidate accepted by replace on head position (previous = nil).
+    {
+        MemoBuckets mb{8};
+        EntryStorage es;
+        es.push_back(RecognitionEntry{0, 2, 0, 0, Ref::nil(), rule, match_f | Flags::lr_seed});
+        es.push_back(RecognitionEntry{0, 0, 0, 0, Ref::nil(), rule, abort_f});
+        Ref o{0};
+        Ref a{1};
+        mb.link(o, es);
+        mb.replace(o, a, es); // previous nil -> bucket head becomes a
+        CHECK(mb.bucket_heads()[target_b] == a);
+        CHECK(mb.find(rule, 0, es) == a);
+        CHECK(has_flag(es[1].flags, Flags::memo_linked));
+        CHECK(has_flag(es[1].flags, Flags::lr_seed));
+        CHECK(mb.invariants_hold(es));
+        CHECK_THROWS_AS(mb.replace(o, a, es), std::logic_error); // old no longer linked
+        // evaluating status candidate rejected:
+        es.push_back(RecognitionEntry{0, 0, 0, 0, Ref::nil(), rule, Flags::none});
+        Ref ev{2};
+        CHECK_THROWS_AS(mb.replace(a, ev, es), std::logic_error);
+        (void)abort_cand;
+    }
+}
+
+TEST_CASE("recognition: RecognitionTable replace_memo/open_lr_candidate LR seed lifecycle")
+{
+    using Flags = peg::EntryFlags;
+    const RuleId rule{4242};
+    Table t;
+    Lookup lk = t.lookup_or_open(rule, 0);
+    REQUIRE_FALSE(lk.matched());
+    const Ref anchor = lk.entry;
+    CHECK(t.open_rule_count() == 1u);
+    t.mark_lr_anchor(anchor);
+    CHECK(has_flag(t.entry(anchor).flags, Flags::lr_seed));
+    t.succeed(anchor, 2);
+    CHECK(t.open_rule_count() == 0u);
+    CHECK(t.invariants_hold());
+
+    const std::size_t memo_size = t.memo_buckets().size();
+    Ref cand = t.open_lr_candidate(rule, 0);
+    CHECK_FALSE(has_flag(t.entry(cand).flags, Flags::memo_linked));
+    CHECK(t.invariants_hold()); // unlinked evaluating candidate with open scratch frame counts
+    t.succeed(cand, 3);
+    CHECK(t.entry(cand).source_end == 3u);
+    t.replace_memo(anchor, cand);
+    CHECK(t.find_memo(rule, 0) == cand);
+    CHECK(t.memo_buckets().size() == memo_size);
+    CHECK(has_flag(t.entry(cand).flags, Flags::lr_seed));
+    CHECK_FALSE(has_flag(t.entry(anchor).flags, Flags::memo_linked));
+    CHECK(t.entry(anchor).source_end == 2u); // old version body/range untouched
+    CHECK(t.invariants_hold());
+
+    // Abort candidate can also supersede best and then end_lr_head clears lr_seed.
+    Ref cand2 = t.open_lr_candidate(rule, 0);
+    t.fail(cand2, MatchStatus::abort);
+    t.replace_memo(cand, cand2);
+    CHECK(t.find_memo(rule, 0) == cand2);
+    CHECK(t.memo_buckets().size() == memo_size);
+    CHECK(t.view(cand2).status() == MatchStatus::abort);
+    t.end_lr_head(cand2);
+    CHECK_FALSE(has_flag(t.entry(cand2).flags, Flags::lr_seed));
+    CHECK(t.invariants_hold());
+
+    // set_root_ref validates status and clear_memo resets all LR/diagnostic work state.
+    Ref m1 = t.open_lr_candidate(rule, 0);
+    t.succeed(m1, 1);
+    t.set_root_ref(m1);
+    CHECK(t.root_ref() == m1);
+    t.set_root_ref(Ref::nil());
+    t.clear_memo();
+    CHECK(t.entry_count() == 0u);
+    CHECK(t.memo_buckets().size() == 0u);
+    CHECK(t.root_ref().is_nil());
+    CHECK(t.lr_head_count() == 0u);
+    CHECK(t.invariants_hold());
+}
+
 } // namespace

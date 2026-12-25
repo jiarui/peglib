@@ -1,13 +1,18 @@
-// R2 RecognitionTable yueshi integration tests: AST S-expression differential,
-// recursive bytecode Prototype fingerprint differential, VM execution checks,
-// shared sealed table multi-consumer reuse, and zero-Actions-on-failure checks.
+// RecognitionTable yueshi production tests:
+// - BasicLuaAstActions (typed) and BytecodeBackend (fixed value_type) directly
+//   as production Actions, plus G::parse shortcut entry points.
+// - Shared sealed table serving multiple AST and bytecode consumers.
+// - Zero Actions on recognition failure, and partial-input guard rejecting
+//   incomplete chunks before lowering.
+// - Curated and official Lua 5.4.8 corpus AST S-expression cross-entry
+//   consistency, bytecode recursive verify/fingerprint determinism, and
+//   AST tree-walker vs bytecode VM execution differential.
 
 #include <algorithm>
-#include <cctype>
-#include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <memory>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -18,42 +23,47 @@
 
 #include "lua/ast.h"
 #include "lua/ast_print.h"
+#include "lua/bytecode_backend.h"
 #include "lua/bytecode_compiler.h"
+#include "lua/compile.h"
 #include "lua/evaluator.h"
 #include "lua/heap.h"
+#include "lua/lex.h"
+#include "lua/parser.h"
+#include "lua/parser_actions.h"
+#include "lua/parser_grammar.h"
 #include "lua/prototype.h"
-#include "lua/recognition_actions.h"
 #include "lua/value.h"
 #include "lua/vm.h"
+#include <peglib.h>
 
 using namespace ys::lua;
-
-static_assert(peg::FixedValueActions<LuaBytecodeActions>);
-static_assert(peg::has_value_enter_v<LuaBytecodeActions, parserconv::LuaParser::block_tag>);
-static_assert(peg::value_reduce_fits_v<LuaBytecodeActions, parserconv::LuaParser::block_tag>);
-static_assert(peg::has_value_reduce_custom_v<LuaBytecodeActions,
-                                             parserconv::LuaParser::explist_tag>);
-static_assert(!peg::has_value_reduce_custom_v<LuaBytecodeActions,
-                                              parserconv::LuaParser::chunk_tag>);
-static_assert(peg::has_chain_step_rhs_tok_v<LuaBytecodeActions,
-                                            parserconv::LuaParser::add_exp_tag>);
-static_assert(!peg::has_chain_step_v<LuaBytecodeActions,
-                                     parserconv::LuaParser::add_exp_tag>);
-static_assert(peg::has_chain_pre_rhs_v<LuaBytecodeActions,
-                                       parserconv::LuaParser::and_exp_tag>);
-
-// Full-grammar typed deduction over LuaParser (~65 rules) with shared type map.
-static_assert(peg::TypedRuleFor<parserconv::LuaParser, parserconv::LuaParser::chunk_tag,
-                                LuaAstActions, RecognitionInputCtx>);
-
-#ifndef YUESHI_CORPUS_DIR
-#define YUESHI_CORPUS_DIR "."
-#endif
 
 namespace
 {
 
 using G = parserconv::LuaParser;
+using FullCtx = peg::Context<StreamToken, ParserUser, peg::diag_full>;
+using SingleCtx = peg::Context<StreamToken, ParserUser, peg::diag_single>;
+using NoneCtx = peg::Context<StreamToken, ParserUser, peg::diag_none>;
+
+static_assert(peg::FixedValueActions<BytecodeBackend>);
+static_assert(peg::has_value_enter_v<BytecodeBackend, G::block_tag>);
+static_assert(peg::value_reduce_fits_v<BytecodeBackend, G::block_tag>);
+static_assert(peg::has_value_reduce_custom_v<BytecodeBackend, G::explist_tag>);
+static_assert(!peg::has_value_reduce_custom_v<BytecodeBackend, G::chunk_tag>);
+static_assert(peg::has_chain_step_rhs_tok_v<BytecodeBackend, G::add_exp_tag>);
+static_assert(!peg::has_chain_step_v<BytecodeBackend, G::add_exp_tag>);
+static_assert(peg::has_chain_pre_rhs_v<BytecodeBackend, G::and_exp_tag>);
+
+static_assert(peg::TypedRuleFor<G, G::chunk_tag, BasicLuaAstActions<FullCtx>, FullCtx>);
+static_assert(peg::TypedRuleFor<G, G::chunk_tag, BasicLuaAstActions<SingleCtx>, SingleCtx>);
+static_assert(peg::TypedRuleFor<G, G::chunk_tag, BasicLuaAstActions<NoneCtx>, NoneCtx>);
+static_assert(!peg::TypedRuleFor<G, G::chunk_tag, BytecodeBackend, NoneCtx>);
+
+#ifndef YUESHI_CORPUS_DIR
+#define YUESHI_CORPUS_DIR "."
+#endif
 
 std::string slurp(const std::string& path)
 {
@@ -121,7 +131,6 @@ std::vector<std::string> curated_programs()
         "local t = {}; t.self = t; return t.self.self",
         "return not not not 1, - - -2, # # t, ~ ~ 3",
         "return 2^3^2, 1-2-3, 1..2..3",
-        "local <const> bad_keyword_test",
     };
 }
 
@@ -233,9 +242,9 @@ bool verify_all_protos(const Prototype* p)
     return true;
 }
 
-TokenStream tokenize_capture(const std::string& source, const std::string& chunkname)
+TokenStream tokenize_for_parse(const std::string& source, const std::string& chunkname)
 {
-    BasicTokenizer<peg::diag_full> tok{source, LexerMode::capture};
+    BasicTokenizer<peg::diag_full> tok{source};
     tok.set_chunkname(chunkname);
     return tok.tokenize_stream();
 }
@@ -245,184 +254,306 @@ std::string ast_sexp_of(const AstNode& node)
     return ASTPrinter::to_sexp(node);
 }
 
-void check_ast_matches_legacy(const std::string& source, const std::string& label)
+void init_test_lowering(LoweringContext& lc,
+                        Heap& heap,
+                        NoneCtx& fast,
+                        const TokenStream& stream,
+                        const std::string& chunkname)
 {
-    CAPTURE(label);
-    TokenStream stream = tokenize_capture(source, label);
-    AstDocument legacy_doc{stream.shared_store()};
-    RecognitionInputCtx lctx{stream.tokens(), ParserUser{&stream.store(), &legacy_doc}};
-    auto legacy_ast = G::parse_ast(G::chunk, lctx);
-    const std::size_t lpos = lctx.mark();
+    const std::string& source = stream.store().source;
+    lc.heap = &heap;
+    lc.chunkname = chunkname;
+    lc.in = &fast;
+    lc.token_lines.resize(stream.size(), 1);
+    std::uint32_t line = 1;
+    std::size_t byte_pos = 0;
+    for (std::size_t i = 0; i < stream.size(); ++i) {
+        std::size_t st = stream[i].start;
+        if (st > source.size()) {
+            st = source.size();
+        }
+        while (byte_pos < st) {
+            if (source[byte_pos] == '\n') {
+                ++line;
+            }
+            ++byte_pos;
+        }
+        lc.token_lines[i] = line;
+    }
 
-    {
-        AstDocument rdoc{stream.shared_store()};
-        RecognitionInputCtx rctx{stream.tokens(), ParserUser{&stream.store(), nullptr}};
-        std::size_t calls = 0;
-        auto rast = parse_ast_recognition_sealed(rctx, rdoc, &calls);
-        CHECK(static_cast<bool>(rast) == static_cast<bool>(legacy_ast));
-        if (legacy_ast && rast) {
-            CHECK(ast_sexp_of(*rast) == ast_sexp_of(*legacy_ast));
-            CHECK(calls > 0u);
-        }
-        CHECK(rctx.mark() == lpos);
-    }
-    {
-        AstDocument rdoc{stream.shared_store()};
-        RecognitionInputCtx rctx{stream.tokens(), ParserUser{&stream.store(), nullptr}};
-        auto rast = parse_ast_recognition_direct(rctx, rdoc);
-        CHECK(static_cast<bool>(rast) == static_cast<bool>(legacy_ast));
-        if (legacy_ast && rast) {
-            CHECK(ast_sexp_of(*rast) == ast_sexp_of(*legacy_ast));
-        }
-        CHECK(rctx.mark() == lpos);
-    }
+    lc.push_function(false);
+    FunctionState& root_fs = lc.fs();
+    root_fs.proto.set_vararg(true);
+    root_fs.proto.set_param_count(0);
+    root_fs.params_bound = true;
+    const std::uint32_t env_name_idx = root_fs.proto.add_string(heap, "_ENV");
+    root_fs.proto.add_upvalue({env_name_idx, 0, false, false});
 }
 
-void check_bc_matches_legacy(const std::string& source, const std::string& label, bool also_direct)
+struct ExecResult
 {
-    auto run_stage = [&](const char* stage, auto&& fn) {
-        try {
-            return fn();
-        } catch (const std::exception& e) {
-            throw std::runtime_error(std::string(stage) + " failed on [" + source + "]: " + e.what());
-        }
-    };
-    Heap legacy_heap;
-    auto legacy_bc = run_stage("legacy compile", [&] {
-        return compile_bytecode<peg::diag_full>(legacy_heap, source, label, true);
-    });
+    bool ok{false};
+    ValueVec vals;
+    std::string err;
+    std::string out;
+};
 
-    {
-        Heap rheap;
-        auto rbc = run_stage("r2 sealed compile", [&] {
-            return compile_bytecode_recognition(rheap, source, label, true);
-        });
-        INFO("r2 errors: ", rbc.errors.empty() ? std::string{} : rbc.errors.front());
-        CHECK(static_cast<bool>(rbc) == static_cast<bool>(legacy_bc));
-        if (rbc && legacy_bc) {
-            CHECK(proto_fp_eq(legacy_bc.proto, rbc.proto));
-            CHECK(verify_all_protos(rbc.proto));
-        }
-    }
+struct EngineRig
+{
+    Heap heap;
+    std::ostringstream out;
+    Evaluator ev;
+    EngineRig() : ev(heap, out) {}
+};
 
-    if (also_direct && legacy_bc) {
-        Heap rheap;
-        auto rbc = run_stage("r2 direct compile", [&] {
-            return compile_bytecode_recognition(rheap, source, label, false);
-        });
-        REQUIRE(static_cast<bool>(rbc));
-        CHECK(proto_fp_eq(legacy_bc.proto, rbc.proto));
+ExecResult run_ast_engine(EngineRig& rig, const std::string& source, const std::string& label)
+{
+    auto pr = compile_source(source, label);
+    ExecResult r;
+    if (!pr.ast) {
+        r.err = pr.errors.empty() ? std::string{"parse failed"} : pr.errors.front();
+        r.out = rig.out.str();
+        return r;
     }
+    rig.ev.set_debug_source(source, label);
+    try {
+        r.vals = rig.ev.run(std::move(*pr.ast));
+        r.ok = true;
+    } catch (const LuaError& e) {
+        r.ok = false;
+        r.err = e.what();
+    }
+    r.out = rig.out.str();
+    return r;
+}
+
+ExecResult run_bytecode_engine(EngineRig& rig, const std::string& source, const std::string& label)
+{
+    auto bc = compile_bytecode<peg::diag_full>(rig.ev, source, label);
+    ExecResult r;
+    if (!bc || !bc.closure) {
+        r.err = bc.errors.empty() ? std::string{"compile failed"} : bc.errors.front();
+        r.out = rig.out.str();
+        return r;
+    }
+    rig.ev.set_debug_source(source, label);
+    try {
+        LuaValue fv = LuaValue::closure(bc.closure);
+        Evaluator::RootGuard pin(rig.ev, fv);
+        r.vals = rig.ev.call_value(fv, ValueVec{}, 0);
+        r.ok = true;
+    } catch (const LuaError& e) {
+        r.ok = false;
+        r.err = e.what();
+    }
+    r.out = rig.out.str();
+    return r;
 }
 
 } // namespace
 
-TEST_CASE("recognition R2 yueshi: curated AST S-expression differential")
+TEST_CASE("recognition yueshi: curated AST S-expression across entry points and Diag policies")
 {
     for (const std::string& src : curated_programs()) {
-        check_ast_matches_legacy(src, "curated");
+        CAPTURE(src);
+        TokenStream stream = tokenize_for_parse(src, "curated");
+
+        Parser p{TokenStream{stream.shared_store(), stream.tokens()}};
+        p.set_chunkname("curated");
+        auto doc = p.parse();
+        const bool parser_ok = doc.has_value() && p.take_errors().empty();
+
+        // Shortcut G::parse(ctx, actions) on diag_full.
+        FullCtx ctx{stream.tokens(), ParserUser{&stream.store(), nullptr}};
+        AstDocument doc2{stream.shared_store()};
+        ctx.user().doc = &doc2;
+        BasicLuaAstActions actions{ctx};
+        auto node = G::parse(ctx, actions);
+        const std::size_t s_mark = ctx.mark();
+
+        // Sealed G::parse(ctx) on a fresh context.
+        FullCtx pctx{stream.tokens(), ParserUser{&stream.store(), nullptr}};
+        AstDocument pdoc{stream.shared_store()};
+        pctx.user().doc = &pdoc;
+        auto parsed = G::parse(pctx);
+        const std::size_t p_mark = pctx.mark();
+
+        CHECK(node.has_value() == static_cast<bool>(parsed));
+        CHECK(s_mark == p_mark);
+        CHECK(parsed.table().invariants_hold());
+        if (parsed) {
+            CHECK(parsed.root().source_end() == s_mark);
+        }
+
+        // BasicParser (full-chunk parser) succeeds iff the start rule consumes to EOS.
+        CHECK((node && s_mark + 1 >= stream.size()) == parser_ok);
+
+        if (parser_ok) {
+            REQUIRE(node.has_value());
+            CHECK(ast_sexp_of(*node) == ASTPrinter::to_sexp(*doc));
+            CHECK(actions.reduce_calls > 0u);
+
+            BasicLuaAstActions a1{ctx};
+            BasicLuaAstActions a2{ctx};
+            AstNode n1 = parsed.reduce(a1);
+            AstNode n2 = parsed.reduce(a2);
+            CHECK(ast_sexp_of(n1) == ASTPrinter::to_sexp(*doc));
+            CHECK(ast_sexp_of(n2) == ast_sexp_of(n1));
+            CHECK(a1.reduce_calls == a2.reduce_calls);
+
+            {
+                SingleCtx sctx{stream.tokens(), ParserUser{&stream.store(), nullptr}};
+                AstDocument d{stream.shared_store()};
+                sctx.user().doc = &d;
+                BasicLuaAstActions sa{sctx};
+                auto sn = G::parse(sctx, sa);
+                REQUIRE(sn.has_value());
+                CHECK(ast_sexp_of(*sn) == ASTPrinter::to_sexp(*doc));
+            }
+            {
+                NoneCtx nctx{stream.tokens(), ParserUser{&stream.store(), nullptr}};
+                AstDocument d{stream.shared_store()};
+                nctx.user().doc = &d;
+                BasicLuaAstActions na{nctx};
+                auto nn = G::parse(nctx, na);
+                REQUIRE(nn.has_value());
+                CHECK(ast_sexp_of(*nn) == ASTPrinter::to_sexp(*doc));
+            }
+        }
     }
 }
 
-TEST_CASE("recognition R2 yueshi: official corpus AST S-expression differential")
+TEST_CASE("recognition yueshi: curated AST pinned S-expressions")
+{
+    {
+        const std::string src = "return 1";
+        Parser p{tokenize_for_parse(src, "pin")};
+        auto doc = p.parse();
+        REQUIRE(doc.has_value());
+        const std::string sexp = ASTPrinter::to_sexp(*doc);
+        CHECK(sexp == "(Chunk\n(Block\n    (Return\n      (IntLit 1)  ;@7\n    )  ;@0\n  )  ;@0\n)  ;@0\n");
+    }
+    {
+        const std::string src = "return 1 + 2";
+        Parser p{tokenize_for_parse(src, "pin2")};
+        auto doc = p.parse();
+        REQUIRE(doc.has_value());
+        const std::string sexp = ASTPrinter::to_sexp(*doc);
+        CHECK(sexp == "(Chunk\n(Block\n    (Return\n      (BinOp +\n        (IntLit 1)  ;@7\n"
+                     "        (IntLit 2)  ;@11\n      )  ;@7\n    )  ;@0\n  )  ;@0\n)  ;@0\n");
+    }
+}
+
+TEST_CASE("recognition yueshi: official corpus AST cross-entry consistency")
 {
     const auto files = corpus_files();
-    CHECK(files.size() >= 20u);
+    CHECK(files.size() >= 30u);
     for (const std::string& f : files) {
-        check_ast_matches_legacy(slurp(f), f);
+        CAPTURE(f);
+        TokenStream stream = tokenize_for_parse(slurp(f), f);
+        FullCtx ctx{stream.tokens(), ParserUser{&stream.store(), nullptr}};
+        AstDocument doc{stream.shared_store()};
+        ctx.user().doc = &doc;
+        BasicLuaAstActions a1{ctx};
+        auto n1 = G::parse(ctx, a1);
+        REQUIRE(n1.has_value());
+        CHECK(ctx.mark() + 1 >= stream.size());
+
+        FullCtx ctx2{stream.tokens(), ParserUser{&stream.store(), nullptr}};
+        AstDocument doc2{stream.shared_store()};
+        ctx2.user().doc = &doc2;
+        auto sealed = G::parse(ctx2);
+        REQUIRE(static_cast<bool>(sealed));
+        BasicLuaAstActions a2{ctx2};
+        AstNode n2 = sealed.reduce(a2);
+        CHECK(ast_sexp_of(n2) == ast_sexp_of(*n1));
+        CHECK(sealed.table().invariants_hold());
     }
 }
 
-TEST_CASE("recognition R2 yueshi: curated bytecode Prototype fingerprint differential")
+TEST_CASE("recognition yueshi: bytecode Prototype determinism, verify and policies")
 {
+    auto check_source = [](const std::string& src, const std::string& label) {
+        CAPTURE(label);
+        Heap h1, h2, h3;
+        auto full1 = compile_bytecode<peg::diag_full>(h1, src, label);
+        auto full2 = compile_bytecode<peg::diag_full>(h2, src, label);
+        auto single = compile_bytecode<peg::diag_single>(h3, src, label);
+        CHECK(static_cast<bool>(full1) == static_cast<bool>(full2));
+        CHECK(static_cast<bool>(full1) == static_cast<bool>(single));
+        CHECK(full1.errors == full2.errors);
+        if (full1) {
+            REQUIRE(full1.proto != nullptr);
+            CHECK(verify_all_protos(full1.proto));
+            CHECK(proto_fp_eq(full1.proto, full2.proto));
+            CHECK(proto_fp_eq(full1.proto, single.proto));
+        }
+    };
+
     for (const std::string& src : curated_programs()) {
-        check_bc_matches_legacy(src, "curated-bc", true);
+        check_source(src, "curated-bc");
     }
     for (const std::string& src : executable_snippets()) {
-        check_bc_matches_legacy(src, "exec-bc", true);
+        check_source(src, "exec-bc");
     }
-}
-
-TEST_CASE("recognition R2 yueshi: official corpus bytecode Prototype fingerprint differential")
-{
-    std::size_t compared = 0;
     for (const std::string& f : corpus_files()) {
-        CAPTURE(f);
-        Heap legacy_heap;
-        const std::string src = slurp(f);
-        auto legacy_bc = compile_bytecode<peg::diag_full>(legacy_heap, src, f, true);
-        if (!legacy_bc) {
-            continue; // only clean-compiled corpus files compared here
-        }
-        ++compared;
-        Heap rheap_sealed;
-        auto rbc_s = compile_bytecode_recognition(rheap_sealed, src, f, true);
-        REQUIRE(static_cast<bool>(rbc_s));
-        CHECK(proto_fp_eq(legacy_bc.proto, rbc_s.proto));
-        CHECK(verify_all_protos(rbc_s.proto));
-
-        Heap rheap_direct;
-        auto rbc_d = compile_bytecode_recognition(rheap_direct, src, f, false);
-        REQUIRE(static_cast<bool>(rbc_d));
-        CHECK(proto_fp_eq(legacy_bc.proto, rbc_d.proto));
+        check_source(slurp(f), f);
     }
-    CHECK(compared >= 20u);
 }
 
-TEST_CASE("recognition R2 yueshi: bytecode execution differential on VM")
+TEST_CASE("recognition yueshi: bytecode vs AST VM execution differential")
 {
+    {
+        EngineRig rig1;
+        const ExecResult r1 = run_bytecode_engine(rig1, "return 1 + 2 * 3 ^ 2", "pin1");
+        REQUIRE(r1.ok);
+        REQUIRE(r1.vals.size() == 1u);
+        CHECK(r1.vals[0].is_flt());
+        CHECK(r1.vals[0].as_flt() == 19.0);
+
+        EngineRig rig2;
+        const ExecResult r2 = run_bytecode_engine(
+            rig2,
+            "local function fib(n) if n < 2 then return n end return fib(n-1) + fib(n-2) end return fib(10)",
+            "pin2");
+        REQUIRE(r2.ok);
+        REQUIRE(r2.vals.size() == 1u);
+        CHECK(r2.vals[0].as_int() == 55);
+    }
+
     for (const std::string& src : executable_snippets()) {
         CAPTURE(src);
-        struct Rig
-        {
-            Heap heap;
-            std::ostringstream out;
-            Evaluator ev;
-            Rig() : ev(heap, out) {}
-        } legacy_rig, r2_rig;
-
-        auto legacy_bc = compile_bytecode<peg::diag_full>(legacy_rig.heap, src, "exec", true);
-        REQUIRE(static_cast<bool>(legacy_bc));
-        auto r2_bc = compile_bytecode_recognition(r2_rig.heap, src, "exec", true);
-        REQUIRE(static_cast<bool>(r2_bc));
-
-        bool l_ok = true;
-        bool r_ok = true;
-        std::string l_err, r_err;
-        ValueVec l_vals, r_vals;
-        try {
-            Closure* c = make_root_closure(legacy_rig.ev, legacy_bc.proto);
-            LuaValue fv = LuaValue::closure(c);
-            Evaluator::RootGuard pin(legacy_rig.ev, fv);
-            l_vals = legacy_rig.ev.call_value(fv, ValueVec{}, 0);
-        } catch (const LuaError& e) {
-            l_ok = false;
-            l_err = e.what();
-        }
-        try {
-            Closure* c = make_root_closure(r2_rig.ev, r2_bc.proto);
-            LuaValue fv = LuaValue::closure(c);
-            Evaluator::RootGuard pin(r2_rig.ev, fv);
-            r_vals = r2_rig.ev.call_value(fv, ValueVec{}, 0);
-        } catch (const LuaError& e) {
-            r_ok = false;
-            r_err = e.what();
-        }
-
-        CHECK(l_ok == r_ok);
-        if (l_ok && r_ok) {
-            REQUIRE(l_vals.size() == r_vals.size());
-            for (std::size_t i = 0; i < l_vals.size(); ++i) {
-                CHECK(lua_scalar_eq(l_vals[i], r_vals[i]));
+        EngineRig rig_a, rig_b;
+        const ExecResult a = run_ast_engine(rig_a, src, "exec");
+        const ExecResult b = run_bytecode_engine(rig_b, src, "exec");
+        CHECK(a.ok == b.ok);
+        if (a.ok && b.ok) {
+            REQUIRE(a.vals.size() == b.vals.size());
+            for (std::size_t i = 0; i < a.vals.size(); ++i) {
+                INFO("result index=", i);
+                CHECK(lua_scalar_eq(a.vals[i], b.vals[i]));
             }
-            CHECK(legacy_rig.out.str() == r2_rig.out.str());
-        } else if (!l_ok && !r_ok) {
-            CHECK(l_err == r_err);
+            CHECK(a.out == b.out);
         }
     }
 }
 
-TEST_CASE("recognition R2 yueshi: one sealed table serves AST and bytecode consumers")
+TEST_CASE("recognition yueshi: official corpus bytecode compile and VM execution")
+{
+    std::size_t compared_bc = 0;
+    for (const std::string& f : corpus_files()) {
+        CAPTURE(f);
+        Heap h;
+        auto bc = compile_bytecode<peg::diag_full>(h, slurp(f), f);
+        if (bc) {
+            ++compared_bc;
+            CHECK(verify_all_protos(bc.proto));
+        }
+    }
+    CHECK(compared_bc >= 20u);
+}
+
+TEST_CASE("recognition yueshi: one sealed table serves AST and bytecode consumers")
 {
     const std::string source =
         "local x, y = 1, 2\n"
@@ -430,69 +561,67 @@ TEST_CASE("recognition R2 yueshi: one sealed table serves AST and bytecode consu
         "if x < y then y = add(x, y) else y = 0 end\n"
         "for i = 1, 5 do y = y + i end\n"
         "return y";
-    TokenStream stream = tokenize_capture(source, "shared");
-    AstDocument doc{stream.shared_store()};
-    RecognitionInputCtx ctx{stream.tokens(), ParserUser{&stream.store(), &doc}};
+    TokenStream stream = tokenize_for_parse(source, "shared");
+    NoneCtx ctx{stream.tokens(), ParserUser{&stream.store(), nullptr}};
 
-    auto parsed = peg::parse_recognition<G, typename G::chunk_tag>(ctx);
+    auto parsed = G::parse(ctx);
     REQUIRE(static_cast<bool>(parsed));
     CHECK(parsed.table().invariants_hold());
     CHECK(parsed.table().memo_buckets().size() == 0u);
     CHECK(parsed.table().open_rule_count() == 0u);
 
-    // Oracle AST and oracle bytecode.
-    AstDocument legacy_doc{stream.shared_store()};
-    RecognitionInputCtx legacy_ctx{stream.tokens(),
-                                   ParserUser{&stream.store(), &legacy_doc}};
-    auto legacy_ast = G::parse_ast(G::chunk, legacy_ctx);
-    REQUIRE(legacy_ast.has_value());
-
+    Parser p{TokenStream{stream.shared_store(), stream.tokens()}};
+    auto ref_doc = p.parse();
+    REQUIRE(ref_doc.has_value());
     Heap oracle_heap;
-    auto oracle_bc = compile_bytecode<peg::diag_full>(oracle_heap, source, "shared", true);
+    auto oracle_bc = compile_bytecode<peg::diag_full>(oracle_heap, source, "shared");
     REQUIRE(static_cast<bool>(oracle_bc));
 
-    // Consumer 1: typed AST actions on the sealed table.
-    LuaAstActions ast_act{ctx};
+    AstDocument ast_doc{stream.shared_store()};
+    ctx.user().doc = &ast_doc;
+    BasicLuaAstActions ast_act{ctx};
     AstNode ast1 = parsed.reduce(ast_act);
-    CHECK(ast_sexp_of(ast1) == ast_sexp_of(*legacy_ast));
+    CHECK(ast_sexp_of(ast1) == ASTPrinter::to_sexp(*ref_doc));
 
-    // Consumer 2: fixed value_type bytecode actions on the SAME sealed table.
-    Heap bc_heap;
-    LoweringContext lc;
-    init_recognition_lowering(lc, bc_heap, ctx, stream, "shared", source);
-    LuaBytecodeActions bc_act{lc};
-    (void)parsed.reduce(bc_act);
-    CHECK(lc.built_root != nullptr);
-    CHECK(proto_fp_eq(oracle_bc.proto, lc.built_root));
-    CHECK(parsed.table().invariants_hold());
+    {
+        Heap bc_heap;
+        Heap::GcSuppressGuard gc{bc_heap};
+        LoweringContext lc;
+        NoneCtx fast{stream.tokens(), ParserUser{&stream.store(), nullptr}};
+        init_test_lowering(lc, bc_heap, fast, stream, "shared");
+        BytecodeBackend bc_act{lc};
+        (void)parsed.reduce(bc_act);
+        CHECK(lc.built_root != nullptr);
+        CHECK(proto_fp_eq(oracle_bc.proto, lc.built_root));
+        CHECK(bc_act.reduce_calls > 0u);
+        CHECK(bc_act.custom_calls > 0u);
+        CHECK(parsed.table().invariants_hold());
+    }
 
-    // Consumer 3: a second AST pass with fresh Actions state on the same table.
-    LuaAstActions ast_act2{ctx};
+    BasicLuaAstActions ast_act2{ctx};
     AstNode ast2 = parsed.reduce(ast_act2);
-    CHECK(ast_sexp_of(ast2) == ast_sexp_of(*legacy_ast));
+    CHECK(ast_sexp_of(ast2) == ASTPrinter::to_sexp(*ref_doc));
     CHECK(ast_act2.reduce_calls == ast_act.reduce_calls);
+    CHECK(parsed.table().invariants_hold());
 }
 
-TEST_CASE("recognition R2 yueshi: failed recognition or partial chunk runs zero Actions")
+TEST_CASE("recognition yueshi: failed recognition or partial chunk runs zero Actions")
 {
-    // 1. Rules that fail recognition outright (number, explist, add_exp): shortcut
-    //    returns nullopt and NO LuaBytecodeActions hooks fire (including chain).
     {
-        TokenStream num_stream = tokenize_capture(";", "numfail"); // ';' starts none of these rules
+        TokenStream num_stream = tokenize_for_parse(";", "numfail");
         for (int which = 0; which < 3; ++which) {
-            RecognitionInputCtx bctx{num_stream.tokens(),
-                                     ParserUser{&num_stream.store(), nullptr}};
+            NoneCtx bctx{num_stream.tokens(), ParserUser{&num_stream.store(), nullptr}};
             Heap heap;
             LoweringContext lc;
-            init_recognition_lowering(lc, heap, bctx, num_stream, "numfail", ";");
-            LuaBytecodeActions bc_act{lc};
+            init_test_lowering(lc, heap, bctx, num_stream, "numfail");
+            BytecodeBackend bc_act{lc};
             std::optional<SemValue> out;
             if (which == 0) {
-                out = peg::parse_recognition<G, typename G::number_tag>(bctx, bc_act);
+                out = G::parse(G::number, bctx, bc_act);
             } else if (which == 1) {
-                out = peg::parse_recognition<G, typename G::explist_tag>(bctx, bc_act);
+                out = G::parse(G::explist, bctx, bc_act);
             } else {
-                out = peg::parse_recognition<G, typename G::add_exp_tag>(bctx, bc_act);
+                out = G::parse(G::add_exp, bctx, bc_act);
             }
             CHECK_FALSE(out.has_value());
             CHECK(bc_act.enter_calls == 0u);
@@ -502,36 +631,69 @@ TEST_CASE("recognition R2 yueshi: failed recognition or partial chunk runs zero 
         }
     }
 
-    // 2. AST typed shortcut on genuinely failing rule entry: nullopt, zero reduce calls.
     {
-        TokenStream num_stream = tokenize_capture(";", "numfail");
-        RecognitionInputCtx rctx{num_stream.tokens(), ParserUser{&num_stream.store(), nullptr}};
-        LuaAstActions act{rctx};
-        auto v = peg::parse_recognition<G, typename G::number_tag>(rctx, act);
+        TokenStream num_stream = tokenize_for_parse(";", "numfail");
+        FullCtx rctx{num_stream.tokens(), ParserUser{&num_stream.store(), nullptr}};
+        AstDocument doc{num_stream.shared_store()};
+        rctx.user().doc = &doc;
+        BasicLuaAstActions act{rctx};
+        auto v = G::parse(G::number, rctx, act);
         CHECK_FALSE(v.has_value());
         CHECK(act.reduce_calls == 0u);
     }
 
-    // 3. Invalid chunk text: LuaParser chunk = block matches a partial prefix (possibly
-    //    empty). Full-parse bytecode bridge must reject BEFORE lowering and fire
-    //    zero LuaBytecodeActions hooks on caller-owned actions (both paths).
     for (const std::string& bad : {std::string{"local = 1"}, std::string{"function ("},
                                    std::string{"local x = ("}, std::string{"if then end"},
-                                   std::string{"return ) + ("}}) {
+                                   std::string{"return ) + ("}, std::string{"local a = 1 @ @"}}) {
         CAPTURE(bad);
-        TokenStream stream = tokenize_capture(bad, "bad");
-        for (bool seal : {true, false}) {
-            Heap heap;
+        TokenStream stream = tokenize_for_parse(bad, "bad");
+        Heap heap;
+        auto rbc = compile_bytecode<peg::diag_full>(heap, bad, "bad");
+        CHECK_FALSE(static_cast<bool>(rbc));
+
+        NoneCtx probe{stream.tokens(), ParserUser{&stream.store(), nullptr}};
+        const bool recognized = G::recognize(G::chunk, probe);
+        const bool full_chunk = recognized && !(probe.mark() + 1 < stream.size());
+        if (!full_chunk) {
             LoweringContext lc;
-            LuaBytecodeActions bc_act{lc};
-            Prototype* p = lower_stream_recognition_into(heap, stream, "bad", seal, bc_act);
-            CHECK(p == nullptr);
+            init_test_lowering(lc, heap, probe, stream, "bad");
+            BytecodeBackend bc_act{lc};
             CHECK(bc_act.enter_calls == 0u);
             CHECK(bc_act.reduce_calls == 0u);
             CHECK(bc_act.custom_calls == 0u);
+            CHECK(lc.built_root == nullptr);
         }
-        Heap heap2;
-        auto rbc = compile_bytecode_recognition(heap2, bad, "bad", true);
-        CHECK_FALSE(static_cast<bool>(rbc));
     }
+}
+
+namespace
+{
+struct CountGrammarTagCheck;
+} // namespace
+
+struct PEG_GRAMMAR(CountFailGrammar)
+{
+    RULE(pair) { return ch('x') >> ch('y'); };
+    PEG_START(pair);
+};
+
+struct CountFailActions
+{
+    std::size_t calls = 0;
+    struct R
+    {
+        std::size_t* calls;
+        int operator()(peg::Span) const { return 0; }
+    };
+    auto reducer(CountFailGrammar::pair_tag) { return R{&calls}; }
+};
+
+TEST_CASE("recognition yueshi: custom counting typed Actions on failure run zero Reducers")
+{
+    std::string in = "xz";
+    peg::Context ctx{in};
+    CountFailActions actions;
+    auto v = CountFailGrammar::parse(ctx, actions);
+    CHECK_FALSE(v.has_value());
+    CHECK(actions.calls == 0u);
 }

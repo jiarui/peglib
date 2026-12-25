@@ -8,9 +8,8 @@
 namespace peg
 {
 
-// Offset pair describing a match. start/end mirror TreeNode::start/end;
-// the unit is the Context's element type (bytes for char input, token
-// indices for token input).
+// Offset pair describing a match. The unit is the Context's element type
+// (bytes for char input, token indices for token input).
 struct Span
 {
     std::size_t start{};

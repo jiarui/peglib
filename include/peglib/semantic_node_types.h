@@ -427,11 +427,39 @@ consteval auto branch_outcome()
         using Args = decltype(branch_args_of<B>::template run<G, Ctx, Actions, Map>());
         return box<std::remove_cvref_t<list_at_t<0, Args>>>{};
     } else if constexpr (mode == BranchCallMode::transparent_zero) {
-        return box<void>{};
+        // TypedTransparentZeroCall<R> returns R{} for non-void R; a non-void
+        // Reducer seed determines R even before Map binds the tag.
+        using Seed = decltype(reducer_seed_box<Actions, Tag>());
+        if constexpr (boxed<Seed>) {
+            if constexpr (!std::is_void_v<typename Seed::type>) {
+                return Seed{};
+            } else {
+                return box<void>{};
+            }
+        } else {
+            return box<void>{};
+        }
     } else {
         return no_value{};
     }
 }
+
+// Root commit/attempt wrappers emit no BodyItem of their own, so a rule body
+// like commit(alt(...)) has the same body layout as alt(...) and splits into
+// the inner alternation's branches for deduction and typed reduction.
+template<class E>
+struct UnwrapRootControl
+{
+    using type = E;
+};
+template<class A>
+struct UnwrapRootControl<commit<A>> : UnwrapRootControl<A>
+{};
+template<class A>
+struct UnwrapRootControl<attempt<A>> : UnwrapRootControl<A>
+{};
+template<class E>
+using unwrap_root_control_t = typename UnwrapRootControl<E>::type;
 
 template<class Body>
 struct BodyBranches
@@ -443,6 +471,12 @@ struct BodyBranches<alt<A...>>
 {
     using type = typelist<A...>;
 };
+template<class A>
+struct BodyBranches<commit<A>> : BodyBranches<A>
+{};
+template<class A>
+struct BodyBranches<attempt<A>> : BodyBranches<A>
+{};
 
 } // namespace detail
 } // namespace peg

@@ -105,7 +105,7 @@ namespace
                   bool& tree_ok, bool& vm_ok, ValueVec& tree_vals,
                   ValueVec& vm_vals, std::string& tree_err, std::string& vm_err)
     {
-        auto pr = compile_source(src, chunkname, ParserMode::tree);
+        auto pr = compile_source(src, chunkname);
         for (const auto& e : pr.errors) INFO("tree parse error: ", e);
         REQUIRE(pr.ast.has_value());
 
@@ -230,7 +230,7 @@ namespace
     {
         CAPTURE(src);
         const std::string chunk = "badstmt";
-        auto pr = compile_source(src, chunk, ParserMode::tree);
+        auto pr = compile_source(src, chunk);
         for (const auto& e : pr.errors) INFO("tree parse error: ", e);
         REQUIRE(pr.ast.has_value());
 

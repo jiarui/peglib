@@ -52,10 +52,8 @@ jobs:
             setup: gnu
           # --- Linux / Clang ---
           # clang-XX package provides both clang-XX and clang++-XX binaries.
-          # Clang 17 is not in the matrix, and the library does not support
-          # it: it rejects the grammar base class's lexeme(e) helper, a class
-          # template argument deduced from a parenthesized aggregate
-          # initialization (C++20). 22 is the one Clang that is built.
+          # Clang 17 is not in the matrix; Clang 22 is the Clang version built
+          # and tested in CI.
           - name: "Clang 22 (ubuntu-24.04)"
             os: ubuntu-24.04
             cc: clang-22

@@ -1,5 +1,7 @@
 # 性能路线：保留 PEG 文法，重构通用执行模型
 
+> **历史档案注记（R3 后）**：本文记录 R3 之前围绕 tree/capture/`ACT`/`parse_direct`、skipper 与错误恢复旧执行模型的性能分析、实验与历史测量口径；这些旧执行器、`ACT`/`parse_direct` 入口、skipper/recovery 及旧 benchmark 驱动均已在 R3 删除（benchmark 在 R4 于新 API 上重建）。现行公开 API 与架构契约见 [DESIGN.md](DESIGN.md) 与 [plan/RECOGNITION_TABLE.md](plan/RECOGNITION_TABLE.md) 第 16 节；下文原文保留作历史数据与优化思路参照。
+
 本文说明 peglib 与 yueshi Lua 前端的性能目标、当前执行模型的成本结构、已落地的通用优化原理、
 测量验收口径和后续候选方向。语义契约与计划形状条件以 [DESIGN.md](DESIGN.md)（尤其 4.3 节）为准；
 即时语义值设计见 [EAGER_SEMANTICS.md](EAGER_SEMANTICS.md)。可复现命令、完整基线表和历史逐文件数据见

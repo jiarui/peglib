@@ -343,25 +343,19 @@ namespace ys
         // Backward-compatible name for callers that only need token text.
         using TokenText = ParserUser;
 
-        enum class LexerMode {
-            tree,
-            capture
-        };
-
         // The diagnostic policy is a type parameter: BasicTokenizer<peg::diag_single>
         // keeps one expectation at the furthest failure. Tokenizer is the default
-        // policy. Capture recognizes with diag_none first and, only on a lexical
-        // failure, recomputes the requested policy without folding actions again.
-        // Both requested policies are instantiated in lex.cpp.
+        // policy. Both policies run the RecognitionTable lexer once and are
+        // instantiated in lex.cpp.
         template<class Diag = peg::diag_full>
         class BasicTokenizer {
         public:
             // The lexer's grammar is over the source characters (lex_grammar.h).
-            // The user pointer gives lexer actions the shared TextStore so
+            // The user pointer gives lexer Reducers the shared TextStore so
             // decoded escapes and source slices can be recorded as TextRefs.
             using Context = peg::Context<char, TextStore*, Diag>;
 
-            explicit BasicTokenizer(std::string input, LexerMode mode = LexerMode::tree);
+            explicit BasicTokenizer(std::string input);
 
             // New owning token stream: tokens refer to source/decoded text in
             // the returned TokenStream, with no per-token string allocations.
@@ -396,9 +390,8 @@ namespace ys
             // for the Tokenizer lifetime and for every TokenStream it returns.
             std::shared_ptr<TextStore> m_text;
             Context m_context;
-            LexerMode m_mode;
             // An out-of-range escape (\ddd > 255 or \u{...} > 0x7FFFFFFF) in a
-            // short string. The string rule's action throws for it (lex.cpp,
+            // short string. The string rule's Reducer throws it (lex.cpp,
             // EscapeError); tokenize() catches that and keeps what it says:
             // the message, the offset of the string's opening quote and the
             // end of the token, for the "near '<text>'" suffix.

@@ -11,7 +11,7 @@
 #include <utility>
 #include <vector>
 
-#include <peglib/core.h>
+#include <peglib.h>
 #include <peglib/parse.h>
 
 namespace
@@ -33,7 +33,7 @@ using peg::Span;
 // Grammar and typed Actions without ACT or grammar-wide NodeType.
 // ---------------------------------------------------------------------------
 
-struct CalcR2 : peg::recognition_grammar<CalcR2>
+struct CalcR2 : peg::grammar<CalcR2>
 {
     RULE(number) { return +tok(digit); };
     RULE(factor) { return number | (ch('(') >> expr >> ch(')')); };
@@ -210,47 +210,100 @@ struct SepOnlyActions
 static_assert(peg::TypedRuleFor<CalcR2, CalcR2::sep_pair_tag, SepOnlyActions, DiagCtx>);
 static_assert(!peg::TypedRuleFor<CalcR2, CalcR2::sep_pair_tag, CalcTyped, DiagCtx>);
 
-// Legacy differential oracle over the same shape without left recursion.
-struct LegacyCalcR2 : ::peg::grammar<LegacyCalcR2, long long>
+// Independent pure-grammar reference (separate grammar type, tags and Actions) used
+// as cross-grammar value reference alongside curated pinned expectations.
+struct RefCalcR2 : ::peg::grammar<RefCalcR2>
 {
     RULE(number, long long) { return +tok(digit); };
-    ACT(number) = [](peg::Span, const std::vector<char>& digits) -> long long {
-        long long n = 0;
-        for (char c : digits) {
-            n = n * 10 + (c - '0');
-        }
-        return n;
-    };
     RULE(factor, long long) { return number | (ch('(') >> expr >> ch(')')); };
-    ACT(factor) = [](peg::Span, long long v) -> long long {
-        return v;
-    };
     RULE(term, long long) { return factor >> *(ch('*') >> factor); };
-    ACT(term) = [](peg::Span, long long first, std::vector<long long> rest) -> long long {
-        long long acc = first;
-        for (long long v : rest) {
-            acc *= v;
-        }
-        return acc;
-    };
     RULE(expr, long long) { return term >> *((tok(ch('+')) | tok(ch('-'))) >> term); };
-    ACT(expr) =
-        [](peg::Span, long long first, std::vector<std::tuple<char, long long>> rest) -> long long {
-        long long acc = first;
-        for (const auto& item : rest) {
-            acc = std::get<0>(item) == '+' ? acc + std::get<1>(item) : acc - std::get<1>(item);
+};
+
+struct RefCalcActions
+{
+    struct NumR
+    {
+        using result_type = long long;
+        long long operator()(peg::Span, const std::vector<char>& digits) const
+        {
+            long long n = 0;
+            for (char c : digits) {
+                n = n * 10 + (c - '0');
+            }
+            return n;
         }
-        return acc;
     };
+    struct FactorR
+    {
+        long long operator()(peg::Span, long long v) const { return v; }
+    };
+    struct TermR
+    {
+        using result_type = long long;
+        long long operator()(peg::Span, long long first, std::vector<long long> rest) const
+        {
+            long long acc = first;
+            for (long long v : rest) {
+                acc *= v;
+            }
+            return acc;
+        }
+    };
+    struct ExprR
+    {
+        using result_type = long long;
+        long long
+        operator()(peg::Span, long long first, std::vector<std::tuple<char, long long>> rest) const
+        {
+            long long acc = first;
+            for (const auto& item : rest) {
+                acc = std::get<0>(item) == '+' ? acc + std::get<1>(item) : acc - std::get<1>(item);
+            }
+            return acc;
+        }
+    };
+    NumR reducer(RefCalcR2::number_tag) { return {}; }
+    FactorR reducer(RefCalcR2::factor_tag) { return {}; }
+    TermR reducer(RefCalcR2::term_tag) { return {}; }
+    ExprR reducer(RefCalcR2::expr_tag) { return {}; }
 };
 
 // ---------------------------------------------------------------------------
-// Typed value differential against legacy parse_ast.
+// Typed value cross-check: curated pinned values + independent grammar/Actions
+// reference over random inputs + shortcut vs sealed ParseResult consistency.
 // ---------------------------------------------------------------------------
 
-TEST_CASE("recognition R2: typed reduction matches legacy parse_ast differential")
+TEST_CASE("recognition R2: typed reduction curated values and independent cross-check")
 {
     CalcTyped actions;
+    RefCalcActions ref_actions;
+    {
+        struct CuratedCase
+        {
+            const char* text;
+            long long value;
+        };
+        const CuratedCase curated[] = {
+            {"1+2*3", 7}, {"(1+2)*3", 9}, {"10-3-2", 5}, {"2*3+4*5", 26}, {"7*8-6*2", 44}};
+        for (const auto& cc : curated) {
+            std::string in = cc.text;
+            DiagCtx ctx{in};
+            auto v = CalcR2::parse(CalcR2::expr, ctx, actions);
+            CAPTURE(in);
+            REQUIRE(v.has_value());
+            CHECK(*v == cc.value);
+            CHECK(ctx.ended());
+        }
+        {
+            std::string in = "1+2*3-4";
+            DiagCtx ctx{in};
+            auto v = CalcR2::parse(CalcR2::expr, ctx, actions);
+            REQUIRE(v.has_value());
+            CHECK(*v == 3);
+        }
+    }
+
     std::mt19937 rng{20261224u};
     static constexpr char alphabet[] = "12+3*-,()";
     std::size_t cases = 0;
@@ -269,7 +322,7 @@ TEST_CASE("recognition R2: typed reduction matches legacy parse_ast differential
             lctx.reset(start);
             rctx.reset(start);
 
-            std::optional<long long> legacy;
+            std::optional<long long> reference;
             std::optional<long long> shortcut;
             bool parsed_flag = false;
             long long from_table = -1;
@@ -277,7 +330,7 @@ TEST_CASE("recognition R2: typed reduction matches legacy parse_ast differential
             std::size_t rpos = start;
 
             if (which == 0) {
-                legacy = LegacyCalcR2::parse_ast(LegacyCalcR2::expr, lctx);
+                reference = RefCalcR2::parse(RefCalcR2::expr, lctx, ref_actions);
                 lpos = lctx.mark();
                 shortcut = CalcR2::parse(CalcR2::expr, rctx, actions);
                 rpos = rctx.mark();
@@ -288,7 +341,7 @@ TEST_CASE("recognition R2: typed reduction matches legacy parse_ast differential
                     from_table = parsed.reduce(actions);
                 }
             } else if (which == 1) {
-                legacy = LegacyCalcR2::parse_ast(LegacyCalcR2::term, lctx);
+                reference = RefCalcR2::parse(RefCalcR2::term, lctx, ref_actions);
                 lpos = lctx.mark();
                 shortcut = CalcR2::parse(CalcR2::term, rctx, actions);
                 rpos = rctx.mark();
@@ -299,7 +352,7 @@ TEST_CASE("recognition R2: typed reduction matches legacy parse_ast differential
                     from_table = parsed.reduce(actions);
                 }
             } else {
-                legacy = LegacyCalcR2::parse_ast(LegacyCalcR2::factor, lctx);
+                reference = RefCalcR2::parse(RefCalcR2::factor, lctx, ref_actions);
                 lpos = lctx.mark();
                 shortcut = CalcR2::parse(CalcR2::factor, rctx, actions);
                 rpos = rctx.mark();
@@ -311,10 +364,10 @@ TEST_CASE("recognition R2: typed reduction matches legacy parse_ast differential
                 }
             }
 
-            CHECK(shortcut.has_value() == legacy.has_value());
-            if (legacy && shortcut) {
-                CHECK(*shortcut == *legacy);
-                CHECK(from_table == *legacy);
+            CHECK(shortcut.has_value() == reference.has_value());
+            if (reference && shortcut) {
+                CHECK(*shortcut == *reference);
+                CHECK(from_table == *reference);
                 CHECK(parsed_flag);
             }
             CHECK(rpos == lpos);
@@ -399,10 +452,10 @@ TEST_CASE("recognition R2: separated list call modes and priority")
 }
 
 // ---------------------------------------------------------------------------
-// Shapes: tuple child, nested seq wrapper, anchors, lexeme, void rules, leaves.
+// Shapes: tuple child, nested seq wrapper, anchors, commit wrapper, void rules, leaves.
 // ---------------------------------------------------------------------------
 
-struct ShapeG : peg::recognition_grammar<ShapeG>
+struct ShapeG : peg::grammar<ShapeG>
 {
     RULE(num) { return +tok(digit); };
     RULE(pair_r, std::tuple<long long, long long>) { return num >> ch(',') >> num; };
@@ -498,7 +551,7 @@ struct ShapeActions
 
 static_assert(peg::TypedRuleFor<ShapeG, ShapeG::use_tuple_tag, ShapeActions, DiagCtx>);
 
-TEST_CASE("recognition R2: typed leaf, tuple child, anchor and lexeme shapes")
+TEST_CASE("recognition R2: typed leaf, tuple child, anchor and wrapper shapes")
 {
     ShapeActions actions;
     {
@@ -558,7 +611,7 @@ struct TokenElem
     int payload = 0;
 };
 
-struct TokG : peg::recognition_grammar<TokG>
+struct TokG : peg::grammar<TokG>
 {
     static constexpr auto t_is(int id) { return peg::tok_is<TokenElem, int>{id}; }
     RULE(one) { return tok(t_is(7)) >> t_is(8); };
@@ -603,7 +656,7 @@ TEST_CASE("recognition R2: token Context leaf value and partial match span")
 }
 
 // Void typed rules: side-effect reduce returning void, R = void shortcut returns bool.
-struct VoidG : peg::recognition_grammar<VoidG>
+struct VoidG : peg::grammar<VoidG>
 {
     RULE(side) { return lit("go"); };
     RULE(num) { return +tok(digit); };
@@ -714,7 +767,7 @@ struct NoDef
     NoDef& operator=(NoDef&&) noexcept = default;
 };
 
-struct NdG : peg::recognition_grammar<NdG>
+struct NdG : peg::grammar<NdG>
 {
     RULE(one) { return +tok(digit); };
     PEG_START(one);
@@ -755,7 +808,7 @@ TEST_CASE("recognition R2: move-only non-default-constructible typed result")
 // seal: reachable closure only, shared subtrees, remapped non-zero root, flags.
 // ---------------------------------------------------------------------------
 
-struct SealG : peg::recognition_grammar<SealG>
+struct SealG : peg::grammar<SealG>
 {
     RULE(sub) { return tok(digit); };
     RULE(junk) { return tok(digit) >> tok(digit); };
@@ -924,7 +977,7 @@ TEST_CASE("recognition R2: seal drops speculative entries, keeps shared bodies a
 // Memo and predicates: Actions only on accepted path reference positions.
 // ---------------------------------------------------------------------------
 
-struct MemoActG : peg::recognition_grammar<MemoActG>
+struct MemoActG : peg::grammar<MemoActG>
 {
     RULE(dig) { return tok(digit); };
     RULE(top) { return &(dig >> dig) >> dig >> dig; };
@@ -1012,7 +1065,7 @@ int TBox::alive = 0;
 int TBox::serial = 0;
 std::vector<int> TBox::log_ids;
 
-struct TrackG : peg::recognition_grammar<TrackG>
+struct TrackG : peg::grammar<TrackG>
 {
     RULE(leafv) { return +tok(digit); };
     RULE(add) { return leafv >> ch(',') >> leafv; };
@@ -1144,22 +1197,6 @@ struct SimpleFixedActions
     }
 };
 
-struct LegacyNumActions
-{
-    struct NumberReducer
-    {
-        long long operator()(peg::Span, const std::vector<char>& d)
-        {
-            long long n = 0;
-            for (char c : d) {
-                n = n * 10 + (c - '0');
-            }
-            return n;
-        }
-    };
-    NumberReducer reducer(LegacyCalcR2::number_tag) { return {}; }
-};
-
 TEST_CASE("recognition R2: one sealed table serves multiple consumers and moves safely")
 {
     std::string src = "4+5*6-2";
@@ -1207,7 +1244,7 @@ TEST_CASE("recognition R2: one sealed table serves multiple consumers and moves 
 }
 
 // Reducer static seed priority and interaction with RULE(name, T) anchors.
-struct SeedPrioG : peg::recognition_grammar<SeedPrioG>
+struct SeedPrioG : peg::grammar<SeedPrioG>
 {
     RULE(num) { return +tok(digit); };
     RULE(anchored, int) { return num; };
@@ -1283,24 +1320,67 @@ TEST_CASE("recognition R2: Reducer seed priority and anchor precedence")
     CHECK(*anchored_v == 3); // anchor int wins over short seed at runtime too
 }
 
-TEST_CASE("recognition R2: free parse_recognition works on legacy PEG_GRAMMAR types")
+struct PEG_GRAMMAR(MacroCalc)
 {
-    std::string src = "27+1";
-    DiagCtx ctx{src};
-    LegacyNumActions act;
+    RULE(number, long long) { return +tok(digit); };
+    PEG_START(number);
+};
 
-    static_assert(std::is_same_v<
-                  decltype(peg::parse_recognition<LegacyCalcR2, LegacyCalcR2::number_tag>(ctx)),
-                  peg::ParseResult<LegacyCalcR2, LegacyCalcR2::number_tag, DiagCtx>>);
-    auto p = peg::parse_recognition<LegacyCalcR2, LegacyCalcR2::number_tag>(ctx);
+struct LegacyNumActionsForMacro
+{
+    struct NumReducer
+    {
+        using result_type = long long;
+        long long operator()(peg::Span, const std::vector<char>& digits) const
+        {
+            long long n = 0;
+            for (char c : digits) {
+                n = n * 10 + (c - '0');
+            }
+            return n;
+        }
+    };
+    NumReducer reducer(MacroCalc::number_tag) { return {}; }
+};
+
+TEST_CASE("recognition R2: PEG_GRAMMAR macro types expose the six public entries")
+{
+    using MacroCtx = peg::Context<char>;
+    using MacroActs = LegacyNumActionsForMacro;
+
+    static_assert(std::is_same_v<decltype(MacroCalc::parse(std::declval<MacroCtx&>())),
+                                 peg::ParseResult<MacroCalc, MacroCalc::number_tag, MacroCtx>>);
+    static_assert(
+        std::is_same_v<decltype(MacroCalc::parse(MacroCalc::number, std::declval<MacroCtx&>())),
+                       peg::ParseResult<MacroCalc, MacroCalc::number_tag, MacroCtx>>);
+
+    std::string src = "27+1";
+    MacroCtx ctx{src};
+    MacroActs act;
+    auto p = MacroCalc::parse(ctx);
     REQUIRE(static_cast<bool>(p));
     CHECK(p.reduce(act) == 27);
     CHECK(ctx.mark() == 2u);
 
     ctx.reset(0);
-    auto opt = peg::parse_recognition<LegacyCalcR2, LegacyCalcR2::number_tag>(ctx, act);
+    auto p2 = MacroCalc::parse(MacroCalc::number, ctx);
+    REQUIRE(static_cast<bool>(p2));
+    CHECK(p2.reduce(act) == 27);
+
+    ctx.reset(0);
+    auto opt = MacroCalc::parse(ctx, act);
     REQUIRE(opt.has_value());
     CHECK(*opt == 27);
+    CHECK(ctx.mark() == 2u);
+
+    ctx.reset(0);
+    auto opt2 = MacroCalc::parse(MacroCalc::number, ctx, act);
+    REQUIRE(opt2.has_value());
+    CHECK(*opt2 == 27);
+    ctx.reset(0);
+    CHECK(MacroCalc::recognize(ctx));
+    ctx.reset(0);
+    CHECK(MacroCalc::recognize(MacroCalc::number, ctx));
     CHECK(ctx.mark() == 2u);
 }
 
@@ -1315,7 +1395,7 @@ struct PNode
     int val = 0;
 };
 
-struct PowUnopG : peg::recognition_grammar<PowUnopG>
+struct PowUnopG : peg::grammar<PowUnopG>
 {
     RULE(simple) { return +tok(digit); };
     RULE(pow_exp) { return simple >> -(tok(ch('^')) >> unop_exp); };
@@ -1483,7 +1563,7 @@ TEST_CASE("recognition R2: Reducer seeds break pure type cycles without ACT or R
 }
 
 // 2. ResultOnlyReducer on pure transparent cycles (direct root queries) and void.
-struct PureTransCycleG : peg::recognition_grammar<PureTransCycleG>
+struct PureTransCycleG : peg::grammar<PureTransCycleG>
 {
     RULE(cyc_a) { return cyc_b >> ch('x'); };
     RULE(cyc_b) { return cyc_a; };
@@ -1524,7 +1604,7 @@ static_assert(
 static_assert(
     peg::TypedRuleFor<PureTransCycleG, PureTransCycleG::cyc_a_tag, TransCycleWrongSeed, DiagCtx>);
 
-struct MixedTransG : peg::recognition_grammar<MixedTransG>
+struct MixedTransG : peg::grammar<MixedTransG>
 {
     RULE(base) { return +tok(digit); };
     RULE(node) { return (node >> ch('x')) | base; };
@@ -1539,7 +1619,7 @@ struct MixedTransWrongSeed
 static_assert(peg::TypedRuleFor<MixedTransG, MixedTransG::base_tag, MixedTransWrongSeed, DiagCtx>);
 static_assert(!peg::TypedRuleFor<MixedTransG, MixedTransG::node_tag, MixedTransWrongSeed, DiagCtx>);
 
-struct VoidCycleG : peg::recognition_grammar<VoidCycleG>
+struct VoidCycleG : peg::grammar<VoidCycleG>
 {
     RULE(v_a) { return v_b; };
     RULE(v_b) { return v_a; };
@@ -1567,7 +1647,7 @@ static_assert(
         typename peg::detail::InferenceData<VoidG, VoidG::both_tag, DiagCtx, VoidActions>::map,
         peg::detail::typelist<>>);
 
-struct RoRunG : peg::recognition_grammar<RoRunG>
+struct RoRunG : peg::grammar<RoRunG>
 {
     RULE(child) { return +tok(digit); };
     RULE(wrap) { return child; };
@@ -1618,7 +1698,7 @@ TEST_CASE("recognition R2: ResultOnlyReducer seeds without being called at runti
 }
 
 // 4. Selected-mode verification precision and selector/call value categories.
-struct FlexG : peg::recognition_grammar<FlexG>
+struct FlexG : peg::grammar<FlexG>
 {
     RULE(num) { return +tok(digit); };
     RULE(flex) { return (num >> ch(',') >> num) | num; };
@@ -1692,7 +1772,7 @@ TEST_CASE("recognition R2: verification checks selected call mode, not unselecte
     }
 }
 
-struct StrictBadSeedG : peg::recognition_grammar<StrictBadSeedG>
+struct StrictBadSeedG : peg::grammar<StrictBadSeedG>
 {
     RULE(num) { return +tok(digit); };
     RULE(rec) { return (rec >> ch('+') >> num) | num; };
@@ -1730,7 +1810,7 @@ static_assert(
     !peg::TypedRuleFor<StrictBadSeedG, StrictBadSeedG::rec_tag, StrictBadSeedActions, DiagCtx>);
 
 // Selector result cvref vs Reducer operator() cvref/ref-qualifier probes.
-struct VcCatG : peg::recognition_grammar<VcCatG>
+struct VcCatG : peg::grammar<VcCatG>
 {
     RULE(num) { return +tok(digit); };
     RULE(pair_v) { return num >> ch(',') >> num; };
@@ -1870,7 +1950,7 @@ TEST_CASE("recognition R2: selector cvref and Reducer operator() value categorie
 }
 
 // 5. Root anchor/seed no longer short-circuits reachable graph verification.
-struct ShortCircG : peg::recognition_grammar<ShortCircG>
+struct ShortCircG : peg::grammar<ShortCircG>
 {
     RULE(num) { return +tok(digit); };
     RULE(bad_child) { return num >> ch(',') >> num; };
@@ -1927,16 +2007,6 @@ struct GoodChildActions
     SeededRootReducer reducer(ShortCircG::seeded_root_tag) { return {}; }
 };
 
-template<class R, class A>
-concept CanTableReduceCall = requires(R& r, A& a) { r.reduce(a); };
-
-template<class G, class Tag, class A>
-concept CanRuleShortcutParse =
-    requires(peg::rule_ref<Tag> r, DiagCtx& c, A& a) { G::parse(r, c, a); };
-
-template<class G, class Tag, class A>
-concept CanFreeShortcutParse = requires(DiagCtx& c, A& a) { peg::parse_recognition<G, Tag>(c, a); };
-
 static_assert(peg::TypedRuleFor<ShortCircG, ShortCircG::bad_child_tag, GoodChildActions, DiagCtx>);
 static_assert(
     !peg::TypedRuleFor<ShortCircG, ShortCircG::bad_child_tag, BadChildSeedActions, DiagCtx>);
@@ -1949,13 +2019,10 @@ static_assert(
 static_assert(
     peg::TypedRuleFor<ShortCircG, ShortCircG::seeded_root_tag, GoodChildActions, DiagCtx>);
 
-using ShortCircTable = peg::ParseResult<ShortCircG, ShortCircG::root_anchor_tag, DiagCtx>;
-static_assert(!CanTableReduceCall<ShortCircTable, BadChildSeedActions>);
-static_assert(CanTableReduceCall<ShortCircTable, GoodChildActions>);
-static_assert(!CanRuleShortcutParse<ShortCircG, ShortCircG::root_anchor_tag, BadChildSeedActions>);
-static_assert(CanRuleShortcutParse<ShortCircG, ShortCircG::root_anchor_tag, GoodChildActions>);
-static_assert(!CanFreeShortcutParse<ShortCircG, ShortCircG::root_anchor_tag, BadChildSeedActions>);
-static_assert(CanFreeShortcutParse<ShortCircG, ShortCircG::root_anchor_tag, GoodChildActions>);
+static_assert(
+    !peg::TypedRuleFor<ShortCircG, ShortCircG::root_anchor_tag, BadChildSeedActions, DiagCtx>);
+static_assert(
+    peg::TypedRuleFor<ShortCircG, ShortCircG::root_anchor_tag, GoodChildActions, DiagCtx>);
 
 TEST_CASE("recognition R2: bad reachable seeded child rejected cleanly even for anchored root")
 {
@@ -1968,7 +2035,7 @@ TEST_CASE("recognition R2: bad reachable seeded child rejected cleanly even for 
 }
 
 // 6. Template / overload Reducers late deduction; result_type + auto operator().
-struct LateG : peg::recognition_grammar<LateG>
+struct LateG : peg::grammar<LateG>
 {
     RULE(base) { return +tok(digit); };
     RULE(add) { return base >> ch('+') >> base; };
@@ -2040,7 +2107,7 @@ TEST_CASE("recognition R2: generic lambda late relaxation and result_type with a
 }
 
 // 7. Runtime selector execution order, frequency and side effects.
-struct SelOrderG : peg::recognition_grammar<SelOrderG>
+struct SelOrderG : peg::grammar<SelOrderG>
 {
     RULE(leaf_n) { return +tok(digit); };
     RULE(trans) { return leaf_n; };

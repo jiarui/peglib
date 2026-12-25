@@ -4,7 +4,7 @@
 
 #include <string>
 
-struct PEG_GRAMMAR(G, void)
+struct PEG_GRAMMAR(G)
 {
     PEG_LABEL(entry, "an entry");
     RULE(entry) { return +digit; };

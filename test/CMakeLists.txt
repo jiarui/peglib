@@ -83,9 +83,6 @@ endfunction()
 # ---------------------------------------------------------------------------
 peglib_add_test(peglib_test
     action_test.cpp
-    capture_test.cpp
-    capture_deterministic_test.cpp
-    capture_events_test.cpp
     char32_test.cpp
     context_test.cpp
     error_test.cpp
@@ -97,18 +94,13 @@ peglib_add_test(peglib_test
     negative_path_test.cpp
     operator_chain_test.cpp
     parser_test.cpp
-    recover_test.cpp
-    skipper_test.cpp
     sourcemap_test.cpp
     streaming_test.cpp
     to_dot_test.cpp
     token_test.cpp)
 
 peglib_add_test(peglib_commit_test commit_test.cpp)
-peglib_add_test(peglib_direct_test direct_test.cpp)
-peglib_add_test(peglib_transaction_test transaction_test.cpp)
 peglib_add_test(peglib_recognition_table_test recognition_table_test.cpp)
-peglib_add_test(peglib_ast_undo_test ast_undo_test.cpp)
 
 # RecognitionTable R0 compile-only probes. They instantiate parse/reduce
 # declarations without linking (R1/R2 provide the bodies). Kept in ALL so
@@ -126,7 +118,8 @@ endforeach()
 # probes. R1 probe includes only <peglib/parse.h> and <peglib/context.h>.
 peglib_add_test(peglib_recognition_core_test
     recognition_plan_test.cpp
-    recognition_core_test.cpp)
+    recognition_core_test.cpp
+    recognition_lr_test.cpp)
 peglib_add_test(peglib_recognition_reduce_test
     recognition_reduce_test.cpp
     recognition_value_test.cpp)
@@ -150,8 +143,14 @@ foreach(_mode IN ITEMS 1 2 3 5 6)
     target_compile_definitions(peglib_recognition_r2_probe_${_mode}
         PRIVATE RECOGNITION_R2_PROBE_MODE=${_mode})
 endforeach()
-target_include_directories(peglib_ast_undo_test PRIVATE
-    ${PROJECT_SOURCE_DIR}/yueshi/include)
+
+# Full LuaParser typed AST + fixed bytecode Actions compile-scale probe.
+add_library(peglib_recognition_r2_yueshi_probe OBJECT
+    perf/recognition_r2_yueshi_probe.cpp)
+target_link_libraries(peglib_recognition_r2_yueshi_probe
+    PRIVATE peglib peglib_test_warnings)
+target_include_directories(peglib_recognition_r2_yueshi_probe
+    PRIVATE ${PROJECT_SOURCE_DIR}/yueshi/include)
 
 # Cross-platform frontend tests for the owning TokenStream, compact
 # StreamToken text references, AST fold/move semantics, and compatibility
@@ -162,10 +161,6 @@ target_link_libraries(peglib_yueshi_frontend_test PRIVATE peglib_yueshi_frontend
 target_include_directories(peglib_yueshi_frontend_test PRIVATE
     ${PROJECT_SOURCE_DIR}/yueshi/include)
 
-peglib_add_test(peglib_yueshi_direct_test yueshi_direct_test.cpp)
-target_link_libraries(peglib_yueshi_direct_test PRIVATE peglib_yueshi_frontend)
-target_include_directories(peglib_yueshi_direct_test PRIVATE
-    ${PROJECT_SOURCE_DIR}/yueshi/include)
 
 # Existing yueshi lexer/parser unit tests also build as peglib tests,
 # exercising the legacy tokenize()/Parser
@@ -291,147 +286,7 @@ add_test(NAME peglib_as_subproject
         -P "${CMAKE_CURRENT_SOURCE_DIR}/subproject/check.cmake")
 
 # ---------------------------------------------------------------------------
-# Performance benchmark harness (NOT a test — not registered with ctest).
-# Gated on PEGLIB_BUILD_BENCHMARKS (OFF by default) so it never perturbs the
-# normal test build. Measures end-to-end parse time on representative
-# workloads (JSON, arithmetic backtracking, left-recursion, Lua). Uses only
-# std::chrono — no google-benchmark dependency. The numbers it is compared
-# against are in perf/BASELINE.md and perf/FRONTEND_BASELINE.md, together with
-# compile_time.cmake.
+# Benchmarks: legacy benchmark executables were removed in R3. R4 rebuilds
+# benchmark harnesses on the new RecognitionTable public API. Keep the
+# PEGLIB_BUILD_BENCHMARKS option accepted so existing CMake invocations work.
 # ---------------------------------------------------------------------------
-if(PEGLIB_BUILD_BENCHMARKS)
-    enable_language(C)
-    set(lua_reference_dir ${PROJECT_SOURCE_DIR}/third_party/lua-5.4.8/src)
-    set(lua_reference_sources
-        lapi.c lcode.c lctype.c ldebug.c ldo.c ldump.c lfunc.c lgc.c
-        llex.c lmem.c lobject.c lopcodes.c lparser.c lstate.c lstring.c
-        ltable.c ltm.c lundump.c lvm.c lzio.c lauxlib.c)
-    list(TRANSFORM lua_reference_sources PREPEND ${lua_reference_dir}/)
-    add_library(peglib_lua_548 STATIC ${lua_reference_sources})
-    target_include_directories(peglib_lua_548 PUBLIC ${lua_reference_dir})
-    set_target_properties(peglib_lua_548 PROPERTIES
-        C_STANDARD 99 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
-    if(MSVC)
-        target_compile_definitions(peglib_lua_548 PRIVATE _CRT_SECURE_NO_WARNINGS)
-    endif()
-
-    foreach(bench_target IN ITEMS peglib_bench peglib_bench_single peglib_bench_none peglib_capture_stats)
-        add_executable(${bench_target}
-            perf/bench.cpp)
-        target_link_libraries(${bench_target} PRIVATE peglib peglib_test_warnings)
-        target_include_directories(${bench_target} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/perf)
-        # Optimized build only: numbers from an unoptimized build are not
-        # comparable with BASELINE.md. The peglib INTERFACE target does not
-        # impose an optimization level, so set it here for every configuration.
-        # (MSVC has no such override: its Debug configuration stays unoptimized.)
-        target_compile_options(${bench_target} PRIVATE
-            $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-O2>)
-        # An 8 MB stack, what BASELINE.md's recursion-depth figures assume. It is
-        # the default on Linux; MSVC's link default is 1 MB, which the json deep
-        # nest workload (depth 1500) overflows before printing anything. A build
-        # with larger frames (MSVC Debug, AddressSanitizer) overflows even with
-        # 8 MB; bench.cpp gives those a shallower nest.
-        if(MSVC)
-            target_link_options(${bench_target} PRIVATE /STACK:8388608)
-        endif()
-    endforeach()
-    add_executable(peglib_transaction_bench
-        perf/transaction_bench.cpp)
-    target_link_libraries(peglib_transaction_bench PRIVATE peglib peglib_test_warnings)
-    target_include_directories(peglib_transaction_bench PRIVATE
-        ${PROJECT_SOURCE_DIR}/yueshi/include)
-
-    add_executable(peglib_transaction_memory
-        perf/transaction_bench.cpp)
-    target_link_libraries(peglib_transaction_memory PRIVATE peglib peglib_test_warnings)
-    target_include_directories(peglib_transaction_memory PRIVATE
-        ${PROJECT_SOURCE_DIR}/yueshi/include)
-    target_compile_definitions(peglib_transaction_memory PRIVATE
-        PEGLIB_TXN_MEMORY_DRIVER PEGLIB_TXN_ALLOC_TRACKING)
-
-    add_executable(peglib_direct_abi_bench
-        perf/direct_abi_bench.cpp)
-    target_link_libraries(peglib_direct_abi_bench PRIVATE peglib peglib_test_warnings)
-    if(MSVC)
-        target_link_options(peglib_direct_abi_bench PRIVATE
-            /STACK:8388608 /INCREMENTAL:NO "/MAP:${CMAKE_CURRENT_BINARY_DIR}/direct_abi.map")
-    endif()
-    target_compile_definitions(peglib_bench_single PRIVATE PEGLIB_BENCH_DIAG_SINGLE)
-    target_compile_definitions(peglib_bench_none PRIVATE PEGLIB_BENCH_DIAG_NONE)
-    target_compile_definitions(peglib_capture_stats PRIVATE PEGLIB_CAPTURE_STATS)
-
-    # Frontend benchmarks need no runtime evaluator. Keep them here, outside
-    # add_subdirectory(yueshi), so they also build when PEGLIB_BUILD_YUESHI is OFF.
-    add_executable(yueshi_frontend_bench
-        perf/frontend_bench.cpp
-        ${peglib_yueshi_frontend_sources})
-    target_link_libraries(yueshi_frontend_bench PRIVATE peglib peglib_test_warnings)
-    target_include_directories(yueshi_frontend_bench PRIVATE
-        ${PROJECT_SOURCE_DIR}/yueshi/include)
-    target_compile_definitions(yueshi_frontend_bench PRIVATE
-        YUESHI_CORPUS_DIR="${PROJECT_SOURCE_DIR}/yueshi/test/corpus/lua-5.4.8-tests")
-    target_compile_options(yueshi_frontend_bench PRIVATE
-        $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-O2>)
-
-    foreach(phase_target IN ITEMS yueshi_frontend_phases yueshi_frontend_stats)
-        add_executable(${phase_target}
-            perf/frontend_phases.cpp
-            ../yueshi/src/lua/lex.cpp)
-        target_link_libraries(${phase_target} PRIVATE peglib peglib_test_warnings)
-        target_include_directories(${phase_target} PRIVATE
-            ${PROJECT_SOURCE_DIR}/yueshi/include)
-        target_compile_definitions(${phase_target} PRIVATE
-            YUESHI_CORPUS_DIR="${PROJECT_SOURCE_DIR}/yueshi/test/corpus/lua-5.4.8-tests")
-        target_compile_options(${phase_target} PRIVATE
-            $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-O2>)
-    endforeach()
-    target_compile_definitions(yueshi_frontend_stats PRIVATE PEGLIB_CAPTURE_STATS)
-
-    add_executable(yueshi_official_bench perf/official_lua_bench.cpp)
-    target_link_libraries(yueshi_official_bench PRIVATE peglib_test_warnings peglib_lua_548)
-    target_compile_definitions(yueshi_official_bench PRIVATE
-        YUESHI_CORPUS_DIR="${PROJECT_SOURCE_DIR}/yueshi/test/corpus/lua-5.4.8-tests")
-    target_compile_options(yueshi_official_bench PRIVATE
-        $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-O2>)
-
-    # Allocation counts affect every global new in their executable, so keep
-    # them separate from both throughput and uninstrumented process sampling.
-    if(MSVC)
-        foreach(memory_target IN ITEMS yueshi_frontend_memory yueshi_frontend_rss)
-            add_executable(${memory_target}
-                perf/frontend_bench.cpp
-                ${peglib_yueshi_frontend_sources})
-            target_link_libraries(${memory_target} PRIVATE peglib peglib_test_warnings psapi)
-            target_include_directories(${memory_target} PRIVATE
-                ${PROJECT_SOURCE_DIR}/yueshi/include)
-            target_compile_definitions(${memory_target} PRIVATE
-                YUESHI_FRONTEND_MEMORY_DRIVER
-                YUESHI_CORPUS_DIR="${PROJECT_SOURCE_DIR}/yueshi/test/corpus/lua-5.4.8-tests")
-        endforeach()
-        target_compile_definitions(yueshi_frontend_memory PRIVATE
-            YUESHI_FRONTEND_ALLOCATION_TRACKING)
-
-        foreach(memory_target IN ITEMS yueshi_official_memory yueshi_official_rss)
-            add_executable(${memory_target} perf/official_lua_bench.cpp)
-            target_link_libraries(${memory_target} PRIVATE
-                peglib_test_warnings peglib_lua_548 psapi)
-            target_compile_definitions(${memory_target} PRIVATE
-                YUESHI_OFFICIAL_MEMORY_DRIVER
-                YUESHI_CORPUS_DIR="${PROJECT_SOURCE_DIR}/yueshi/test/corpus/lua-5.4.8-tests")
-        endforeach()
-        target_compile_definitions(yueshi_official_memory PRIVATE
-            YUESHI_OFFICIAL_ALLOCATION_TRACKING)
-
-        # Generic PEG memory drivers: separate from timing targets so global
-        # operator new tracking or psapi never perturbs throughput runs.
-        foreach(memory_target IN ITEMS peglib_bench_memory peglib_bench_rss)
-            add_executable(${memory_target} perf/bench.cpp)
-            target_link_libraries(${memory_target} PRIVATE peglib peglib_test_warnings psapi)
-            target_include_directories(${memory_target} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/perf)
-            target_compile_definitions(${memory_target} PRIVATE PEGLIB_GENERIC_MEMORY_DRIVER)
-            target_link_options(${memory_target} PRIVATE /STACK:8388608)
-        endforeach()
-        target_compile_definitions(peglib_bench_memory PRIVATE
-            PEGLIB_GENERIC_ALLOCATION_TRACKING)
-    endif()
-endif()

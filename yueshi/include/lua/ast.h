@@ -32,7 +32,6 @@
 #include <vector>
 
 #include "lua/text.h"
-#include "peglib/transaction.h"
 
 #include <cassert>
 
@@ -43,7 +42,6 @@ namespace ys
         namespace detail
         {
             struct AstArena;
-            struct AstUndoBackend;
         } // namespace detail
 
         using AstArena = detail::AstArena;
@@ -640,7 +638,6 @@ namespace ys
             }
 
         private:
-            friend struct detail::AstUndoBackend;
             std::shared_ptr<TextStore> m_text;
             std::unique_ptr<AstArena> m_arena;
             std::unique_ptr<TextStore> m_synthetic;
@@ -713,131 +710,6 @@ namespace ys
         inline AstDocument::AstDocument(AstDocument&&) noexcept = default;
         inline AstDocument& AstDocument::operator=(AstDocument&&) noexcept = default;
         inline AstDocument::~AstDocument() = default;
-
-        namespace detail
-        {
-            // Tracked AstDocument construction for direct semantic reduction.
-            // Block and object entries are separate so a block is released only
-            // after every object appended after its allocation was destroyed.
-            struct AstUndoBackend
-            {
-                using UndoOp = peg::UndoOp;
-                using UndoOpKind = peg::UndoOpKind;
-                using TextUndo = peg::TextUndo;
-
-                explicit AstUndoBackend(AstDocument& doc) noexcept : m_doc{&doc} {}
-
-                template<class T, class Txn, class... Args>
-                AstNode make_tracked(Txn& txn, Args&&... args)
-                {
-                    using StoreTuple = AstArena::Stores;
-                    static_assert(std::tuple_size_v<StoreTuple> < 256,
-                                  "peglib: AstUndoBackend type id fits uint8_t");
-                    constexpr std::uint8_t type_id = type_index<T>();
-                    auto& store = std::get<ChunkedStore<T>>(m_doc->m_arena->stores);
-                    if (store.prepare_block_for_next()) {
-                        try {
-                            txn.append_op(UndoOp{UndoOpKind::release_block, type_id, 0, 0});
-                        } catch (...) {
-                            store.drop_last_empty_block();
-                            throw;
-                        }
-                    }
-                    T& ref = store.emplace_back(std::forward<Args>(args)...);
-                    ++m_doc->m_arena->size;
-                    try {
-                        txn.append_op(UndoOp{UndoOpKind::destroy_value, type_id, 0, 0});
-                    } catch (...) {
-                        store.pop_last_value();
-                        --m_doc->m_arena->size;
-                        throw;
-                    }
-                    return AstNode{AstNodeVariant{&ref}};
-                }
-
-                template<class Txn>
-                AstText add_text_tracked(Txn& txn, std::string_view text)
-                {
-                    const bool had_store = static_cast<bool>(m_doc->m_synthetic);
-                    const std::size_t old_size =
-                        had_store ? m_doc->m_synthetic->decoded.size() : 0;
-                    AstText out = m_doc->add_text(text);
-                    try {
-                        txn.append_text_record(0, TextUndo{old_size, !had_store});
-                    } catch (...) {
-                        if (m_doc->m_synthetic) {
-                            m_doc->m_synthetic->decoded.resize(old_size);
-                            if (!had_store)
-                                m_doc->m_synthetic.reset();
-                        }
-                        throw;
-                    }
-                    return out;
-                }
-
-                void destroy_value(std::uint8_t type_id) noexcept
-                {
-                    auto& stores = m_doc->m_arena->stores;
-                    auto pop_one = [&]<std::size_t... I>(std::index_sequence<I...>) {
-                        ((I == type_id
-                              ? static_cast<void>(std::get<I>(stores).pop_last_value())
-                              : static_cast<void>(0)), ...);
-                    };
-                    pop_one(std::make_index_sequence<
-                            std::tuple_size_v<AstArena::Stores>>{});
-                    assert(m_doc->m_arena->size > 0);
-                    --m_doc->m_arena->size;
-                }
-
-                void release_block(std::uint8_t type_id) noexcept
-                {
-                    auto& stores = m_doc->m_arena->stores;
-                    auto release_one = [&]<std::size_t... I>(std::index_sequence<I...>) {
-                        ((I == type_id
-                              ? static_cast<void>(std::get<I>(stores).release_last_block())
-                              : static_cast<void>(0)), ...);
-                    };
-                    release_one(std::make_index_sequence<
-                                std::tuple_size_v<AstArena::Stores>>{});
-                }
-
-                void restore_text(std::uint8_t target, const TextUndo& undo) noexcept
-                {
-                    if (target == 0) {
-                        if (m_doc->m_synthetic) {
-                            m_doc->m_synthetic->decoded.resize(undo.old_size);
-                            if (undo.reset_store)
-                                m_doc->m_synthetic.reset();
-                        }
-                    } else if (m_doc->m_text) {
-                        m_doc->m_text->decoded.resize(undo.old_size);
-                    }
-                }
-
-            private:
-                AstDocument* m_doc;
-
-                template<class T, std::size_t... I>
-                static constexpr std::uint8_t type_index_impl(std::index_sequence<I...>)
-                {
-                    constexpr std::size_t matches =
-                        (std::size_t{0} + ... + (std::is_same_v<
-                             std::tuple_element_t<I, AstArena::Stores>, ChunkedStore<T>> ? std::size_t{1} : std::size_t{0}));
-                    static_assert(matches == 1, "T must be one AstArena store type");
-                    return static_cast<std::uint8_t>(
-                        (std::size_t{0} + ... + (std::is_same_v<
-                             std::tuple_element_t<I, AstArena::Stores>, ChunkedStore<T>> ? I : std::size_t{0})));
-                }
-
-                template<class T>
-                static constexpr std::uint8_t type_index()
-                {
-                    return type_index_impl<T>(
-                        std::make_index_sequence<
-                            std::tuple_size_v<AstArena::Stores>>{});
-                }
-            };
-        } // namespace detail
 
     } // namespace lua
 } // namespace ys

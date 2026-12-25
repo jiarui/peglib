@@ -103,7 +103,7 @@ namespace
                   bool& tree_ok, bool& vm_ok, ValueVec& tree_vals,
                   ValueVec& vm_vals, std::string& tree_err, std::string& vm_err)
     {
-        auto pr = compile_source(src, chunkname, ParserMode::tree);
+        auto pr = compile_source(src, chunkname);
         for (const auto& e : pr.errors) INFO("tree parse error: ", e);
         REQUIRE(pr.ast.has_value());
 
@@ -200,7 +200,7 @@ namespace
         {
             Heap heap;
             auto bc = compile_bytecode<peg::diag_full>(heap, src, chunk);
-            auto pr = compile_source<peg::diag_full>(src, chunk, ParserMode::capture);
+            auto pr = compile_source<peg::diag_full>(src, chunk);
             std::string btxt, ptxt;
             for (const auto& e : bc.errors) btxt += "[" + e + "]";
             for (const auto& e : pr.errors) ptxt += "[" + e + "]";
@@ -213,7 +213,7 @@ namespace
         {
             Heap heap;
             auto bc = compile_bytecode<peg::diag_single>(heap, src, chunk);
-            auto pr = compile_source<peg::diag_single>(src, chunk, ParserMode::capture);
+            auto pr = compile_source<peg::diag_single>(src, chunk);
             std::string btxt, ptxt;
             for (const auto& e : bc.errors) btxt += "[" + e + "]";
             for (const auto& e : pr.errors) ptxt += "[" + e + "]";
@@ -699,7 +699,7 @@ TEST_CASE("bytecode compiler: syntax diagnostics match parser for full and singl
         const std::string src = "local x <bogus> = 1 local = ";
         Heap heap;
         auto bc = compile_bytecode(heap, src, "badchunk");
-        auto pr = compile_source(src, "badchunk", ParserMode::capture);
+        auto pr = compile_source(src, "badchunk");
         REQUIRE_FALSE(bc);
         CHECK(bc.errors == pr.errors);
         for (const auto& e : bc.errors)
@@ -723,7 +723,7 @@ TEST_CASE("bytecode compiler: heap overload with manual _ENV binding and AST pat
     CHECK(vals[0].as_int() == 42);
 
     // Same source compiled through compile_source still produces working AST fold.
-    auto pr = compile_source("return 40 + 2", "input", ParserMode::capture);
+    auto pr = compile_source("return 40 + 2", "input");
     REQUIRE(pr.ast.has_value());
     ValueVec tv = ev.run(std::move(*pr.ast));
     REQUIRE(tv.size() == 1);

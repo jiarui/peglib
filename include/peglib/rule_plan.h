@@ -143,8 +143,7 @@ struct NoLevelShape
 };
 
 template<class Tag, class Next, class Ops, class Next2>
-constexpr auto
-match_level(std::type_identity<seq<rule_ref<Next>, star<seq<Ops, rule_ref<Next2>>>>>)
+constexpr auto match_level(std::type_identity<seq<rule_ref<Next>, star<seq<Ops, rule_ref<Next2>>>>>)
 {
     if constexpr (std::is_same_v<Next, Next2> && OpsInfo<Ops>::value) {
         return LevelShape<true, false, Next, Ops>{};
@@ -173,8 +172,7 @@ constexpr auto match_level(std::type_identity<Body>)
 } // namespace chain_detail
 
 template<class Tag, class Body>
-using rec_chain_level_info =
-    decltype(chain_detail::match_level<Tag>(std::type_identity<Body>{}));
+using rec_chain_level_info = decltype(chain_detail::match_level<Tag>(std::type_identity<Body>{}));
 
 template<class G>
 struct RecChainWalk
@@ -235,10 +233,8 @@ namespace chain_detail
 {
 
 template<class T, class V>
-constexpr void collect_ops_ids(const tok_t<tok_is<T, V>>& ops,
-                               std::int64_t* ids,
-                               std::size_t& n,
-                               std::size_t cap)
+constexpr void
+collect_ops_ids(const tok_t<tok_is<T, V>>& ops, std::int64_t* ids, std::size_t& n, std::size_t cap)
 {
     if (n < cap) {
         ids[n] = id_number(ops.inner.v);
@@ -247,14 +243,10 @@ constexpr void collect_ops_ids(const tok_t<tok_is<T, V>>& ops,
 }
 
 template<class... A>
-constexpr void collect_ops_ids(const alt<A...>& ops,
-                               std::int64_t* ids,
-                               std::size_t& n,
-                               std::size_t cap)
+constexpr void
+collect_ops_ids(const alt<A...>& ops, std::int64_t* ids, std::size_t& n, std::size_t cap)
 {
-    ops.map_children([&](const auto&... branch) {
-        (collect_ops_ids(branch, ids, n, cap), ...);
-    });
+    ops.map_children([&](const auto&... branch) { (collect_ops_ids(branch, ids, n, cap), ...); });
 }
 
 template<class G, class List>

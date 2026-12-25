@@ -241,10 +241,7 @@ protected:
 
         bool in(iterator i) const { return i.m_pos >= m_buf_from && i.m_pos < m_buf_to; }
 
-        const value_type& get_unchecked(iterator i) const
-        {
-            return m_buf[i.m_pos - m_buf_from];
-        }
+        const value_type& get_unchecked(iterator i) const { return m_buf[i.m_pos - m_buf_from]; }
 
         std::array<value_type, PageSize> m_buf;
         std::size_t m_valid_count = 0;

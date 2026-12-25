@@ -30,8 +30,7 @@ struct RecDiagTypes
 };
 
 template<class Ctx>
-struct RecDiagTypes<Ctx,
-                    std::void_t<typename Ctx::DiagnosticFrame, typename Ctx::FailureSummary>>
+struct RecDiagTypes<Ctx, std::void_t<typename Ctx::DiagnosticFrame, typename Ctx::FailureSummary>>
 {
     using frame_type = typename Ctx::DiagnosticFrame;
     using summary_type = typename Ctx::FailureSummary;
@@ -352,7 +351,12 @@ MatchStatus recognize_lr_rule(peg::RecognizerContext<Ctx>& rctx,
             rctx.set_position(pos);
             const auto cand_mark = rctx.mark();
 
-            enum class RoundAction { grow, stop, abort_head };
+            enum class RoundAction
+            {
+                grow,
+                stop,
+                abort_head
+            };
             RoundAction action = RoundAction::stop;
             {
                 RuleFrameGuard<Ctx> guard{&rctx, cand, cand_mark};
@@ -423,11 +427,15 @@ template<class G, class Tag, bool Build, class Ctx>
 MatchStatus recognize_rule(peg::RecognizerContext<Ctx>& rctx)
 {
     using BodyExpr = rec_rule_body_t<G, Tag>;
-    static_assert(PegExpr<BodyExpr>, "peglib: RULE body must be a peg expression");
-    static_assert(detail::cut_check<BodyExpr>::value,
-                  "peglib: invalid cut/commit nesting in RULE(name)");
-
-    if constexpr (rec_may_left_recurse<G, Tag>()) {
+    if constexpr (!PegExpr<BodyExpr>) {
+        static_assert(PegExpr<BodyExpr>, "peglib: RULE body must be a peg expression");
+        return MatchStatus::fail;
+    } else if constexpr (!detail::cut_check<BodyExpr>::value) {
+        static_assert(detail::cut_check<BodyExpr>::value,
+                      "peglib: cut must be inside commit(...) without crossing repetition, "
+                      "optional, predicate, attempt, or a rule reference");
+        return MatchStatus::fail;
+    } else if constexpr (rec_may_left_recurse<G, Tag>()) {
         return recognize_lr_rule<G, Tag, Build>(rctx, rec_rule_body<G, Tag>());
     } else {
         return recognize_non_lr_rule<G, Tag, Build>(rctx, rec_rule_body<G, Tag>());

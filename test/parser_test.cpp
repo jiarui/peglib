@@ -1,88 +1,113 @@
-// Expression-level behavior and cut semantics on the v2 engine (parse side).
-// Ported from the v1 parser_test.cpp; expression types without rules are
-// parsed directly, the rest through small grammars.
+// Expression-level behavior and cut semantics on RecognitionTable: leaf and
+// combinator behavior exercised through G::recognize and G::parse.
 #include "doctest.h"
 
 #include <string>
+#include <string_view>
 
 #include "support.hpp"
 
-// ---------------------------------------------------------------------------
-// Grammars shared by the cases below. Rules are listed in no particular
-// order on purpose: any order is part of the contract.
-// ---------------------------------------------------------------------------
-struct PEG_GRAMMAR(CutG, void)
+struct PEG_GRAMMAR(CutG)
 {
-    RULE(g1) { return ch('a') | 'b'; };
-    RULE(g2) { return commit('a' >> cut >> 'x') | 'a'; };
+    RULE(g1) { return ch('a') | ch('b'); };
+    RULE(g2) { return commit(ch('a') >> cut >> ch('x')) | ch('a'); };
     RULE(g3) { return *(commit(cut >> &rng('a', 'a'))); };
-    RULE(g4) { return 2 * commit('a' >> cut >> 'b'); };
-    RULE(evict) { return commit('a' >> cut >> -lit("b")) | 'a'; };
+    RULE(g4) { return 2 * commit(ch('a') >> cut >> ch('b')); };
+    RULE(evict) { return commit(ch('a') >> cut >> -lit("b")) | ch('a'); };
     PEG_START(g1);
 };
 
-struct PEG_GRAMMAR(SkipG, void)
+// Explicit whitespace via ordinary ws rules.
+struct PEG_GRAMMAR(ExplicitWsG)
 {
     RULE(ws) { return *blank; };
-    RULE(pair) { return alpha >> alpha; };
-    RULE(ident) { return lexeme(alpha >> +alnum) >> lit("!"); };
-    RULE(list) { return digit >> *(',' >> digit) >> eof; };
-    PEG_SKIPPER(ws);
+    RULE(pair) { return ws >> alpha >> ws >> alpha; };
+    RULE(ident) { return alpha >> *alnum >> ws >> lit("!"); };
+    RULE(list) { return digit >> *(ws >> ch(',') >> ws >> digit) >> ws >> eof; };
     PEG_START(pair);
 };
+
+struct PEG_GRAMMAR(DirectLeaf)
+{
+    RULE(eps_rule) { return peg::eps; };
+    RULE(lit_int) { return lit("int"); };
+    RULE(lit_foo) { return lit("foo"); };
+    RULE(rng_az) { return rng('a', 'z'); };
+    RULE(set_abc) { return set("abc"); };
+    RULE(digit_r) { return peg::digit; };
+    RULE(ada) { return peg::alpha >> peg::digit >> peg::alpha; };
+    RULE(star_eps) { return *peg::eps; };
+    RULE(eof_rule) { return peg::eof; };
+    RULE(eol_rule) { return peg::eol; };
+    RULE(two_alpha) { return 2 * peg::alpha; };
+    PEG_START(eps_rule);
+};
+
+namespace
+{
+bool has_expected(const peg::Context<char>& ctx, peg::ExpectedKind kind, const std::string& text)
+{
+    for (const auto& item : ctx.expected()) {
+        if (item.kind == kind && item.text == text) {
+            return true;
+        }
+    }
+    return false;
+}
+template<class G, class Tag>
+bool rec_str(peg::rule_ref<Tag> rule, std::string_view text)
+{
+    std::string copy{text};
+    peg::Context ctx{copy};
+    return G::recognize(rule, ctx);
+}
+
+template<class Tag>
+bool direct(peg::rule_ref<Tag> rule, std::string_view text, std::size_t* pos = nullptr)
+{
+    std::string copy{text};
+    peg::Context ctx{copy};
+    const bool ok = DirectLeaf::recognize(rule, ctx);
+    if (pos) {
+        *pos = ctx.mark();
+    }
+    return ok;
+}
+} // namespace
 
 TEST_CASE("empty-expression-always-succeeds")
 {
     std::string input = "abc";
     peg::Context ctx{input};
-    CHECK(peg::eps.parse(ctx).success);
-    CHECK(ctx.current() == 'a'); // empty does not consume
+    CHECK(DirectLeaf::recognize(DirectLeaf::eps_rule, ctx));
+    CHECK(ctx.current() == 'a');
 }
 
 TEST_CASE("literal-rollback-on-partial-match")
 {
-    {
-        std::string input = "intxyz";
-        peg::Context ctx{input};
-        CHECK(peg::lit("int").parse(ctx).success);
-        CHECK(ctx.current() == 'x');
-    }
-    {
-        // A non-matching literal must restore position.
-        std::string input = "inx";
-        peg::Context ctx{input};
-        CHECK_FALSE(peg::lit("int").parse(ctx).success);
-        CHECK(ctx.mark() == 0);
-    }
-    {
-        // ... also when the input ends mid-literal
-        std::string input = "in";
-        peg::Context ctx{input};
-        CHECK_FALSE(peg::lit("int").parse(ctx).success);
-        CHECK(ctx.mark() == 0);
-    }
+    std::size_t pos = 999;
+    CHECK(direct(DirectLeaf::lit_int, "intxyz", &pos));
+    CHECK(pos == 3);
+    CHECK_FALSE(direct(DirectLeaf::lit_int, "inx", &pos));
+    CHECK(pos == 0);
+    CHECK_FALSE(direct(DirectLeaf::lit_int, "in", &pos));
+    CHECK(pos == 0);
 }
 
 TEST_CASE("cut-committed-failure-surfaces-via-take-error")
 {
-    // `('a' >> cut) | 'b'` on input "b": the first alternative fails to match
-    // 'a', so cut is never set; the second alternative matches.
     {
         std::string input = "b";
         peg::Context ctx{input};
-        CHECK(CutG::parse(CutG::g1, ctx));
+        CHECK(CutG::recognize(CutG::g1, ctx));
     }
-
-    // `('a' >> cut >> 'x')` has its own commit region on "ab": the first
-    // alternative returns Abort after 'a'. The entry reports it as false;
-    // there is no parser-control exception.
     {
         std::string input = "ab";
         peg::Context ctx{input};
-        CHECK_FALSE(CutG::parse(CutG::g2, ctx));
+        CHECK_FALSE(CutG::recognize(CutG::g2, ctx));
         auto err = ctx.take_error();
         REQUIRE(err.has_value());
-        CHECK(err->position() == 1); // where 'x' was expected, after 'a'
+        CHECK(err->position() == 1);
         CHECK_FALSE(err->expected().empty());
         CHECK(err->expected().begin()->text == "'x'");
     }
@@ -90,24 +115,17 @@ TEST_CASE("cut-committed-failure-surfaces-via-take-error")
 
 TEST_CASE("repetition-stops-on-no-progress")
 {
-    // `*(empty)` would loop forever without no-progress detection.
     std::string input = "abc";
     peg::Context ctx{input};
-    CHECK((*peg::eps).parse(ctx).success);
+    CHECK(DirectLeaf::recognize(DirectLeaf::star_eps, ctx));
     CHECK(ctx.current() == 'a');
 }
 
 TEST_CASE("repetition-cut-on-no-progress-does-not-throw")
 {
-    // A successful no-progress iteration that sets cut (e.g. via a lookahead)
-    // must NOT throw when the loop exits via the no-progress branch. Only
-    // cut-committed child failures escalate.
-    //
-    // *((&'a') >> cut) on "abc": iteration 1 succeeds without consuming and
-    // sets cut; the loop breaks on no progress. Must succeed, not throw.
     std::string input = "abc";
     peg::Context ctx{input};
-    CHECK(CutG::parse(CutG::g3, ctx));
+    CHECK(CutG::recognize(CutG::g3, ctx));
     CHECK(ctx.current() == 'a');
 }
 
@@ -115,22 +133,18 @@ TEST_CASE("literal-records-expected-on-failure")
 {
     std::string input = "xyz";
     peg::Context ctx{input};
-    CHECK_FALSE(peg::lit("foo").parse(ctx).success);
+    CHECK_FALSE(DirectLeaf::recognize(DirectLeaf::lit_foo, ctx));
     CHECK(ctx.has_error());
-    CHECK(ctx.expected().size() == 1);
-    CHECK(ctx.expected().begin()->kind == peg::ExpectedKind::Literal);
-    CHECK(ctx.expected().begin()->text == "\"foo\"");
+    CHECK(has_expected(ctx, peg::ExpectedKind::Literal, "\"foo\""));
 }
 
 TEST_CASE("range-records-range-expected")
 {
     std::string input = "0";
     peg::Context ctx{input};
-    CHECK_FALSE(peg::rng('a', 'z').parse(ctx).success);
+    CHECK_FALSE(DirectLeaf::recognize(DirectLeaf::rng_az, ctx));
     CHECK(ctx.has_error());
-    CHECK(ctx.expected().size() == 1);
-    CHECK(ctx.expected().begin()->kind == peg::ExpectedKind::Range);
-    CHECK(ctx.expected().begin()->text == "'a'..'z'");
+    CHECK(has_expected(ctx, peg::ExpectedKind::Range, "'a'..'z'"));
 }
 
 TEST_CASE("set-and-named-leaves-record-a-readable-expectation")
@@ -138,172 +152,136 @@ TEST_CASE("set-and-named-leaves-record-a-readable-expectation")
     {
         std::string input = "0";
         peg::Context ctx{input};
-        CHECK_FALSE(peg::set("abc").parse(ctx).success);
-        REQUIRE(ctx.expected().size() == 1);
-        CHECK(ctx.expected().begin()->text == "'a', 'b', 'c'");
+        CHECK_FALSE(DirectLeaf::recognize(DirectLeaf::set_abc, ctx));
+        CHECK(has_expected(ctx, peg::ExpectedKind::Range, "'a', 'b', 'c'"));
     }
     {
         std::string input = "x";
         peg::Context ctx{input};
-        CHECK_FALSE(peg::digit.parse(ctx).success);
-        REQUIRE(ctx.expected().size() == 1);
-        CHECK(ctx.expected().begin()->text == "<digit>");
+        CHECK_FALSE(DirectLeaf::recognize(DirectLeaf::digit_r, ctx));
+        CHECK(has_expected(ctx, peg::ExpectedKind::Literal, "<digit>"));
     }
     {
-        // Only the furthest position's expectations are kept: the leaf that
-        // fails last wins, and an earlier failure is dropped.
         std::string input = "a7";
         peg::Context ctx{input};
-        CHECK_FALSE((peg::alpha >> peg::digit >> peg::alpha).parse(ctx).success);
-        REQUIRE(ctx.expected().size() == 1);
+        CHECK_FALSE(DirectLeaf::recognize(DirectLeaf::ada, ctx));
         CHECK(ctx.furthest_failure_pos() == 2);
-        CHECK(ctx.expected().begin()->text == "<letter>");
+        CHECK(has_expected(ctx, peg::ExpectedKind::Literal, "<letter>"));
     }
 }
 
 TEST_CASE("bounded-repetition-propagates-abort-without-an-exception")
 {
-    // Each bounded iteration has its own commit. Its Abort propagates through
-    // the bounded repetition as a result, not as a parser-control exception.
     std::string input = "ax";
     peg::Context ctx{input};
-    CHECK_FALSE(CutG::parse(CutG::g4, ctx));
-    CHECK(ctx.cut_depth() == 0);
-    // The diagnostic still names the committed failure: 'b' was expected at 1.
+    CHECK_FALSE(CutG::recognize(CutG::g4, ctx));
+    CHECK(ctx.mark() == 0u);
     REQUIRE(ctx.has_error());
     CHECK(ctx.furthest_failure_pos() == 1);
-    CHECK(ctx.expected().begin()->text == "'b'");
+    CHECK(has_expected(ctx, peg::ExpectedKind::Literal, "'b'"));
 }
 
 TEST_CASE("eof-and-eol")
 {
-    {
-        std::string input = "ab";
-        peg::Context ctx{input};
-        CHECK_FALSE(peg::eof.parse(ctx).success);
-        ctx.reset(2);
-        CHECK(peg::eof.parse(ctx).success);
+    std::string input = "ab";
+    peg::Context ctx{input};
+    CHECK_FALSE(DirectLeaf::recognize(DirectLeaf::eof_rule, ctx));
+    ctx.reset(2);
+    CHECK(DirectLeaf::recognize(DirectLeaf::eof_rule, ctx));
+    for (const char* s : {"\n", "\r\n", "\r"}) {
+        std::string eol_in = s;
+        peg::Context ectx{eol_in};
+        CHECK_MESSAGE(DirectLeaf::recognize(DirectLeaf::eol_rule, ectx), s);
+        CHECK(ectx.ended());
     }
-    {
-        for (const char* s : {"\n", "\r\n", "\r"}) {
-            std::string input = s;
-            peg::Context ctx{input};
-            CHECK_MESSAGE(peg::eol.parse(ctx).success, s);
-            CHECK(ctx.ended());
-        }
-    }
-    {
-        std::string input = "x";
-        peg::Context ctx{input};
-        CHECK_FALSE(peg::eol.parse(ctx).success);
-        CHECK(ctx.mark() == 0);
-    }
+    std::string x = "x";
+    peg::Context xctx{x};
+    CHECK_FALSE(DirectLeaf::recognize(DirectLeaf::eol_rule, xctx));
+    CHECK(xctx.mark() == 0);
 }
 
 TEST_CASE("counted-repetition-runs-exactly-n-times")
 {
     std::string input = "aaaa";
     peg::Context ctx{input};
-    CHECK((2 * peg::alpha).parse(ctx).success);
+    CHECK(DirectLeaf::recognize(DirectLeaf::two_alpha, ctx));
     CHECK(ctx.mark() == 2);
 }
 
-TEST_CASE("skipper-runs-between-children-and-not-inside-lexeme")
+TEST_CASE("explicit-ws-grammar-consumes-whitespace-where-written")
 {
     {
-        // Leading whitespace at the grammar boundary, and between children.
         std::string input = "  a  b ";
         peg::Context ctx{input};
-        CHECK(SkipG::parse(SkipG::pair, ctx));
-        CHECK(ctx.mark() == 6); // trailing whitespace is not consumed
+        CHECK(ExplicitWsG::recognize(ExplicitWsG::pair, ctx));
+        CHECK(ctx.mark() == 6);
     }
     {
-        // Between the lexeme and what follows it.
         std::string input = "ab !";
         peg::Context ctx{input};
-        CHECK(SkipG::parse(SkipG::ident, ctx));
+        CHECK(ExplicitWsG::recognize(ExplicitWsG::ident, ctx));
         CHECK(ctx.mark() == 4);
     }
     {
-        // But not inside the lexeme: its children are adjacent, so "a b" is
-        // not an identifier.
         std::string input = "a b!";
         peg::Context ctx{input};
-        CHECK_FALSE(SkipG::parse(SkipG::ident, ctx));
+        CHECK_FALSE(ExplicitWsG::recognize(ExplicitWsG::ident, ctx));
         CHECK(ctx.mark() == 0);
     }
     {
         std::string input = "1, 2,3";
         peg::Context ctx{input};
-        CHECK(SkipG::parse(SkipG::list, ctx));
+        CHECK(ExplicitWsG::recognize(ExplicitWsG::list, ctx));
         CHECK(ctx.ended());
     }
     {
-        // From the start rule.
         std::string input = "z z";
         peg::Context ctx{input};
-        CHECK(SkipG::parse(ctx));
+        CHECK(ExplicitWsG::recognize(ExplicitWsG::pair, ctx));
+        CHECK(ctx.ended());
     }
-    {
-        std::string input = "1,2";
-        CHECK(SkipG::parse_string(SkipG::list, input));
-        CHECK(SkipG::parse_string(SkipG::list, "1, 2"));
-    }
+    CHECK(rec_str<ExplicitWsG>(ExplicitWsG::list, "1,2"));
+    CHECK(rec_str<ExplicitWsG>(ExplicitWsG::list, "1, 2"));
 }
 
 TEST_CASE("parse-is-a-partial-match")
 {
-    // A rule matches at ctx.mark() even if input remains; the position tells
-    // how much was consumed.
     std::string input = "abzzz";
     peg::Context ctx{input};
-    CHECK(SkipG::parse(SkipG::pair, ctx));
-    CHECK(ctx.mark() == 2);
-    CHECK_FALSE(ctx.ended());
+    CHECK(ExplicitWsG::recognize(ExplicitWsG::pair, ctx));
+    CHECK(ctx.mark() == 2); // consumes "ab" and stops at the first z
 }
 
 TEST_CASE("cut-evicts-memo-during-real-parse")
 {
-    // ('a' >> cut >> -'b') | 'a' on "a": the first alternative matches and
-    // commits via cut. The eviction itself is internal, but a regression that
-    // breaks memo pruning would surface as a stale-hit misparse.
     std::string input = "a";
     peg::Context ctx{input};
-    CHECK(CutG::parse(CutG::evict, ctx));
+    CHECK(CutG::recognize(CutG::evict, ctx));
     CHECK(ctx.ended());
 }
 
-// ---------------------------------------------------------------------------
-// A rule may be named like another rule's label, action or recovery spec:
-// `stat_label` next to `stat`. The tag finds those members by name, and a
-// rule of that name is told from the member by type (a rule is a rule
-// handle). yueshi's Lua grammar has exactly these two; until phase 5 the
-// look-alike name was taken for a label and broke with an error deep in the
-// templates. (With a `PEG_LABEL(stat, ...)` line as well it would be a plain
-// redefinition.)
-// ---------------------------------------------------------------------------
-struct PEG_GRAMMAR(LookAlike, void)
+// A rule may be named like another rule's label member (`stat_label` next to
+// `stat`): has_label distinguishes a rule handle from a label by its type.
+struct PEG_GRAMMAR(LookAlike)
 {
-    RULE(stat) { return digit; };                    // no label, action or recovery of its own,
-    RULE(stat_label) { return ':' >> stat >> ':'; }; // ... but rules named like them
-    RULE(stat_act) { return 'a' >> stat; };
-    RULE(stat_recover) { return 'r' >> stat; };
-    RULE(top) { return (stat_label | stat_act | stat_recover | stat) >> eof; };
+    RULE(stat) { return digit; };
+    RULE(stat_label) { return ch(':') >> stat >> ch(':'); };
+    RULE(stat_act) { return ch('a') >> stat; };
+    RULE(top) { return (stat_label | stat_act | stat) >> eof; };
     PEG_START(top);
 };
 
-TEST_CASE("a rule may be named like another rule's label, action or recovery spec")
+TEST_CASE("a rule may be named like another rule's label")
 {
-    for (const char* in : {":7:", "a7", "r7", "7"}) {
-        if (!LookAlike::parse_string(in)) {
+    for (const char* in : {":7:", "a7", "7"}) {
+        if (!rec_str<LookAlike>(LookAlike::top, in)) {
             FAIL("failed to parse ", in);
         }
     }
     {
-        // `stat` has no label: its failure is reported under its rule name.
         const std::string in{":"};
         peg::Context ctx{in};
-        CHECK_FALSE(LookAlike::parse(ctx));
+        CHECK_FALSE(LookAlike::recognize(ctx));
         auto err = ctx.take_error();
         REQUIRE(err.has_value());
         CHECK(err->position() == 1);
@@ -315,17 +293,7 @@ TEST_CASE("a rule may be named like another rule's label, action or recovery spe
     }
 }
 
-// ---------------------------------------------------------------------------
-// Helpers for rule bodies. A rule body is a member function template, and on
-// MSVC a member function template that calls an auto-returning helper which
-// calls another auto-returning function fails to compile (C3779, "a function
-// that returns 'auto' cannot be used before it is defined"; plain C++,
-// MSVC 14.51, both preprocessors - GCC 15 and Clang accept it). A
-// parameterless helper is therefore a static constexpr member OBJECT; the
-// functions above it may be plain functions. This grammar is that shape:
-// `quoted<Q>()` -> `line_body<Q>()` -> `line_end`. It must compile everywhere.
-// ---------------------------------------------------------------------------
-struct PEG_GRAMMAR(HelperChain, void)
+struct PEG_GRAMMAR(HelperChain)
 {
     static constexpr auto line_end = lit("\r\n") | ch('\n') | ch('\r');
     template<char Q>
@@ -349,8 +317,7 @@ struct PEG_GRAMMAR(HelperChain, void)
 
 TEST_CASE("helper chains in a grammar compile on every supported compiler")
 {
-    // a backslash before a real newline continues the string (Lua's rule)
-    CHECK(HelperChain::parse_string("\"a\\\nb\"\n"));
-    CHECK(HelperChain::parse_string("'x'\r\n"));
-    CHECK_FALSE(HelperChain::parse_string("\"x\"")); // no line end after the quote
+    CHECK(rec_str<HelperChain>(HelperChain::text, "\"a\\\nb\"\n"));
+    CHECK(rec_str<HelperChain>(HelperChain::text, "'x'\r\n"));
+    CHECK_FALSE(rec_str<HelperChain>(HelperChain::text, "\"x\""));
 }

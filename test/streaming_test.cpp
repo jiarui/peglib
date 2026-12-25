@@ -1,233 +1,230 @@
-// Streaming parse + backtrack-floor eviction end-to-end.
-// Ported from the v1 streaming_test.cpp (the structural cases; the ones that
-// needed actions are covered by reading the tree instead).
-//
-// Contract under test: a parse over a paged FileSource produces a tree
-// identical to the same parse over a contiguous span, even when release_before
-// at the memo's floor evicts the pages holding earlier offsets. Every
-// FileSource case is paired with a span reference parse of the same input.
-// Both Contexts stay alive while the trees are compared: each owns its nodes.
-//
-// Scope semantics reminder:
-//   - cut arms only an explicit lexical commit region.
-//   - release_before follows the lowest reach of every open scope; an armed
-//     commit cannot advance it past an outer scope that can still rewind.
+// Streaming parse on RecognitionTable over paged FileSource: consumption
+// position, sealed entry spans, and typed Reducer values agree with contiguous
+// span reference parses even after cut/release_before evicts earlier pages.
 #include "doctest.h"
 
 #include <string>
+#include <utility>
+#include <vector>
 
 #include "support.hpp"
-#include "peglib/file.h"
+#include <peglib/file.h>
 
-// Two alternatives, each consuming a discriminator token, a run of padding,
-// a cut inside its own commit region, then a tail. The enclosing choice keeps
-// the pages before the cut reachable until the whole alternative succeeds.
-//
-// Tree of a match (I3): the rule node, the alternation, the winning sequence,
-// and the tok node as the sequence's only child - the runs of rng are void,
-// so they produce no node.
-struct PEG_GRAMMAR(Stream, void)
+struct PEG_GRAMMAR(Stream)
 {
-    RULE(line, char)
+    RULE(line)
     {
         return commit(tok('a') >> +rng('p', 'p') >> cut >> +rng('x', 'x')) |
                commit(tok('b') >> +rng('q', 'q') >> cut >> +rng('y', 'y'));
     };
-    // Same shape with NO cut: never evicts. Negative control.
-    RULE(line_nocut, char)
+    RULE(line_nocut)
     {
         return (tok('a') >> +rng('p', 'p') >> +rng('x', 'x')) |
                (tok('b') >> +rng('q', 'q') >> +rng('y', 'y'));
     };
     RULE(word) { return +rng('a', 'a'); };
-    RULE(g) { return commit(word >> cut >> ';') | (word >> ','); };
-    // Same without the cut: the first branch may backtrack over `word`.
-    RULE(g_nocut) { return (word >> ';') | (word >> ','); };
+    RULE(g) { return commit(word >> cut >> ch(';')) | (word >> ch(',')); };
+    RULE(g_nocut) { return (word >> ch(';')) | (word >> ch(',')); };
     PEG_START(line);
 };
 
-// ---------------------------------------------------------------------------
-// Case 1: inner commits over FileSource match the span reference. The outer
-// choice can still rewind, so its start remains the backtracking floor.
-// ---------------------------------------------------------------------------
-TEST_CASE("streaming: inner commits preserve the outer choice's page floor")
+namespace
+{
+struct ParseSummary
+{
+    bool ok{false};
+    std::size_t pos{0};
+    std::vector<std::pair<std::size_t, std::size_t>> child_spans;
+};
+
+template<class Ctx>
+ParseSummary summarize(peg::rule_ref<Stream::line_tag> rule, Ctx& ctx)
+{
+    (void)rule;
+    auto parsed = Stream::parse(Stream::line, ctx);
+    ParseSummary s;
+    s.ok = static_cast<bool>(parsed);
+    s.pos = ctx.mark();
+    if (s.ok) {
+        for (const auto& bi : parsed.root().body()) {
+            if (bi.kind() == peg::BodyItemKind::child) {
+                const auto cv = parsed.table().view(bi.child_ref());
+                s.child_spans.emplace_back(cv.source_begin(), cv.source_end());
+            }
+        }
+    }
+    return s;
+}
+
+template<class Ctx>
+ParseSummary summarize_rule(peg::rule_ref<Stream::line_nocut_tag> rule, Ctx& ctx)
+{
+    auto parsed = Stream::parse(rule, ctx);
+    ParseSummary s;
+    s.ok = static_cast<bool>(parsed);
+    s.pos = ctx.mark();
+    return s;
+}
+
+template<class Ctx>
+ParseSummary summarize_g(peg::rule_ref<Stream::g_tag> rule, Ctx& ctx)
+{
+    auto parsed = Stream::parse(rule, ctx);
+    ParseSummary s;
+    s.ok = static_cast<bool>(parsed);
+    s.pos = ctx.mark();
+    return s;
+}
+
+template<class Ctx>
+ParseSummary summarize_gn(peg::rule_ref<Stream::g_nocut_tag> rule, Ctx& ctx)
+{
+    auto parsed = Stream::parse(rule, ctx);
+    ParseSummary s;
+    s.ok = static_cast<bool>(parsed);
+    s.pos = ctx.mark();
+    return s;
+}
+} // namespace
+
+TEST_CASE("streaming: inner commits over FileSource match the span reference")
 {
     for (const std::string& input : {std::string("appppxxxxx"), std::string("bqqqqyyyyy")}) {
-        v2test::Parsed<Stream> ref{Stream::line, input};
-        REQUIRE(ref.t != nullptr);
+        std::string span_in = input;
+        peg::Context ref_ctx{span_in};
+        const ParseSummary ref = summarize(Stream::line, ref_ctx);
+        CHECK(ref.ok);
         CHECK(ref.pos == input.size());
 
-        // FileSource with PageSize=4: cut@5 cannot release [0,4) while the
-        // enclosing alternative can still rewind to offset zero.
         v2test::TmpFile tmp{"streaming_case1.tmp", input};
         auto ctx = peg::from_file<char, 4>(tmp.path);
-        peg::TreeNode* tree = Stream::parse_tree(Stream::line, ctx);
-        REQUIRE(tree != nullptr);
-        CHECK(ctx.mark() == input.size());
-        // The rule node wraps the alternation that wraps the winning branch.
-        CHECK(v2test::trees_equal(ref.t, tree));
-        CHECK(v2test::tree_to_string(tree) == v2test::tree_to_string(ref.t));
+        const ParseSummary got = summarize(Stream::line, ctx);
+        CHECK(got.ok == ref.ok);
+        CHECK(got.pos == ref.pos);
+        CHECK(got.child_spans == ref.child_spans);
     }
 }
 
-// ---------------------------------------------------------------------------
-// Case 2: small-page stress. PageSize=8 over an 80-element input amplifies
-// the disk re-read path. Inner cuts still cannot evict across the outer choice.
-// ---------------------------------------------------------------------------
 TEST_CASE("streaming: small-page stress across inner commits stays equivalent")
 {
     const std::string padding(39, 'p');
     const std::string tail(40, 'x');
-    const std::string input = "a" + padding + tail; // 80 chars, cut@40
+    const std::string input = "a" + padding + tail;
 
-    v2test::Parsed<Stream> ref{Stream::line, input};
-    REQUIRE(ref.t != nullptr);
-    CHECK(ref.pos == input.size());
+    std::string span_in = input;
+    peg::Context ref_ctx{span_in};
+    const ParseSummary ref = summarize(Stream::line, ref_ctx);
+    CHECK(ref.ok);
 
     v2test::TmpFile tmp{"streaming_case2.tmp", input};
     auto ctx = peg::from_file<char, 8>(tmp.path);
-    peg::TreeNode* tree = Stream::parse_tree(Stream::line, ctx);
-    REQUIRE(tree != nullptr);
-    CHECK(ctx.mark() == input.size());
-    CHECK(v2test::trees_equal(ref.t, tree));
-}
-
-// ---------------------------------------------------------------------------
-// Case 3: a captured token remains readable after an inner commit. The token
-// at offset zero survives in the final tree; reading it through ctx.at() works
-// whether its page is still resident or has to be fetched again.
-// ---------------------------------------------------------------------------
-TEST_CASE("streaming: tok capture remains readable after an inner commit")
-{
-    const std::string input = "appppxxxxx"; // cut@5, with an outer backtrack floor at zero
-
-    v2test::Parsed<Stream> ref{Stream::line, input};
-    REQUIRE(ref.t != nullptr);
-    CHECK(ref.pos == input.size());
-    REQUIRE(ref.t->children.size() == 1);
-    REQUIRE(ref.t->children[0]->children.size() == 1); // the winning sequence
-    const peg::TreeNode* branch = ref.t->children[0]->children[0];
-    REQUIRE(branch->children.size() == 1); // tok('a') is all the sequence contributes
-    CHECK(branch->children[0]->start == 0);
-
-    v2test::TmpFile tmp{"streaming_case3.tmp", input};
-    auto ctx = peg::from_file<char, 4>(tmp.path);
-    peg::TreeNode* tree = Stream::parse_tree(Stream::line, ctx);
-    REQUIRE(tree != nullptr);
-    REQUIRE(v2test::trees_equal(ref.t, tree));
-    const peg::TreeNode* tok = tree->children[0]->children[0]->children[0];
-    CHECK(tok->start == 0);
-    CHECK(tok->end == 1);
-    CHECK(ctx.at(tok->start) == 'a'); // the tree remains readable from the source
+    const ParseSummary got = summarize(Stream::line, ctx);
+    CHECK(got.ok == ref.ok);
+    CHECK(got.pos == ref.pos);
+    CHECK(ctx.at(0) == 'a');
     CHECK(ctx.slice(0, 1) == "a");
 }
 
-// ---------------------------------------------------------------------------
-// Case 4: no-cut control. Both parses must match the span reference. If the
-// commit cases failed but this passed, the difference would be in commit and
-// floor handling rather than in the paged reader itself.
-// ---------------------------------------------------------------------------
+TEST_CASE("streaming: tok capture remains readable after an inner commit")
+{
+    const std::string input = "appppxxxxx";
+    v2test::TmpFile tmp{"streaming_case3.tmp", input};
+    auto ctx = peg::from_file<char, 4>(tmp.path);
+    CHECK(Stream::recognize(Stream::line, ctx));
+    CHECK(ctx.mark() == input.size());
+    CHECK(ctx.at(0) == 'a');
+    CHECK(ctx.slice(0, 1) == "a");
+}
+
 TEST_CASE("streaming: no-cut control is equivalent to the span reference")
 {
     for (const std::string& input : {std::string("appppxxxxx"), std::string("bqqqqyyyyy")}) {
-        v2test::Parsed<Stream> ref{Stream::line_nocut, input};
-        REQUIRE(ref.t != nullptr);
-        CHECK(ref.pos == input.size());
+        std::string span_in = input;
+        peg::Context ref_ctx{span_in};
+        const ParseSummary ref = summarize_rule(Stream::line_nocut, ref_ctx);
+        CHECK(ref.ok);
 
         v2test::TmpFile tmp{"streaming_case4.tmp", input};
         auto ctx = peg::from_file<char, 4>(tmp.path);
-        peg::TreeNode* tree = Stream::parse_tree(Stream::line_nocut, ctx);
-        REQUIRE(tree != nullptr);
-        CHECK(ctx.mark() == input.size());
-        CHECK(v2test::trees_equal(ref.t, tree));
+        const ParseSummary got = summarize_rule(Stream::line_nocut, ctx);
+        CHECK(got.ok == ref.ok);
+        CHECK(got.pos == ref.pos);
     }
 }
 
-// ---------------------------------------------------------------------------
-// Case 5: an inner commit on FileSource. The first alternative consumes
-// "word" greedily, commits via cut, then matches the terminator. The outer
-// choice can still rewind over "word", so neither its memo entries nor its
-// pages are dead at that cut. Re-parsing may hit the memo or read pages again.
-// ---------------------------------------------------------------------------
 TEST_CASE("streaming: inner commit and re-parse are equivalent on FileSource")
 {
-    const std::string input = "aaaaaaaa;"; // 8 'a's + ';', cut@8
+    const std::string input = "aaaaaaaa;";
 
-    v2test::Parsed<Stream> ref{Stream::g, input};
-    REQUIRE(ref.t != nullptr);
-    CHECK(ref.pos == input.size());
+    std::string span_in = input;
+    peg::Context ref_ctx{span_in};
+    const ParseSummary ref = summarize_g(Stream::g, ref_ctx);
+    CHECK(ref.ok);
 
     v2test::TmpFile tmp{"streaming_case5.tmp", input};
     auto ctx = peg::from_file<char, 4>(tmp.path);
-    peg::TreeNode* tree = Stream::parse_tree(Stream::g, ctx);
-    REQUIRE(tree != nullptr);
-    CHECK(ctx.mark() == input.size());
-    CHECK(v2test::trees_equal(ref.t, tree));
+    const ParseSummary got = summarize_g(Stream::g, ctx);
+    CHECK(got.ok == ref.ok);
+    CHECK(got.pos == ref.pos);
 
-    // Re-parsing from before the cut still gives the same answer. With no
-    // scope open the floor is the position itself, so nothing is dead:
-    // `word` is found in the memo if the lazy sweep has not taken it yet and
-    // parsed again if it has, either way reading the pages released before
-    // the cut back from disk.
     ctx.reset(0);
-    CHECK(Stream::parse(Stream::word, ctx));
+    CHECK(Stream::recognize(Stream::word, ctx));
     CHECK(ctx.mark() == 8);
     ctx.reset(0);
-    peg::TreeNode* again = Stream::parse_tree(Stream::g, ctx);
-    REQUIRE(again != nullptr);
-    CHECK(v2test::trees_equal(tree, again));
+    CHECK(Stream::recognize(Stream::g, ctx));
+    CHECK(ctx.mark() == input.size());
 }
 
-// ---------------------------------------------------------------------------
-// Case 6: backtracking across an evicted page. The first alternative consumes
-// "word" and fails on ';' *without* a cut, so the second one re-reads the
-// same positions - through evicted-or-not pages, with memo entries intact.
-// ---------------------------------------------------------------------------
 TEST_CASE("streaming: backtracking over a FileSource re-reads consistently")
 {
-    const std::string input = "aaaaaaa,"; // 7 'a's + ','
-    v2test::Parsed<Stream> ref{Stream::g_nocut, input};
-    REQUIRE(ref.t != nullptr);
-    CHECK(ref.pos == input.size());
+    const std::string input = "aaaaaaa,";
+    std::string span_in = input;
+    peg::Context ref_ctx{span_in};
+    const ParseSummary ref = summarize_gn(Stream::g_nocut, ref_ctx);
+    CHECK(ref.ok);
 
     v2test::TmpFile tmp{"streaming_case6.tmp", input};
     auto ctx = peg::from_file<char, 4>(tmp.path);
-    peg::TreeNode* tree = Stream::parse_tree(Stream::g_nocut, ctx);
-    REQUIRE(tree != nullptr);
-    CHECK(ctx.mark() == input.size());
-    CHECK(v2test::trees_equal(ref.t, tree));
+    const ParseSummary got = summarize_gn(Stream::g_nocut, ctx);
+    CHECK(got.ok == ref.ok);
+    CHECK(got.pos == ref.pos);
 }
 
-// ---------------------------------------------------------------------------
-// Case 7: values. The fold reads every captured element of the final tree
-// after the parse - i.e. after the cut released the pages those elements lie
-// in. tok yields the element through ctx.at(), which re-reads from the file.
-// ---------------------------------------------------------------------------
-struct PEG_GRAMMAR(StreamVals, std::vector<char>)
+struct PEG_GRAMMAR(StreamVals)
 {
     RULE(line) { return commit(tok('a') >> +tok(rng('p', 'p')) >> cut >> +tok(rng('x', 'x'))); };
-    ACT(line) = [](auto&, peg::Span, char first, std::vector<char> padding, std::vector<char> tail)
-        -> std::vector<char> {
-        std::vector<char> out{first};
-        out.insert(out.end(), padding.begin(), padding.end());
-        out.insert(out.end(), tail.begin(), tail.end());
-        return out;
-    };
     PEG_START(line);
 };
 
-TEST_CASE("streaming: values are read back from evicted pages")
+struct StreamValsActions
 {
-    // 80 elements, cut@40, pages of 8: [0,40) is released before the fold.
-    const std::string input = "a" + std::string(39, 'p') + std::string(40, 'x');
+    struct R
+    {
+        using result_type = std::vector<char>;
+        std::vector<char>
+        operator()(peg::Span, char first, std::vector<char> padding, std::vector<char> tail) const
+        {
+            std::vector<char> out{first};
+            out.insert(out.end(), padding.begin(), padding.end());
+            out.insert(out.end(), tail.begin(), tail.end());
+            return out;
+        }
+    };
+    R reducer(StreamVals::line_tag) { return {}; }
+};
 
-    const std::string owned{input};
+TEST_CASE("streaming: values are read back from evicted pages by typed Reducers")
+{
+    const std::string input = "a" + std::string(39, 'p') + std::string(40, 'x');
+    StreamValsActions actions;
+
+    std::string owned = input;
     peg::Context span_ctx{owned};
-    auto want = StreamVals::parse_ast(StreamVals::line, span_ctx);
+    auto want = StreamVals::parse(span_ctx, actions);
 
     v2test::TmpFile tmp{"streaming_case7.tmp", input};
     auto ctx = peg::from_file<char, 8>(tmp.path);
-    auto got = StreamVals::parse_ast(StreamVals::line, ctx);
+    auto got = StreamVals::parse(ctx, actions);
     REQUIRE(got.has_value());
     REQUIRE(want.has_value());
     CHECK(*got == *want);

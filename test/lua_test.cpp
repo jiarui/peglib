@@ -3,9 +3,6 @@
 //
 // The lexer is a grammar whose result type is Token and which parses the
 // whole input at once. Whitespace, line breaks and comments are rules with a
-// void body and no ACT: they yield a default Token (id == -1, the "no token"
-// sentinel), and the lexer's action drops those. What v1 did with on_match
-// hooks writing into a member buffer is an ACT here; the keyword table and
 // the numeral conversions live in actions. A bad escape throws from its
 // action, where v1 noted it down for later.
 //
@@ -16,7 +13,6 @@
 // the one that hit MSVC's C1202 while children still lived in std::tuple
 // (DESIGN.md 4.5).
 //
-// The grammar subset is v1's with one line added: PEG_SKIPPER(space), so
 // its statements can be written with spaces in them.
 #include "doctest.h"
 
@@ -289,20 +285,15 @@ std::string text_of(const Token& t)
 
 } // namespace
 
-// The lexer. An unterminated short string has an explicit commit after its
-// opening quote; the other token branches need no trailing cut.
-struct PEG_GRAMMAR(LuaLex, Token)
+// The lexer. `ws`/`linebreak`/`comment` carry Token anchors and yield
+// Token{} (id TK_NONE == -1) through transparent_zero; the lexer Reducer drops them.
+struct PEG_GRAMMAR(LuaLex)
 {
-    RULE(ws) { return +set(" \t\n\v\f\r"); };
-    RULE(linebreak) { return eol; };
-    RULE(comment) { return lit("--") >> *(!eol >> any) >> (eol | eof); };
-    RULE(names) { return lexeme(pred(is_name_start) >> *pred(is_name_char)); };
-    ACT(names) = [](auto& c, peg::Span sp) -> Token {
-        return keyword_or_name(c.slice(sp));
-    };
-    // Parts of a token that are no token of their own are expressions, not
-    // rules: a rule has the grammar's result type. As member functions they
-    // see every rule handle.
+    RULE(ws, Token) { return +set(" \t\n\v\f\r"); };
+    RULE(linebreak, Token) { return eol; };
+    RULE(comment, Token) { return lit("--") >> *(!eol >> any) >> (eol | eof); };
+    RULE(names, Token) { return pred(is_name_start) >> *pred(is_name_char); };
+
     static constexpr auto decimal() { return -(ch('+') | '-') >> +digit; }
     static constexpr auto fractional()
     {
@@ -310,39 +301,30 @@ struct PEG_GRAMMAR(LuaLex, Token)
     }
     static constexpr auto hexadecimal()
     {
-        return ch('0') >> (ch('x') | 'X') >> +xdigit >> -(ch('.') >> +xdigit) >>
-               -((ch('p') | 'P') >> decimal());
+        return ch('0') >> (ch('x') | ch('X')) >> +xdigit >> -(ch('.') >> +xdigit) >>
+               -((ch('p') | ch('P')) >> decimal());
     }
-    RULE(numeral)
+    RULE(numeral, Token)
     {
-        return lexeme(hexadecimal() |
-                      ((fractional() | decimal()) >> -((ch('e') | 'E') >> decimal())));
+        return hexadecimal() | ((fractional() | decimal()) >> -((ch('e') | ch('E')) >> decimal()));
     };
-    ACT(numeral) = [](auto& c, peg::Span sp) -> Token {
-        return numeral_token(c.slice(sp));
-    };
+
     static constexpr auto dec_escape()
     {
         return (digit >> digit >> digit) | (digit >> digit) | digit;
     }
-    // \z skips the whitespace that follows it, if any.
     static constexpr auto escape()
     {
         return ch('\\') >>
                (set("abfnrtv\\'\"") | (lit("z") >> *set(" \t\n\v\f\r")) | dec_escape() |
-                (lit("x") >> xdigit >> xdigit) | (lit("u") >> ch('{') >> +xdigit >> '}'));
+                (lit("x") >> xdigit >> xdigit) | (lit("u") >> ch('{') >> +xdigit >> ch('}')));
     }
     static constexpr auto string_content() { return pred(is_string_char); }
-    RULE(string_literal)
+    RULE(string_literal, Token)
     {
-        return lexeme(commit(ch('\'') >> cut >> *(string_content() | escape()) >> ch('\'')));
+        return commit(ch('\'') >> cut >> *(string_content() | escape()) >> ch('\''));
     };
-    ACT(string_literal) = [](auto& c, peg::Span sp) -> Token {
-        const std::string body = c.slice(sp);
-        return Token{TokenID::TK_STRING,
-                     lua_unescape(std::string_view{body}.substr(1, body.size() - 2))};
-    };
-    RULE(ops)
+    RULE(ops, Token)
     {
         return lit("//") | lit("...") | lit("==") | lit(">=") | lit("<=") | lit("~=") | lit("<<") |
                lit(">>") | lit("::") | ch('+') | ch('-') | ch('*') | ch('/') | ch('%') | ch('^') |
@@ -350,22 +332,72 @@ struct PEG_GRAMMAR(LuaLex, Token)
                ch(',') | ch(';') | ch('.') | ch('[') | ch(']') | ch('{') | ch('}') | ch('(') |
                ch(')');
     };
-    ACT(ops) = [](auto& c, peg::Span sp) -> Token {
-        const std::string s = c.slice(sp);
-        if (s.size() == 1) {
-            return Token{static_cast<TokenID>(s[0])}; // a single character is its own id
-        }
-        return Token{lookup(operators, s, TokenID::TK_NONE)};
+    RULE(token, Token)
+    {
+        return names | numeral | string_literal | comment | ops | ws | linebreak;
     };
-    RULE(token) { return names | numeral | string_literal | comment | ops | ws | linebreak; };
     RULE(lexer, std::vector<Token>) { return +token >> eof; };
-    ACT(lexer) = [](auto&, peg::Span, std::vector<Token> v) -> std::vector<Token> {
-        v.erase(std::remove_if(
-                    v.begin(), v.end(), [](const Token& t) { return t.id == TokenID::TK_NONE; }),
-                v.end());
-        return v;
-    };
     PEG_START(lexer);
+};
+
+struct LuaLexActions
+{
+    const peg::Context<char>* input;
+
+    struct NameR
+    {
+        using result_type = Token;
+        const peg::Context<char>* input;
+        Token operator()(peg::Span sp) const { return keyword_or_name(input->slice(sp)); }
+    };
+    struct NumR
+    {
+        using result_type = Token;
+        const peg::Context<char>* input;
+        Token operator()(peg::Span sp) const { return numeral_token(input->slice(sp)); }
+    };
+    struct StrR
+    {
+        using result_type = Token;
+        const peg::Context<char>* input;
+        Token operator()(peg::Span sp) const
+        {
+            const std::string body = input->slice(sp);
+            return Token{TokenID::TK_STRING,
+                         lua_unescape(std::string_view{body}.substr(1, body.size() - 2))};
+        }
+    };
+    struct OpsR
+    {
+        using result_type = Token;
+        const peg::Context<char>* input;
+        Token operator()(peg::Span sp) const
+        {
+            const std::string s = input->slice(sp);
+            if (s.size() == 1) {
+                return Token{static_cast<TokenID>(s[0])};
+            }
+            return Token{lookup(operators, s, TokenID::TK_NONE)};
+        }
+    };
+    struct LexerR
+    {
+        using result_type = std::vector<Token>;
+        std::vector<Token> operator()(peg::Span, std::vector<Token> v) const
+        {
+            v.erase(std::remove_if(v.begin(),
+                                   v.end(),
+                                   [](const Token& t) { return t.id == TokenID::TK_NONE; }),
+                    v.end());
+            return v;
+        }
+    };
+
+    NameR reducer(LuaLex::names_tag) { return {input}; }
+    NumR reducer(LuaLex::numeral_tag) { return {input}; }
+    StrR reducer(LuaLex::string_literal_tag) { return {input}; }
+    OpsR reducer(LuaLex::ops_tag) { return {input}; }
+    LexerR reducer(LuaLex::lexer_tag) { return {}; }
 };
 
 namespace
@@ -376,7 +408,8 @@ std::vector<Token> lex_all(std::string_view in)
 {
     const std::string input{in};
     peg::Context ctx{input};
-    auto tokens = LuaLex::parse_ast(ctx);
+    LuaLexActions actions{&ctx};
+    auto tokens = LuaLex::parse(ctx, actions);
     return tokens.has_value() ? std::move(*tokens) : std::vector<Token>{};
 }
 
@@ -515,14 +548,18 @@ TEST_CASE("lua-lex-string")
     {
         const std::string in{"'abc"};
         peg::Context ctx{in};
-        CHECK_FALSE(LuaLex::parse_ast(ctx).has_value());
+        LuaLexActions actions{&ctx};
+        CHECK_FALSE(LuaLex::parse(ctx, actions).has_value());
         CHECK(ctx.take_error().has_value());
     }
     // An escape out of range throws from the action.
     {
         const std::string in{"x '\\256' y"};
         peg::Context ctx{in};
-        CHECK(v2test::throws<std::runtime_error>([&] { (void)LuaLex::parse_ast(ctx); }));
+        CHECK(v2test::throws<std::runtime_error>([&] {
+            LuaLexActions actions{&ctx};
+            (void)LuaLex::parse(ctx, actions);
+        }));
     }
 }
 
@@ -572,72 +609,80 @@ TEST_CASE("lua-lex-tokens")
 
 // ---------------------------------------------------------------------------
 // A subset of the Lua grammar over characters, as v1's lua.cpp had it: names
-// are 'a', strings are "hello", numerals are 10. Structure only. The skipper
-// is the one thing v2 adds in a line (v1 threaded no spaces at all).
+// is replaced by explicit space rules.
 // ---------------------------------------------------------------------------
-struct PEG_GRAMMAR(LuaToy, void)
+struct PEG_GRAMMAR(LuaToy)
 {
-    RULE(space) { return +set(" \t\n\r"); };
-    RULE(Name) { return ch('a'); };
-    RULE(LiteralString) { return lit("\"hello\""); };
-    RULE(Numeral) { return lit("10"); };
-    RULE(unop) { return ch('-') | lit("not") | ch('#') | ch('~'); };
-    RULE(binop) { return lit("//") | ch('+'); };
-    RULE(fieldsep) { return ch(',') | ch(';'); };
+    RULE(space) { return *set(" \t\n\r"); };
+    template<class E>
+    static constexpr auto T(E e)
+    {
+        return e >> space;
+    }
+    RULE(Name) { return T(ch('a')); };
+    RULE(LiteralString) { return T(lit("\"hello\"")); };
+    RULE(Numeral) { return T(lit("10")); };
+    RULE(unop) { return T(ch('-')) | T(lit("not")) | T(ch('#')) | T(ch('~')); };
+    RULE(binop) { return T(lit("//")) | T(ch('+')); };
+    RULE(fieldsep) { return T(ch(',')) | T(ch(';')); };
     RULE(field)
     {
-        return (ch('[') >> expr >> ch(']') >> ch('=') >> expr) | (Name >> ch('=') >> expr) | expr;
+        return (T(ch('[')) >> expr >> T(ch(']')) >> T(ch('=')) >> expr) |
+               (Name >> T(ch('=')) >> expr) | expr;
     };
     RULE(fieldlist) { return field >> *(fieldsep >> field) >> -fieldsep; };
-    RULE(tableconstructor) { return ch('{') >> -fieldlist >> ch('}'); };
-    RULE(namelist) { return Name >> *(ch(',') >> Name); };
-    RULE(parlist) { return namelist >> (-(ch(',') >> lit("...")) | lit("...")); };
-    RULE(retstat) { return lit("return") >> -explist >> ch(';'); };
+    RULE(tableconstructor) { return T(ch('{')) >> -fieldlist >> T(ch('}')); };
+    RULE(namelist) { return Name >> *(T(ch(',')) >> Name); };
+    RULE(parlist) { return namelist >> (-(T(ch(',')) >> T(lit("..."))) | T(lit("..."))); };
+    RULE(retstat) { return T(lit("return")) >> -explist >> T(ch(';')); };
     RULE(block) { return *stat_rule >> -retstat; };
-    RULE(funcbody) { return ch('(') >> -parlist >> ch(')') >> block >> lit("end"); };
-    RULE(functiondef) { return lit("function") >> funcbody; };
-    RULE(explist) { return expr >> *(ch(',') >> expr); };
-    RULE(args) { return (ch('(') >> -explist >> ch(')')) | tableconstructor | LiteralString; };
-    RULE(functioncall) { return (prefixexp >> args) | (prefixexp >> ch(':') >> Name >> args); };
+    RULE(funcbody) { return T(ch('(')) >> -parlist >> T(ch(')')) >> block >> T(lit("end")); };
+    RULE(functiondef) { return T(lit("function")) >> funcbody; };
+    RULE(explist) { return expr >> *(T(ch(',')) >> expr); };
+    RULE(args)
+    {
+        return (T(ch('(')) >> -explist >> T(ch(')'))) | tableconstructor | LiteralString;
+    };
+    RULE(functioncall) { return (prefixexp >> args) | (prefixexp >> T(ch(':')) >> Name >> args); };
     RULE(var)
     {
-        return Name | (prefixexp >> ch('[') >> expr >> ch(']')) | (prefixexp >> ch('.') >> Name);
+        return Name | (prefixexp >> T(ch('[')) >> expr >> T(ch(']'))) |
+               (prefixexp >> T(ch('.')) >> Name);
     };
-    RULE(prefixexp) { return var | functioncall | (ch('(') >> expr >> ch(')')); };
-    RULE(varlist) { return var >> *(ch(',') >> var); };
-    RULE(funcname) { return Name >> *(ch('.') >> Name) >> -(ch(':') >> Name); };
-    RULE(label) { return lit("::") >> Name >> lit("::"); };
-    RULE(attrib) { return -(ch('<') >> Name >> ch('.')); };
-    RULE(attnamlist) { return Name >> attrib >> *(ch(',') >> Name >> attrib); };
-    // `stat` is a function of the Windows CRT; the rule is stat_rule, as in v1.
+    RULE(prefixexp) { return var | functioncall | (T(ch('(')) >> expr >> T(ch(')'))); };
+    RULE(varlist) { return var >> *(T(ch(',')) >> var); };
+    RULE(funcname) { return Name >> *(T(ch('.')) >> Name) >> -(T(ch(':')) >> Name); };
+    RULE(label) { return T(lit("::")) >> Name >> T(lit("::")); };
+    RULE(attrib) { return -(T(ch('<')) >> Name >> T(ch('.'))); };
+    RULE(attnamlist) { return Name >> attrib >> *(T(ch(',')) >> Name >> attrib); };
     RULE(stat_rule)
     {
-        return ch(';') | (varlist >> ch('=') >> explist) | functioncall | label | lit("break") |
-               (lit("goto") >> Name) | (lit("do") >> block >> lit("end")) |
-               (lit("while") >> expr >> lit("do") >> block >> lit("end")) |
-               (lit("repeat") >> block >> lit("until") >> expr) |
-               (lit("if") >> expr >> lit("then") >> block >>
-                *(lit("elseif") >> expr >> lit("then") >> block) >> -(lit("else") >> block) >>
-                lit("end")) |
-               (lit("for") >> Name >> ch('=') >> expr >> ch(',') >> expr >> -(ch(',') >> expr) >>
-                lit("do") >> block >> lit("end")) |
-               (lit("for") >> namelist >> lit("in") >> explist >> lit("do") >> block >>
-                lit("end")) |
-               (lit("function") >> funcname >> funcbody) |
-               (lit("local") >> lit("function") >> Name >> funcbody) |
-               (lit("local") >> attnamlist >> -(ch('-') >> explist));
+        return T(ch(';')) | (varlist >> T(ch('=')) >> explist) | functioncall | label |
+               T(lit("break")) | (T(lit("goto")) >> Name) |
+               (T(lit("do")) >> block >> T(lit("end"))) |
+               (T(lit("while")) >> expr >> T(lit("do")) >> block >> T(lit("end"))) |
+               (T(lit("repeat")) >> block >> T(lit("until")) >> expr) |
+               (T(lit("if")) >> expr >> T(lit("then")) >> block >>
+                *(T(lit("elseif")) >> expr >> T(lit("then")) >> block) >>
+                -(T(lit("else")) >> block) >> T(lit("end"))) |
+               (T(lit("for")) >> Name >> T(ch('=')) >> expr >> T(ch(',')) >> expr >>
+                -(T(ch(',')) >> expr) >> T(lit("do")) >> block >> T(lit("end"))) |
+               (T(lit("for")) >> namelist >> T(lit("in")) >> explist >> T(lit("do")) >> block >>
+                T(lit("end"))) |
+               (T(lit("function")) >> funcname >> funcbody) |
+               (T(lit("local")) >> T(lit("function")) >> Name >> funcbody) |
+               (T(lit("local")) >> attnamlist >> -(T(ch('-')) >> explist));
     };
-    RULE(chunk) { return block; };
+    RULE(chunk) { return space >> block; };
     RULE(expr)
     {
-        return lit("nil") | lit("false") | lit("true") | lit("...") | functiondef | prefixexp |
-               tableconstructor | (expr >> binop >> expr) | (unop >> expr) | Numeral |
+        return T(lit("nil")) | T(lit("false")) | T(lit("true")) | T(lit("...")) | functiondef |
+               prefixexp | tableconstructor | (expr >> binop >> expr) | (unop >> expr) | Numeral |
                LiteralString;
     };
     RULE(expr1) { return (expr1 >> binop >> expr1) | Numeral; };
-    RULE(aaaa) { return lit("abc"); };
-    RULE(bbbb) { return lit("abb") | aaaa; };
-    PEG_SKIPPER(space);
+    RULE(aaaa) { return T(lit("abc")); };
+    RULE(bbbb) { return T(lit("abb")) | aaaa; };
     PEG_START(chunk);
 };
 
@@ -650,7 +695,7 @@ bool whole(peg::rule_ref<Tag> rule, std::string_view in)
 {
     const std::string input{in};
     peg::Context ctx{input};
-    return LuaToy::parse(rule, ctx) && ctx.ended();
+    return LuaToy::recognize(rule, ctx) && ctx.ended();
 }
 
 } // namespace
@@ -660,7 +705,9 @@ TEST_CASE("lua-toy: unary operators")
     for (std::string_view in : {"-", "not", "#", "~"}) {
         CHECK(whole(LuaToy::unop, in));
     }
-    CHECK_FALSE(LuaToy::parse_string(LuaToy::unop, "+"));
+    const std::string plus{"+"};
+    peg::Context pctx{plus};
+    CHECK_FALSE(LuaToy::recognize(LuaToy::unop, pctx));
 }
 
 TEST_CASE("lua-toy: expressions")
@@ -673,10 +720,13 @@ TEST_CASE("lua-toy: expressions")
     CHECK(whole(LuaToy::expr, "-10"));
     CHECK(whole(LuaToy::expr, "(10+10)"));
     // A partial match is a match: parse() does not ask for the end of input.
-    CHECK(LuaToy::parse_string(LuaToy::expr, "10+"));
+    const std::string ten{"10+"};
+    peg::Context tctx{ten};
+    CHECK(LuaToy::recognize(LuaToy::expr, tctx));
+    CHECK(tctx.mark() == 2u);
 }
 
-TEST_CASE("lua-toy: statements, the skipper between their tokens")
+TEST_CASE("lua-toy: statements with explicit space rules")
 {
     for (std::string_view in : {"a=10+10+10",
                                 "a=10;",
@@ -697,5 +747,32 @@ TEST_CASE("lua-toy: a keyword or a name, and the left-recursive loop")
     CHECK(dot.find("\"expr\" -> \"expr\";\n") != std::string::npos); // the left-recursive branch
     CHECK(dot.find("\"chunk\" [peripheries=2];\n") != std::string::npos);
     CHECK(dot.find("\"stat_rule\" -> \"expr\";\n") != std::string::npos);
-    CHECK(dot.find("\"chunk\" -> \"space\" [style=dashed];\n") != std::string::npos); // the skipper
+    CHECK(dot.find("\"chunk\" -> \"space\";\n") != std::string::npos); // explicit space rule
+    CHECK(dot.find("style=dashed") == std::string::npos);
+}
+
+TEST_CASE("lua-toy: LR expr1 reduces to typed value and left-associative tree")
+{
+    struct E1Actions
+    {
+        struct NumR
+        {
+            using result_type = int;
+            int operator()(peg::Span) const { return 10; }
+        };
+        struct E1R
+        {
+            using result_type = int;
+            int operator()(peg::Span, int a, int b) const { return a + b; }
+        };
+        NumR reducer(LuaToy::Numeral_tag) { return {}; }
+        E1R reducer(LuaToy::expr1_tag) { return {}; }
+    };
+    const std::string in{"10 + 10 + 10"};
+    peg::Context ctx{in};
+    E1Actions actions;
+    auto v = LuaToy::parse(LuaToy::expr1, ctx, actions);
+    REQUIRE(v.has_value());
+    CHECK(*v == 30);
+    CHECK(ctx.mark() == in.size());
 }

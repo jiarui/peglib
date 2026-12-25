@@ -272,13 +272,12 @@ struct FreshTagList<typelist<H, T...>, SeenL>
 {
 private:
     static constexpr bool dup = detail::ListContains<H, SeenL>::value;
-    using next_seen = std::conditional_t<
-        dup, SeenL, detail::concat_two_t<SeenL, detail::typelist<H>>>;
+    using next_seen =
+        std::conditional_t<dup, SeenL, detail::concat_two_t<SeenL, detail::typelist<H>>>;
     using rest = typename FreshTagList<detail::typelist<T...>, next_seen>::type;
 
 public:
-    using type = std::conditional_t<
-        dup, rest, detail::concat_two_t<detail::typelist<H>, rest>>;
+    using type = std::conditional_t<dup, rest, detail::concat_two_t<detail::typelist<H>, rest>>;
 };
 
 template<class G, class QueueL, class SeenL>

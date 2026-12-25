@@ -247,7 +247,7 @@ RunResult run_rec(CtxT& input, RecognitionTable& table)
 // Leaf rules, positions, non-zero starts, Build vs Drop
 // ===========================================================================
 
-struct LeafGrammar : peg::recognition_grammar<LeafGrammar>
+struct LeafGrammar : peg::grammar<LeafGrammar>
 {
     RULE(p_pred)
     {
@@ -396,7 +396,7 @@ TEST_CASE("recognition core: leaves match/fail at start, mid and EOF and non-zer
 // Repetition, optional, times and zero-width loops
 // ===========================================================================
 
-struct RepGrammar : peg::recognition_grammar<RepGrammar>
+struct RepGrammar : peg::grammar<RepGrammar>
 {
     RULE(star_zero) { return *eps; };
     RULE(star_var) { return *(tok(digit) >> ch(',')); };
@@ -405,39 +405,13 @@ struct RepGrammar : peg::recognition_grammar<RepGrammar>
     RULE(times_n) { return (std::size_t{3} * ch('a')) >> (std::size_t{0} * ch('b')) >> eof; };
     RULE(plus_one) { return +ch('a'); };
     RULE(group_var) { return +((ch('a') >> -ch('b')) | ch('c')); };
-    PEG_START(star_one);
-};
-
-struct PLegacy : peg::grammar<PLegacy, void>
-{
-    RULE(star_zero) { return *eps; };
-    ACT(star_zero) = [](auto&&...) {
-    };
-    RULE(star_var) { return *(tok(digit) >> ch(',')); };
-    ACT(star_var) = [](auto&&...) {
-    };
-    RULE(star_one) { return *tok(digit); };
-    ACT(star_one) = [](auto&&...) {
-    };
-    RULE(opt_one) { return -ch('a') >> -tok(digit); };
-    ACT(opt_one) = [](auto&&...) {
-    };
-    RULE(times_n) { return (std::size_t{3} * ch('a')) >> (std::size_t{0} * ch('b')) >> eof; };
-    ACT(times_n) = [](auto&&...) {
-    };
-    RULE(plus_one) { return +ch('a'); };
-    ACT(plus_one) = [](auto&&...) {
-    };
-    RULE(group_var) { return +((ch('a') >> -ch('b')) | ch('c')); };
-    ACT(group_var) = [](auto&&...) {
-    };
     PEG_START(star_one);
 };
 
 #define REP_CHECK_RULE(NAME)                                                                       \
     do {                                                                                           \
         Ctx lctx{s};                                                                               \
-        const bool lok = PLegacy::parse(PLegacy::NAME, lctx);                                      \
+        const bool lok = RepGrammar::recognize(RepGrammar::NAME, lctx);                            \
         const std::size_t lpos = lctx.mark();                                                      \
         Ctx bctx{s};                                                                               \
         RecognitionTable bt;                                                                       \
@@ -527,7 +501,7 @@ TEST_CASE("recognition core: repetition, optional, times and zero-width progress
 }
 
 // ===========================================================================
-// CommitCore 12 rules ported verbatim: differential vs legacy diag_none oracle
+// CommitCore 12 rules: public recognize vs Build/Drop cross-check
 // ===========================================================================
 
 #define COMMIT_CORE_BODIES(M)                                                                      \
@@ -550,13 +524,7 @@ TEST_CASE("recognition core: repetition, optional, times and zero-width progress
         return (__VA_ARGS__);                                                                      \
     };
 
-struct CommitLegacy : peg::grammar<CommitLegacy, void>
-{
-    COMMIT_CORE_BODIES(COMMIT_RULE_DECL)
-    PEG_START(fallback);
-};
-
-struct CommitRec : peg::recognition_grammar<CommitRec>
+struct CommitRec : peg::grammar<CommitRec>
 {
     COMMIT_CORE_BODIES(COMMIT_RULE_DECL)
     PEG_START(fallback);
@@ -565,11 +533,11 @@ struct CommitRec : peg::recognition_grammar<CommitRec>
 #undef COMMIT_RULE_DECL
 
 template<class Tag>
-void check_commit_rule(peg::rule_ref<Tag> legacy_handle, const std::string& s, std::size_t start)
+void check_commit_rule(peg::rule_ref<Tag> rec_handle, const std::string& s, std::size_t start)
 {
     Ctx lctx{s};
     lctx.reset(start);
-    const bool lok = CommitLegacy::parse(legacy_handle, lctx);
+    const bool lok = CommitRec::recognize(rec_handle, lctx);
     const std::size_t lpos = lctx.mark();
 
     Ctx bctx{s};
@@ -618,18 +586,18 @@ TEST_CASE("recognition core: CommitCore 12 rules match legacy fail/abort/cut/att
 
 #define CHECK_ALL_COMMIT(S, ST)                                                                    \
     do {                                                                                           \
-        check_commit_rule(CommitLegacy::a, (S), (ST));                                             \
-        check_commit_rule(CommitLegacy::fallback, (S), (ST));                                      \
-        check_commit_rule(CommitLegacy::speculative, (S), (ST));                                   \
-        check_commit_rule(CommitLegacy::attempted, (S), (ST));                                     \
-        check_commit_rule(CommitLegacy::success, (S), (ST));                                       \
-        check_commit_rule(CommitLegacy::per_iteration, (S), (ST));                                 \
-        check_commit_rule(CommitLegacy::nested, (S), (ST));                                        \
-        check_commit_rule(CommitLegacy::branch, (S), (ST));                                        \
-        check_commit_rule(CommitLegacy::short_choice, (S), (ST));                                  \
-        check_commit_rule(CommitLegacy::short_optional, (S), (ST));                                \
-        check_commit_rule(CommitLegacy::short_star, (S), (ST));                                    \
-        check_commit_rule(CommitLegacy::exact_choice, (S), (ST));                                  \
+        check_commit_rule(CommitRec::a, (S), (ST));                                                \
+        check_commit_rule(CommitRec::fallback, (S), (ST));                                         \
+        check_commit_rule(CommitRec::speculative, (S), (ST));                                      \
+        check_commit_rule(CommitRec::attempted, (S), (ST));                                        \
+        check_commit_rule(CommitRec::success, (S), (ST));                                          \
+        check_commit_rule(CommitRec::per_iteration, (S), (ST));                                    \
+        check_commit_rule(CommitRec::nested, (S), (ST));                                           \
+        check_commit_rule(CommitRec::branch, (S), (ST));                                           \
+        check_commit_rule(CommitRec::short_choice, (S), (ST));                                     \
+        check_commit_rule(CommitRec::short_optional, (S), (ST));                                   \
+        check_commit_rule(CommitRec::short_star, (S), (ST));                                       \
+        check_commit_rule(CommitRec::exact_choice, (S), (ST));                                     \
     } while (false)
 
     for (const auto& s : curated) {
@@ -671,7 +639,7 @@ TEST_CASE("recognition core: CommitCore 12 rules match legacy fail/abort/cut/att
 }
 
 // ===========================================================================
-// Memo hits (match/fail/abort), reentry, packrat bounds and SkipMode key
+// Memo hits (match/fail/abort), reentry, packrat bounds and single-key memo
 // ===========================================================================
 
 struct CountPred
@@ -684,7 +652,7 @@ struct CountPred
     }
 };
 
-struct MemoG : peg::recognition_grammar<MemoG>
+struct MemoG : peg::grammar<MemoG>
 {
     RULE(lc) { return pred(CountPred{}); };
     RULE(look_then_run) { return &lc >> lc; };
@@ -701,7 +669,7 @@ struct MemoG : peg::recognition_grammar<MemoG>
     PEG_START(look_then_run);
 };
 
-struct SkipModeG : peg::recognition_grammar<SkipModeG>
+struct MemoKeyG : peg::grammar<MemoKeyG>
 {
     RULE(num) { return tok(digit); };
     RULE(pair) { return &num >> (num); };
@@ -756,16 +724,6 @@ TEST_CASE("recognition core: match memo hit pushes one child without copying bod
         check_clean_table(t);
     }
 }
-
-// Legacy oracle agreement for these exact rules.
-struct MemoLegacyG : peg::grammar<MemoLegacyG, void>
-{
-    RULE(rr) { return commit(ch('x') >> cut >> ch('y')); };
-    RULE(att_first) { return attempt(rr) | rr; };
-    RULE(att_both) { return attempt(rr) | attempt(rr); };
-    RULE(att_outer) { return ((attempt(rr) | attempt(rr)) >> ch('z')) | ch('x'); };
-    PEG_START(att_first);
-};
 
 TEST_CASE("recognition core: fail and abort memo hits and attempt downgrades")
 {
@@ -828,17 +786,17 @@ TEST_CASE("recognition core: fail and abort memo hits and attempt downgrades")
         verify_root_body<MemoG, MemoG::att_outer_tag>(t);
         check_clean_table(t);
     }
-    // Legacy oracle agreement for these exact rules.
+    // Public G::recognize cross-check for these exact curated cases.
     {
         std::string s = "x!";
         Ctx l1{s};
-        CHECK_FALSE(MemoLegacyG::parse(MemoLegacyG::att_first, l1));
+        CHECK_FALSE(MemoG::recognize(MemoG::att_first, l1));
         CHECK(l1.mark() == 0u);
         Ctx l2{s};
-        CHECK_FALSE(MemoLegacyG::parse(MemoLegacyG::att_both, l2));
+        CHECK_FALSE(MemoG::recognize(MemoG::att_both, l2));
         CHECK(l2.mark() == 0u);
         Ctx l3{s};
-        CHECK(MemoLegacyG::parse(MemoLegacyG::att_outer, l3));
+        CHECK(MemoG::recognize(MemoG::att_outer, l3));
         CHECK(l3.mark() == 1u);
     }
 }
@@ -906,22 +864,22 @@ TEST_CASE("recognition core: single memo key per (rule, pos)")
     std::string s = "7";
     Ctx c{s};
     RecognitionTable t;
-    const RunResult r = run_rec<SkipModeG, SkipModeG::pair_tag, true>(c, t);
+    const RunResult r = run_rec<MemoKeyG, MemoKeyG::pair_tag, true>(c, t);
     REQUIRE(r.ok);
     CHECK(r.pos == 1u);
-    const RuleId num_id = grammar_rule_id<SkipModeG, SkipModeG::num_tag>();
+    const RuleId num_id = grammar_rule_id<MemoKeyG, MemoKeyG::num_tag>();
     const peg::EntryRef num_ref = t.find_memo(num_id, 0);
     REQUIRE_FALSE(num_ref.is_nil());
     CHECK(t.view(num_ref).status() == MatchStatus::match);
-    CHECK(count_rule_entries<SkipModeG, SkipModeG::num_tag>(t) == 1u);
+    CHECK(count_rule_entries<MemoKeyG, MemoKeyG::num_tag>(t) == 1u);
     REQUIRE(t.root().body_count() == 1u);
     CHECK(t.root().body()[0].child_ref() == num_ref);
-    verify_root_body<SkipModeG, SkipModeG::pair_tag>(t);
+    verify_root_body<MemoKeyG, MemoKeyG::pair_tag>(t);
     check_clean_table(t);
 }
 
 // Packrat pyramid grammar: u_k = (u_{k-1} >> u_{k-2}) | u_{k-1} style exponential revisits.
-struct PackratG : peg::recognition_grammar<PackratG>
+struct PackratG : peg::grammar<PackratG>
 {
     RULE(u0) { return pred(CountPred{}); };
     RULE(u1) { return (u0 >> u0) | u0; };
@@ -953,7 +911,7 @@ TEST_CASE("recognition core: default packrat bounds leaf calls and entry growth 
 // Scratch rewind, predicate leakage, mid-parse invariants and cut/floor sweeps
 // ===========================================================================
 
-struct ScratchG : peg::recognition_grammar<ScratchG>
+struct ScratchG : peg::grammar<ScratchG>
 {
     RULE(a) { return tok(digit); };
     RULE(b) { return tok(digit); };
@@ -966,7 +924,7 @@ struct ScratchG : peg::recognition_grammar<ScratchG>
 inline const peg::RecognitionTable* g_inspect_table = nullptr;
 inline int g_invariant_checks = 0;
 
-struct ScratchInspectG : peg::recognition_grammar<ScratchInspectG>
+struct ScratchInspectG : peg::grammar<ScratchInspectG>
 {
     RULE(m)
     {
@@ -1123,7 +1081,7 @@ TEST_CASE("recognition core: MemoBuckets::unlink_below unlinks chains safely wit
     CHECK(mb.find(colliding[3], 5, entries).is_nil());
 }
 
-struct SweepG : peg::recognition_grammar<SweepG>
+struct SweepG : peg::grammar<SweepG>
 {
     RULE(sub) { return tok(digit); };
     RULE(outer) { return sub >> sub >> sub; };
@@ -1133,7 +1091,7 @@ struct SweepG : peg::recognition_grammar<SweepG>
 inline peg::RecognitionTable* g_sweep_table = nullptr;
 inline std::size_t g_mid_removed = 0;
 
-struct MidSweepG : peg::recognition_grammar<MidSweepG>
+struct MidSweepG : peg::grammar<MidSweepG>
 {
     RULE(sub) { return tok(digit); };
     RULE(ms_leaf)
@@ -1149,7 +1107,7 @@ struct MidSweepG : peg::recognition_grammar<MidSweepG>
     PEG_START(top_ms);
 };
 
-struct AmortG : peg::recognition_grammar<AmortG>
+struct AmortG : peg::grammar<AmortG>
 {
     RULE(bad) { return ch('z'); };
     RULE(it) { return ch('a'); };
@@ -1170,19 +1128,14 @@ TEST_CASE("recognition core: explicit sweep_memo_below_floor keeps root/scratch 
         CHECK(body_before == 6u); // outer: 3 child items; each sub: 1 leaf = 6
 
         const std::size_t removed = t.sweep_memo_below_floor();
-        CHECK(removed == 3u); // three sub links dropped, root link pinned by m_root
+        CHECK(removed == 3u); // three sub links dropped, root link above floor retained
         CHECK(t.memo_buckets().size() == 1u);
         CHECK(t.entry_count() == entries_before);
         CHECK(t.body_storage_size() == body_before);
-        CHECK(t.find_memo(grammar_rule_id<SweepG, SweepG::sub_tag>(),  0)
-                  .is_nil());
-        CHECK(t.find_memo(grammar_rule_id<SweepG, SweepG::sub_tag>(),  1)
-                  .is_nil());
-        CHECK(t.find_memo(grammar_rule_id<SweepG, SweepG::sub_tag>(),  2)
-                  .is_nil());
-        CHECK_FALSE(
-            t.find_memo(grammar_rule_id<SweepG, SweepG::outer_tag>(),  0)
-                .is_nil());
+        CHECK(t.find_memo(grammar_rule_id<SweepG, SweepG::sub_tag>(), 0).is_nil());
+        CHECK(t.find_memo(grammar_rule_id<SweepG, SweepG::sub_tag>(), 1).is_nil());
+        CHECK(t.find_memo(grammar_rule_id<SweepG, SweepG::sub_tag>(), 2).is_nil());
+        CHECK_FALSE(t.find_memo(grammar_rule_id<SweepG, SweepG::outer_tag>(), 0).is_nil());
 
         // Sub entries and bodies remain reachable and intact via root body child refs.
         for (std::size_t i = 0; i < 3; ++i) {
@@ -1258,7 +1211,7 @@ TEST_CASE("recognition core: amortized floor sweeps evict dead links while bodie
     CHECK(t.entry_count() == entries_before);
 }
 
-struct MoveG : peg::recognition_grammar<MoveG>
+struct MoveG : peg::grammar<MoveG>
 {
     RULE(sub) { return tok(digit); };
     RULE(outer) { return sub >> sub; };
@@ -1310,7 +1263,7 @@ TEST_CASE("recognition core: move-only Context user data and moved RecognitionTa
 // Separated lists and multi-level operator chains (recognition + chain tables)
 // ===========================================================================
 
-struct ListG : peg::recognition_grammar<ListG>
+struct ListG : peg::grammar<ListG>
 {
     RULE(val) { return tok(digit); };
     RULE(ls) { return val >> *(ch(',') >> val); };
@@ -1320,52 +1273,15 @@ struct ListG : peg::recognition_grammar<ListG>
     RULE(rep_zero_direct) { return *ch('a'); };
     RULE(ws_list) { return val >> *((ch(',')) >> val) >> *space >> eof; };
     RULE(lex_list) { return (val) >> *((ch(',')) >> (val)); };
-    PEG_START(ls);
-};
-
-#define LIST_ORACLE_RULE(name, expr)                                                               \
-    RULE(name)                                                                                     \
-    {                                                                                              \
-        return (expr);                                                                             \
-    };                                                                                             \
-    ACT(name) = [](auto&&...) {                                                                    \
-    };
-
-struct ListLegacy : peg::grammar<ListLegacy, void>
-{
-    RULE(val) { return tok(digit); };
-    ACT(val) = [](auto&&...) {
-    };
-    RULE(ls) { return val >> *(ch(',') >> val); };
-    ACT(ls) = [](auto&&...) {
-    };
-    RULE(ls_full) { return (val >> *(ch(',') >> val)) >> eof; };
-    ACT(ls_full) = [](auto&&...) {
-    };
-    RULE(lp) { return val >> +(ch(',') >> val); };
-    ACT(lp) = [](auto&&...) {
-    };
-    RULE(rep_one_direct) { return *val; };
-    ACT(rep_one_direct) = [](auto&&...) {
-    };
-    RULE(rep_zero_direct) { return *ch('a'); };
-    ACT(rep_zero_direct) = [](auto&&...) {
-    };
-    RULE(ws_list) { return val >> *((ch(',')) >> val) >> *space >> eof; };
-    ACT(ws_list) = [](auto&&...) {
-    };
-    RULE(lex_list) { return (val) >> *((ch(',')) >> (val)); };
-    ACT(lex_list) = [](auto&&...) {
-    };
     PEG_START(ls);
 };
 
 template<class Tag>
-void diff_list_rule(peg::rule_ref<Tag> legacy_rule, const std::string& s, std::size_t start)
+void diff_list_rule(peg::rule_ref<Tag> list_rule, const std::string& s, std::size_t start)
 {
     Ctx lc{s};
     lc.reset(start);
-    const bool lok = ListLegacy::parse(legacy_rule, lc);
+    const bool lok = ListG::recognize(list_rule, lc);
     const std::size_t lpos = lc.mark();
 
     Ctx bc{s};
@@ -1413,13 +1329,13 @@ TEST_CASE(
     for (const auto& s : inputs) {
         for (std::size_t start = 0; start <= (s.empty() ? 0u : std::min<std::size_t>(s.size(), 2u));
              ++start) {
-            diff_list_rule(ListLegacy::ls, s, start);
-            diff_list_rule(ListLegacy::ls_full, s, start);
-            diff_list_rule(ListLegacy::lp, s, start);
-            diff_list_rule(ListLegacy::rep_one_direct, s, start);
-            diff_list_rule(ListLegacy::rep_zero_direct, s, start);
-            diff_list_rule(ListLegacy::ws_list, s, start);
-            diff_list_rule(ListLegacy::lex_list, s, start);
+            diff_list_rule(ListG::ls, s, start);
+            diff_list_rule(ListG::ls_full, s, start);
+            diff_list_rule(ListG::lp, s, start);
+            diff_list_rule(ListG::rep_one_direct, s, start);
+            diff_list_rule(ListG::rep_zero_direct, s, start);
+            diff_list_rule(ListG::ws_list, s, start);
+            diff_list_rule(ListG::lex_list, s, start);
         }
     }
 
@@ -1512,45 +1428,16 @@ enum : int
     {                                                                                              \
         return (__VA_ARGS__);                                                                      \
     };
-#define CHAIN_LEGC_RULE(name, ...)                                                                 \
-    RULE(name)                                                                                     \
-    {                                                                                              \
-        return (__VA_ARGS__);                                                                      \
-    };                                                                                             \
-    ACT(name) = [](auto&&...) {                                                                    \
-    };
 
-struct ChainVoidOps : peg::recognition_grammar<ChainVoidOps>
+struct ChainVoidOps : peg::grammar<ChainVoidOps>
 {
     LADDER_BODIES(CHAIN_REC_RULE, WOP)
     PEG_START(exp);
 };
 
-struct ChainValOps : peg::recognition_grammar<ChainValOps>
+struct ChainValOps : peg::grammar<ChainValOps>
 {
     LADDER_BODIES(CHAIN_REC_RULE, VOP)
-    PEG_START(exp);
-};
-
-struct ChainLegacyOracle : peg::grammar<ChainLegacyOracle, void>
-{
-    RULE(num) { return peg::tok_is<CTok, int>{ct_num}; };
-    RULE(exp) { return or_e; };
-    RULE(or_e) { return and_e >> *(peg::tok_is<CTok, int>{ct_or} >> and_e); };
-    RULE(and_e) { return rel_e >> *(peg::tok_is<CTok, int>{ct_and} >> rel_e); };
-    RULE(rel_e) { return cat_e >> *(peg::tok_is<CTok, int>{ct_le} >> cat_e); };
-    RULE(cat_e) { return add_e >> -(peg::tok_is<CTok, int>{ct_cat} >> cat_e); };
-    RULE(add_e)
-    {
-        return mul_e >>
-               *((peg::tok_is<CTok, int>{ct_plus} | peg::tok_is<CTok, int>{ct_minus}) >> mul_e);
-    };
-    RULE(mul_e) { return base >> *(peg::tok_is<CTok, int>{ct_mul} >> base); };
-    RULE(base)
-    {
-        return num |
-               (peg::tok_is<CTok, int>{ct_lparen} >> exp >> peg::tok_is<CTok, int>{ct_rparen});
-    };
     PEG_START(exp);
 };
 
@@ -1580,7 +1467,7 @@ void check_chain_seq(const std::vector<CTok>& toks, std::size_t start)
     for (int build = 0; build < 2; ++build) {
         TokenListCtx lctx{toks};
         lctx.reset(start);
-        const bool lok = ChainLegacyOracle::parse(ChainLegacyOracle::exp, lctx);
+        const bool lok = RG::recognize(RG::exp, lctx);
         const std::size_t lpos = lctx.mark();
 
         RecognitionTable t;
@@ -1601,8 +1488,7 @@ void check_chain_seq(const std::vector<CTok>& toks, std::size_t start)
     }
 }
 
-TEST_CASE(
-    "recognition core: six-level chain ladder recognition matches legacy and BodyItem contract")
+TEST_CASE("recognition core: six-level chain ladder cross-checks public recognize and BodyItem")
 {
     // Curated token sequences.
     const std::vector<std::vector<CTok>> curated = {
@@ -1753,7 +1639,7 @@ TEST_CASE("recognition core: 300-term long chain recognition and BodyItem groups
     }
 }
 
-struct AltEquivG : peg::recognition_grammar<AltEquivG>
+struct AltEquivG : peg::grammar<AltEquivG>
 {
     RULE(rp) { return ch('p') >> -ch('q'); };
     RULE(r1) { return ch('1'); };
@@ -1887,7 +1773,7 @@ TEST_CASE(
 
 inline bool g_throw_flag = true;
 
-struct ThrowG : peg::recognition_grammar<ThrowG>
+struct ThrowG : peg::grammar<ThrowG>
 {
     RULE(boom)
     {
@@ -2085,36 +1971,23 @@ struct ClassifiedMatchNonBoolContains
     {                                                                                              \
         return (__VA_ARGS__);                                                                      \
     };
-#define CG_LEG_RULE(name, ...)                                                                     \
-    RULE(name)                                                                                     \
-    {                                                                                              \
-        return (__VA_ARGS__);                                                                      \
-    };                                                                                             \
-    ACT(name) = [](auto&&...) {                                                                    \
-    };
 
-struct ClassGapRec : peg::recognition_grammar<ClassGapRec>
+struct ClassGapRec : peg::grammar<ClassGapRec>
 {
     CG_BODIES(CG_REC_RULE)
     PEG_START(mix);
 };
-struct ClassGapLeg : peg::grammar<ClassGapLeg, void>
-{
-    CG_BODIES(CG_LEG_RULE)
-    PEG_START(mix);
-};
-
 #undef CG_LEG_RULE
 #undef CG_REC_RULE
 
 template<class Tag>
-void check_classified_gap_one(peg::rule_ref<Tag> leg_handle,
+void check_classified_gap_one(peg::rule_ref<Tag> rule_handle,
                               const std::string& s,
                               std::size_t start)
 {
     Ctx lc{s};
     lc.reset(start);
-    const bool lok = ClassGapLeg::parse(leg_handle, lc);
+    const bool lok = ClassGapRec::recognize(rule_handle, lc);
     const std::size_t lpos = lc.mark();
 
     Ctx bc{s};
@@ -2147,25 +2020,25 @@ void check_classified_gap_one(peg::rule_ref<Tag> leg_handle,
     }
 }
 
-TEST_CASE("recognition core: classified without usable contains matches legacy via safe fallback")
+TEST_CASE("recognition core: classified without usable contains uses safe fallback")
 {
-    check_classified_gap_one(ClassGapLeg::pc1, "ax", 0);
-    check_classified_gap_one(ClassGapLeg::pc2, "a", 0);
-    check_classified_gap_one(ClassGapLeg::mc1, "ax", 0);
-    check_classified_gap_one(ClassGapLeg::mc2, "bx", 0);
-    check_classified_gap_one(ClassGapLeg::mix, "a", 0);
+    check_classified_gap_one(ClassGapRec::pc1, "ax", 0);
+    check_classified_gap_one(ClassGapRec::pc2, "a", 0);
+    check_classified_gap_one(ClassGapRec::mc1, "ax", 0);
+    check_classified_gap_one(ClassGapRec::mc2, "bx", 0);
+    check_classified_gap_one(ClassGapRec::mix, "a", 0);
 
     const std::vector<std::string> curated = {
         "", "a", "b", "ax", "az", "bx", "bz", "bq", "ba", "ab", "aq", "bb", "x"};
     for (const auto& s : curated) {
         for (std::size_t start = 0; start <= s.size(); ++start) {
-            check_classified_gap_one(ClassGapLeg::pc1, s, start);
-            check_classified_gap_one(ClassGapLeg::pc2, s, start);
-            check_classified_gap_one(ClassGapLeg::pc3, s, start);
-            check_classified_gap_one(ClassGapLeg::pc4, s, start);
-            check_classified_gap_one(ClassGapLeg::mc1, s, start);
-            check_classified_gap_one(ClassGapLeg::mc2, s, start);
-            check_classified_gap_one(ClassGapLeg::mix, s, start);
+            check_classified_gap_one(ClassGapRec::pc1, s, start);
+            check_classified_gap_one(ClassGapRec::pc2, s, start);
+            check_classified_gap_one(ClassGapRec::pc3, s, start);
+            check_classified_gap_one(ClassGapRec::pc4, s, start);
+            check_classified_gap_one(ClassGapRec::mc1, s, start);
+            check_classified_gap_one(ClassGapRec::mc2, s, start);
+            check_classified_gap_one(ClassGapRec::mix, s, start);
         }
     }
 
@@ -2178,11 +2051,11 @@ TEST_CASE("recognition core: classified without usable contains matches legacy v
             s.push_back(alphabet[rng_gen() % alphabet.size()]);
         }
         const std::size_t start = (!s.empty() && i % 4 == 0) ? (rng_gen() % (s.size() + 1u)) : 0u;
-        check_classified_gap_one(ClassGapLeg::pc1, s, start);
-        check_classified_gap_one(ClassGapLeg::pc3, s, start);
-        check_classified_gap_one(ClassGapLeg::mc1, s, start);
-        check_classified_gap_one(ClassGapLeg::mc2, s, start);
-        check_classified_gap_one(ClassGapLeg::mix, s, start);
+        check_classified_gap_one(ClassGapRec::pc1, s, start);
+        check_classified_gap_one(ClassGapRec::pc3, s, start);
+        check_classified_gap_one(ClassGapRec::mc1, s, start);
+        check_classified_gap_one(ClassGapRec::mc2, s, start);
+        check_classified_gap_one(ClassGapRec::mix, s, start);
     }
 }
 
@@ -2231,7 +2104,7 @@ struct TokIdCtx
     int id = 0;
 };
 
-struct TokenAltRec : peg::recognition_grammar<TokenAltRec>
+struct TokenAltRec : peg::grammar<TokenAltRec>
 {
     RULE(a) { return peg::tok(peg::tok_is<TokIdCtx, int>{10}); };
     RULE(b) { return peg::tok(peg::tok_is<TokIdCtx, int>{11}); };
@@ -2243,37 +2116,16 @@ struct TokenAltRec : peg::recognition_grammar<TokenAltRec>
     };
     PEG_START(dispatch);
 };
-struct TokenAltLeg : peg::grammar<TokenAltLeg, void>
-{
-    RULE(a) { return peg::tok(peg::tok_is<TokIdCtx, int>{10}); };
-    ACT(a) = [](auto&&...) {
-    };
-    RULE(b) { return peg::tok(peg::tok_is<TokIdCtx, int>{11}); };
-    ACT(b) = [](auto&&...) {
-    };
-    RULE(ops) { return peg::tok_is<TokIdCtx, int>{40} | peg::tok_is<TokIdCtx, int>{41}; };
-    ACT(ops) = [](auto&&...) {
-    };
-    RULE(dispatch)
-    {
-        return (a | b | peg::tok_is<TokIdCtx, int>{12}) | (ops >> a) |
-               (attempt(ops) >> peg::tok_is<TokIdCtx, int>{43});
-    };
-    ACT(dispatch) = [](auto&&...) {
-    };
-    PEG_START(dispatch);
-};
-
 using TokenIdTestCtx = peg::Context<TokIdCtx, void, peg::diag_none>;
 
 template<class Tag>
-void check_token_alt_one(peg::rule_ref<Tag> leg_handle,
+void check_token_alt_one(peg::rule_ref<Tag> rule_handle,
                          const std::vector<TokIdCtx>& toks,
                          std::size_t start)
 {
     TokenIdTestCtx lc{toks};
     lc.reset(start);
-    const bool lok = TokenAltLeg::parse(leg_handle, lc);
+    const bool lok = TokenAltRec::recognize(rule_handle, lc);
     const std::size_t lpos = lc.mark();
 
     TokenIdTestCtx bc{toks};
@@ -2299,7 +2151,7 @@ void check_token_alt_one(peg::rule_ref<Tag> leg_handle,
     }
 }
 
-TEST_CASE("recognition core: token_id non-table alt path matches legacy")
+TEST_CASE("recognition core: token_id non-table alt path cross-checks Build/Drop")
 {
     static_assert(!RecChoicePlan<TokenAltRec,
                                  rec_rule_body_t<TokenAltRec, TokenAltRec::ops_tag>,
@@ -2315,10 +2167,10 @@ TEST_CASE("recognition core: token_id non-table alt path matches legacy")
         }
         const std::size_t start =
             (!toks.empty() && i % 5 == 0) ? (rng_gen() % (toks.size() + 1u)) : 0u;
-        check_token_alt_one(TokenAltLeg::ops, toks, start);
-        check_token_alt_one(TokenAltLeg::a, toks, start);
-        check_token_alt_one(TokenAltLeg::b, toks, start);
-        check_token_alt_one(TokenAltLeg::dispatch, toks, start);
+        check_token_alt_one(TokenAltRec::ops, toks, start);
+        check_token_alt_one(TokenAltRec::a, toks, start);
+        check_token_alt_one(TokenAltRec::b, toks, start);
+        check_token_alt_one(TokenAltRec::dispatch, toks, start);
     }
 }
 
@@ -2334,7 +2186,7 @@ TEST_CASE("recognition core: token_id non-table alt path matches legacy")
     M(r03, commit(ch('x') >> cut >> ch('y')))                                                      \
     M(r04, attempt(r03) | (ch('x') >> ch('!')))                                                    \
     M(r05, (!r00 >> ch('x')) | (&r01 >> r01))                                                      \
-    M(r06, (r02) >> r01)                                                                     \
+    M(r06, (r02) >> r01)                                                                           \
     M(r07, (tok_lit("if") | tok_lit("in")) >> -ch('!'))                                            \
     M(r08, (std::size_t{2} * r01) >> -r01)                                                         \
     M(r09, (r00 >> r00 >> ch('!')) | (r00 >> ch('z')) | r00)                                       \
@@ -2342,7 +2194,7 @@ TEST_CASE("recognition core: token_id non-table alt path matches legacy")
     M(r11, (ch('(') >> r10 >> ch(')')) | (ch('[') >> r10 >> ch(']')) | r01)                        \
     M(r12, (eol | eps) >> -ch('x'))                                                                \
     M(r13, commit(cut >> ((std::size_t{2} * ch('a')) | (ch('a') >> ch('b')))) | ch('z'))           \
-    M(r14, matcher([](Ctx& c, peg::Span sp) -> std::optional<peg::Span> {                          \
+    M(r14, matcher([](auto& c, peg::Span sp) -> std::optional<peg::Span> {                         \
           if (sp.start >= c.input_size() || c.at(sp.start) != '!') {                               \
               return std::nullopt;                                                                 \
           }                                                                                        \
@@ -2360,28 +2212,15 @@ TEST_CASE("recognition core: token_id non-table alt path matches legacy")
     {                                                                                              \
         return (__VA_ARGS__);                                                                      \
     };
-#define DIFF_LEG_RULE(name, ...)                                                                   \
-    RULE(name)                                                                                     \
-    {                                                                                              \
-        return (__VA_ARGS__);                                                                      \
-    };                                                                                             \
-    ACT(name) = [](auto&&...) {                                                                    \
-    };
 
-struct DiffRec : peg::recognition_grammar<DiffRec>
+struct DiffRec : peg::grammar<DiffRec>
 {
     DIFF_BODIES(DIFF_REC_RULE)
     PEG_START(r17);
 };
 
-struct DiffLegacy : peg::grammar<DiffLegacy, void>
-{
-    DIFF_BODIES(DIFF_LEG_RULE)
-    PEG_START(r17);
-};
-
 #define DIFF_ASSERT_NOLR(name, ...)                                                                \
-    static_assert(!rec_may_left_recurse<DiffRec, DiffLegacy::name##_tag>());
+    static_assert(!rec_may_left_recurse<DiffRec, DiffRec::name##_tag>());
 DIFF_BODIES(DIFF_ASSERT_NOLR)
 #undef DIFF_ASSERT_NOLR
 
@@ -2392,7 +2231,7 @@ void check_diff_handle(
     ++counter;
     Ctx lctx{s};
     lctx.reset(start);
-    const bool lok = DiffLegacy::parse(peg::rule_ref<Tag>{}, lctx);
+    const bool lok = DiffRec::recognize(peg::rule_ref<Tag>{}, lctx);
     const std::size_t lpos = lctx.mark();
 
     Ctx bctx{s};
@@ -2435,6 +2274,16 @@ void check_diff_handle(
     CHECK(dt.scope_depth() == 0u);
 
     if (deep) {
+        peg::Context<char, void, peg::diag_full> fctx{s};
+        fctx.reset(start);
+        const bool fok = DiffRec::recognize(peg::rule_ref<Tag>{}, fctx);
+        peg::Context<char, void, peg::diag_single> sctx{s};
+        sctx.reset(start);
+        const bool sok = DiffRec::recognize(peg::rule_ref<Tag>{}, sctx);
+        CHECK(fok == br.ok);
+        CHECK(sok == br.ok);
+        CHECK(fctx.mark() == lpos);
+        CHECK(sctx.mark() == lpos);
         check_clean_table(bt);
         check_clean_table(dt);
         if (br.ok) {
@@ -2445,28 +2294,28 @@ void check_diff_handle(
 
 void run_all_diff_handles(const std::string& s, std::size_t start, bool deep, std::size_t& counter)
 {
-    check_diff_handle(peg::rule_ref<DiffLegacy::rp_tag>{}, s, start, deep, counter);
-    check_diff_handle(peg::rule_ref<DiffLegacy::r00_tag>{}, s, start, deep, counter);
-    check_diff_handle(peg::rule_ref<DiffLegacy::r01_tag>{}, s, start, deep, counter);
-    check_diff_handle(peg::rule_ref<DiffLegacy::r02_tag>{}, s, start, deep, counter);
-    check_diff_handle(peg::rule_ref<DiffLegacy::r03_tag>{}, s, start, deep, counter);
-    check_diff_handle(peg::rule_ref<DiffLegacy::r04_tag>{}, s, start, deep, counter);
-    check_diff_handle(peg::rule_ref<DiffLegacy::r05_tag>{}, s, start, deep, counter);
-    check_diff_handle(peg::rule_ref<DiffLegacy::r06_tag>{}, s, start, deep, counter);
-    check_diff_handle(peg::rule_ref<DiffLegacy::r07_tag>{}, s, start, deep, counter);
-    check_diff_handle(peg::rule_ref<DiffLegacy::r08_tag>{}, s, start, deep, counter);
-    check_diff_handle(peg::rule_ref<DiffLegacy::r09_tag>{}, s, start, deep, counter);
-    check_diff_handle(peg::rule_ref<DiffLegacy::r10_tag>{}, s, start, deep, counter);
-    check_diff_handle(peg::rule_ref<DiffLegacy::r11_tag>{}, s, start, deep, counter);
-    check_diff_handle(peg::rule_ref<DiffLegacy::r12_tag>{}, s, start, deep, counter);
-    check_diff_handle(peg::rule_ref<DiffLegacy::r13_tag>{}, s, start, deep, counter);
-    check_diff_handle(peg::rule_ref<DiffLegacy::r14_tag>{}, s, start, deep, counter);
-    check_diff_handle(peg::rule_ref<DiffLegacy::r15_tag>{}, s, start, deep, counter);
-    check_diff_handle(peg::rule_ref<DiffLegacy::r16_tag>{}, s, start, deep, counter);
-    check_diff_handle(peg::rule_ref<DiffLegacy::r17_tag>{}, s, start, deep, counter);
+    check_diff_handle(peg::rule_ref<DiffRec::rp_tag>{}, s, start, deep, counter);
+    check_diff_handle(peg::rule_ref<DiffRec::r00_tag>{}, s, start, deep, counter);
+    check_diff_handle(peg::rule_ref<DiffRec::r01_tag>{}, s, start, deep, counter);
+    check_diff_handle(peg::rule_ref<DiffRec::r02_tag>{}, s, start, deep, counter);
+    check_diff_handle(peg::rule_ref<DiffRec::r03_tag>{}, s, start, deep, counter);
+    check_diff_handle(peg::rule_ref<DiffRec::r04_tag>{}, s, start, deep, counter);
+    check_diff_handle(peg::rule_ref<DiffRec::r05_tag>{}, s, start, deep, counter);
+    check_diff_handle(peg::rule_ref<DiffRec::r06_tag>{}, s, start, deep, counter);
+    check_diff_handle(peg::rule_ref<DiffRec::r07_tag>{}, s, start, deep, counter);
+    check_diff_handle(peg::rule_ref<DiffRec::r08_tag>{}, s, start, deep, counter);
+    check_diff_handle(peg::rule_ref<DiffRec::r09_tag>{}, s, start, deep, counter);
+    check_diff_handle(peg::rule_ref<DiffRec::r10_tag>{}, s, start, deep, counter);
+    check_diff_handle(peg::rule_ref<DiffRec::r11_tag>{}, s, start, deep, counter);
+    check_diff_handle(peg::rule_ref<DiffRec::r12_tag>{}, s, start, deep, counter);
+    check_diff_handle(peg::rule_ref<DiffRec::r13_tag>{}, s, start, deep, counter);
+    check_diff_handle(peg::rule_ref<DiffRec::r14_tag>{}, s, start, deep, counter);
+    check_diff_handle(peg::rule_ref<DiffRec::r15_tag>{}, s, start, deep, counter);
+    check_diff_handle(peg::rule_ref<DiffRec::r16_tag>{}, s, start, deep, counter);
+    check_diff_handle(peg::rule_ref<DiffRec::r17_tag>{}, s, start, deep, counter);
 }
 
-TEST_CASE("recognition core: 19 rule entries over 5000+ random and curated strings match legacy")
+TEST_CASE("recognition core: 19 rule entries over 5000+ random and curated strings cross-check")
 {
     std::size_t counter = 0;
     const std::vector<std::string> curated = {

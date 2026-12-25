@@ -49,7 +49,7 @@ struct IrNode
     int op = 0;
 };
 
-struct Calc : peg::recognition_grammar<Calc>
+struct Calc : peg::grammar<Calc>
 {
     RULE(number) { return +tok(digit); };
     RULE(factor) { return number | (ch('(') >> expr >> ch(')')); };
@@ -59,7 +59,7 @@ struct Calc : peg::recognition_grammar<Calc>
     PEG_START(expr);
 };
 
-// R1 recognize() requires diag_none Context; all API type checks below use this alias.
+// API type checks below use diag_none Context; all three policies are supported.
 // No local RULE(name, T) types: number, list, term, factor and recursive expr
 // all infer AstNode from non-recursive seed branches + branch verification.
 struct AstActions

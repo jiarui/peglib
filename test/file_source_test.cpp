@@ -1,6 +1,8 @@
 // FileSource: the paged, double-buffered file reader behind streaming parses.
 // Ported from the v1 file_source_test.cpp. The paging is v1's; the
 // positioning is not: positions are 64-bit offsets.
+#include "peglib/file.h"
+
 #include "doctest.h"
 
 #include <cstddef>
@@ -12,7 +14,6 @@
 #include <system_error>
 
 #include "support.hpp"
-#include "peglib/file.h"
 
 #if !defined(_WIN32)
 #include <unistd.h>

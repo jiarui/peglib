@@ -1,5 +1,5 @@
 // R1 compile-scale and clang-tidy probe: includes only <peglib/parse.h> and
-// <peglib/context.h> (never <peglib.h>, direct.h or capture.h). Compiles in
+// <peglib/context.h> (never <peglib.h> or other umbrella headers). Compiles in
 // three modes via RECOGNITION_R1_PROBE_MODE:
 //   1: drop  -- G::recognize(ctx) and G::recognize(rule, ctx) entry points
 //   2: build -- detail::rec::recognize_into_table<..., Build=true> on many
@@ -31,7 +31,7 @@ struct Tok
 
 using TokenCtx = peg::Context<Tok, void, peg::diag_none>;
 
-struct ProbeGrammar : peg::recognition_grammar<ProbeGrammar>
+struct ProbeGrammar : peg::grammar<ProbeGrammar>
 {
     RULE(num) { return tok(digit); };
     RULE(ident) { return +alpha >> *alnum; };
@@ -85,7 +85,7 @@ struct ProbeGrammar : peg::recognition_grammar<ProbeGrammar>
     PEG_START(root_mix);
 };
 
-struct TokenChain : peg::recognition_grammar<TokenChain>
+struct TokenChain : peg::grammar<TokenChain>
 {
     RULE(tnum) { return tok(tok_is<Tok, int>{1}); };
     RULE(tbase)
@@ -98,7 +98,7 @@ struct TokenChain : peg::recognition_grammar<TokenChain>
     PEG_START(tadd);
 };
 
-struct ValueChain : peg::recognition_grammar<ValueChain>
+struct ValueChain : peg::grammar<ValueChain>
 {
     RULE(tnum) { return tok(tok_is<Tok, int>{1}); };
     RULE(tbase)

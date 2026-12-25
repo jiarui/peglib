@@ -188,8 +188,7 @@ MatchStatus recognize_leaf_expr(peg::RecognizerContext<Ctx>& rctx, const E& e)
             const std::uint32_t c = detail::code_of(input->current());
             if (c == 0x0D || c == 0x0A) {
                 rctx.next();
-                if (c == 0x0D && !input->ended() &&
-                    detail::code_of(input->current()) == 0x0A) {
+                if (c == 0x0D && !input->ended() && detail::code_of(input->current()) == 0x0A) {
                     rctx.next();
                 }
                 return MatchStatus::match;

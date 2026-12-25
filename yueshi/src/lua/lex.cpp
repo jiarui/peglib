@@ -1,5 +1,5 @@
 #include "lua/lex.h"
-#include "lua/lex_grammar.h"
+
 #include "peglib/diagnostic_format.h"
 
 #include <charconv>
@@ -8,6 +8,9 @@
 #include <string>
 #include <string_view>
 #include <type_traits>
+
+#include "lua/lex_actions.h"
+#include "lua/lex_grammar.h"
 
 using namespace ys::lua;
 
@@ -30,8 +33,7 @@ class EscapeError : public std::exception
 public:
     EscapeError(const char* msg, std::size_t start, std::size_t end)
         : m_msg{msg}, m_start{start}, m_end{end}
-    {
-    }
+    {}
     const char* what() const noexcept override { return m_msg; }
     std::size_t start() const noexcept { return m_start; }
     std::size_t end() const noexcept { return m_end; }
@@ -90,10 +92,13 @@ std::string decode_escapes(std::string_view raw, std::size_t start, std::size_t 
         throw EscapeError{msg, start, end};
     };
     auto hexval = [](char ch) -> int {
-        if (ch >= '0' && ch <= '9') return ch - '0';
-        if (ch >= 'a' && ch <= 'f') return ch - 'a' + 10;
-        if (ch >= 'A' && ch <= 'F') return ch - 'A' + 10;
-        return -1;  // not a hex digit
+        if (ch >= '0' && ch <= '9')
+            return ch - '0';
+        if (ch >= 'a' && ch <= 'f')
+            return ch - 'a' + 10;
+        if (ch >= 'A' && ch <= 'F')
+            return ch - 'A' + 10;
+        return -1; // not a hex digit
     };
     for (std::size_t i = 0; i < raw.size(); ++i) {
         char c = raw[i];
@@ -106,17 +111,39 @@ std::string decode_escapes(std::string_view raw, std::size_t start, std::size_t 
         // the reads below are bounds-checked where that matters.
         char e = raw[++i];
         switch (e) {
-        case 'a':  out += '\a'; break;
-        case 'b':  out += '\b'; break;
-        case 'f':  out += '\f'; break;
-        case 'n':  out += '\n'; break;
-        case 'r':  out += '\r'; break;
-        case 't':  out += '\t'; break;
-        case 'v':  out += '\v'; break;
-        case '\\': out += '\\'; break;
-        case '"':  out += '"';  break;
-        case '\'': out += '\''; break;
-        case '\n': out += '\n'; break; // backslash-newline line continuation
+        case 'a':
+            out += '\a';
+            break;
+        case 'b':
+            out += '\b';
+            break;
+        case 'f':
+            out += '\f';
+            break;
+        case 'n':
+            out += '\n';
+            break;
+        case 'r':
+            out += '\r';
+            break;
+        case 't':
+            out += '\t';
+            break;
+        case 'v':
+            out += '\v';
+            break;
+        case '\\':
+            out += '\\';
+            break;
+        case '"':
+            out += '"';
+            break;
+        case '\'':
+            out += '\'';
+            break;
+        case '\n':
+            out += '\n';
+            break; // backslash-newline line continuation
         case 'x': {
             // Exactly two hex digits follow (enforced by the grammar), unless
             // the escape is malformed: bounds-check defensively rather than
@@ -138,8 +165,7 @@ std::string decode_escapes(std::string_view raw, std::size_t start, std::size_t 
             // Skip following whitespace (incl. newlines) until a non-space.
             while (i + 1 < raw.size()) {
                 char s = raw[i + 1];
-                if (s == ' ' || s == '\t' || s == '\n' || s == '\r' ||
-                    s == '\f' || s == '\v') {
+                if (s == ' ' || s == '\t' || s == '\n' || s == '\r' || s == '\f' || s == '\v') {
                     ++i;
                 } else {
                     break;
@@ -185,8 +211,7 @@ std::string decode_escapes(std::string_view raw, std::size_t start, std::size_t 
                 int count = 0;
                 v = e - '0';
                 ++count;
-                while (count < 3 && i + 1 < raw.size() &&
-                       raw[i + 1] >= '0' && raw[i + 1] <= '9') {
+                while (count < 3 && i + 1 < raw.size() && raw[i + 1] >= '0' && raw[i + 1] <= '9') {
                     v = v * 10 + (raw[++i] - '0');
                     ++count;
                 }
@@ -241,12 +266,10 @@ ys::lua::StreamToken ys::lua::lexconv::numeral_token(std::string_view text, peg:
 
     const auto* first = text.data();
     const auto* last = text.data() + text.size();
-    const bool is_hex = text.size() >= 2 &&
-        text[0] == '0' && (text[1] == 'x' || text[1] == 'X');
+    const bool is_hex = text.size() >= 2 && text[0] == '0' && (text[1] == 'x' || text[1] == 'X');
     const bool has_dot = text.find('.') != std::string_view::npos;
-    const bool has_exp = is_hex
-        ? text.find_first_of("pP") != std::string_view::npos
-        : text.find_first_of("eE") != std::string_view::npos;
+    const bool has_exp = is_hex ? text.find_first_of("pP") != std::string_view::npos
+                                : text.find_first_of("eE") != std::string_view::npos;
 
     if (is_hex) {
         const auto* hfirst = first + 2;
@@ -260,10 +283,14 @@ ys::lua::StreamToken ys::lua::lexconv::numeral_token(std::string_view text, peg:
             for (const char* p = hfirst; p < last; ++p) {
                 char c = *p;
                 unsigned digit;
-                if (c >= '0' && c <= '9') digit = c - '0';
-                else if (c >= 'a' && c <= 'f') digit = c - 'a' + 10;
-                else if (c >= 'A' && c <= 'F') digit = c - 'A' + 10;
-                else break;
+                if (c >= '0' && c <= '9')
+                    digit = c - '0';
+                else if (c >= 'a' && c <= 'f')
+                    digit = c - 'a' + 10;
+                else if (c >= 'A' && c <= 'F')
+                    digit = c - 'A' + 10;
+                else
+                    break;
                 uval = uval * 16 + digit;
             }
             t.id = static_cast<StreamToken::TokenIDType>(TokenID::TK_INT);
@@ -292,9 +319,8 @@ ys::lua::StreamToken ys::lua::lexconv::numeral_token(std::string_view text, peg:
     return t;
 }
 
-ys::lua::StreamToken ys::lua::lexconv::short_string_token(TextStore& store,
-                                                           std::string_view body,
-                                                           peg::Span sp)
+ys::lua::StreamToken
+ys::lua::lexconv::short_string_token(TextStore& store, std::string_view body, peg::Span sp)
 {
     StreamToken t;
     t.id = static_cast<StreamToken::TokenIDType>(TokenID::TK_STRING);
@@ -329,12 +355,9 @@ std::shared_ptr<ys::lua::TextStore> make_text_store(std::string input)
 } // namespace
 
 template<class Diag>
-ys::lua::BasicTokenizer<Diag>::BasicTokenizer(std::string input, LexerMode mode)
-    : m_text(make_text_store(std::move(input)))
-    , m_context(m_text->source, m_text.get())
-    , m_mode{mode}
-{
-}
+ys::lua::BasicTokenizer<Diag>::BasicTokenizer(std::string input)
+    : m_text(make_text_store(std::move(input))), m_context(m_text->source, m_text.get())
+{}
 
 template<class Diag>
 ys::lua::TokenStream ys::lua::BasicTokenizer<Diag>::lex_stream()
@@ -343,8 +366,8 @@ ys::lua::TokenStream ys::lua::BasicTokenizer<Diag>::lex_stream()
 
     if (m_context.input_size() > 0 && m_context.at(0) == '#') {
         std::size_t i = 0;
-        while (i < m_context.input_size() &&
-               m_context.at(i) != '\n' && m_context.at(i) != '\r') ++i;
+        while (i < m_context.input_size() && m_context.at(i) != '\n' && m_context.at(i) != '\r')
+            ++i;
         if (i < m_context.input_size()) {
             if (m_context.at(i) == '\r' && i + 1 < m_context.input_size() &&
                 m_context.at(i + 1) == '\n') {
@@ -357,19 +380,8 @@ ys::lua::TokenStream ys::lua::BasicTokenizer<Diag>::lex_stream()
     }
 
     try {
-        std::optional<std::vector<StreamToken>> tokens;
-        if (m_mode == LexerMode::capture) {
-            peg::Context<char, TextStore*, peg::diag_none> fast{m_text->source, m_text.get()};
-            fast.reset(m_context.mark());
-            tokens = lexconv::LuaLexer::parse_ast_capture(fast);
-            if (!fast.ended()) {
-                (void)lexconv::LuaLexer::recognize_capture(m_context);
-            } else {
-                m_context.reset(fast.mark());
-            }
-        } else {
-            tokens = lexconv::LuaLexer::parse_ast(m_context);
-        }
+        BasicLuaLexerActions actions{m_context};
+        auto tokens = lexconv::LuaLexer::parse(m_context, actions);
         if (tokens) {
             out = std::move(*tokens);
         }
@@ -448,39 +460,47 @@ std::optional<std::string> ys::lua::BasicTokenizer<Diag>::take_error()
         // contains "near '<text>'").
         std::size_t line = 1;
         for (std::size_t i = 0; i < m_escape_off && i < m_text->source.size(); ++i)
-            if (m_text->source[i] == '\n') ++line;
+            if (m_text->source[i] == '\n')
+                ++line;
         // The near text: from the opening quote through the string's
         // closing quote, matching reference Lua — through the end of the
         // token, and no further than the end of the line.
-        std::size_t end = m_escape_end > m_text->source.size() ? m_text->source.size() : m_escape_end;
+        std::size_t end =
+            m_escape_end > m_text->source.size() ? m_text->source.size() : m_escape_end;
         std::string near_text;
         for (std::size_t i = m_escape_off; i < end; ++i) {
-            if (m_text->source[i] == '\n') break;
+            if (m_text->source[i] == '\n')
+                break;
             near_text += m_text->source[i];
         }
-        return m_chunkname + ":" + std::to_string(line) + ": " +
-               m_escape_error + " near '" + near_text + "'";
+        return m_chunkname + ":" + std::to_string(line) + ": " + m_escape_error + " near '" +
+               near_text + "'";
     }
     auto diag = m_context.take_error();
-    if (!diag) return std::nullopt;
+    if (!diag)
+        return std::nullopt;
     peg::SourceMap map{std::string_view{m_text->source}};
     // peglib omits the near-token suffix; synthesize it from the failure position.
     std::string base = diag->format(map, m_chunkname);
     // Scan backward to the nearest opening quote or long-bracket closer, then
     // extract forward to the next newline or EOF.
     std::size_t pos = diag->position();
-    if (pos > m_text->source.size()) pos = m_text->source.size();
+    if (pos > m_text->source.size())
+        pos = m_text->source.size();
     std::size_t start = pos;
     std::size_t scan_limit = pos > 60 ? pos - 60 : 0;
     while (start > scan_limit) {
         char ch = m_text->source[start - 1];
-        if (ch == '\n') break;
+        if (ch == '\n')
+            break;
         --start;
-        if (ch == '\'' || ch == '"' || ch == ']') break;
+        if (ch == '\'' || ch == '"' || ch == ']')
+            break;
     }
     std::string near_text;
     for (std::size_t i = start; i < m_text->source.size() && i < start + 20; ++i) {
-        if (m_text->source[i] == '\n') break;
+        if (m_text->source[i] == '\n')
+            break;
         near_text += m_text->source[i];
     }
     // Reference Lua reports "<eof>" when a string simply runs out of input
@@ -491,10 +511,9 @@ std::optional<std::string> ys::lua::BasicTokenizer<Diag>::take_error()
     // escape starter (not a known escape letter/digit/quote).
     auto is_valid_escape_start = [](char e) -> bool {
         // Valid escape chars per Lua §3.1: a b f n r t v \ " ' \n x z u 0-9
-        return e == 'a' || e == 'b' || e == 'f' || e == 'n' || e == 'r' ||
-               e == 't' || e == 'v' || e == '\\' || e == '"' || e == '\'' ||
-               e == '\n' || e == 'x' || e == 'z' || e == 'u' ||
-               (e >= '0' && e <= '9');
+        return e == 'a' || e == 'b' || e == 'f' || e == 'n' || e == 'r' || e == 't' || e == 'v' ||
+               e == '\\' || e == '"' || e == '\'' || e == '\n' || e == 'x' || e == 'z' ||
+               e == 'u' || (e >= '0' && e <= '9');
     };
     bool has_malformed_escape = false;
     for (std::size_t i = 0; i + 1 < near_text.size(); ++i) {
@@ -504,18 +523,18 @@ std::optional<std::string> ys::lua::BasicTokenizer<Diag>::take_error()
         }
         // \x at end-of-text (no hex digits following) is malformed.
         if (near_text[i] == '\\' && near_text[i + 1] == 'x' &&
-            (i + 2 >= near_text.size() ||
-             !(near_text[i + 2] == '"' || near_text[i + 2] == '\''))) {
+            (i + 2 >= near_text.size() || !(near_text[i + 2] == '"' || near_text[i + 2] == '\''))) {
             // Check if hex digits follow: if the text ends right after \x or
             // \xN (insufficient hex), it's malformed.
             std::size_t hex_start = i + 2;
             int hex_count = 0;
             while (hex_start < near_text.size()) {
                 char h = near_text[hex_start];
-                if ((h >= '0' && h <= '9') || (h >= 'a' && h <= 'f') ||
-                    (h >= 'A' && h <= 'F')) {
-                    ++hex_count; ++hex_start;
-                } else break;
+                if ((h >= '0' && h <= '9') || (h >= 'a' && h <= 'f') || (h >= 'A' && h <= 'F')) {
+                    ++hex_count;
+                    ++hex_start;
+                } else
+                    break;
             }
             if (hex_count < 2) {
                 has_malformed_escape = true;
@@ -526,7 +545,8 @@ std::optional<std::string> ys::lua::BasicTokenizer<Diag>::take_error()
     if (near_text.empty() || (!has_malformed_escape && pos >= m_text->source.size())) {
         // Unfinished string at EOF with no malformed escape → "<eof>".
         // But only if the string truly runs to EOF (pos == input size).
-        if (!has_malformed_escape) near_text = "<eof>";
+        if (!has_malformed_escape)
+            near_text = "<eof>";
     }
     return base + " near '" + near_text + "'";
 }
@@ -535,45 +555,26 @@ std::optional<std::string> ys::lua::BasicTokenizer<Diag>::take_error()
 
 // Keep in EXACT enum order (lex.h). Every TokenID >= TK_AND must have an entry
 // so operator<< never indexes out of bounds.
-const static std::vector<const char *> tk_type_str = {
-    STR_ELEMENT(TokenID::TK_AND),
-    STR_ELEMENT(TokenID::TK_BREAK),
-    STR_ELEMENT(TokenID::TK_DO),
-    STR_ELEMENT(TokenID::TK_ELSE),
-    STR_ELEMENT(TokenID::TK_ELSEIF),
-    STR_ELEMENT(TokenID::TK_END),
-    STR_ELEMENT(TokenID::TK_FALSE),
-    STR_ELEMENT(TokenID::TK_FOR),
-    STR_ELEMENT(TokenID::TK_FUNCTION),
-    STR_ELEMENT(TokenID::TK_GOTO),
-    STR_ELEMENT(TokenID::TK_IF),
-    STR_ELEMENT(TokenID::TK_IN),
-    STR_ELEMENT(TokenID::TK_LOCAL),
-    STR_ELEMENT(TokenID::TK_NIL),
-    STR_ELEMENT(TokenID::TK_NOT),
-    STR_ELEMENT(TokenID::TK_OR),
-    STR_ELEMENT(TokenID::TK_REPEAT),
-    STR_ELEMENT(TokenID::TK_RETURN),
-    STR_ELEMENT(TokenID::TK_THEN),
-    STR_ELEMENT(TokenID::TK_TRUE),
-    STR_ELEMENT(TokenID::TK_UNTIL),
-    STR_ELEMENT(TokenID::TK_WHILE),
-    STR_ELEMENT(TokenID::TK_IDIV),
-    STR_ELEMENT(TokenID::TK_CONCAT),
-    STR_ELEMENT(TokenID::TK_DOTS),
-    STR_ELEMENT(TokenID::TK_EQ),
-    STR_ELEMENT(TokenID::TK_GE),
-    STR_ELEMENT(TokenID::TK_LE),
-    STR_ELEMENT(TokenID::TK_NE),
-    STR_ELEMENT(TokenID::TK_SHL),
-    STR_ELEMENT(TokenID::TK_SHR),
-    STR_ELEMENT(TokenID::TK_DBCOLON),
-    STR_ELEMENT(TokenID::TK_EOS),
-    STR_ELEMENT(TokenID::TK_FLT),
-    STR_ELEMENT(TokenID::TK_INT),
-    STR_ELEMENT(TokenID::TK_NAME),
-    STR_ELEMENT(TokenID::TK_STRING)
-};
+const static std::vector<const char*> tk_type_str = {
+    STR_ELEMENT(TokenID::TK_AND),      STR_ELEMENT(TokenID::TK_BREAK),
+    STR_ELEMENT(TokenID::TK_DO),       STR_ELEMENT(TokenID::TK_ELSE),
+    STR_ELEMENT(TokenID::TK_ELSEIF),   STR_ELEMENT(TokenID::TK_END),
+    STR_ELEMENT(TokenID::TK_FALSE),    STR_ELEMENT(TokenID::TK_FOR),
+    STR_ELEMENT(TokenID::TK_FUNCTION), STR_ELEMENT(TokenID::TK_GOTO),
+    STR_ELEMENT(TokenID::TK_IF),       STR_ELEMENT(TokenID::TK_IN),
+    STR_ELEMENT(TokenID::TK_LOCAL),    STR_ELEMENT(TokenID::TK_NIL),
+    STR_ELEMENT(TokenID::TK_NOT),      STR_ELEMENT(TokenID::TK_OR),
+    STR_ELEMENT(TokenID::TK_REPEAT),   STR_ELEMENT(TokenID::TK_RETURN),
+    STR_ELEMENT(TokenID::TK_THEN),     STR_ELEMENT(TokenID::TK_TRUE),
+    STR_ELEMENT(TokenID::TK_UNTIL),    STR_ELEMENT(TokenID::TK_WHILE),
+    STR_ELEMENT(TokenID::TK_IDIV),     STR_ELEMENT(TokenID::TK_CONCAT),
+    STR_ELEMENT(TokenID::TK_DOTS),     STR_ELEMENT(TokenID::TK_EQ),
+    STR_ELEMENT(TokenID::TK_GE),       STR_ELEMENT(TokenID::TK_LE),
+    STR_ELEMENT(TokenID::TK_NE),       STR_ELEMENT(TokenID::TK_SHL),
+    STR_ELEMENT(TokenID::TK_SHR),      STR_ELEMENT(TokenID::TK_DBCOLON),
+    STR_ELEMENT(TokenID::TK_EOS),      STR_ELEMENT(TokenID::TK_FLT),
+    STR_ELEMENT(TokenID::TK_INT),      STR_ELEMENT(TokenID::TK_NAME),
+    STR_ELEMENT(TokenID::TK_STRING)};
 
 #undef STR_ELEMENT
 
@@ -589,7 +590,8 @@ const std::map<std::string_view, TokenID> ys::lua::str2tkid = [] {
     return table;
 }();
 
-std::ostream& ys::lua::operator<<(std::ostream& s, const Token& t) {
+std::ostream& ys::lua::operator<<(std::ostream& s, const Token& t)
+{
     auto id = static_cast<typename std::underlying_type<TokenID>::type>(t.id);
     // TK_AND == UCHAR_MAX + 1 is the enum's base offset; tk_type_str[0] is
     // TK_AND, so the index is id - (UCHAR_MAX + 1), NOT id - UCHAR_MAX.
@@ -598,21 +600,18 @@ std::ostream& ys::lua::operator<<(std::ostream& s, const Token& t) {
     return s;
 }
 
-bool ys::lua::Token::operator==(const Token& rhs) const {
-    if(id != rhs.id){
+bool ys::lua::Token::operator==(const Token& rhs) const
+{
+    if (id != rhs.id) {
         return false;
-    }
-    else if(id < static_cast<Token::TokenIDType>(TokenID::TK_FLT)) {
+    } else if (id < static_cast<Token::TokenIDType>(TokenID::TK_FLT)) {
         // Operators / keywords / single-char terminals carry no payload.
         return true;
-    }
-    else if (id == static_cast<TokenIDType>(TokenID::TK_INT)) {
+    } else if (id == static_cast<TokenIDType>(TokenID::TK_INT)) {
         return integer() == rhs.integer();
-    }
-    else if (id == static_cast<TokenIDType>(TokenID::TK_FLT)) {
+    } else if (id == static_cast<TokenIDType>(TokenID::TK_FLT)) {
         return floating() == rhs.floating();
-    }
-    else {
+    } else {
         return text() == rhs.text();
     }
 }

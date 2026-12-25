@@ -45,7 +45,8 @@ endif()
 
 option(PEGLIB_BUILD_TESTS "Build peglib unit tests" ${peglib_own_default})
 option(PEGLIB_BUILD_LUA_EXAMPLES "Build Lua lexer/parser examples (requires doctest only)" ON)
-option(PEGLIB_BUILD_BENCHMARKS "Build the performance harnesses (not tests; OFF by default)" OFF)
+# Legacy benchmark drivers were removed in R3; R4 rebuilds benchmarks on the new API.
+option(PEGLIB_BUILD_BENCHMARKS "Build the performance harnesses (reserved for R4; currently empty)" OFF)
 option(PEGLIB_COVERAGE "Enable coverage instrumentation (GCC/Clang)" OFF)
 option(PEGLIB_ENABLE_CLANG_TIDY "Run clang-tidy during build" OFF)
 option(PEGLIB_ENABLE_SANITIZERS "Enable ASan/UBSan (GCC/Clang)" OFF)
@@ -118,11 +119,7 @@ if(PEGLIB_BUILD_TESTS OR PEGLIB_BUILD_YUESHI)
         "${PROJECT_SOURCE_DIR}/yueshi/src/lua/compile.cpp"
         "${PROJECT_SOURCE_DIR}/yueshi/src/lua/compile_single.cpp"
         "${PROJECT_SOURCE_DIR}/yueshi/src/lua/lex.cpp"
-        "${PROJECT_SOURCE_DIR}/yueshi/src/lua/parser.cpp"
-        "${PROJECT_SOURCE_DIR}/yueshi/src/lua/parser_tree_full.cpp"
-        "${PROJECT_SOURCE_DIR}/yueshi/src/lua/parser_tree_single.cpp"
-        "${PROJECT_SOURCE_DIR}/yueshi/src/lua/parser_capture_full.cpp"
-        "${PROJECT_SOURCE_DIR}/yueshi/src/lua/parser_capture_single.cpp")
+        "${PROJECT_SOURCE_DIR}/yueshi/src/lua/parser.cpp")
     add_library(peglib_yueshi_frontend OBJECT ${peglib_yueshi_frontend_sources})
     target_link_libraries(peglib_yueshi_frontend PUBLIC peglib)
     target_include_directories(peglib_yueshi_frontend PUBLIC yueshi/include)

@@ -253,7 +253,7 @@ namespace
         ValueVec vals;
         try {
             if (mode == "tree") {
-                auto pr = compile_source(src, name, ParserMode::tree);
+                auto pr = compile_source(src, name);
                 if (!pr.ast.has_value()) {
                     oc.status = "compile_err";
                     for (const auto& e : pr.errors) oc.err += e + "\n";
@@ -461,7 +461,7 @@ TEST_CASE("bytecode corpus: clean parse compiles verifies and disassembles")
     std::vector<std::string> tree_parse_failures;
     for (const auto& f : files) {
         const std::string src = slurp(f);
-        auto pr = compile_source(src, fs::path(f).filename().string(), ParserMode::tree);
+        auto pr = compile_source(src, fs::path(f).filename().string());
         if (pr.ast.has_value() && pr.errors.empty())
             clean_files.push_back(f);
         else
@@ -577,13 +577,19 @@ TEST_CASE("bytecode corpus: execution differential and capability partition")
     int ran_err = 0;
     int ran_vm_only_ok = 0;
     int ran_vm_progress = 0;
+#if !defined(NDEBUG) || defined(__SANITIZE_ADDRESS__)
+    constexpr unsigned long kChildTimeoutMs = 180000ul;
+#else
+    constexpr unsigned long kChildTimeoutMs = 30000ul;
+#endif
+
     for (const auto& name : names) {
         if (m5_or_harness_gated.count(name)) continue;
         const std::string full_path = (dir / name).string();
         const std::string src = slurp(full_path);
 
         CAPTURE(name);
-        ExecOutcome v = run_child(exe_w, "vm", full_path, src, name, 30000);
+        ExecOutcome v = run_child(exe_w, "vm", full_path, src, name, kChildTimeoutMs);
 
         INFO("vm status=" << v.status << " timed_out=" << v.timed_out
                           << " exit=" << v.exit_code << "\nlog:\n" << v.log);
@@ -592,7 +598,7 @@ TEST_CASE("bytecode corpus: execution differential and capability partition")
         REQUIRE(v.status != "spawn_error");
 
         if (vm_progress_gated.count(name)) {
-            ExecOutcome t = run_child(exe_w, "tree", full_path, src, name, 30000);
+            ExecOutcome t = run_child(exe_w, "tree", full_path, src, name, kChildTimeoutMs);
             INFO("tree status=" << t.status << " tree out size=" << t.out.size()
                                 << " vm out size=" << v.out.size() << " vm err=" << v.err);
             CHECK(t.status == "err");
@@ -611,7 +617,7 @@ TEST_CASE("bytecode corpus: execution differential and capability partition")
             continue;
         }
 
-        ExecOutcome t = run_child(exe_w, "tree", full_path, src, name, 30000);
+        ExecOutcome t = run_child(exe_w, "tree", full_path, src, name, kChildTimeoutMs);
         INFO("tree status=" << t.status << " timed_out=" << t.timed_out
                             << " exit=" << t.exit_code << "\nlog:\n" << t.log);
         REQUIRE_FALSE(t.timed_out);

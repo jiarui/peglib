@@ -1,24 +1,25 @@
 // The program of the consumer project (test/subproject): one grammar, read
 // through the headers the way a consumer reads them.
-#include "peglib.h"
-
 #include <cstdio>
 #include <string>
-#include <string_view>
+
+#include <peglib.h>
 
 namespace
 {
-struct PEG_GRAMMAR(NumList, void)
+struct PEG_GRAMMAR(NumList)
 {
     RULE(number) { return +digit; };
-    RULE(list) { return number >> *(',' >> number); };
+    RULE(list) { return number >> *(ch(',') >> number); };
     PEG_START(list);
 };
 } // namespace
 
 int main()
 {
-    if (!NumList::parse_string(std::string_view{"1,23,456"})) {
+    std::string input = "1,23,456";
+    peg::Context ctx{input};
+    if (!NumList::recognize(ctx) || ctx.mark() != input.size()) {
         std::printf("consumer: the list did not parse\n");
         return 1;
     }

@@ -59,9 +59,8 @@ public:
         return static_cast<std::size_t>(h);
     }
 
-    [[nodiscard]] static std::size_t bucket_index_for(RuleId rule,
-                                                      std::uint32_t position,
-                                                      std::size_t bucket_count) noexcept
+    [[nodiscard]] static std::size_t
+    bucket_index_for(RuleId rule, std::uint32_t position, std::size_t bucket_count) noexcept
     {
         assert(valid_bucket_count(bucket_count));
         return hash_key(rule, position) & (bucket_count - 1);
@@ -111,8 +110,7 @@ public:
             rehash(m_buckets.size() * 2, entries);
         }
 
-        const std::size_t b =
-            bucket_index_for(entry.rule, entry.source_begin, m_buckets.size());
+        const std::size_t b = bucket_index_for(entry.rule, entry.source_begin, m_buckets.size());
         entry.memo_next = m_buckets[b];
         m_buckets[b] = ref;
         entry.flags |= EntryFlags::memo_linked;
@@ -127,8 +125,7 @@ public:
             throw std::logic_error{"peglib: MemoBuckets::unlink on unlinked entry"};
         }
 
-        const std::size_t b =
-            bucket_index_for(entry.rule, entry.source_begin, m_buckets.size());
+        const std::size_t b = bucket_index_for(entry.rule, entry.source_begin, m_buckets.size());
         const EntryRef previous = find_predecessor(ref, m_buckets[b], entries);
         if (previous.is_nil()) {
             m_buckets[b] = entry.memo_next;
@@ -157,12 +154,10 @@ public:
         if (!has_flag(old_entry.flags, EntryFlags::memo_linked)) {
             throw std::logic_error{"peglib: MemoBuckets::replace old entry is not memo-linked"};
         }
-        if (has_flag(new_entry.flags, EntryFlags::memo_linked) ||
-            !new_entry.memo_next.is_nil()) {
+        if (has_flag(new_entry.flags, EntryFlags::memo_linked) || !new_entry.memo_next.is_nil()) {
             throw std::logic_error{"peglib: MemoBuckets::replace new entry is already linked"};
         }
-        if (old_entry.rule != new_entry.rule ||
-            old_entry.source_begin != new_entry.source_begin) {
+        if (old_entry.rule != new_entry.rule || old_entry.source_begin != new_entry.source_begin) {
             throw std::invalid_argument{"peglib: MemoBuckets::replace key mismatch"};
         }
         const MatchStatus new_status = status_of(new_entry.flags);
@@ -252,7 +247,7 @@ public:
             entry.flags &= ~(EntryFlags::memo_linked | EntryFlags::lr_seed);
             entry.memo_next = EntryRef::nil();
         }
-        std::vector<EntryRef>{}.swap(m_buckets);
+        m_buckets.clear();
         m_size = 0;
     }
 
@@ -296,8 +291,8 @@ public:
             const RecognitionEntry& entry = entries[i];
             const bool linked = has_flag(entry.flags, EntryFlags::memo_linked);
             if (linked != (seen[i] != 0) ||
-                (!linked && (!entry.memo_next.is_nil() ||
-                             has_flag(entry.flags, EntryFlags::lr_seed)))) {
+                (!linked &&
+                 (!entry.memo_next.is_nil() || has_flag(entry.flags, EntryFlags::lr_seed)))) {
                 return false;
             }
         }
@@ -319,9 +314,7 @@ private:
         }
     }
 
-    static EntryRef find_predecessor(EntryRef ref,
-                                     EntryRef head,
-                                     const EntryStorage& entries)
+    static EntryRef find_predecessor(EntryRef ref, EntryRef head, const EntryStorage& entries)
     {
         EntryRef current = head;
         EntryRef previous = EntryRef::nil();

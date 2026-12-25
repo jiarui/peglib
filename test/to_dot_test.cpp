@@ -33,7 +33,7 @@ std::size_t node_line(std::string_view dot, std::string_view name)
 
 } // namespace
 
-struct PEG_GRAMMAR(DotCalc, void)
+struct PEG_GRAMMAR(DotCalc)
 {
     RULE(expr) { return term >> *(tok('+') >> term); }; // term twice: one arrow
     RULE(term) { return factor >> *(tok('*') >> factor); };
@@ -43,7 +43,7 @@ struct PEG_GRAMMAR(DotCalc, void)
     PEG_START(expr);
 };
 
-struct PEG_GRAMMAR(DotLoop, void)
+struct PEG_GRAMMAR(DotLoop)
 {
     RULE(a) { return a >> 'x' | 'y'; };
     RULE(b) { return lit("bb"); };
@@ -51,27 +51,19 @@ struct PEG_GRAMMAR(DotLoop, void)
     PEG_START(a);
 };
 
-struct PEG_GRAMMAR(DotMutual, void)
+struct PEG_GRAMMAR(DotMutual)
 {
     RULE(even) { return tok('0') | (tok('1') >> odd); };
     RULE(odd) { return tok('1') | (tok('0') >> even); };
     PEG_START(even);
 };
 
-struct PEG_GRAMMAR(DotLexeme, void)
+struct PEG_GRAMMAR(DotExplicitWs)
 {
+    RULE(ws) { return *blank; };
     RULE(inner) { return ch('x'); };
-    RULE(outer) { return lexeme(inner); };
+    RULE(outer) { return ws >> inner >> ws; };
     PEG_START(outer);
-};
-
-struct PEG_GRAMMAR(DotSkip, void)
-{
-    RULE(ws) { return *blank; }; // referenced by no body: only the skipper uses it
-    RULE(word) { return lexeme(alpha >> *alnum); };
-    RULE(words) { return +word; };
-    PEG_SKIPPER(ws);
-    PEG_START(words);
 };
 
 TEST_CASE("to_dot: a digraph with header and closing brace")
@@ -139,19 +131,15 @@ TEST_CASE("to_dot: mutually recursive rules render fully")
     CHECK(dot.find("\"odd\" -> \"even\";\n") != std::string::npos);
 }
 
-TEST_CASE("to_dot: lexeme does not hide the rules inside it")
+TEST_CASE("to_dot: explicit ws rules are drawn as ordinary edges, never dashed")
 {
-    const std::string dot = DotLexeme::to_dot();
+    const std::string dot = DotExplicitWs::to_dot();
+    CHECK(dot.find("\"outer\" -> \"ws\";\n") != std::string::npos);
     CHECK(dot.find("\"outer\" -> \"inner\";\n") != std::string::npos);
-    CHECK(node_line(dot, "inner") != std::string::npos);
-}
-
-TEST_CASE("to_dot: the skipper is drawn, on a dashed edge from the start")
-{
-    const std::string dot = DotSkip::to_dot();
+    CHECK(dot.find("style=dashed") == std::string::npos);
     CHECK(node_line(dot, "ws") != std::string::npos);
-    CHECK(dot.find("\"words\" -> \"ws\" [style=dashed];\n") != std::string::npos);
-    CHECK(dot.find("\"words\" -> \"word\";\n") != std::string::npos);
+    CHECK(dot.find("[peripheries=2]") != std::string::npos);
+    CHECK(count(dot, "[peripheries=2]") == 1);
 }
 
 TEST_CASE("to_dot: from a given rule, that rule is the start")
@@ -177,7 +165,7 @@ TEST_CASE("to_dot: from a given rule, that rule is the start")
     CHECK(c.find("\"c\" -> \"a\";\n") != std::string::npos);
 }
 
-struct PEG_GRAMMAR(Tiny, void)
+struct PEG_GRAMMAR(Tiny)
 {
     RULE(a) { return b >> 'x'; };
     RULE(b) { return digit; };

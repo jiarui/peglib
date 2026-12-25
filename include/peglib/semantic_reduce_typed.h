@@ -496,10 +496,7 @@ public:
 
     [[nodiscard]] Act* actions_ptr() const noexcept { return m_actions; }
 
-    typename Ctx::value_type token_at(Span sp)
-    {
-        return m_input->at(sp.start);
-    }
+    typename Ctx::value_type token_at(Span sp) { return m_input->at(sp.start); }
 
     template<class E>
     node_t<E> reduce_node(SemBodyCursor& cur)
@@ -518,8 +515,9 @@ public:
         }
         SemBodyCursor cur{view};
         using Body = rec_rule_body_t<G, Tag>;
-        if constexpr (AltExpr<Body>) {
-            using Branches = typename BodyBranches<Body>::type;
+        using RootBody = unwrap_root_control_t<Body>;
+        if constexpr (AltExpr<RootBody>) {
+            using Branches = typename BodyBranches<RootBody>::type;
             const BodyItem head_item = cur.take_header(
                 BodyItemKind::choice, "peglib: rule alternation missing choice header");
             const std::size_t winner = head_item.winner();

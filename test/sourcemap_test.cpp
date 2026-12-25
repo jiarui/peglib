@@ -1,5 +1,7 @@
 // SourceMap: element offset <-> (line, column) mapping. Ported from the v1
 // sourcemap_test.cpp, plus the fix for offset_of(line, 0) (DESIGN.md 4.5).
+#include "peglib/file.h"
+
 #include "doctest.h"
 
 #include <fstream>
@@ -8,7 +10,6 @@
 #include <string_view>
 
 #include "support.hpp"
-#include "peglib/file.h"
 
 TEST_CASE("sourcemap-empty-source")
 {

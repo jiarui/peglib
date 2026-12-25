@@ -1,18 +1,36 @@
-// Context (v2 kernel): position tracking, input access, user data, cut stack
-// lifecycle, cut-driven input release. Ported from the v1 context_test.cpp.
+// Context public API after R3: position tracking, input access, user data,
+// move semantics, diagnostic state, and release_before on paged FileSource.
 #include "doctest.h"
 
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
 #include "support.hpp"
-#include "peglib/file.h"
+#include <peglib/file.h>
 
-// ---------------------------------------------------------------------------
-// Position
-// ---------------------------------------------------------------------------
+namespace
+{
+struct PEG_GRAMMAR(InlineCutCtx)
+{
+    RULE(g) { return commit(ch('a') >> cut >> ch('b')); };
+    PEG_START(g);
+};
+
+struct PEG_GRAMMAR(DiagCtxG)
+{
+    RULE(pair) { return ch('x') >> ch('y') >> eof; };
+    PEG_START(pair);
+};
+
+struct PEG_GRAMMAR(FileCutG)
+{
+    RULE(g) { return commit(+alpha >> cut >> lit("==")); };
+    PEG_START(g);
+};
+} // namespace
 
 TEST_CASE("context-basic-position")
 {
@@ -26,8 +44,9 @@ TEST_CASE("context-basic-position")
     ctx.next();
     CHECK(ctx.current() == 'e');
 
-    for (int i = 0; i < 10; ++i)
+    for (int i = 0; i < 10; ++i) {
         ctx.next();
+    }
     CHECK(ctx.ended());
 }
 
@@ -49,31 +68,18 @@ TEST_CASE("context-state-save-restore")
     CHECK(ctx.current() == 'c');
 }
 
-TEST_CASE("context-reset-allows-rewind-past-last-cut")
+TEST_CASE("context-reset-rewinds-after-parse-with-cut")
 {
-    // reset()'s lower bound is intentionally NOT enforced: after a cut, memo /
-    // buffer data for earlier positions has been released, but it is still
-    // valid to rewind there and re-parse from scratch.
-    std::string input = "abcdef";
+    // After a commit/cut parse on contiguous input, reset(0) still rewinds freely.
+    std::string input = "ab";
     peg::Context ctx{input};
-
-    ctx.next();
-    ctx.next();
-    ctx.next();
-    CHECK(ctx.current() == 'd');
-    ctx.init_cut(peg::Context<char>::Scope::commit);
-    ctx.cut(true); // commits; the input before this position is released
-    ctx.remove_cut();
-
+    CHECK(InlineCutCtx::recognize(ctx));
+    CHECK(ctx.ended());
     ctx.reset(0);
     CHECK(ctx.current() == 'a');
-    ctx.next();
-    CHECK(ctx.current() == 'b');
+    CHECK(InlineCutCtx::recognize(ctx));
+    CHECK(ctx.ended());
 }
-
-// ---------------------------------------------------------------------------
-// Input access
-// ---------------------------------------------------------------------------
 
 TEST_CASE("context-input-slice-and-at-read-by-offset")
 {
@@ -81,6 +87,7 @@ TEST_CASE("context-input-slice-and-at-read-by-offset")
     peg::Context ctx{input};
 
     CHECK(ctx.input_size() == 3);
+    CHECK(ctx.contiguous_data() != nullptr);
     CHECK(ctx.at(0) == 'x');
     CHECK(ctx.at(2) == 'z');
     CHECK(ctx.input().slice(0, 3) == "xyz");
@@ -118,7 +125,7 @@ TEST_CASE("context-user-data-reaches-actions-and-moves-with-the-context")
     static_assert(std::is_same_v<decltype(ctx)::user_type, State>);
 
     ctx.user().hits += 1;
-    CHECK(state.hits == 0); // the Context holds its own copy
+    CHECK(state.hits == 0);
     CHECK(ctx.user().hits == 1);
 
     peg::Context moved{std::move(ctx)};
@@ -137,133 +144,101 @@ TEST_CASE("context-without-user-data")
 namespace
 {
 
-struct PEG_GRAMMAR(MvPairs, void)
+struct PEG_GRAMMAR(MvPairs)
 {
     RULE(word) { return +alpha; };
-    RULE(pairs) { return *(word >> ',') >> word; };
+    RULE(pairs) { return *(word >> ch(',')) >> word; };
     PEG_START(pairs);
 };
 
 } // namespace
 
-TEST_CASE("context-literal-rule-entities-have-stable-namespace-storage")
-{
-    using Ctx = peg::Context<char>;
-    static_assert(peg::detail::constexpr_rule_body_v<MvPairs, MvPairs::pairs_tag, true>);
-    const auto& entity = peg::detail::rule_entity<MvPairs, MvPairs::pairs_tag, Ctx>();
-    CHECK(&entity == &peg::detail::rule_entity_storage<MvPairs, MvPairs::pairs_tag, Ctx, true>);
-    CHECK(&entity == &peg::detail::rule_entity<MvPairs, MvPairs::pairs_tag, Ctx>());
-    CHECK(entity.name() == MvPairs::pairs_tag::name);
-}
-
-TEST_CASE("context-move-hands-a-parsed-memo-over-whichever-goes-first")
+TEST_CASE("context-move-preserves-usability-and-parse-state")
 {
     const std::string input = "ab,cd,ef";
-    const auto entries_of_a_parse = [&] {
-        peg::Context once{input};
-        REQUIRE(MvPairs::parse(once));
-        return once.memo_count();
-    }();
-    REQUIRE(entries_of_a_parse > 1);
-
-    // The memo travels with the Context, and the one moved from may be
-    // destroyed before or after it: what is left in a moved-from Context
-    // goes back to the memo's storage, and parses go on in the other.
     {
         peg::Context from{input};
-        REQUIRE(MvPairs::parse(from));
+        REQUIRE(MvPairs::recognize(from));
+        CHECK(from.ended());
         peg::Context into{std::move(from)};
-        CHECK(into.memo_count() == entries_of_a_parse);
         CHECK(into.ended());
         into.reset(0);
-        REQUIRE(MvPairs::parse(into));
-        CHECK(into.memo_count() == entries_of_a_parse);
+        REQUIRE(MvPairs::recognize(into));
+        CHECK(into.ended());
     }
     {
         peg::Context into{input};
-        REQUIRE(MvPairs::parse(into)); // entries of its own before the assignment
+        REQUIRE(MvPairs::recognize(into));
         {
             peg::Context from{input};
-            REQUIRE(MvPairs::parse(from));
+            REQUIRE(MvPairs::recognize(from));
             into = std::move(from);
         }
-        CHECK(into.memo_count() == entries_of_a_parse);
         CHECK(into.ended());
         into.reset(0);
-        REQUIRE(MvPairs::parse(into));
-        CHECK(into.memo_count() == entries_of_a_parse);
-    }
-    {
-        peg::Context from{input};
-        REQUIRE(MvPairs::parse(from));
-        peg::Context into{input};
-        REQUIRE(MvPairs::parse(into));
-        into = std::move(from);
-        CHECK(into.memo_count() == entries_of_a_parse);
+        REQUIRE(MvPairs::recognize(into));
+        CHECK(into.ended());
     }
 }
 
-// ---------------------------------------------------------------------------
-// Cut stack
-// ---------------------------------------------------------------------------
-
-TEST_CASE("context-cut-stack-lifecycle")
+TEST_CASE("context-diagnostic-policies-and-begin-parse")
 {
-    std::string input = "abc";
-    peg::Context ctx{input};
+    std::string input = "xz";
+    peg::Context<char, void, peg::diag_full> fctx{input};
+    CHECK_FALSE(DiagCtxG::recognize(fctx));
+    CHECK(fctx.has_error());
+    CHECK(fctx.furthest_failure_pos() == 1);
+    CHECK_FALSE(fctx.expected().empty());
+    auto fe = fctx.take_error();
+    REQUIRE(fe.has_value());
+    CHECK_FALSE(fctx.has_error());
 
-    // Alternation / repetition / predicate scopes push the records; here we
-    // only exercise the API surface to make sure init/remove are balanced.
-    CHECK(ctx.cut_depth() == 0);
-    ctx.init_cut(peg::Context<char>::Scope::commit);
-    CHECK(ctx.cut_depth() == 1);
-    CHECK_FALSE(ctx.cut());
-    ctx.cut(true);
-    CHECK(ctx.cut());
-    ctx.remove_cut();
-    CHECK(ctx.cut_depth() == 0);
-    // A cut with no scope is dropped, not remembered
-    ctx.cut(true);
-    CHECK_FALSE(ctx.cut());
+    peg::Context<char, void, peg::diag_single> sctx{input};
+    CHECK_FALSE(DiagCtxG::recognize(sctx));
+    CHECK(sctx.has_error());
+    CHECK(sctx.furthest_failure_pos() == 1);
+    CHECK(sctx.expected().size() == 1);
+    sctx.begin_parse();
+    CHECK_FALSE(sctx.has_error());
+    CHECK(sctx.expected().empty());
+    CHECK(sctx.furthest_failure_pos() == 0);
+
+    peg::Context<char, void, peg::diag_none> nctx{input};
+    static_assert(!decltype(nctx)::diagnostics_enabled);
+    static_assert(!decltype(nctx)::full_diagnostics);
+    CHECK_FALSE(DiagCtxG::recognize(nctx));
+    CHECK_FALSE(nctx.has_error());
+    CHECK(!nctx.take_error().has_value());
 }
 
-TEST_CASE("context-release-before-skipped-for-span-source")
+TEST_CASE("context-rec-release-before-on-filesource-rereads-from-disk")
 {
-    // Span-backed Context: committing a cut has nothing to release.
-    std::string input = "abcdef";
-    peg::Context ctx{input};
-
-    ctx.init_cut(peg::Context<char>::Scope::commit);
-    ctx.cut(true);
-    ctx.remove_cut();
-    CHECK(ctx.at(0) == 'a');
-}
-
-TEST_CASE("context-release-before-invoked-for-filesource")
-{
-    // FileSource-backed Context: cut + remove_cut releases the buffer content
-    // before the cut position. After release, re-reading from earlier
-    // positions must still work (FileSource re-reads from disk).
-    //
-    // A 64-element page so that advancing 100 positions puts us past the
-    // first buffer window; release_before(100) then evicts buffer 0.
     const std::string license_path = std::string(PEGLIB_PROJECT_ROOT) + "/LICENSE";
     auto ctx = peg::from_file<char, 64>(license_path);
+    CHECK(ctx.contiguous_data() == nullptr);
 
     const auto start = ctx.mark();
     const char start_char = ctx.current();
-
     for (int i = 0; i < 100; ++i) {
         ctx.next();
     }
     REQUIRE_FALSE(ctx.ended());
 
-    ctx.init_cut(peg::Context<char>::Scope::commit);
-    ctx.cut(true);
-    ctx.remove_cut();
-
+    // Direct release_before + recognizer cut both leave earlier offsets readable via disk re-read.
+    ctx.rec_release_before(100);
     ctx.reset(start);
     CHECK(ctx.current() == start_char);
+}
+
+TEST_CASE("context-release-before-invoked-by-grammar-cut-on-filesource")
+{
+    const v2test::TmpFile tmp{"ctx_cut_page.txt", std::string(200, 'a') + "=="};
+    auto ctx = peg::from_file<char, 16>(tmp.path);
+    CHECK(FileCutG::recognize(ctx));
+    CHECK(ctx.ended());
+    ctx.reset(0);
+    CHECK(ctx.at(0) == 'a');
+    CHECK(ctx.slice(0, 4) == "aaaa");
 }
 
 TEST_CASE("context-from-file-with-user-data")
@@ -282,9 +257,6 @@ TEST_CASE("context-from-file-with-user-data")
 
 TEST_CASE("context-from-file-takes-the-user-data-as-the-constructor-does")
 {
-    // An lvalue, a const lvalue or a literal names the type of the data, as
-    // the second argument of the constructor does; the Context is not one
-    // whose user data is a reference or an array. An lvalue is copied.
     struct where
     {
         std::size_t n = 0;

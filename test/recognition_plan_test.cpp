@@ -64,7 +64,7 @@ struct LBracketMatcher
     }
 };
 
-struct StaticGrammar : peg::recognition_grammar<StaticGrammar>
+struct StaticGrammar : peg::grammar<StaticGrammar>
 {
     RULE(d) { return tok(digit); };
     RULE(v) { return peg::tok_is<PlanTok, int>{1} | peg::tok_is<PlanTok, int>{2}; };
@@ -242,12 +242,16 @@ TEST_CASE("recognition plan: may_left_recurse, cut reachability and may_abort")
 
     static_assert(rec_cut_free<StaticGrammar, peg::ch<char>>());
     static_assert(!rec_cut_free<StaticGrammar, peg::cut_t>());
-    static_assert(!rec_cut_free<StaticGrammar, rec_rule_body_t<StaticGrammar, StaticGrammar::cutrule_tag>>());
-    static_assert(!rec_cut_free<StaticGrammar, rec_rule_body_t<StaticGrammar, StaticGrammar::nested_cut_tag>>());
-    static_assert(rec_cut_free<StaticGrammar, rec_rule_body_t<StaticGrammar, StaticGrammar::d_tag>>());
-    static_assert(rec_cut_free<StaticGrammar, rec_rule_body_t<StaticGrammar, StaticGrammar::cycle1_tag>>());
+    static_assert(
+        !rec_cut_free<StaticGrammar, rec_rule_body_t<StaticGrammar, StaticGrammar::cutrule_tag>>());
+    static_assert(!rec_cut_free<StaticGrammar,
+                                rec_rule_body_t<StaticGrammar, StaticGrammar::nested_cut_tag>>());
+    static_assert(
+        rec_cut_free<StaticGrammar, rec_rule_body_t<StaticGrammar, StaticGrammar::d_tag>>());
+    static_assert(
+        rec_cut_free<StaticGrammar, rec_rule_body_t<StaticGrammar, StaticGrammar::cycle1_tag>>());
 
-                            CHECK(true);
+    CHECK(true);
 }
 
 template<class E>
@@ -261,12 +265,21 @@ void check_first_skip_soundness(const E& e, const std::vector<std::string>& inpu
             const bool first_match = rec_first_matches<StaticGrammar>(ctx, e);
             if constexpr (RecStaticInfo<StaticGrammar, Expr>::dispatchable) {
                 if (!first_match) {
-                    std::string copy{s};
-                    Ctx lctx{copy};
-                    lctx.reset(start);
-                    const auto r = e.parse(lctx);
-                    CHECK_FALSE(r.success);
-                    CHECK(lctx.mark() == start);
+                    peg::RecognitionTable t;
+                    t.set_position(start);
+                    peg::RecognizerContext<Ctx> rctx{&ctx, &t};
+                    auto lk = t.lookup_or_open(peg::RuleId{0x3fffffff}, start);
+                    const peg::MatchStatus st =
+                        peg::detail::rec::recognize_expr<StaticGrammar, true>(rctx, e);
+                    if (st == peg::MatchStatus::match) {
+                        t.succeed(lk.entry, rctx.position());
+                    } else {
+                        t.fail(lk.entry,
+                               st == peg::MatchStatus::abort ? peg::MatchStatus::abort
+                                                             : peg::MatchStatus::fail);
+                    }
+                    CHECK(st != peg::MatchStatus::match);
+                    CHECK(ctx.mark() == start);
                 }
             } else {
                 CHECK(!RecStaticInfo<StaticGrammar, Expr>::dispatchable);
@@ -369,7 +382,7 @@ TEST_CASE("recognition plan: dispatchable FIRST skip never excludes a matching b
 // Choice plan, prefix plan, separated list and chain static plans
 // ---------------------------------------------------------------------------
 
-struct PfxGram : peg::recognition_grammar<PfxGram>
+struct PfxGram : peg::grammar<PfxGram>
 {
     RULE(p) { return lit("pre"); };
     RULE(a) { return ch('a'); };
@@ -511,7 +524,7 @@ TEST_CASE("recognition plan: RecPrefixPlan and separated list static info")
 // Operator chain static level table
 // ---------------------------------------------------------------------------
 
-struct ChainPlanG : peg::recognition_grammar<ChainPlanG>
+struct ChainPlanG : peg::grammar<ChainPlanG>
 {
     RULE(tnum) { return peg::tok(peg::tok_is<PlanTok, int>{1}); };
     RULE(base)
@@ -531,7 +544,7 @@ struct ChainPlanG : peg::recognition_grammar<ChainPlanG>
     PEG_START(tadd);
 };
 
-struct DupChainG : peg::recognition_grammar<DupChainG>
+struct DupChainG : peg::grammar<DupChainG>
 {
     RULE(tnum) { return peg::tok(peg::tok_is<PlanTok, int>{1}); };
     RULE(base) { return tnum; };
@@ -540,7 +553,7 @@ struct DupChainG : peg::recognition_grammar<DupChainG>
     PEG_START(add);
 };
 
-struct CutBaseChainG : peg::recognition_grammar<CutBaseChainG>
+struct CutBaseChainG : peg::grammar<CutBaseChainG>
 {
     RULE(cbase)
     {
@@ -557,7 +570,7 @@ constexpr auto make_65_ops(std::index_sequence<I...>)
     return (... | peg::tok(peg::tok_is<PlanTok, int>{static_cast<int>(1000 + I)}));
 }
 
-struct ManyOpsChainG : peg::recognition_grammar<ManyOpsChainG>
+struct ManyOpsChainG : peg::grammar<ManyOpsChainG>
 {
     RULE(tnum) { return peg::tok(peg::tok_is<PlanTok, int>{1}); };
     RULE(base) { return tnum; };

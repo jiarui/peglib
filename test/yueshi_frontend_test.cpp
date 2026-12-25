@@ -11,24 +11,24 @@
 #include <vector>
 
 #include "lua/ast.h"
-#include "lua/text.h"
-
 #include "lua/ast_print.h"
 #include "lua/compile.h"
 #include "lua/lex.h"
 #include "lua/parser.h"
+#include "lua/text.h"
 
 using namespace ys::lua;
 
-namespace {
+namespace
+{
 constexpr StreamToken::TokenIDType id_of(TokenID id)
 {
     return static_cast<StreamToken::TokenIDType>(id);
 }
 
-std::string parse_sexp(std::string_view src, ParserMode mode = ParserMode::capture)
+std::string parse_sexp(std::string_view src)
 {
-    auto result = compile_source(std::string{src}, "test", mode);
+    auto result = compile_source(std::string{src}, "test");
     REQUIRE_MESSAGE(result.ast.has_value(), "expected parse to succeed");
     REQUIRE_MESSAGE(result.errors.empty(), "expected no diagnostics");
     return ASTPrinter::to_sexp(*result.ast);
@@ -102,24 +102,23 @@ TEST_CASE("legacy tokenize adapter remains self-contained")
 
 TEST_CASE("Parser compatibility ctor and TokenStream path agree")
 {
-    const std::string source =
-        "local function f(a, b)\n"
-        "  local t = {a = a, [b] = b}\n"
-        "  return t.a\n"
-        "end\n"
-        "goto done\n"
-        "::done::\n"
-        "return f(1, 'x\\ny')";
+    const std::string source = "local function f(a, b)\n"
+                               "  local t = {a = a, [b] = b}\n"
+                               "  return t.a\n"
+                               "end\n"
+                               "goto done\n"
+                               "::done::\n"
+                               "return f(1, 'x\\ny')";
 
     auto legacy = Tokenizer{source}.tokenize();
     Parser legacy_parser{std::move(legacy)};
-    auto legacy_ast = legacy_parser.parse(ParserMode::capture);
+    auto legacy_ast = legacy_parser.parse();
     REQUIRE(legacy_ast);
     const std::string legacy_sexp = ASTPrinter::to_sexp(*legacy_ast);
 
     auto stream = Tokenizer{source}.tokenize_stream();
     Parser stream_parser{std::move(stream)};
-    auto stream_ast = stream_parser.parse(ParserMode::capture);
+    auto stream_ast = stream_parser.parse();
     REQUIRE(stream_ast);
     const std::string stream_sexp = ASTPrinter::to_sexp(*stream_ast);
 
@@ -132,13 +131,12 @@ TEST_CASE("Parser compatibility ctor and TokenStream path agree")
 
 TEST_CASE("tree and capture compile_source agree with moved Name payloads")
 {
-    const std::string source =
-        "local x, y = 1, 2\n"
-        "for i = 1, 3 do x = x + i end\n"
-        "function M.f:m(p) return p end\n"
-        "return x, \"s\\tq\"";
-    auto tree = compile_source(source, "t", ParserMode::tree);
-    auto capture = compile_source(source, "c", ParserMode::capture);
+    const std::string source = "local x, y = 1, 2\n"
+                               "for i = 1, 3 do x = x + i end\n"
+                               "function M.f:m(p) return p end\n"
+                               "return x, \"s\\tq\"";
+    auto tree = compile_source(source, "t");
+    auto capture = compile_source(source, "c");
     REQUIRE(tree.ast);
     REQUIRE(capture.ast);
     CHECK(tree.errors.empty());
@@ -156,12 +154,11 @@ TEST_CASE("AstDocument owns the arena and TextRef AST after Parser dies")
 
     AstDocument retained;
     {
-        Tokenizer tokenizer{std::string{
-            "local function f(a) return a end\n"
-            "return f('a\\nb'), [[raw]]"}};
+        Tokenizer tokenizer{std::string{"local function f(a) return a end\n"
+                                        "return f('a\\nb'), [[raw]]"}};
         auto stream = tokenizer.tokenize_stream();
         Parser parser{std::move(stream)};
-        auto ast = parser.parse(ParserMode::capture);
+        auto ast = parser.parse();
         REQUIRE(ast);
         retained = std::move(*ast);
     }
@@ -175,10 +172,9 @@ TEST_CASE("AstDocument owns the arena and TextRef AST after Parser dies")
 
 TEST_CASE("AST text fields are source slices or decoded-arena TextRefs")
 {
-    const std::string source =
-        "local x = 'a\\nb'\n"
-        "return x, 'plain'";
-    auto result = compile_source(source, "arena", ParserMode::capture);
+    const std::string source = "local x = 'a\\nb'\n"
+                               "return x, 'plain'";
+    auto result = compile_source(source, "arena");
     REQUIRE(result.ast);
     REQUIRE(result.errors.empty());
     AstDocument& doc = *result.ast;
@@ -237,9 +233,8 @@ TEST_CASE("AST text fields are source slices or decoded-arena TextRefs")
 TEST_CASE("the single diagnostic policy lexes, parses and fails where the default does")
 {
     using Single = peg::diag_single;
-    const std::string source =
-        "local x, y = 1, 'a\\nb'\n"
-        "return x + y, [[raw]]";
+    const std::string source = "local x, y = 1, 'a\\nb'\n"
+                               "return x + y, [[raw]]";
 
     // Where an error is reported and which Token it names. The words between
     // are the policy's own.
@@ -259,25 +254,21 @@ TEST_CASE("the single diagnostic policy lexes, parses and fails where the defaul
         CHECK(single_stream.text(single_stream[i]) == full_stream.text(full_stream[i]));
     }
 
-    // The AST: the same under either executor.
-    auto reference = compile_source(source, "p", ParserMode::capture);
+    // The AST: the same under both policies.
+    auto reference = compile_source(source, "p");
     REQUIRE(reference.ast);
     REQUIRE(reference.errors.empty());
     const std::string expected = ASTPrinter::to_sexp(*reference.ast);
-    for (const ParserMode mode : {ParserMode::tree, ParserMode::capture}) {
-        auto single = compile_source<Single>(source, "p", mode);
-        REQUIRE(single.ast);
-        REQUIRE(single.errors.empty());
-        CHECK(ASTPrinter::to_sexp(*single.ast) == expected);
-    }
+    auto single_clean = compile_source<Single>(source, "p");
+    REQUIRE(single_clean.ast);
+    REQUIRE(single_clean.errors.empty());
+    CHECK(ASTPrinter::to_sexp(*single_clean.ast) == expected);
 
-    // A syntax error and a lexical one: no AST, as many errors, each at the
-    // same place and naming the same Token.
-    const std::string broken[] = {"local = 1\n",
-                                  "local before = 1\nlocal text = \"unterminated"};
+    // A syntax error and a lexical one: compare error counts and places.
+    const std::string broken[] = {"local = 1\n", "local before = 1\nlocal text = \"unterminated"};
     for (const auto& broken_source : broken) {
-        auto full = compile_source(broken_source, "chunk", ParserMode::capture);
-        auto single = compile_source<Single>(broken_source, "chunk", ParserMode::capture);
+        auto full = compile_source(broken_source, "chunk");
+        auto single = compile_source<Single>(broken_source, "chunk");
         REQUIRE_FALSE(full.ast);
         REQUIRE_FALSE(single.ast);
         REQUIRE_FALSE(full.errors.empty());
@@ -299,8 +290,8 @@ TEST_CASE("capture diagnostic retry matches one-pass diagnostics")
     };
     const auto check = [&broken]<class Diag> {
         for (const auto& source : broken) {
-            auto reference = compile_source<Diag>(source, "retry", ParserMode::tree);
-            auto actual = compile_source<Diag>(source, "retry", ParserMode::capture);
+            auto reference = compile_source<Diag>(source, "retry");
+            auto actual = compile_source<Diag>(source, "retry");
             CHECK(actual.ast.has_value() == reference.ast.has_value());
             CHECK(actual.errors == reference.errors);
         }

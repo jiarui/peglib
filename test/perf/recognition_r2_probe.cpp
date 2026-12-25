@@ -23,7 +23,7 @@
 namespace recognition_r2_probe
 {
 
-struct Calc : peg::recognition_grammar<Calc>
+struct Calc : peg::grammar<Calc>
 {
     RULE(number) { return +tok(digit); };
     RULE(factor) { return number | (ch('(') >> expr >> ch(')')); };
@@ -41,7 +41,7 @@ struct CToken
 };
 using TokenCtx = peg::Context<CToken, void, peg::diag_none>;
 
-struct ChainG : peg::recognition_grammar<ChainG>
+struct ChainG : peg::grammar<ChainG>
 {
     static constexpr auto tk(int id) { return peg::tok(peg::tok_is<CToken, int>{id}); }
     RULE(base) { return tk(1); };
@@ -344,7 +344,7 @@ int probe_all_reuse(ProbeContext& ctx,
 // exact same reachable subgraph. Reference depth is only 8 rule hops;
 // each rule has one left-corner rule reference on branch 0 and branch 1
 // starts with `number`, so R1 left-corner/nullable analyses stay cheap.
-struct BigDagG : peg::recognition_grammar<BigDagG>
+struct BigDagG : peg::grammar<BigDagG>
 {
     RULE(number) { return +tok(digit); };
     RULE(g0_0)
