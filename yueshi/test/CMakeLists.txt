@@ -233,3 +233,10 @@ yueshi_eval_test(yueshi_lua_bytecode_corpus_test bytecode_corpus_test.cpp WITHOU
 yueshi_eval_test(yueshi_lua_bytecode_runtime_test bytecode_runtime_test.cpp
     CORPUS_DIR "${PROJECT_SOURCE_DIR}/test/corpus"
     TIMEOUT 120)
+
+# R2 RecognitionTable AST/bytecode bridge differential and fingerprint tests.
+# Reuses existing runtime/frontend objects via the header-only bridge header.
+yueshi_eval_test(yueshi_lua_recognition_test recognition_test.cpp WITHOUT_STATE
+    CORPUS_DIR "${PROJECT_SOURCE_DIR}/test/corpus/lua-5.4.8-tests"
+    TIMEOUT 120)
+target_link_libraries(yueshi_lua_recognition_test PRIVATE peglib_test_warnings)

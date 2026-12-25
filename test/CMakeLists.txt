@@ -127,6 +127,9 @@ endforeach()
 peglib_add_test(peglib_recognition_core_test
     recognition_plan_test.cpp
     recognition_core_test.cpp)
+peglib_add_test(peglib_recognition_reduce_test
+    recognition_reduce_test.cpp
+    recognition_value_test.cpp)
 foreach(_mode IN ITEMS 1 2 3)
     add_library(peglib_recognition_r1_probe_${_mode} OBJECT
         perf/recognition_r1_probe.cpp)
@@ -134,6 +137,16 @@ foreach(_mode IN ITEMS 1 2 3)
         PRIVATE peglib peglib_test_warnings)
     target_compile_definitions(peglib_recognition_r1_probe_${_mode}
         PRIVATE RECOGNITION_R1_PROBE_MODE=${_mode})
+endforeach()
+
+# RecognitionTable R2 reduction / seal compile-scale and clang-tidy probes.
+foreach(_mode IN ITEMS 1 2 3)
+    add_library(peglib_recognition_r2_probe_${_mode} OBJECT
+        perf/recognition_r2_probe.cpp)
+    target_link_libraries(peglib_recognition_r2_probe_${_mode}
+        PRIVATE peglib peglib_test_warnings)
+    target_compile_definitions(peglib_recognition_r2_probe_${_mode}
+        PRIVATE RECOGNITION_R2_PROBE_MODE=${_mode})
 endforeach()
 target_include_directories(peglib_ast_undo_test PRIVATE
     ${PROJECT_SOURCE_DIR}/yueshi/include)

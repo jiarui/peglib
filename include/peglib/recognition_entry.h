@@ -574,7 +574,10 @@ private:
 // Non-owning DFS cursor shared by custom rule hooks. Each stack frame is one
 // entry's body range. next() advances within the current frame only; enter()
 // pushes a child entry's body and leave() returns to the parent item, which the
-// caller advances with next() once done with that child.
+// caller advances with next() once done with that child. index() is the current
+// item's index within the innermost frame's entry body (matching BodyItem range
+// indices). reducer_context is a non-owning slot set by the reducer before a
+// reduce_custom hook runs, used by peg::reduce_cursor_child helpers.
 class EntryCursor
 {
 public:
@@ -587,6 +590,17 @@ public:
         return m_frames.empty() || m_frames.back().current == m_frames.back().end;
     }
 
+    [[nodiscard]] std::size_t index() const noexcept
+    {
+        if (m_frames.empty() || m_frames.back().begin == nullptr) {
+            return 0;
+        }
+        return static_cast<std::size_t>(m_frames.back().current - m_frames.back().begin);
+    }
+
+    [[nodiscard]] void* reducer_context() const noexcept { return m_reducer; }
+    void set_reducer_context(void* context) noexcept { m_reducer = context; }
+
     void enter(EntryView view)
     {
         if (!view) {
@@ -594,7 +608,7 @@ public:
         }
         const EntryRange range = view.body();
         const BodyItem* first = range.data();
-        m_frames.push_back(Frame{first, first ? first + range.size() : nullptr});
+        m_frames.push_back(Frame{first, first, first ? first + range.size() : nullptr});
     }
 
     void leave()
@@ -614,6 +628,21 @@ public:
     }
 
     void advance() { next(); }
+
+    // Moves current frame position to body-relative index target within the
+    // innermost frame. Target must lie in [index(), frame_body_size].
+    void advance_to(std::size_t target)
+    {
+        if (m_frames.empty()) {
+            throw std::out_of_range{"peglib: EntryCursor::advance_to on empty stack"};
+        }
+        const Frame& f = m_frames.back();
+        const std::size_t size = f.begin == nullptr ? 0 : static_cast<std::size_t>(f.end - f.begin);
+        if (target > size || target < index()) {
+            throw std::out_of_range{"peglib: EntryCursor::advance_to out of range"};
+        }
+        m_frames.back().current = f.begin + target;
+    }
 
     [[nodiscard]] const BodyItem* current() const noexcept
     {
@@ -639,12 +668,14 @@ public:
 private:
     struct Frame
     {
+        const BodyItem* begin;
         const BodyItem* current;
         const BodyItem* end;
     };
 
     EntryView m_view_source;
     std::vector<Frame> m_frames;
+    void* m_reducer = nullptr;
 };
 
 } // namespace peg

@@ -1,7 +1,7 @@
 // RecognitionTable: sole owner of rule entries, accepted bodies, memo buckets,
-// active scratch frames, scopes and root identity. Lookup/publish/rewind and
-// cut-floor memo link eviction are implemented; expression recognition lives
-// in recognizer_*.h and seal is declared here for R2.
+// active scratch frames, scopes and root identity. Lookup/publish/rewind,
+// cut-floor memo link eviction and seal publication are implemented here;
+// expression recognition lives in recognizer_*.h.
 #pragma once
 
 #include "peglib/recognition_memo.h"
@@ -466,9 +466,11 @@ public:
         }
     }
 
-    // R2: returns a compact immutable table reachable from root (the caller
-    // records the remapped root ref in ParseResult) and drops memo/scratch/scope
-    // workspaces and speculative entries.
+    // Publishes a compact table containing only entries and bodies reachable
+    // from a matched root via child BodyItems. Memo buckets, scratch frames,
+    // scopes and unreachable speculative entries are dropped. Body-internal
+    // indices stay valid because bodies are relocated as contiguous slices.
+    // Defined inline after the class body.
     RecognitionTable seal(EntryRef root) &&;
 
     [[nodiscard]] bool invariants_hold() const
@@ -570,6 +572,89 @@ private:
     std::size_t m_position = 0;
     std::size_t m_swept_memo_links = 0;
 };
+
+// Entry bodies form a DAG by construction: push_child only records entries
+// already in match state, bodies are immutable once published and rewind never
+// touches m_entries/m_body. seal therefore needs no recursion or cycle state:
+// (1) mark reachable entries via a non-nil remap slot (todo dedups on push),
+// (2) assign dense new refs in old-index order and reserve exact storage,
+// (3) copy entries and contiguous bodies, remapping only child EntryRefs.
+// Only status and skip flags survive; memo/scratch/scopes stay default-empty.
+inline RecognitionTable RecognitionTable::seal(EntryRef root) &&
+{
+    check_ref(root);
+    if (status_of(entry(root).flags) != MatchStatus::match) {
+        throw std::invalid_argument{"peglib: seal requires a matched root entry"};
+    }
+
+    std::vector<EntryRef> remap(m_entries.size(), EntryRef::nil());
+    std::vector<EntryRef> todo{root};
+    remap[root.value()] = root;
+    while (!todo.empty()) {
+        const EntryRef cur = todo.back();
+        todo.pop_back();
+        const RecognitionEntry& e = m_entries[cur.value()];
+        const std::size_t end = static_cast<std::size_t>(e.body_begin) + e.body_count;
+        for (std::size_t j = e.body_begin; j < end; ++j) {
+            const BodyItem& item = m_body[j];
+            if (item.kind() != BodyItemKind::child) {
+                continue;
+            }
+            const EntryRef child = item.child_ref();
+            if (static_cast<std::size_t>(child.value()) >= m_entries.size()) {
+                throw std::logic_error{"peglib: child EntryRef out of range during seal"};
+            }
+            if (remap[child.value()].is_nil()) {
+                remap[child.value()] = child;
+                todo.push_back(child);
+            }
+        }
+    }
+
+    RecognitionTable out;
+    std::size_t next = 0;
+    std::size_t body_total = 0;
+    for (std::size_t i = 0; i < m_entries.size(); ++i) {
+        if (!remap[i].is_nil()) {
+            remap[i] = EntryRef{next};
+            ++next;
+            body_total += m_entries[i].body_count;
+        }
+    }
+    out.m_entries.reserve(next);
+    out.m_body.reserve(body_total);
+
+    for (std::size_t i = 0; i < m_entries.size(); ++i) {
+        if (remap[i].is_nil()) {
+            continue;
+        }
+        const RecognitionEntry& src = m_entries[i];
+        const ItemIndex body_begin =
+            detail::checked_u32(out.m_body.size(), "peglib: sealed body index overflow");
+        const EntryFlags flags = src.flags & (EntryFlags::status_mask | EntryFlags::skip);
+        out.m_entries.push_back(RecognitionEntry{src.source_begin,
+                                                 src.source_end,
+                                                 body_begin,
+                                                 src.body_count,
+                                                 EntryRef::nil(),
+                                                 src.rule,
+                                                 flags});
+        const std::size_t first = src.body_begin;
+        const std::size_t last = first + src.body_count;
+        for (std::size_t j = first; j < last; ++j) {
+            const BodyItem& item = m_body[j];
+            if (item.kind() == BodyItemKind::child) {
+                out.m_body.push_back(BodyItem::child(remap[item.child_ref().value()]));
+            } else {
+                out.m_body.push_back(item);
+            }
+        }
+    }
+
+    out.m_root = remap[root.value()];
+    out.m_position = static_cast<std::size_t>(m_entries[root.value()].source_end);
+    return out;
+}
 
 static_assert(sizeof(RecognitionTable::Mark) == sizeof(std::size_t) + 2 * sizeof(std::uint32_t));
 

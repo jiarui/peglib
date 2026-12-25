@@ -6,6 +6,75 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added — RecognitionTable R2 SemanticActions reduction, seal and yueshi bridge (experimental, opt-in)
+
+- R2 of `docs/plan/RECOGNITION_TABLE.md` defines `RecognitionTable::seal(EntryRef)&&`,
+  `ParseResult::reduce` and all four `G::parse` overloads on `recognition_grammar`, and adds free
+  `peg::parse_recognition<G, Tag>(ctx)` / `parse_recognition<G, Tag>(ctx, actions)` entry points so
+  existing grammars (including yueshi's `PEG_GRAMMAR` `LuaParser`) can use them without changing
+  base classes. `<peglib/parse.h>` remains opt-in and is not pulled into `<peglib.h>`; legacy
+  `PEG_GRAMMAR` executors, `ACT` and old `parse_*` entries are untouched (R3 scope).
+- `seal` uses a non-recursive linear three-pass algorithm (mark reachable `child` entries with
+  enqueue-dedup `todo`, assign dense new `EntryRef`s in old-index order with exact `reserve`, copy
+  contiguous bodies and remap only child refs). It keeps only status and skip flags, drops memo
+  buckets, scratch, scopes and unreachable speculative entries, copies shared subtrees once while
+  still allowing each reference position to be reduced independently, and leaves a valid
+  `invariants_hold()` table. `parse(ctx, actions)` reduces directly from the working root without
+  sealing or copying the table; failed recognition runs zero Actions and returns `nullopt`/`false`.
+  `ParseResult` adds read-only `table()` and throws `logic_error` on `reduce` of an empty result.
+- Typed Actions runtime reduction (`semantic_reduce_typed.h`) traverses unbound AST types and
+  `BodyItem`s, looks up every child rule's result type by pure lookup in one shared
+  `InferenceData::map` per top-level query, evaluates children strictly left to right and forwards
+  arguments as xvalues without boxing or per-rule temporary vectors (move-only and `void` results
+  supported). Branch call classification (`BranchCallMode`) is shared between compile-time
+  `branch_outcome` and runtime reduction, including a separated-list single `vector<Item>` fallback
+  (after normal positional `reduce`, before transparent 1/0-argument branches). Optional typed
+  `Actions::template result_type<Tag>` rule result hints (`peg::detail::action_result_hint_t`)
+  resolve after `RULE(name, T)` anchors and before `Map`, never enter `Map`, and are branch-verified
+  in `rule_verified`, enabling full `LuaParser` typed deduction without editing its rules.
+  Type deduction splits into `semantic_node_types.h` and `semantic_type_deduce.h` (all names still
+  reachable via `semantic_reduce_typed.h`); `node_value`/`branch_args_of` gained unbound `rule_ref`
+  and `lexeme` support so `bound_rule` class bodies are never instantiated during reduction.
+- Fixed `value_type` Actions reduction adds `ReductionArena<V>` (in `semantic_actions.h`) with RAII
+  reverse-order rollback, `FixedValueReducer` and helpers (`semantic_value_items.h`,
+  `semantic_reduce_value.h`), and static dispatch `enter` → `reduce_custom` (with cursor
+  depth/end validation) → chain → default `reduce`. Chain reduction follows legacy
+  `sem_chain_level_run`/`sem_chain_sub` hook ordering over per-level entries (intermediate levels do
+  not re-run `enter`/`reduce`), preserving `chain_pre_rhs` (`has_chain_pre_rhs_v`) and `rhs_tok`
+  (`has_chain_step_rhs_tok_v`, computed from the rhs entry `source_begin`) alongside 3-argument
+  `chain_step`. Custom hooks use `EntryCursor::index()`/`advance_to()`/`reducer_context()` and
+  `peg::reduce_cursor_child` / `peg::reduce_entry_value`; `ActionContext` gains a non-const
+  `input<T>()` overload and shared `SemBodyCursor` checks BodyItem kinds/ranges. Documented
+  fallbacks apply when optional hooks are absent.
+- Cross-compiler fix in R1 `static_effects.h`: `RecReachesCut` (`rec_reaches_cut`/`rec_cut_free`)
+  enumerated every simple path with path-local `seen`, which exploded exponentially on diamond
+  rule DAGs and exceeded Clang's default 1,048,576-step constant-evaluation limit on `LuaParser`
+  chain `Base` rules (`rec_chain_v`). It now computes exact equivalent graph reachability via a
+  local cut scan plus an enqueue-deduplicated BFS over rule tags (each distinct rule tag expanded at
+  most once). Public signatures and boolean results are unchanged (R1/R2 regressions pass), Clang
+  default-step `maximum step limit` notes drop to 0, and the yueshi AST probe peak working set drops
+  from ~2.10 GB to ~1.07 GB.
+- yueshi bridge `yueshi/include/lua/recognition_actions.h` (header-only, no changes to existing
+  yueshi sources): `LuaAstActions` (typed, wraps existing AST `ACT` lambdas with exact `requires`
+  constraints plus one-line `result_type = AstNode` hint) and `LuaBytecodeActions` (fixed
+  `value_type`, wraps `BytecodeBackend` hooks and re-implements its 10 `custom_rule` folds over
+  `EntryCursor`), plus `parse_ast_recognition_*` and `compile_bytecode_recognition` helpers
+  (the compiler wrapper catches lowering errors into `result.errors` like `compile_bytecode`;
+  underlying parse/reduce APIs propagate exceptions unchanged).
+- Tests, probes and scale baseline: new `peglib_recognition_reduce_test` (20 cases / 14,298
+  assertions, including 3,600 random groups differential against legacy `parse_ast`, seal/memo
+  sharing, multi-consumer, exceptions with reverse destruction) and `yueshi_lua_recognition_test`
+  (7 cases / 1,220 assertions: curated + all 33 official Lua 5.4.8 corpus `.lua` files AST
+  S-expression differential; recursive `Prototype` fingerprint equality over code, lines,
+  constants, upvalues, locals and children plus `verify`; VM execution differential; shared sealed
+  table AST+bytecode consumers; zero Actions on failed recognition or non-full chunk). Added three
+  `peglib_recognition_r2_probe_1/2/3` OBJECT targets (in default `ALL`, also clang-tidy TUs) and
+  `test/perf/recognition_r2_scale.ps1` (modes 1–3 plus yueshi AST mode 4). On MSVC 19.51 Release
+  (6/6 targeted CTest), Debug (3/3 core CTest) and ASan (4/4 recognition and yueshi CTest, 0 ASan
+  reports), R0 (16/279) and R1 (31 / 2,460,924) regressions, clang-tidy 22.1.3 (0 diagnostics on
+  new/modified headers), single-header `/W4 /WX` without `/bigobj`, clang-format/ASCII and
+  old-target touch zero-rebuild checks pass; details and numbers in `docs/plan/RECOGNITION_TABLE.md` §14.
+
 ### Added — RecognitionTable R1 default packrat recognition core (experimental, opt-in)
 
 - R1 of `docs/plan/RECOGNITION_TABLE.md` implements the non-LR packrat recognizer and defines
